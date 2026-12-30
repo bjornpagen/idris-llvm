@@ -203,7 +203,7 @@ writeTTCFile b (MkScratch scratch) file_in
 
 ||| Read the dependency names in the same context that will open the body.
 export
-decodeImage : Ref Interned Idents -> VerifiedBytes ttcVersion -> Core (CheckedTTC TTCHead ModuleFile)
+decodeImage : Ref Interned Idents -> VerifiedBytes Core.Identity.ttcVersion -> Core (CheckedTTC TTCHead ModuleFile)
 decodeImage idents image = decodeTTC image $ \b =>
            do treq <- fromBuf {a = TotalReq} {ids = noFileTables}
               key <- getDigest
@@ -222,7 +222,7 @@ openTTC idents src
     bytesOf (InSession _ image) = pure image
     bytesOf (OnDisk fname)
         = do Right bytes <- coreLift $ readFromFile fname
-               | Left err => throw (InternalError (fname ++ ": " ++ show err))
+               | Left err => throw (FileErr fname err)
              pure bytes
 
 readBody : Ref Interned Idents -> ModuleNumber -> TTCHead -> BinCursor -> Core ModuleFile
@@ -254,17 +254,24 @@ export
 moduleFile : Ref Files ModuleFiles -> Ref Interned Idents -> CheckedFile -> Core ModuleFile
 moduleFile files idents found
     = do known <- get Files @{files}
-         let m = found.numbered
-         file <- maybe (openTTC idents found.file) pure (lookup m.number known.images)
+         let m = checkedNumber found
+             src = checkedSource found
+             origin = checkedOrigin found
+         Just reg <- pure (lookup m.number known.found)
+           | Nothing => throw (ModuleNotFound EmptyFC m.moduleName)
+         unless (sameFound origin (checkedOrigin reg)
+                 && sourcePath src == sourcePath (checkedSource reg)) $
+           corrupt "TTC checked file origin mismatch"
+         file <- maybe (openTTC idents src) pure (lookup m.number known.images)
          let head = ttcHead file
          unless (map (.number) (SortedMap.lookup m.moduleName known.numbers) == Just m.number
                  && join (lookup m.number known.settled) == Just head.headKey
                  && all (\(d, key) => settledKey known d == Just key) head.headDepDigests) $
-           throw (GenericMsg EmptyFC (sourcePath found.file ++ " changed after it was verified; build again"))
+           throw (GenericMsg EmptyFC (sourcePath src ++ " changed after it was verified; build again"))
          (body, file) <- ttcBody file (readBody idents m head)
          -- A local executable may declare Main under its source name.
          unless (body.inside == miAsNamespace m.moduleName ||
-                 (case found.foundIn of InBuild => body.inside == mainNS; _ => False)) (corrupt "TTC module identity")
+                 (case origin of InBuild => body.inside == mainNS; _ => False)) (corrupt "TTC module identity")
          update Files @{files} { images $= insert m.number file }
          pure body
 
@@ -426,16 +433,13 @@ settledFile : Ref Files ModuleFiles -> FC -> ModuleIdent -> Core CheckedFile
 settledFile files loc m
     = maybe (throw (ModuleNotFound loc m)) pure (foundFile !(get Files @{files}) m)
 
--- Whether a module imports another, itself or through what it imports.
-reads : ModuleFiles -> ModuleIdent -> ModuleIdent -> Bool
-reads files from to = go empty [from]
-  where
-    go : SortedMap ModuleIdent () -> List ModuleIdent -> Bool
-    go seen [] = False
-    go seen (m :: ms)
-        = if isJust (lookup m seen) then go seen ms else
-          let next = fromMaybe [] (lookup m files.numbers >>= \k => lookup k.number files.importsOf) in
-              elem to next || go (insert m () seen) (next ++ ms)
+-- Precomputed bottom-up transitive import reachability (replaces separate
+-- repeated BFS traversals in `reads` and `closure`).
+reachOf : ModuleFiles -> ModuleIdent -> SortedMap ModuleIdent ()
+reachOf files m = fromMaybe empty (lookup m files.numbers >>= \k => lookup k.number files.reachable)
+
+unionMap : SortedMap ModuleIdent () -> SortedMap ModuleIdent () -> SortedMap ModuleIdent ()
+unionMap base add = foldl (\acc, (k, _) => insert k () acc) base (SortedMap.toList add)
 
 -- Adds the names a module's file holds to the session's `holders`, once a
 -- session and after those of the modules it imports. Another module that
@@ -447,12 +451,14 @@ holdNames m
     = do defs <- get Ctxt
          checked <- settledFile defs.files emptyFC m
          files <- get Files @{defs.files}
-         let Nothing = lookup checked.numbered.number files.importsOf
+         let Nothing = lookup (checkedNumber checked).number files.reachable
            | Just _ => pure ()
          file <- moduleFile defs.files defs.gamma.idents checked
          let imports = map path file.imports
          traverse_ holdNames imports
-         update Files @{defs.files} { importsOf $= insert checked.numbered.number imports }
+         after <- get Files @{defs.files}
+         let reach = foldl (\acc, imp => insert imp () (unionMap acc (reachOf after imp))) empty imports
+         update Files @{defs.files} { reachable $= insert (checkedNumber checked).number reach }
          traverse_ (\(n, _) => when (isJust (userNameRoot n)) (hold defs n)) file.definitions
   where
     isHoleOf : Defs -> Name -> ModuleIdent -> Core Bool
@@ -468,8 +474,10 @@ holdNames m
     hold defs n
         = do files <- get Files @{defs.files}
              let others = fromMaybe [] (lookup n files.holders)
-             traverse_ (\o => unless (reads files m o) $
-                 do let both = filter (\h => reads files m h && reads files o h) others
+                 mReach = reachOf files m
+             traverse_ (\o => unless (isJust (lookup o mReach)) $
+                 do let oReach = reachOf files o
+                        both = filter (\h => isJust (lookup h mReach) && isJust (lookup h oReach)) others
                     False <- anyM (isHoleOf defs n) both
                       | True => pure ()
                     update Files @{defs.files} { clashes $= ((n, m, o) ::) }) others
@@ -483,20 +491,19 @@ holdProgram loc imports
     = do traverse_ holdNames imports
          defs <- get Ctxt
          files <- get Files @{defs.files}
-         let program = closure files empty imports
+         let program = foldl (\acc, imp => insert imp () (unionMap acc (reachOf files imp))) empty imports
          put Ctxt ({ gamma $= { program := program, holders := files.holders } } defs)
          let within = \m => isJust (lookup m program)
          let clashes = filter (\(_, m, o) => within m && within o) files.clashes
-         whenJust (head' (sortBy (\x, y => contentOrder (fst x) (fst y)) clashes)) $ \(n, m, o) =>
+         let cmpClash : (Name, ModuleIdent, ModuleIdent) -> (Name, ModuleIdent, ModuleIdent) -> Ordering
+             cmpClash (n1, m1, o1) (n2, m2, o2) =
+               case contentOrder n1 n2 of
+                 EQ => compare (min (show m1) (show o1), max (show m1) (show o1))
+                               (min (show m2) (show o2), max (show m2) (show o2))
+                 ord => ord
+         whenJust (head' (sortBy cmpClash clashes)) $ \(n, m, o) =>
            throw (GenericMsg loc (show n ++ " is defined in both " ++ min (show m) (show o)
                                   ++ " and " ++ max (show m) (show o)))
-  where
-    closure : ModuleFiles -> SortedMap ModuleIdent () -> List ModuleIdent -> SortedMap ModuleIdent ()
-    closure files seen [] = seen
-    closure files seen (m :: ms)
-        = if isJust (lookup m seen) then closure files seen ms else
-          let next = fromMaybe [] (lookup m files.numbers >>= \k => lookup k.number files.importsOf) in
-              closure files (insert m () seen) (next ++ ms)
 
 addTypeHint : {auto c : Ref Ctxt Defs} ->
               FC -> (Name, Name, Bool) -> Core ()
@@ -576,13 +583,12 @@ readTTCAs : TTC extra =>
             Bool -> -- set nested namespaces (for records, to use at the REPL)
             FC ->
             ModuleIdent -> Bool -> Namespace -> CheckedFile ->
-            Core (Loaded, extra, List Import)
+            Core (Loaded, Maybe extra, List Import)
 readTTCAs nestedns loc modNS reexp importAs checked
     = do defs <- get Ctxt
-         unless (modNS == checked.numbered.moduleName) (corrupt "TTC import identity")
+         unless (modNS == (checkedNumber checked).moduleName) (corrupt "TTC import identity")
          file <- moduleFile defs.files defs.gamma.idents checked
-         ex <- decodeBlob file.tables file.syntax
-         let localSource = case checked.foundIn of
+         let localSource = case checkedOrigin checked of
                              InBuild => Just (file.uses, file.spelling)
                              _ => Nothing
              loading = MkLoaded modNS reexp importAs localSource
@@ -594,8 +600,9 @@ readTTCAs nestedns loc modNS reexp importAs checked
                      then Nothing
                      else Just importAs
          case importStep modNS as (allImported defs) of
-            VisibilityOnly => pure (loading, ex, [])
+            VisibilityOnly => pure (loading, Nothing, [])
             step => do
+               ex <- decodeBlob file.tables file.syntax
                traverse_ (addGlobalDef step modNS as) file.definitions
                next <- getNextEntry
                update Ctxt { gamma->firstEntry := next }
@@ -615,13 +622,5 @@ readTTCAs nestedns loc modNS reexp importAs checked
                     updatePrims file.prims
                  _ => pure ()
 
-               when (not reexp) (update Ctxt { saveTypeHints := [], saveAutoHints := [] })
-
-               update UST { nextName := file.nextVar }
-               pure (loading, ex, file.imports)
-
-||| A file read and checked, for local reuse or an installed dependency, or
-||| nothing where it cannot be.
-export
-verifyTTCSource : Ref Interned Idents -> TTCSource -> Core (Maybe (CheckedTTC TTCHead ModuleFile))
-verifyTTCSource idents src = catch (Just <$> openTTC idents src) (\_ => pure Nothing)
+               update UST { nextName $= max file.nextVar }
+               pure (loading, Just ex, file.imports)

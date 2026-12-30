@@ -72,7 +72,7 @@ issueProviders : {auto c : Ref Ctxt Defs} ->
                  Core (Either FrontErr (Providers KnownFn world inputs.leaves))
 issueProviders inputs world = do
   defs <- get Ctxt
-  let userMods = worldRoot world :: mapMaybe (\l => map (const l.ident) l.localSource) defs.allImported
+  let userMods = worldRoot world :: map Builtin.fst (worldLocalSources world)
       hooks = foldlNames (\acc, n, _ => maybe acc (\k => (n, k, hookPolicy k) :: acc) (classifyKnownFn n)) [] defs.gamma.resolvedAs
       rustLeaves = concatMap (.leaves) (maybe [] (.providers) inputs.bindings)
   sealProviders world inputs.leaves rustLeaves userMods hooks
@@ -300,7 +300,7 @@ lowerModule inputs world entry path providers = do
         Library {} => ok ()
         Program => auditMain mainMod (declarationName owner) mainDef)
         | Left err => failE err
-      let buildMods = mapMaybe (\l => map (const l.ident) l.localSource) defs.allImported
+      let buildMods = map Builtin.fst (worldLocalSources world)
       bds <- newRef Bds (the (SortedMap FnId (Subset BuiltBody (Accounted world))) SortedMap.empty)
       let addSupport : (b : BuiltBody) -> (0 acc : SupportBody world b) -> Core ()
           addSupport body acc = update Bds (SortedMap.insert (bodyGraph body).fnId (Element body (supportReceipt acc)))
@@ -314,7 +314,7 @@ lowerModule inputs world entry path providers = do
              specialize world bds rw (executes (entryImage entry)) mainDef owner RootBody mainDef.location Nothing LNil []) $ \(Element worker source) =>
         bindL (traceCore "front.adapters" "front" [] (adapters world bds rw mainDef.location entry worker)) $ \plan =>
         bindL (traceCore "front.poly_sites" "front" [] (lowerPendingPolySites world bds rw)) $ \() =>
-        bindL (traceCore "front.audit_lowered" "front" [] (auditAfterLower mainMod mainDef)) $ \() =>
+        bindL (traceCore "front.audit_lowered" "front" [] (pure (auditAfterLowerWorld world mainDef))) $ \() =>
         traceCore "front.admit" "front" [] $ do
           stFin <- get LSt
           recorded <- get Bds
@@ -329,13 +329,14 @@ lowerModule inputs world entry path providers = do
           let finSums = sumInfosMap stFin.sumReg
               allSums = map (\si => (si.sumId, map (.fieldTys) si.ctors)) (values finSums)
           let Element bodies listed = share (worker :: (support ++ forget wrappers))
-          let Element allFns exact = share (assembled bodies)
+          let Element attrPlan attrPlanned = share (assembledPlan bodies)
+          let Element allFns exact = share (applyPlan attrPlan)
           when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] checking mutable cycles")
           case checkMutableCycles entry mainDef.location finSums allFns of
             Left err => failE err
             Right () =>
               pure (admitTranslation inputs.leaves world (execution inputs) (entryImage entry) path owner localRoot
                                         worker source support (workerReceipt source :: workers) plan targets
-                                        stFin.nextFn wrappers bodies
+                                        stFin.nextFn wrappers bodies attrPlan
                                         (MkUIRModule (map (\w => (bodyGraph w).fnId) wrappers) end allSums signatures allFns)
-                                        made Refl listed exact)
+                                        made Refl listed attrPlanned exact)

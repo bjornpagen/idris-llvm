@@ -45,9 +45,9 @@ checkAs rig elabinfo nest env fc nameFC side n_in pat topexp
              | Just _ => throw (NonLinearPattern fc n_in)
          let (rigPat, rigAs) = sideRigs side rig
          (pattm, patty) <- check rigPat elabinfo nest env pat topexp
-         (tm, exp, bty, _) <- mkPatternHole nameFC rig n env (implicitMode elabinfo) topexp
+         (tm, exp, bty, _) <- mkPatternHole nameFC rigAs n env (implicitMode elabinfo) topexp
          log "elab.as" 5 $ "Added as pattern name " ++ show (n, (rigAs, tm, exp, bty))
          update EST { boundNames $= ((n, AsBinding rigAs Explicit tm exp pattm) ::),
                       toBind $= ((n, AsBinding rigAs Explicit tm bty pattm) ::) }
-         (ntm, _) <- checkExp rig elabinfo env nameFC tm (gnf env exp) (Just patty)
+         (ntm, _) <- checkExp rigAs elabinfo env nameFC tm (gnf env exp) (Just patty)
          pure (As fc side ntm pattm, patty)

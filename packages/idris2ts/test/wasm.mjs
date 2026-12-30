@@ -41,23 +41,27 @@ test("source and clean distribution use the same scoped operations", async t => 
   const bytes = readFileSync(join(dist, "Echo.idr.wasm"))
   const module = new WebAssembly.Module(bytes)
   const [section] = WebAssembly.Module.customSections(module, "idris2ts")
-  const digest = createHash("sha256").update(new Uint8Array(section)).digest("hex")
+  const imageHash = createHash("sha256").update(bytes).digest("hex")
+  const contractHash = createHash("sha256").update(new Uint8Array(section)).digest("hex")
   let reads = 0
   const from = loader(async () => {
     if (++reads === 1) throw new Error("first read failed")
     return bytes
   })
-  const cached = from(url, digest)
+  const cached = from(url, imageHash, contractHash)
   const echo = library => Effect.runPromise(Effect.scoped(Effect.flatMap(library.open, api => api.echo("✓"))))
   assert.equal(reads, 0)
   await assert.rejects(echo(cached), { _tag: "ModuleLoadError", detail: "Error: first read failed" })
   assert.equal(await echo(cached), "✓")
   assert.equal(await echo(cached), "✓")
-  assert.equal(await echo(from(module, digest)), "✓")
+  assert.equal(await echo(load(url, imageHash, contractHash)), "✓")
+  await assert.rejects(echo(from(module, imageHash, contractHash)), { _tag: "ModuleLoadError" })
   assert.equal(reads, 2)
-  const mismatch = await Effect.runPromise(Effect.flip(Effect.scoped(load(url, "0".repeat(64)).open)))
-  assert.equal(mismatch._tag, "ModuleLoadError")
-  assert.match(mismatch.detail, /mismatch/)
+  const bad = "0".repeat(64)
+  await assert.rejects(echo(load(url, bad, contractHash)),
+    { _tag: "ModuleLoadError", detail: "Error: Idris Wasm image mismatch" })
+  await assert.rejects(echo(load(url, imageHash, bad)),
+    { _tag: "ModuleLoadError", detail: "Error: Idris export contract mismatch" })
   const delayed = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
     const a = yield* Echo.open
     const b = yield* Echo.open
@@ -86,8 +90,9 @@ test("source and clean distribution use the same scoped operations", async t => 
   const declaration = join(dist, "Echo.idr.d.ts")
   const correct = readFileSync(declaration, "utf8")
   writeFileSync(declaration, readFileSync(join(dist, "Measure.idr.d.ts")))
-  assert.throws(() => run(dir, process.execPath, [join(pkg, "dist/publish.js"), "dist/Echo.idr.wasm"]),
-    /mismatched declaration/)
+  assert.throws(() => run(dir, process.execPath, [join(pkg, "dist/publish.js"), "build", "src", "dist",
+    "-p", "idris-array", "src/Echo.idr"]), /mismatched declaration/)
+  assert.deepEqual(readFileSync(join(dist, "Echo.idr.wasm")), bytes)
   writeFileSync(declaration, correct)
   writeFileSync(join(dir, "package.json"), JSON.stringify({
     type: "module", name: "example-operations", version: "1.0.0", files: ["dist"],

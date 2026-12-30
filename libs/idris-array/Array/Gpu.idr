@@ -105,3 +105,109 @@ gpuLanguageCode (ProfMetal _) = 1
 gpuLanguageCode (ProfPtx PtxSm86) = 2
 gpuLanguageCode (ProfPtx (PtxBlackwell Sm100a)) = 3
 gpuLanguageCode (ProfPtx (PtxBlackwell Sm103a)) = 4
+
+public export
+data ContractionTileKind
+  = TileScalarExact | TileSimdgroupMma | TileMetal4Coop
+  | TileAmpereMma | TileBlackwellTcgen05 | TileCpuRegBlock
+
+public export
+tileKindCode : ContractionTileKind -> Bits8
+tileKindCode TileScalarExact = 0; tileKindCode TileSimdgroupMma = 1
+tileKindCode TileMetal4Coop = 2; tileKindCode TileAmpereMma = 3
+tileKindCode TileBlackwellTcgen05 = 4; tileKindCode TileCpuRegBlock = 6
+
+||| Wire code 5 stays intentionally unassigned; CPU register blocking is 6.
+public export
+tileKindFromCode : Bits8 -> Maybe ContractionTileKind
+tileKindFromCode 0 = Just TileScalarExact
+tileKindFromCode 1 = Just TileSimdgroupMma
+tileKindFromCode 2 = Just TileMetal4Coop
+tileKindFromCode 3 = Just TileAmpereMma
+tileKindFromCode 4 = Just TileBlackwellTcgen05
+tileKindFromCode 6 = Just TileCpuRegBlock
+tileKindFromCode _ = Nothing
+
+tileKindFromCodeOk : (k : ContractionTileKind) -> tileKindFromCode (tileKindCode k) = Just k
+tileKindFromCodeOk TileScalarExact      = Refl
+tileKindFromCodeOk TileSimdgroupMma     = Refl
+tileKindFromCodeOk TileMetal4Coop       = Refl
+tileKindFromCodeOk TileAmpereMma        = Refl
+tileKindFromCodeOk TileBlackwellTcgen05 = Refl
+tileKindFromCodeOk TileCpuRegBlock      = Refl
+
+tileKindCodeInj : {a, b : ContractionTileKind} -> tileKindCode a = tileKindCode b -> a = b
+tileKindCodeInj {a} {b} eq =
+  let j : (Just a = Just b)
+      j = trans (sym (tileKindFromCodeOk a)) (trans (cong tileKindFromCode eq) (tileKindFromCodeOk b))
+  in case j of Refl => Refl
+
+public export
+DecEq ContractionTileKind where
+  decEq a b = case decEq (tileKindCode a) (tileKindCode b) of
+    Yes eq => Yes (tileKindCodeInj eq)
+    No neq => No (\h => neq (cong tileKindCode h))
+
+public export
+Eq ContractionTileKind where a == b = tileKindCode a == tileKindCode b
+
+public export
+Show ContractionTileKind where
+  show TileScalarExact      = "ScalarExact"
+  show TileSimdgroupMma     = "SimdgroupMma"
+  show TileMetal4Coop       = "Metal4Coop"
+  show TileAmpereMma        = "AmpereMma"
+  show TileBlackwellTcgen05 = "BlackwellTcgen05"
+  show TileCpuRegBlock      = "CpuRegBlock"
+
+public export
+isMmaTileKind : ContractionTileKind -> Bool
+isMmaTileKind TileScalarExact = False
+isMmaTileKind TileCpuRegBlock = False
+isMmaTileKind _               = True
+
+||| Exact physical tile and launch geometry (zero modeled register estimates).
+public export
+record ContractionSchedule where
+  constructor MkContractionSchedule
+  tileM, tileN, tileK   : Nat
+  sgM, sgN              : Nat
+  threadsX, threadsY    : Nat
+  stageLhsSmem          : Bool
+  stageRhsSmem          : Bool
+  smemPadElems          : Nat
+  pipelineStages        : Nat
+  useXorSwizzle         : Bool
+  dynamicSharedOptIn    : Bool
+  tmemCols              : Nat
+  clusterBlocks         : Nat
+  splitK                : Nat
+  tileKind              : ContractionTileKind
+  sharedBytes           : Nat
+
+public export
+Eq ContractionSchedule where
+  a == b = (a.tileM, a.tileN, a.tileK, a.sgM, a.sgN, a.threadsX, a.threadsY)
+        == (b.tileM, b.tileN, b.tileK, b.sgM, b.sgN, b.threadsX, b.threadsY)
+        && (a.stageLhsSmem, a.stageRhsSmem, a.smemPadElems, a.pipelineStages)
+        == (b.stageLhsSmem, b.stageRhsSmem, b.smemPadElems, b.pipelineStages)
+        && (a.useXorSwizzle, a.dynamicSharedOptIn, a.tmemCols, a.clusterBlocks)
+        == (b.useXorSwizzle, b.dynamicSharedOptIn, b.tmemCols, b.clusterBlocks)
+        && (a.splitK, a.tileKind, a.sharedBytes)
+        == (b.splitK, b.tileKind, b.sharedBytes)
+
+public export
+Show ContractionSchedule where
+  show s = show s.tileKind ++ "(" ++ show s.tileM ++ "x" ++ show s.tileN ++ "x" ++ show s.tileK
+        ++ ", th=" ++ show s.threadsX ++ "x" ++ show s.threadsY
+        ++ ", sg=" ++ show s.sgM ++ "x" ++ show s.sgN
+        ++ ", stg=" ++ show s.pipelineStages
+        ++ ", smem=" ++ show s.sharedBytes ++ "B"
+        ++ (if s.tmemCols > 0 then ", tmem=" ++ show s.tmemCols ++ "c" else "") ++ ")"
+
+public export
+data PlanRequest : GpuProfileId -> Type where
+  ReqElement      : PlanRequest p
+  ReqWarpReduce   : PlanRequest p
+  ReqGroupReduce  : {0 tier : MetalTier} -> PlanRequest (ProfMetal tier)
+  ReqMatrixFixed  : ContractionSchedule -> PlanRequest p

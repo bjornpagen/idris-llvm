@@ -6,6 +6,7 @@
 module UOp.Pass.ArraysFuse
 
 import Control.WellFounded
+import Data.DPair
 import Data.List
 import Data.List.Quantifiers
 import Data.Nat
@@ -62,18 +63,23 @@ lower stats f = fuseAll f (countBuilds f) Refl (sizeAccessible (countBuilds f))
         Right rest <- fuseAll next remaining counted (rec (countBuilds next) lt) | Left err => pure (Left err)
         pure (Right (chainFnDone next {eqG = Refl} rule rest))
 
-0 sameModule : (m : UIRModule) -> m = revisedModule m (unchangedRevision m.fns)
-sameModule (MkUIRModule _ _ _ _ _) = Refl
-
 export
-runArraysPassWithStats : (0 src : Subject hw imports) -> (before : UIRModule) ->
-  (0 linked : LinkedProof PhPostDefunc imports before) ->
-  Either PullLookupError
-    (Change {a=(BodyRevision (\_ => ()) before.fns, ArraysStats)} src Nothing Nothing PhPostDefunc PhPostArrays before (\r => revisedModule before (fst r)))
+runArraysPassWithStats : {0 imports : RustRegistry} ->
+  (0 src : PassInput hw imports) -> (before : UIRModule) ->
+  (linked : LinkedProof PhPostDefunc imports before) ->
+  Either (Either PullLookupError VerifyError)
+    (Change {a=(out : UIRModule ** (LinkedProof PhPostArrays imports out, ArraysStats))}
+      src Nothing Nothing PhPostDefunc PhPostArrays before DPair.fst)
 runArraysPassWithStats src before linked = runST (\s => do
   IsFalse _ <- pure (decideBool (arraysIdle before))
-    | IsTrue idle => pure (Right (Revised (unchangedRevision before.fns, MkArraysStats 0 0) (replace {p = \out => Revision src Nothing Nothing PhPostDefunc PhPostArrays before out} (sameModule before) (noArrayWork before linked idle))))
+    | IsTrue idle => pure $ case checkSameSpaceDelta UpgradeArrays imports before linked before.fns (identityDelta before.fns) of
+        Left err => Left (Right err)
+        Right raw => let ok = replace {p = \m => LinkedProof PhPostArrays imports m} (moduleEta before) raw in
+          Right (Revised (before ** (ok, MkArraysStats 0 0))
+                                    (noArrayWork before linked idle))
   stats <- newSTRef {s} (MkArraysStats 0 0)
-  Right done <- sweepArraysST src before linked (lower stats) | Left err => pure (Left err)
+  Right done <- sweepArraysST src before linked (lower stats) | Left err => pure (Left (Left err))
   st <- readSTRef stats
-  pure (Right (withCompletedArrays done (\rev, ev => Revised (rev, st) ev))))
+  pure $ case checkSwept UpgradeArrays before linked done of
+    Left err => Left (Right err)
+    Right (out ** Element ok ev) => Right (Revised (out ** (ok, st)) ev))

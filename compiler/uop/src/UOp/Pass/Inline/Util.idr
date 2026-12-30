@@ -129,12 +129,19 @@ extentLiteralVal nd = case nd.instr of
   _ => Nothing
 
 public export
+allNonNegExtentsM : Monad m => (UOpId -> m (Maybe Integer)) -> List UOpId -> m Bool
+allNonNegExtentsM _     []        = pure True
+allNonNegExtentsM upper (u :: us) = do
+  Just k <- upper u | Nothing => pure False
+  if k < 0 then pure False else allNonNegExtentsM upper us
+
+public export
 fitsExtentsM : Monad m => (UOpId -> m (Maybe Integer)) -> Integer -> List UOpId -> m Bool
 fitsExtentsM _     capacity []        = pure (capacity > 0)
 fitsExtentsM upper capacity (u :: us) = do
   Just k <- upper u | Nothing => pure False
   if k < 0 then pure False
-    else if k == 0 then pure True
+    else if k == 0 then allNonNegExtentsM upper us
     else if k > capacity then pure False
     else fitsExtentsM upper (capacity `div` k) us
 

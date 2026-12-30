@@ -193,7 +193,10 @@ promotionChecks : Tested (List String)
 promotionChecks = sequence
   [ promotion promoNestedFn promoNestedAfter [u9Id, u10Id]
   , promotion promoCollideFn promoCollideAfter [promoId0, promoId4096]
-  , pullRound ]
+  , pullRound
+  , "PASS: stale permission check" <$ assertEq "stale permission check" True stalePermissionCheck
+  , "PASS: section 4 controls" <$ assertEq "section 4 controls" True section4Controls
+  , "PASS: strict rewrite and effect controls" <$ strictRewriteControls ]
 
 failing "MkFnPromoProof is private"
   forgedMkFnPromoProof : let _ = MkFnPromoProof in ()
@@ -308,7 +311,7 @@ promoUniqueCallerRejected closed =
 -- `Sweep.unchanged` remains strictly `m -> m`
 failing "Mismatch between"
   0 promoUnchangedRejectsDifferentOutput :
-    {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Subject hw imports) ->
+    {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : PassInput hw imports) ->
     (0 lAfter : LinkedProof PhPostArrays imports (promoModule Sweep.Clients.promoNestedAfter)) ->
     Revision src Nothing Nothing PhPostArrays PhPostArrays (promoModule Sweep.Clients.promoNestedFn) (promoModule Sweep.Clients.promoNestedAfter)
   promoUnchangedRejectsDifferentOutput src lAfter = unchanged lAfter

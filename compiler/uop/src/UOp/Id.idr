@@ -5,6 +5,7 @@ module UOp.Id
 
 import Data.Vect
 import Decidable.Equality
+import UOp.Types
 
 %default total
 
@@ -79,7 +80,7 @@ Ord (Id space) where
 
 public export
 DecEq (Id space) where
-  decEq (MkId a) (MkId b) = case decEq a b of
+  decEq (MkId a) (MkId b) = case decNat a b of
     Yes same => Yes (cong MkId same)
     No apart => No (\same => apart (cong (.ordinal) same))
 

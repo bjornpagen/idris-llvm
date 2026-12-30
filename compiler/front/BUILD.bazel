@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-load("//bazel:idris.bzl", "idris_binary", "idris_library", "idris_self_host_stage")
+load("//bazel:idris.bzl", "idris_binary", "idris_library", "idris_self_host_stage", "verified_native_compiler")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -17,6 +17,7 @@ idris_library(
         "//libs/idris-linear:idris_linear",
         "//libs/idris-array:idris_array",
         "//libs/idris-concurrency:idris_concurrency",
+        "//libs/idris-contrib:idris_contrib",
         "//libs/idris-hash:idris_hash",
         "//compiler/checker:idris_llvm_checker",
         "//compiler/uop:idris_llvm_foundation",
@@ -26,15 +27,23 @@ idris_library(
 
 _COMPILER_PACKAGES = [
     "//third_party:typecomb",
-    "//libs/idris-linear:idris_linear",
-    "//libs/idris-array:idris_array",
-    "//libs/idris-concurrency:idris_concurrency",
-    "//libs/idris-hash:idris_hash",
     "//compiler/checker:idris_llvm_checker",
     "//compiler/uop:idris_llvm_foundation",
     ":idris_llvm_worker",
     "//compiler/uop:idris_llvm_pipeline",
     "//compiler/uop:idris_llvm_emit",
+    "//libs/idris-linear:idris_linear",
+    "//libs/idris-array:idris_array",
+    "//libs/idris-concurrency:idris_concurrency",
+    "//libs/idris-hash:idris_hash",
+    "//libs/idris-contrib:idris_contrib",
+]
+
+# Installed and checked in every prefix, outside the compiler's imports.
+_CLIENT_PACKAGES = [
+    "//libs/idris-json:idris_json",
+    "//libs/idris-ml:idris_ml",
+    "//libs/idris-ml-cpu:idris_ml_cpu",
 ]
 
 # Stage 0: pinned Chez seed compiler (never compared for native parity).
@@ -47,7 +56,6 @@ idris_binary(
     runtime = "//runtime:idris_rt",
     chez_support_builder = "//tools/idris:runtime_builder",
     compiler_mode = "seed",
-    cgu_count = 8,
 )
 
 # True chained self-host: stage0 -> stage1 -> stage2 -> stage3.
@@ -56,9 +64,11 @@ idris_self_host_stage(
     name = "idris_llvm_stage1",
     stage_name = "stage1",
     main = "src/Front/Main.idr",
+    front_ipkg = "idris-llvm-front.ipkg",
     source_dir = "src",
     srcs = ["src/Front/Lower.idr", "src/Front/Main.idr"],
     packages = _COMPILER_PACKAGES,
+    clients = _CLIENT_PACKAGES,
     runtime = "//runtime:idris_rt",
     seed_compiler = ":idris_llvm_stage0",
     cgu_count = 8,
@@ -68,9 +78,11 @@ idris_self_host_stage(
     name = "idris_llvm_stage2",
     stage_name = "stage2",
     main = "src/Front/Main.idr",
+    front_ipkg = "idris-llvm-front.ipkg",
     source_dir = "src",
     srcs = ["src/Front/Lower.idr", "src/Front/Main.idr"],
     packages = _COMPILER_PACKAGES,
+    clients = _CLIENT_PACKAGES,
     runtime = "//runtime:idris_rt",
     prev_stage = ":idris_llvm_stage1",
     cgu_count = 8,
@@ -80,15 +92,18 @@ idris_self_host_stage(
     name = "idris_llvm_stage3",
     stage_name = "stage3",
     main = "src/Front/Main.idr",
+    front_ipkg = "idris-llvm-front.ipkg",
     source_dir = "src",
     srcs = ["src/Front/Lower.idr", "src/Front/Main.idr"],
     packages = _COMPILER_PACKAGES,
+    clients = _CLIENT_PACKAGES,
     runtime = "//runtime:idris_rt",
     prev_stage = ":idris_llvm_stage2",
     cgu_count = 8,
 )
 
-alias(
+verified_native_compiler(
     name = "idris_llvm_native",
-    actual = ":idris_llvm_stage3",
+    stage = ":idris_llvm_stage3",
+    parity_receipt = "//tools/idris:self_host_parity_gate",
 )

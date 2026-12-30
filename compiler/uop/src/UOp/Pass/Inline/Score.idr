@@ -19,7 +19,7 @@ public export
 data SwitchInput = OtherSwitch | FormalSwitch | TagOf Nat UOpId
 
 public export
-data OpClass = HardBlocked | SoftBlocked | SingleDelay | NonLeafClean | LeafClean
+data OpClass = HardBlocked | SoftBlocked | SingleDelay | BranchingClean | NonLeafClean | LeafClean
 
 public export
 data ScopeShape = PlainScope | HasJoins | HasScopedArgs
@@ -71,20 +71,32 @@ regionStep root (Scopes found n op scope unique) r =
 
 data ScanSt = MkScan OpClass ScopeShape Bool (Bound Definitions)
 
-stepScan : ScanSt -> UOpNode -> ScanSt
-stepScan (MkScan cur scope ex end) nd =
+stepScan : UOpId -> ScanSt -> UOpNode -> ScanSt
+stepScan rootTerm (MkScan cur scope ex end) nd =
   let op = nd.op
       next = case (cur, nd.instr) of
         (HardBlocked, _) => HardBlocked
         (LeafClean, InstMemoDelay False _) => SingleDelay
         (_, InstMemoDelay False _) => SoftBlocked
         (_, InstCrash CrashPremiseFalse _) => cur
+        -- A binary root without joins can select a result locally. A
+        -- nested decision or a second outgoing call still requires a move.
+        (_, InstSwitch arms def) =>
+          let flat = case (scope, arms) of
+                (PlainScope, [_]) => nd.nodeId == rootTerm
+                _ => False
+          in if flat || all ((== def) . snd) arms then cur else
+               case cur of
+                 LeafClean => BranchingClean
+                 NonLeafClean => BranchingClean
+                 _ => cur
         _ => if op == OpSync || isNoClauseCrash nd then HardBlocked
              else if isBlockOp op then SoftBlocked
              else if op == OpCall || op == OpTailCall || op == OpCrash then
                case cur of
                  LeafClean => NonLeafClean
-                 NonLeafClean => NonLeafClean
+                 NonLeafClean => BranchingClean
+                 BranchingClean => BranchingClean
                  _ => SoftBlocked
              else cur
   in MkScan next (if op == OpJump then HasJoins else scope)
@@ -107,7 +119,7 @@ classify bodies site fg = case foldl (regionStep fg.root) (Scopes Nothing 0 Leaf
   Scopes Nothing _ _ _ _ =>
     pure (MkFnInlineInfo HardBlocked HasScopedArgs ConsumesUnique False 0 OtherSwitch)
   Scopes (Just root) nRgns seed scope nested => do
-    let MkScan sop shape hasExit end = foldl stepScan (MkScan seed scope False emptyBound) fg.nodes
+    let MkScan sop shape hasExit end = foldl (stepScan root.term) (MkScan seed scope False emptyBound) fg.nodes
         rootUniques = if nested then [] else filter (isJust . uniqueSumId) root.args
     nm <- newSTTable end
     indexed <- ifST (null rootUniques)

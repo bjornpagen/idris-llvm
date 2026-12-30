@@ -82,7 +82,7 @@ promoteFnST eligible fg = do
 
 export
 data Promotion : (0 imports : RustRegistry) -> (0 input : UIRModule) -> Type where
-  StaticCells : (out : UIRModule) -> (0 ok : LinkedProof PhPostArrays imports out) ->
+  StaticCells : (out : UIRModule) -> (ok : LinkedProof PhPostArrays imports out) ->
                 Nat -> Promotion imports input
 
 export (.promoted) : Promotion imports m -> UIRModule
@@ -90,7 +90,7 @@ export (.promoted) : Promotion imports m -> UIRModule
 export (.promotedCount) : Promotion imports m -> Nat
 (.promotedCount) (StaticCells _ _ n) = n
 export
-0 promotionOk : (p : Promotion imports m) -> LinkedProof PhPostArrays imports p.promoted
+promotionOk : (p : Promotion imports m) -> LinkedProof PhPostArrays imports p.promoted
 promotionOk (StaticCells _ ok _) = ok
 
 public export
@@ -115,16 +115,17 @@ Show StaticPromoteError where
 private
 data PromoRun : (0 input : UIRModule) -> Type where
   MkPromoRun : (0 allowed : SumTree ()) ->
-               (revision : BodyRevision (\_ => ()) input.fns) ->
+               (bodies : List FnGraph) ->
+               (delta : DeltaRow input.fns bodies) ->
                (tally : Nat) ->
                (0 sumsOk : ClosedPromoSums input allowed) ->
-               (0 fnsOk : All2 (FnPromoProof allowed) input.fns revision.bodies) ->
+               (0 fnsOk : All2 (FnPromoProof allowed) input.fns bodies) ->
                PromoRun input
 
 ||| The input phase excludes resets. Reuse pairing only sees the resulting
 ||| allocation forms, so a promoted cell cannot be its fresh destination.
 export
-runStaticPromotion : (0 src : Subject hw imports) -> {0 m : UIRModule} ->
+runStaticPromotion : (0 src : PassInput hw imports) -> {0 m : UIRModule} ->
                      (1 job : Pipeline.Start src PromoteAt imports m) ->
                      Either StaticPromoteError (Change {a=Promotion imports m} src Nothing Nothing PhPostArrays PhPostArrays m (.promoted))
 runStaticPromotion src job = takeInput
@@ -139,26 +140,24 @@ runStaticPromotion src job = takeInput
         Just (Element () sumsOk) <- pure (checkClosedPromoSums input allowed)
           | Nothing => pure (Left ErrPromoSumsNotClosed)
         case allowed of
-          STLeaf => pure (Right (MkPromoRun STLeaf (unchangedRevision input.fns) 0 sumsOk (allRefl input.fns)))
+          STLeaf => pure (Right (MkPromoRun STLeaf input.fns (identityDelta input.fns) 0 sumsOk (allRefl input.fns)))
           _ => do
-            Right (PromotedInOrder rev tally fnsOk) <-
+            Right (PromotedInOrder bodies delta tally fnsOk) <-
               promoteFnsST allowed input.fns (\fg =>
                 if hasFreshCon fg then promoteFnST eligible fg else pure Nothing)
               | Left (fnNm, reason) => pure (Left (ErrPromoFnRejected fnNm (show reason)))
-            pure (Right (MkPromoRun allowed rev tally sumsOk fnsOk)))
+            pure (Right (MkPromoRun allowed bodies delta tally sumsOk fnsOk)))
   in case res of
        Left err => Left err
-       Right (MkPromoRun allowed rev tally sumsOk fnsOk) =>
+       Right (MkPromoRun allowed bodies delta tally sumsOk fnsOk) =>
          if tally == 0
            then Right (Revised (StaticCells input linked 0) (unchanged linked))
            else
-             case checkRevision PhPostArrays imports input linked rev of
+             case checkSameSpaceDelta (UpgradeRefl PhPostArrays) imports input linked bodies delta of
                Left err => Left (ErrPromoLink err)
                Right ok =>
-                 case input of
-                   MkUIRModule _ _ _ _ _ =>
-                     let 0 pRev = promoteStaticRevision linked ok Refl Refl Refl Refl sumsOk fnsOk
-                     in Right (Revised (StaticCells (revisedModule input rev) ok tally) pRev)
+                 let 0 pRev = promoteStaticRevision linked ok Refl Refl Refl Refl sumsOk fnsOk
+                 in Right (Revised (StaticCells (MkUIRModule input.roots input.nextFn input.sums input.closures bodies) ok tally) pRev)
   where
     0 allRefl : {0 allowed : SumTree ()} -> (fs : List FnGraph) -> All2 (FnPromoProof allowed) fs fs
     allRefl [] = Nil2

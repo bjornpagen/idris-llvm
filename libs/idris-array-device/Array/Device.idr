@@ -17,6 +17,7 @@ import Front
 import Hash.KT128
 import Hash.KT128.Raw
 import Idris.Snapshot
+import System.Clock
 import System.Directory
 import UOp.Emit.Delivery
 import UOp.Emit.Error
@@ -54,8 +55,7 @@ data RowBinding = StaticRows | RuntimeRows
 ||| This library cannot issue a source from a standalone function.
 public export
 Translation : KernelOrder -> KernelSource -> Type
-Translation o k = Subset (SourceGraph (kernelHardware o) UOp.ExtSym.noImports)
-  (\src => ((src.input.mod = kernelModule (sourceGraph k) [], src.intent.artifact = EmitKernel k o), Permission src))
+Translation = AuthorizedSource
 
 ||| Typed innermost consumer keyed by the closed `KernelConstruction` law.
 public export
@@ -69,9 +69,7 @@ public export
 ConstructedSources : Type
 ConstructedSources = (o : KernelOrder) -> (c : KernelConstruction) -> ConstructedKernel c -> IO (Either String (ConstructedTranslation o c))
 
-||| Direct `Array.Device` consumer for a dependent `deriveAndAuthorizeKernel` result:
-||| verifies the admitted source and plans the GPU kernel without re-deciding
-||| `KernelOrder` or `KernelConstruction` equality.
+||| The authorized source fixes the kernel order and construction before planning.
 export
 planAuthorizedGpu :
   (p : GpuProfileId) -> (req : PlanRequest p) -> (grant : FpContract) ->
@@ -205,9 +203,20 @@ arithmetic p = MkFpContract (allowsFmaContraction p) (allowsReductionReassoc p)
 
 ||| The schedule travels with each translated kernel, including local
 ||| declarations. A repeated dispatch consumes the original selection.
-public export
+export
 GpuSources : GpuProfileId -> Type
 GpuSources p = (k : DagKernel) -> IO (Either String (req : PlanRequest p ** Translation (Grid p req (arithmetic k.arith)) k.kernel))
+
+||| One checked schedule for the DAG. Each dispatch has its own
+||| exact graph, arithmetic, permission and canonical request.
+export covering
+checkedGpuSources : (sourcePath, modName, declName : String) ->
+                    (p : GpuProfileId) -> IO (Either String (GpuSources p))
+checkedGpuSources sourcePath modName declName p = do
+  Right cfg <- resolveProjectCheckerConfig | Left err => pure (Left (show err))
+  Right issue <- checkedDagSource cfg sourcePath modName declName p
+    | Left err => pure (Left (show err))
+  pure (Right (\k => mapFst show <$> issue k.kernel (arithmetic k.arith)))
 
 refuse : RefusalReason -> String -> String -> Either Refusal a
 refuse reason what advice = Left (MkRefusal what "Array.Device" reason advice)
@@ -282,7 +291,7 @@ lower mode p bits outputs = do
     _ => refuse UnsupportedShape p.planName "Use a projection, row sum, weighted rows or scale."
 
 ||| Only indexed shaders carry strides.
-data ABI = Indexed OpKind (List Input) | Dense
+data ABI = Indexed OpKind (List Input) | ColumnBatchI32 (M.SortedMap String (n : Nat ** Vector n Nat)) | Dense
 
 roleCode : Placement -> Bits8
 roleCode ResidentReadOnly = 1
@@ -390,6 +399,9 @@ argument abi (Tensor (Resolved _ v a owner) r) =
         Just (Backing _ (Index64 xs)) => Right (IndexArg W64 a xs)
         _ => Left ("missing index vector " ++ owner.id)
       _ => Right (slice 0 owner.bytes)
+    ColumnBatchI32 idxMap => case M.lookup owner.id idxMap of
+      Just (_ ** xs) => Right (IndexArg W32 a xs)
+      Nothing => Right (slice 0 owner.bytes)
 
 -- A contiguous slice can have the right byte count and still exchange
 -- the two weight axes. Dense sessions bind physical, prepacked shapes.
@@ -433,7 +445,10 @@ Packet = (Bits64, Block, Block)
 encodeOp : {p : GpuProfileId} -> ABI -> Registry Port -> DagKernel -> GpuKernelSpec p -> Either String (Maybe Packet)
 encodeOp abi vs k spec = do
   slots <- traverse (resolveSlot vs) k.bindings
-  case abi of Dense => denseShape (plannedKernel spec) slots; Indexed {} => Right ()
+  case abi of
+    Dense => denseShape (plannedKernel spec) slots
+    Indexed {} => Right ()
+    ColumnBatchI32 _ => Right ()
   actual <- traverse (argument abi) slots
   ready <- mapFst show (bindLaunch spec actual)
   Element image granted <- mapFst show (authorizeLaunch ready)
@@ -443,7 +458,10 @@ encodeOp abi vs k spec = do
             s = artifactSpec a
             args = zipWith slot slots (launchParams s)
         DispatchRun x y z bx by bz <- pure (boundGrid launch)
-          | DispatchEmpty => case abi of Indexed {} => Right Nothing; Dense => Left "empty operation in live DAG"
+          | DispatchEmpty => case abi of
+              Indexed {} => Right Nothing
+              ColumnBatchI32 _ => Right Nothing
+              Dense => Left "empty operation in live DAG"
         code <- launchCode p a
         let needs = features s
             bill = boundBill launch
@@ -491,16 +509,21 @@ compile origins abi vs k = do
   Right (req ** tr) <- origins k | Left err => pure (Left err)
   pure (compileWith abi vs k req tr)
 
--- Sealed code-table reference: only a bounds-checked lookup inside `add`
--- can construct a `ProgramRef`. `requests` keeps every occurrence in order
--- for `receipts` even when `codeDefs` shares identical wire code bytes.
-data ProgramRef : Type where
-  MkProgramRef : (slot : Nat) -> (0 tag : Digest) -> ProgramRef
+-- Slots are issued only when appending a definition. A digest indexes
+-- candidate bytes, and only byte-for-byte identical programs share a slot.
+data ProgramRef = Issued Nat Buffer
 
-mkRef : (limit, slot : Nat) -> Digest -> Either String ProgramRef
-mkRef limit slot tag =
-  if slot < limit then Right (MkProgramRef slot tag)
-  else Left ("dangling GPU program reference " ++ show slot ++ " >= " ++ show limit)
+sameProgram : Buffer -> Buffer -> IO Bool
+sameProgram x y = do
+  n <- rawSize x
+  m <- rawSize y
+  if n == m then loop (cast n) 0 else pure False
+  where
+    loop : Nat -> Int -> IO Bool
+    loop Z _ = pure True
+    loop (S k) i = do
+      True <- [| (==) (getBits8 x i) (getBits8 y i) |] | False => pure False
+      loop k (i + 1)
 
 record Batch (0 p : GpuProfileId) (0 abi : ABI) (0 vs : Registry Port) where
   constructor Acc
@@ -511,16 +534,15 @@ record Batch (0 p : GpuProfileId) (0 abi : ABI) (0 vs : Registry Port) where
   seenDefs : M.SortedMap Digest ProgramRef
 
 -- Only an invocation's identity and predecessors vary between uses.
--- Identical program entries share one GPUP code slot keyed by exact wire
--- KT128 digest, while every occurrence stays in `requests` for `receipts`.
+-- Every occurrence contributes its original request, including RepeatFirst.
 assemble : {p : GpuProfileId} -> GpuSources p -> (abi : ABI) -> (vs : Registry Port) ->
            Registry String -> Batch p abi vs -> Series -> IO (Either String (Batch p abi vs))
 assemble origins abi vs ids acc (Begin (Run name deps k) rest) = do
   let Right emit = site name deps | Left err => pure (Left err)
-  Right (start, Just (ref, run)) <- add acc emit k
+  Right (start, Just (ref, run, unit)) <- add acc emit k
     | Left err => pure (Left err)
     | Right (empty, Nothing) => pure (Right empty)
-  go rest ref run start
+  go rest ref run unit start
   where
     earlier : Nat -> List Nat -> Bool
     earlier _ [] = True
@@ -532,10 +554,10 @@ assemble origins abi vs ids acc (Begin (Run name deps k) rest) = do
       (i,_) <- resolve ids key
       parents <- sort . map fst <$> traverse (resolve ids) names
       unless (earlier i parents) (Left "invalid dispatch dependencies")
-      let mode : Bits8 = case abi of Dense => 2; Indexed _ _ => 1
-      pure (\(MkProgramRef j _) => label key <+> count32 j <+> byte mode <+> table count32 parents)
+      let mode : Bits8 = case abi of Dense => 2; Indexed _ _ => 1; ColumnBatchI32 _ => 1
+      pure (\(Issued j _) => label key <+> count32 j <+> byte mode <+> table count32 parents)
 
-    add : Batch p abi vs -> (ProgramRef -> Block) -> DagKernel -> IO (Either String (Batch p abi vs, Maybe (ProgramRef, Block)))
+    add : Batch p abi vs -> (ProgramRef -> Block) -> DagKernel -> IO (Either String (Batch p abi vs, Maybe (ProgramRef, Block, UnitImage p abi vs)))
     add (Acc n reqs codeDefs calls defs) emit body = do
       Right unit <- compile {p} origins abi vs body | Left err => pure (Left err)
       case unit.packet of
@@ -546,26 +568,25 @@ assemble origins abi vs ids acc (Begin (Run name deps k) rest) = do
           Right defBuf <- materialize def | Left err => pure (Left err)
           defKey <- hashRawSlices [!(wholeBuffer defBuf)]
           case M.lookup defKey defs of
-            Just ref@(MkProgramRef prev _) =>
-              case mkRef n prev defKey of
-                Left err => pure (Left err)
-                Right _ => pure (Right (Acc n (unit :: reqs) codeDefs ((emit ref <+> run) :: calls) defs, Just (ref, run)))
-            Nothing =>
-              case mkRef (S n) n defKey of
-                Left err => pure (Left err)
-                Right ref => pure (Right (Acc (S n) (unit :: reqs) ((flags, def) :: codeDefs) ((emit ref <+> run) :: calls) (M.insert defKey ref defs), Just (ref, run)))
+            Just ref@(Issued _ bytes) => do
+              True <- sameProgram bytes defBuf | False => pure (Left "distinct GPU programs share a digest")
+              pure (Right (Acc n (unit :: reqs) codeDefs ((emit ref <+> run) :: calls) defs, Just (ref, run, unit)))
+            Nothing => do
+              let ref = Issued n defBuf
+              pure (Right (Acc (S n) (unit :: reqs) ((flags, def) :: codeDefs)
+                               ((emit ref <+> run) :: calls) (M.insert defKey ref defs), Just (ref, run, unit)))
 
-    go : List (Dispatch Later) -> ProgramRef -> Block -> Batch p abi vs -> IO (Either String (Batch p abi vs))
-    go [] _ _ b = pure (Right b)
-    go (Run key names action :: xs) ref first b = do
+    go : List (Dispatch Later) -> ProgramRef -> Block -> UnitImage p abi vs ->
+         Batch p abi vs -> IO (Either String (Batch p abi vs))
+    go [] _ _ _ b = pure (Right b)
+    go (Run key names action :: xs) ref first unit b = do
       let Right emit = site key names | Left err => pure (Left err)
       case action of
-        RepeatFirst => case mkRef b.next (case ref of MkProgramRef s _ => s) (fromWordsLE 0 0 0 0) of
-          Left err => pure (Left err)
-          Right _ => go xs ref first ({calls $= ((emit ref <+> first) ::)} b)
+        RepeatFirst => go xs ref first unit
+          ({requests $= (unit ::), calls $= ((emit ref <+> first) ::)} b)
         Local body => do
           Right (b', _) <- add b emit body | Left err => pure (Left err)
-          go xs ref first b'
+          go xs ref first unit b'
 
 uses : M.SortedMap String Bits8 -> Series -> M.SortedMap String Bits8
 uses used (Begin first rest) = foldl later (foldl mark used first.action.bindings) rest where
@@ -573,18 +594,40 @@ uses used (Begin first rest) = foldl later (foldl mark used first.action.binding
   later m (Run _ _ RepeatFirst) = m
   later m (Run _ _ (Local k)) = foldl mark m k.bindings
 
-Publication : Type
-Publication = IO (Either String ())
+-- Publication must preserve every file whose bytes the plan binds.
+record PlanImage where
+  constructor MkPlanImage
+  readFiles : List String
+  planItem : (String, Buffer, Int)
+  planKey : String
 
 Writer : Type
-Writer = String -> WeightSet -> IO (Either String Publication)
+Writer = String -> WeightSet -> IO (Either String PlanImage)
 
--- Build the writer from admitted units. Both `prepare` (DAG `GpuSources`) and
--- `indexed` (single `ConstructedTranslation`) converge here.
+record SealedPlan where
+  constructor MkSealedPlan
+  dispatchCount : Nat
+  writer : Writer
+
+ensureOutDir : String -> IO (Either String ())
+ensureOutDir dir = do
+  res <- createDir dir
+  case res of
+    Right () => pure (Right ())
+    Left FileExists => do
+      chk <- runEitherT (preflightPath ("output directory must not be a symlink: " ++ dir) dir)
+      case chk of
+        Left (OutputIsDirectory _) => pure (Right ())
+        Left err => pure (Left ("output directory invalid (symlink or inaccessible): " ++ dir ++ ": " ++ show err))
+        Right () => pure (Left ("output path is not a directory: " ++ dir))
+    Left err => pure (Left ("cannot create output directory " ++ dir ++ ": " ++ show err))
+
+-- Build the sealed plan buffer from admitted units. All three callers
+-- (`prepare`, `indexed`, and `prepareGpuAddZeroBatchWith`) converge here.
 sealBatch : (p : GpuProfileId) -> (abi : ABI) -> {0 vs : Registry Port} ->
             List DagAlloc -> List Port -> List Series ->
             List (UnitImage p abi vs) -> List (Bits64, Block) -> List Block ->
-            IO (Either String (Nat, Writer))
+            IO (Either String SealedPlan)
 sealBatch p abi allocs ports kernels units defs calls = do
   let outputs = filter (\x => x.alloc.role == CallerOutput) ports
   let Right layouts = traverse (viewBlock (foldl uses M.empty kernels)) ports
@@ -604,11 +647,14 @@ sealBatch p abi allocs ports kernels units defs calls = do
             (Indexed {}, []) => map ({backing := BackZero}) allocs
             _ => allocs
           weighted = any (\a => case a.backing of BackSafetensors _ _ => True; _ => False) physical
-      Right (req,build) <- receipts (gpuProfileTarget p) (map (\u => Element u.source u.canonical) units)
+      Right (req,build,receiptPath) <- receipts (gpuProfileTarget p) (map (\u => Element u.source u.canonical) units)
         | Left err => pure (Left err)
-      pure $ Right (length calls, \path,w => do
-        weights <- if weighted then Just <$> weightsFile w.outDir w.safetensorsPath else pure Nothing
-        let Right rows = traverse (storage path weights) physical | Left err => pure (Left err)
+      pure $ Right $ MkSealedPlan (length calls) $ \path,w => do
+        let loadWeights : IO (Either String (Maybe (String, Block)))
+            loadWeights = if weighted then map (map Just) (weightsFile w.outDir w.safetensorsPath)
+                                      else pure (Right Nothing)
+        Right weights <- loadWeights | Left err => pure (Left err)
+        let Right rows = traverse (storage path (map snd weights)) physical | Left err => pure (Left err)
         let sections = (label w.planName <+> table id rows) :: code
             payload = foldMap id sections
             header = word64 0x0000000250555047 <+> size 176 payload
@@ -618,19 +664,12 @@ sealBatch p abi allocs ports kernels units defs calls = do
         Right buf <- materialize (header <+> digest (fromWordsLE 0 0 0 0) <+> payload)
           | Left e => pure (Left e)
         Just first <- slice buf 0 144 | Nothing => pure (Left "short header")
-        Just rest <- slice buf 176 (!(rawSize buf) - 176) | Nothing => pure (Left "short payload")
+        len <- rawSize buf
+        Just rest <- slice buf 176 (len - 176) | Nothing => pure (Left "short payload")
         key <- hashRawSlices [first,rest]
         True <- writeDigest buf 144 key | False => pure (Left "short plan")
-        let publish : Publication = do
-              Right () <- writeBufferToFile (w.outDir ++ "/plan.gpup") buf !(rawSize buf)
-                | Left _ => pure (Left "cannot write plan.gpup")
-              putStrLn ("GPUP " ++ toHex key)
-              pure (Right ())
-        pure $ Right $ do
-          case !(createDir w.outDir) of
-            Left FileExists => publish
-            Left err => pure (Left ("cannot create " ++ w.outDir ++ ": " ++ show err))
-            Right () => publish)
+        pure (Right (MkPlanImage (receiptPath :: maybe [] (\img => [fst img]) weights)
+                                 (w.outDir ++ "/plan.gpup", buf, len) (toHex key)))
 
 resolvePorts : List DagAlloc -> List DagView -> Either String (List Port, Registry Port)
 resolvePorts allocs views = do
@@ -642,7 +681,7 @@ resolvePorts allocs views = do
 -- Project code and requests from one ordered set of admitted units. The
 -- resulting writer can only rebind the weight image of these allocations.
 prepare : (p : GpuProfileId) -> GpuSources p -> ABI -> List DagAlloc -> List DagView -> List Series ->
-          IO (Either String (Nat, Writer))
+          IO (Either String SealedPlan)
 prepare p origins abi allocs views kernels = do
   let Right (ports, vs, ks) = do
         (ports, vs) <- resolvePorts allocs views
@@ -657,16 +696,11 @@ prepare p origins abi allocs views kernels = do
   Right batch <- foldKernels (Acc 0 [] [] [] M.empty) kernels | Left err => pure (Left err)
   sealBatch p abi allocs ports kernels (reverse batch.requests) (reverse batch.codeDefs) (reverse batch.calls)
 
-writePlans : List Publication -> Publication
-writePlans [] = pure (Right ())
-writePlans (publish :: rest) = do
-  Right () <- publish | Left err => pure (Left err)
-  writePlans rest
-
-distinctTargets : String -> List String -> Either String ()
-distinctTargets _ [] = Right ()
-distinctTargets what (x :: xs) =
-  if elem x xs then Left ("duplicate plan " ++ what ++ ": '" ++ x ++ "'") else distinctTargets what xs
+ensureDirs : List String -> IO (Either String ())
+ensureDirs [] = pure (Right ())
+ensureDirs (d :: ds) = do
+  Right () <- ensureOutDir d | Left err => pure (Left err)
+  ensureDirs ds
 
 ||| Validate every weight binding and seal every plan before publication.
 ||| Generalized over `GpuProfileId` (Apple Metal and NVIDIA PTX profiles).
@@ -677,14 +711,18 @@ preparePlan plan origins first more = do
       valid = \s => s /= "" && not (elem '\0' (unpack s))
   let True = plan.name == first.planName && all (\t => valid t.planName && valid t.outDir && valid t.safetensorsPath) targets
       | False => pure (Left "incomplete plan destinations")
-  let Right () = distinctTargets "name" (map (.planName) targets) | Left err => pure (Left err)
-  let Right () = distinctTargets "directory" (map (.outDir) targets) | Left err => pure (Left err)
-  Right (count, write) <- prepare plan.profile origins Dense plan.allocs plan.views plan.kernels
+  let Right _ = keysFor (.planName) targets | Left _ => pure (Left "duplicate plan name")
+  let dirs = map (.outDir) targets
+  Right () <- runEitherT (validateDestinations [] dirs) | Left err => pure (Left (show err))
+  Right sealed <- prepare plan.profile origins Dense plan.allocs plan.views plan.kernels
     | Left err => pure (Left err)
-  Right plans <- sequence <$> traverse (write first.safetensorsPath) targets
+  Right plans <- sequence <$> traverse (sealed.writer first.safetensorsPath) targets
     | Left err => pure (Left err)
-  Right () <- writePlans plans | Left err => pure (Left err)
-  pure (Right (count, length plans))
+  Right () <- ensureDirs dirs | Left err => pure (Left err)
+  Right () <- runEitherT (publishBuffers (concatMap (.readFiles) plans) (map (.planItem) plans))
+    | Left err => pure (Left (show err))
+  traverse_ (\img => putStrLn ("GPUP " ++ img.planKey)) plans
+  pure (Right (sealed.dispatchCount, length plans))
 
 -- Output names identify distinct fresh storage. Tied read-only operands
 -- contribute two views but only one physical allocation.
@@ -705,7 +743,7 @@ indexed : (profile : GpuProfileId) -> (request : PlanRequest profile) ->
           (spec : KernelConstruction) ->
           (0 lowered : lower mode p bits results = Right spec) ->
           ConstructedTranslation (Grid profile request (arithmetic p.arithPolicy)) spec ->
-          List Input -> String -> IO (Either String (Publication, List Input))
+          List Input -> String -> IO (Either String (PlanImage, List Input))
 indexed profile request p args spec _ translated sources dir = do
   let allocs = nubBy (\a,b => a.id == b.id) (map arrayAllocation p.bindings)
       views  = map arrayView p.bindings
@@ -719,10 +757,11 @@ indexed profile request p args spec _ translated sources dir = do
   let (defs, calls) : (List (Bits64, Block), List Block) = case unit.packet of
         Nothing => ([], [])
         Just (flags, def, run) => ([(flags, def)], [label p.planName <+> count32 0 <+> byte 1 <+> count32 0 <+> run])
-  Right (count, write) <- sealBatch profile abi allocs ports series [unit] defs calls
+  Right sealed <- sealBatch profile abi allocs ports series [unit] defs calls
     | Left err => pure (Left err)
-  Right publish <- write "" (MkWeightSet dir p.planName "") | Left err => pure (Left err)
-  pure (Right (publish, if count == 0 then [] else sources))
+  Right img <- sealed.writer "" (MkWeightSet dir p.planName "")
+    | Left err => pure (Left err)
+  pure (Right (img, if sealed.dispatchCount == 0 then [] else sources))
 
 arguments : ExecutionPlanDesc -> List Input -> List Nat -> Either Refusal (List LaunchArg)
 arguments p sources args = do
@@ -764,8 +803,8 @@ packValues xs put step off left = case asROFlat xs of
       put cur (readRO ro idx)
       loop ro (cur + step) (idx + 1) k
 
-writeInput : Buffer -> String -> Input -> IO (Either Refusal ())
-writeInput scratch dir (Backing bid src) = do
+stageInput : Buffer -> String -> Input -> IO (Either Refusal (String, Buffer, Int))
+stageInput scratch dir (Backing bid src) = do
   let (dt, [<n]) = layout src
       width = dtypeBytes dt
       bytes : Int = cast (n * width)
@@ -777,9 +816,7 @@ writeInput scratch dir (Backing bid src) = do
     Singles xs => packValues xs (\i,x => do
       bits <- payload scratch x
       setBits32 buf i (UOp.Schedule.Spec.f64BitsToF32Bits bits)) (cast width) 0 n
-  Right () <- writeBufferToFile (dir ++ "/" ++ show bid ++ ".bin") buf bytes
-    | Left (err, _) => pure (refuse CompileError (show err) "Supply a writable output directory.")
-  pure (Right ())
+  pure (Right (dir ++ "/" ++ show bid ++ ".bin", buf, bytes))
 
 utf8Char : Char -> List Bits8
 utf8Char c =
@@ -909,10 +946,14 @@ compileArray origins dir target order mode call = do
     OnGpu profile request => do
       Right translated <- origins (Grid profile request (arithmetic p.arithPolicy)) spec ck
         | Left err => pure (compiled (Left err))
-      Right (publish, required) <- indexed profile request p args spec lowered translated sources dir
+      Right (img, required) <- indexed profile request p args spec lowered translated sources dir
         | Left err => pure (compiled (Left err))
-      Right () <- publish | Left err => pure (compiled (Left err))
-      Right _ <- sequence <$> traverse (writeInput scratch dir) required | Left err => pure (Left err)
+      Right inputItems <- sequence <$> traverse (stageInput scratch dir) required
+        | Left err => pure (Left err)
+      Right () <- ensureOutDir dir | Left err => pure (compiled (Left err))
+      Right () <- runEitherT (publishBuffers img.readFiles (img.planItem :: inputItems))
+        | Left err => pure (compiled (Left (show err)))
+      putStrLn ("GPUP " ++ img.planKey)
       pure (Right ())
     OnCpu profile choice => do
       let Right (Element bindings actual) = completed (arguments p sources args) | Left err => pure (Left err)
@@ -921,7 +962,11 @@ compileArray origins dir target order mode call = do
             | Left err => pure (compiled (Left (show err)))
       let Right product = cpuProduct p bindings profile verified choice lowered actual {src} (fst issued) (snd issued)
             | Left err => pure (Left err)
-      Right _ <- sequence <$> traverse (writeInput scratch dir) sources | Left err => pure (Left err)
+      Right inputItems <- sequence <$> traverse (stageInput scratch dir) sources
+        | Left err => pure (Left err)
+      Right () <- ensureOutDir dir | Left err => pure (compiled (Left err))
+      Right () <- runEitherT (publishBuffers [] inputItems)
+        | Left err => pure (compiled (Left (show err)))
       Right () <- fPutStr stdout product
         | Left err => pure (refuse CompileError (show err) "Supply a writable IR stream.")
       pure (Right ())
@@ -951,49 +996,30 @@ readInt32List buf count = go count 0 []
       v <- getInt32 buf (idx * 4)
       go k (idx + 1) (v :: acc)
 
-writeBytesFile : String -> List Bits8 -> IO (Either String ())
-writeBytesFile path bs = do
+bufferFromBytes : List Bits8 -> IO (Either String (Buffer, Int))
+bufferFromBytes bs = do
   let bytes : Int = cast (length bs)
   Just buf <- newBuffer (max 1 bytes)
     | Nothing => pure (Left "module buffer allocation failed")
   fillBuf buf 0 bs
-  Right () <- writeBufferToFile path buf bytes
-    | Left (err, _) => pure (Left (show err))
-  pure (Right ())
+  pure (Right (buf, bytes))
 
-writeInt32VectorFile : {0 n : Nat} -> String -> Vector n Int32 -> Nat -> IO (Either String ())
-writeInt32VectorFile path xs count = do
+bufferFromInt32Vector : {0 n : Nat} -> Vector n Int32 -> Nat -> IO (Either String (Buffer, Int))
+bufferFromInt32Vector xs count = do
   let bytes : Int = cast (count * 4)
   Just buf <- newBuffer (max 1 bytes)
     | Nothing => pure (Left "column buffer allocation failed")
   packValues xs (setInt32 buf) 4 0 count
-  Right () <- writeBufferToFile path buf bytes
-    | Left (err, _) => pure (Left (show err))
-  pure (Right ())
+  pure (Right (buf, bytes))
 
-writeSentinelFile : String -> Nat -> IO (Either String ())
-writeSentinelFile path count = do
-  let bytes : Int = cast (count * 4)
+bufferFromString : String -> IO (Either String (Buffer, Int))
+bufferFromString content = do
+  let bytes = stringByteLength content
+  let False = bytes < 0 | True => pure (Left "negative text byte length")
   Just buf <- newBuffer (max 1 bytes)
-    | Nothing => pure (Left "sentinel buffer allocation failed")
-  fill count 0 buf
-  Right () <- writeBufferToFile path buf bytes
-    | Left (err, _) => pure (Left (show err))
-  pure (Right ())
-  where
-    fill : Nat -> Int -> Buffer -> IO ()
-    fill Z _ _ = pure ()
-    fill (S k) idx buf = do
-      setInt32 buf (idx * 4) noWriteSentinel
-      fill k (idx + 1) buf
-
-ensureOutDir : String -> IO (Either String ())
-ensureOutDir dir = do
-  res <- createDir dir
-  case res of
-    Right () => pure (Right ())
-    Left FileExists => pure (Right ())
-    Left err => pure (Left ("cannot create output directory " ++ dir ++ ": " ++ show err))
+    | Nothing => pure (Left "text buffer allocation failed")
+  when (bytes > 0) (setString buf 0 content)
+  pure (Right (buf, bytes))
 
 readVerifiedPostArrays :
   String -> IO (Either String (m : UIRModule ** LinkedProof PhPostArrays UOp.ExtSym.noImports m))
@@ -1006,74 +1032,209 @@ readVerifiedPostArrays path = do
     lp <- mapFst show (checkLinked PhPostArrays UOp.ExtSym.noImports m)
     Right (m ** lp)
 
-writeTextFile : String -> String -> IO (Either String ())
-writeTextFile path content = do
-  Right () <- writeFile path content | Left err => pure (Left (show err))
-  pure (Right ())
+nowMonotonicNs : IO Integer
+nowMonotonicNs = do
+  t <- clockTime Monotonic
+  pure (seconds t * 1000000000 + nanoseconds t)
 
-||| Prepare aligned dense `I32` input columns, a no-write `-1` sentinel output
-||| buffer, and the checked `addZeroBatchGraph` UIRM kernel for an explicit GPU
-||| profile. Does NOT claim or run physical dispatch (`PREPARED_UNRUN`).
+elapsedMsFrom : Integer -> Integer -> Double
+elapsedMsFrom startNs endNs = cast (max 0 (endNs - startNs)) / 1000000.0
+
 export
-prepareGpuAddZeroBatch :
-  (profile : GpuProfileId) -> (rev : Bits64) -> (inUirm, outDir : String) ->
+parseBatchRevision : String -> Either String Bits64
+parseBatchRevision s = maybe (Left ("invalid revision: " ++ s)) Right (parseBatchBits64 s)
+
+export
+parseBatchRegistry : String -> Either String Bits64
+parseBatchRegistry s =
+  case parseBatchHexBits64 s of
+    Just r => if r == 0 then Left "registry_id must be non-zero" else Right r
+    Nothing => case parseBatchBits64 s of
+      Just r => if r == 0 then Left "registry_id must be non-zero" else Right r
+      Nothing => Left ("invalid registry_id: " ++ s)
+
+int32VecToNatVec : {n : Nat} -> Vector n Int32 -> Nat -> Either String (k : Nat ** Vector k Nat)
+int32VecToNatVec xs count = go count 0 []
+  where
+    go : Nat -> Nat -> List Nat -> Either String (k : Nat ** Vector k Nat)
+    go Z _ acc = let ys = reverse acc in Right (length ys ** Array.fromList ys)
+    go (S left) idx acc = case vecAt idx xs of
+      Nothing => Left ("index column out of range at " ++ show idx)
+      Just v =>
+        if v < 0 then Left ("negative index in column at " ++ show idx)
+        else go left (S idx) (cast v :: acc)
+
+||| Prepare aligned dense `I32` input columns, a compiled & verified GPUP v2
+||| `plan.gpup` from `GpuSources`, and a plan-bound `job.tsv` (`PREPARED_UNRUN`).
+||| Publish the plan, columns and job together, protecting the input module.
+export
+prepareGpuAddZeroBatchWith :
+  (profile : GpuProfileId) -> (origins : GpuSources profile) ->
+  (rev : Bits64) -> (registryId : Bits64) -> (expectedOrdinal : Nat) ->
+  (inUirm, outDir, outUirm : String) ->
   IO (Either String String)
-prepareGpuAddZeroBatch profile rev inUirm outDir = do
+prepareGpuAddZeroBatchWith profile origins rev registryId expectedOrdinal inUirm outDir outUirm = do
+  Right () <- runEitherT (validateDestinations [inUirm] [outUirm])
+    | Left err => pure (Left (show err))
   Right (_ ** lp) <- readVerifiedPostArrays inUirm | Left err => pure (Left err)
   Right batch <- pure (mapFst show (extractLinkedColumnBatch rev lp)) | Left err => pure (Left err)
-  let kern = addZeroBatchGraph batch.defCount
-      kmod = kernelModule kern []
-  Right _ <- pure (mapFst show (checkLinked PhPostArrays UOp.ExtSym.noImports kmod)) | Left err => pure (Left err)
-  Right () <- ensureOutDir outDir | Left err => pure (Left err)
-  let colCount = S batch.defCount
-      metaRec  = preparedBatchMeta profile batch
-  Right () <- writeInt32VectorFile (outDir ++ "/opTag.bin")     batch.opTag     colCount | Left err => pure (Left err)
-  Right () <- writeInt32VectorFile (outDir ++ "/intWidth.bin")  batch.intWidth  colCount | Left err => pure (Left err)
-  Right () <- writeInt32VectorFile (outDir ++ "/lhsRow.bin")    batch.lhsRow    colCount | Left err => pure (Left err)
-  Right () <- writeInt32VectorFile (outDir ++ "/rhsRow.bin")    batch.rhsRow    colCount | Left err => pure (Left err)
-  Right () <- writeInt32VectorFile (outDir ++ "/isZeroInt.bin") batch.isZeroInt colCount | Left err => pure (Left err)
-  Right () <- writeSentinelFile    (outDir ++ "/out.sentinel.bin") batch.defCount        | Left err => pure (Left err)
-  Right () <- writeBytesFile       (outDir ++ "/add_zero_batch.uirm") (encodeModule kmod) | Left err => pure (Left err)
-  Right () <- writeTextFile (outDir ++ "/batch-meta.tsv") (formatPreparedMetaTsv metaRec) | Left err => pure (Left err)
-  pure (Right ("PREPARED_UNRUN profile=" ++ show profile
-    ++ " rev=" ++ show metaRec.revisionId
-    ++ " rows=" ++ show metaRec.rowCount
-    ++ " h2d=" ++ show metaRec.h2dBytes
-    ++ " d2h=" ++ show metaRec.d2hBytes
-    ++ " inputs_hash=" ++ hex16 metaRec.inputsHash
-    ++ " batch_digest=" ++ hex16 metaRec.batchDigest
-    ++ " dir=" ++ outDir
-    ++ " physical_dispatch=UNRUN"))
+  let rowCount = batchDefCount batch
+      colCount = S rowCount
+  if rowCount == 0
+    then pure (Left (show (BatchRowCountMismatch 1 0)))
+    else do
+      let Right lhsNat = int32VecToNatVec (batchLhsRow batch) colCount | Left err => pure (Left err)
+          Right rhsNat = int32VecToNatVec (batchRhsRow batch) colCount | Left err => pure (Left err)
+          idxMap = M.fromList [("lhsRow", lhsNat), ("rhsRow", rhsNat)]
+          abi    = ColumnBatchI32 idxMap
+          inNames = addZeroInputs
+          inBytes = colCount * 4
+          outBytes = rowCount * 4
+          allocs = map (\nm => MkDagAlloc nm CallerInput inBytes 16 BackCaller) inNames
+                ++ [MkDagAlloc "out" CallerOutput outBytes 16 BackZero]
+          views  = map (\nm => contiguousView nm nm I32 colCount 1) inNames
+                ++ [contiguousView "out" "out" I32 rowCount 1]
+          binds  = map (\nm => BindBuf nm AccRead) inNames
+                ++ [BindBuf "out" AccWrite, BindI64 (cast rowCount)]
+          dk     = MkDagKernel (generalKernel addZeroBatchGraph) StrictOrder binds
+          series = [Begin (Run "add_zero_batch" [] dk) []]
+      let Right (ports, vs) = resolvePorts allocs views | Left err => pure (Left err)
+      Right unit <- compile {p = profile} origins abi vs dk | Left err => pure (Left err)
+      Just (flags, def, run) <- pure unit.packet
+        | Nothing => pure (Left "add-zero batch kernel emitted empty dispatch")
+      Right sealed <- sealBatch profile abi allocs ports series [unit] [(flags, def)]
+                        [label "add_zero_batch" <+> count32 0 <+> byte 1 <+> count32 0 <+> run]
+        | Left err => pure (Left err)
+      Right img <- sealed.writer "" (MkWeightSet outDir "add_zero_batch" "")
+        | Left err => pure (Left err)
+      let (_, planBuf, _) = img.planItem
+      Right installedPlan <- decodeInstalledAddZeroPlanBuffer planBuf outUirm
+        | Left err => pure (Left (show err))
+      Right job <- pure (expectedAddZeroJob installedPlan registryId expectedOrdinal batch)
+        | Left err => pure (Left (show err))
+      Right (opBuf, opLen)   <- bufferFromInt32Vector (batchOpTag batch)     colCount | Left err => pure (Left err)
+      Right (iwBuf, iwLen)   <- bufferFromInt32Vector (batchIntWidth batch)  colCount | Left err => pure (Left err)
+      Right (lrBuf, lrLen)   <- bufferFromInt32Vector (batchLhsRow batch)    colCount | Left err => pure (Left err)
+      Right (rrBuf, rrLen)   <- bufferFromInt32Vector (batchRhsRow batch)    colCount | Left err => pure (Left err)
+      Right (izBuf, izLen)   <- bufferFromInt32Vector (batchIsZeroInt batch) colCount | Left err => pure (Left err)
+      Right (jobBuf, jobLen) <- bufferFromString (formatExpectedJobTsv job)          | Left err => pure (Left err)
+      Right () <- ensureOutDir outDir | Left err => pure (Left err)
+      Right () <- runEitherT (publishBuffers (inUirm :: outUirm :: img.readFiles)
+        [ img.planItem
+        , (outDir ++ "/opTag.bin",     opBuf,  opLen)
+        , (outDir ++ "/intWidth.bin",  iwBuf,  iwLen)
+        , (outDir ++ "/lhsRow.bin",    lrBuf,  lrLen)
+        , (outDir ++ "/rhsRow.bin",    rrBuf,  rrLen)
+        , (outDir ++ "/isZeroInt.bin", izBuf,  izLen)
+        , (outDir ++ "/job.tsv",       jobBuf, jobLen) ])
+        | Left err => pure (Left (show err))
+      putStrLn ("GPUP " ++ img.planKey)
+      pure (Right ("PREPARED_UNRUN profile=" ++ show profile
+        ++ " rev=" ++ show (jobRevisionId job)
+        ++ " reg=" ++ hex16 (jobRegistryId job)
+        ++ " ord=" ++ show (jobExpectedOrdinal job)
+        ++ " rows=" ++ show (planRowCount installedPlan)
+        ++ " h2d=" ++ show (planH2dBytes installedPlan)
+        ++ " d2h=" ++ show (planD2hBytes installedPlan)
+        ++ " plan=" ++ planPlanDigest installedPlan
+        ++ " requests=" ++ planRequestsDigest installedPlan
+        ++ " build=" ++ planBuildDigest installedPlan
+        ++ " inputs_hash=" ++ hex16 (jobInputsHash job)
+        ++ " batch_digest=" ++ hex16 (jobBatchDigest job)
+        ++ " dst=" ++ outUirm
+        ++ " dir=" ++ outDir
+        ++ " physical_dispatch=UNRUN"))
 
-||| Commit decoded physical GPU add-zero proposals strictly through the sealed
-||| `ValidatedAddZeroBatch` boundary and HB 05's shared checked editor
-||| (`resolveChainST` + `editCheckedBodies` + `checkRevision`). Zero CPU oracle.
+||| Checked-source entry point wrapping `checkedGpuSources` + `prepareGpuAddZeroBatchWith`.
+export covering
+prepareGpuAddZeroBatch :
+  (sourcePath, modName, declName : String) ->
+  (profile : GpuProfileId) -> (rev : Bits64) -> (registryId : Bits64) -> (expectedOrdinal : Nat) ->
+  (inUirm, outDir, outUirm : String) ->
+  IO (Either String String)
+prepareGpuAddZeroBatch sourcePath modName declName profile rev registryId expectedOrdinal inUirm outDir outUirm = do
+  Right origins <- checkedGpuSources sourcePath modName declName profile
+    | Left err => pure (Left err)
+  prepareGpuAddZeroBatchWith profile origins rev registryId expectedOrdinal inUirm outDir outUirm
+
+-- Both receipt grammars use ASCII. Read the entire artifact, including an
+-- EOF check, before decoding so a short read cannot authenticate a prefix.
+readBatchRecord : (String -> Either BatchError a) -> String -> IO (Either String a)
+readBatchRecord parse path = do
+  Right buf <- runEitherT (readArtifact path Nothing) | Left err => pure (Left (show err))
+  bytes <- readBufferBytes buf
+  pure $ do
+    unless (all (\b => b == 9 || b == 10 || b == 13 || (b >= 32 && b < 127)) bytes)
+           (Left ("invalid batch record text: " ++ path))
+    mapFst show (parse (pack (map (chr . cast) bytes)))
+
+||| Commit decoded physical GPU add-zero proposals bound to the installed
+||| validated `plan.gpup`, live `batch` extracted FIRST (so untrusted
+||| `job.rowCount` never sizes buffer allocation or reads), sealed
+||| `CheckedCompletion` / `ValidatedAddZeroBatch`, and HB2 04's single shared
+||| editor (`UOp.Pass.Body.editAddZeroBatchMeasured`).
 export
 commitGpuAddZeroBatch :
-  (inUirm, jobPath, receiptPath, outBinPath, outUirm : String) ->
+  (profile : GpuProfileId) -> (rev : Bits64) -> (expectedOrdinal : Nat) ->
+  (inUirm, planPath, jobPath, receiptPath, outBinPath, outUirm : String) ->
   IO (Either String String)
-commitGpuAddZeroBatch inUirm jobPath receiptPath outBinPath outUirm = do
-  Right (m ** lp) <- readVerifiedPostArrays inUirm | Left err => pure (Left err)
-  Right jobTxt <- readFile jobPath | Left err => pure (Left (show err))
-  Right job <- pure (mapFst show (parseExpectedJobTsv jobTxt)) | Left err => pure (Left err)
-  Right rcptTxt <- readFile receiptPath | Left err => pure (Left (show err))
-  Right observed <- pure (mapFst show (parseRunnerReceipt rcptTxt)) | Left err => pure (Left err)
-  let expectedOutBytes = cast {to = Int} (expectedAddZeroD2hBytes job.rowCount)
-  Right outBuf <- runEitherT (readArtifact outBinPath (Just expectedOutBytes))
-    | Left err => pure (Left (show err))
-  rawOut <- readInt32List outBuf job.rowCount
-  let completed = observeBatchOutput rawOut
-  pureErr <- pure $ do
-    batch <- mapFst show (extractLinkedColumnBatch job.revisionId lp)
-    decoded <- mapFst show (decodeProposals batch completed.rawSlots)
-    validated <- mapFst show (validateProposalsForEditor lp job observed completed batch decoded)
-    (outMod ** _) <- mapFst show (applyValidatedAddZero m lp validated)
-    Right (validatedCount validated, encodeModule outMod)
-  case pureErr of
-    Left err => pure (Left err)
-    Right (accepted, outBytes) => do
-      Right () <- writeBytesFile outUirm outBytes | Left err => pure (Left err)
-      pure (Right ("COMMITTED profile=" ++ show job.deviceTarget
-        ++ " rev=" ++ show job.revisionId
-        ++ " accepted=" ++ show accepted
-        ++ " out=" ++ outUirm))
+commitGpuAddZeroBatch profile rev expectedOrdinal inUirm planPath jobPath receiptPath outBinPath outUirm = do
+  if expectedOrdinal == 0
+    then pure (Left (show BatchMissingDispatch))
+    else do
+      tPack0 <- nowMonotonicNs
+      Right (m ** lp) <- readVerifiedPostArrays inUirm | Left err => pure (Left err)
+      Right batch <- pure (mapFst show (extractLinkedColumnBatch rev lp)) | Left err => pure (Left err)
+      tPack1 <- nowMonotonicNs
+      let trustedRowCount = batchDefCount batch
+      if trustedRowCount == 0
+        then pure (Left (show (BatchRowCountMismatch 1 0)))
+        else do
+          Right installedPlan <- readInstalledAddZeroPlan planPath outUirm | Left err => pure (Left (show err))
+          if planProfile installedPlan /= profile
+            then pure (Left (show (BatchWrongDevice profile (planProfile installedPlan))))
+            else do
+              Right job <- readBatchRecord (parseBoundExpectedJobTsv installedPlan batch) jobPath
+                | Left err => pure (Left err)
+              if jobExpectedOrdinal job /= expectedOrdinal
+                then pure (Left (show (BatchWrongOrdinal expectedOrdinal (jobExpectedOrdinal job))))
+                else do
+                  Right observed <- readBatchRecord parseRunnerReceipt receiptPath | Left err => pure (Left err)
+                  let expectedOutBytes = cast {to = Int} (expectedAddZeroD2hBytes trustedRowCount)
+                  Right outBuf <- runEitherT (readArtifact outBinPath (Just expectedOutBytes))
+                    | Left err => pure (Left (show err))
+                  rawOut <- readInt32List outBuf trustedRowCount
+                  let completed = observeBatchOutput rawOut
+                  tVal0 <- nowMonotonicNs
+                  pureErr <- pure $ do
+                    checked   <- mapFst show (checkCompletion job batch observed completed)
+                    validated <- mapFst show (validateProposalsForEditor m lp checked)
+                    let (bodyRev ** _) = applyValidatedAddZero validated
+                        acc            = validatedAccounting validated
+                    Right (acc, encodeModule (revisedModule m bodyRev))
+                  tVal1 <- nowMonotonicNs
+                  case pureErr of
+                    Left err => pure (Left err)
+                    Right (acc, outBytes) => do
+                      tCom0 <- nowMonotonicNs
+                      Right (resBuf, resLen) <- bufferFromBytes outBytes | Left err => pure (Left err)
+                      Right () <- runEitherT (publishBuffers [inUirm, planPath, jobPath, receiptPath, outBinPath]
+                                    [(outUirm, resBuf, resLen)])
+                        | Left err => pure (Left (show err))
+                      tCom1 <- nowMonotonicNs
+                      pure (Right ("COMMITTED profile=" ++ show profile
+                        ++ " rev=" ++ show rev
+                        ++ " ordinal=" ++ show expectedOrdinal
+                        ++ " edges=" ++ show acc.inputEdges
+                        ++ " visits=" ++ show acc.editMetrics.inputEdgeVisits
+                        ++ " rebuilds=" ++ show acc.editMetrics.bodyRebuilds
+                        ++ " untouched=" ++ show acc.untouchedBodies
+                        ++ " in_nodes=" ++ show acc.inputNodeCount
+                        ++ " out_nodes=" ++ show acc.outputNodeCount
+                        ++ " pack_ms=" ++ show (elapsedMsFrom tPack0 tPack1)
+                        ++ " transfer_ms=" ++ show (receiptTransferMs observed)
+                        ++ " kernel_ms=" ++ show (receiptGpuMs observed)
+                        ++ " readback_ms=" ++ show (receiptReadbackMs observed)
+                        ++ " validate_ms=" ++ show (elapsedMsFrom tVal0 tVal1)
+                        ++ " commit_ms=" ++ show (elapsedMsFrom tCom0 tCom1)
+                        ++ " out=" ++ outUirm))

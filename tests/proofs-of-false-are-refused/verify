@@ -7,7 +7,7 @@
 # ones stand near them, so that refusing everything is no answer.
 set -u
 cc=$1; shift
-programs=$(dirname "$0")/programs
+programs=$(dirname "$0")/support/programs
 sed -n 's/^-- [a-z]* \([a-z0-9-]*\).*/\1/p' "$programs" > names
 while read -r name; do
   mkdir "$name" || exit 1

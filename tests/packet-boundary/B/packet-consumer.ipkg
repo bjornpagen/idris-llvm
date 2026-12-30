@@ -4,4 +4,4 @@ package packet-consumer
 version = 0.1.0
 depends = packet-family
 sourcedir = "src"
-modules = Observe, Capture
+modules = Observe, Capture, DirectPair

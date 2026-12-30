@@ -67,11 +67,11 @@ findArm : LayoutTable -> STFnArena s -> STIdTable UOpId s Nat -> Nat ->
 findArm layouts arena uses arity rn = do
   Just term <- lookupNodeST arena rn.term | Nothing => pure Nothing
   (InstReturn, [top]) <- pure (term.instr, term.src) | _ => pure Nothing
-  walk top Nothing [] (reverse rn.stmts)
+  walk top Nothing False [] (reverse rn.stmts)
   where
-    walk : UOpId -> Maybe UOpNode -> List (UOpId, UOpId) -> List UOpId -> ST s (Maybe TrmcArm)
-    walk _ _ _ [] = pure Nothing
-    walk top outer pDrops (u :: us) = do
+    walk : UOpId -> Maybe UOpNode -> Bool -> List (UOpId, UOpId) -> List UOpId -> ST s (Maybe TrmcArm)
+    walk _ _ _ _ [] = pure Nothing
+    walk top outer sawDup pDrops (u :: us) = do
       Just n <- lookupNodeST arena u | Nothing => pure Nothing
       Just count <- readIdTable uses u | Nothing => pure Nothing
       True <- pure (n.home == rn.rgnId) | False => pure Nothing
@@ -82,19 +82,19 @@ findArm layouts arena uses arity rn = do
           let (ty, [p], InstField _ _ _) = viewNode candidate | _ => pure Nothing
           Just owner <- lookupST arena.argMap p | Nothing => pure Nothing
           if owner.argMode == Borrow && immutableLeaf ty
-            then walk top outer pDrops us
+            then walk top outer True pDrops us
             else pure Nothing
         (Just parent, InstDrop DropFull, [v], 0) =>
           if v /= top && not (elem v parent.src)
-            then walk top outer ((n.nodeId, v) :: pDrops) us
+            then walk top outer sawDup ((n.nodeId, v) :: pDrops) us
             else pure Nothing
         (_, _, _, 1) => case outer of
           Nothing => if u == top && n.ty == arena.retTy
-                       then walk top (Just n) pDrops us else pure Nothing
+                       then walk top (Just n) False pDrops us else pure Nothing
           Just parent => case n.instr of
             InstCall _ => pure (destination layouts arena.fnId arena.retTy arity top pDrops n parent)
-            _ => case enclosingField layouts parent n of
-              Just _ => walk top (Just n) pDrops us
+            _ => if sawDup then pure Nothing else case enclosingField layouts parent n of
+              Just _ => walk top (Just n) False pDrops us
               Nothing => pure Nothing
         _ => pure Nothing
 

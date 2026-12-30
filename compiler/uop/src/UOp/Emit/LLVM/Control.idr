@@ -6,6 +6,8 @@ module UOp.Emit.LLVM.Control
 import Data.List
 import Data.List1
 import Data.Maybe
+import Data.SortedMap as SM
+import Data.SortedSet as SS
 import Data.String
 import Linear.ST
 import UOp.Arena
@@ -237,11 +239,141 @@ emitBigCmp fc nd use a b =
     Just (UnequalAt user) => decide user False
     _ => ordering >>= bindVal fc nd.nodeId
 
+-- An application can survive inlining as a function, or as a scalar
+-- expression whose only free variable must be the granted input.
+data WordKernel : ModCtx s -> Type where
+  ClosedWord : FnEmitSig ownerMod.uir -> WordKernel ownerMod
+  InlineWord : (fc : FnCtx s) -> (0 same : fc.emit.mod = ownerMod) ->
+               UOpId -> UOpId -> List UOpNode -> WordKernel ownerMod
+
+inlineWord : (fc : FnCtx s) -> UOpId -> UOpId -> Maybe (WordKernel fc.emit.mod)
+inlineWord fc input result = do
+  let table = SM.fromList (map (\n => (n.nodeId, n)) fc.fg.nodes)
+      ready = \(seen, _), u => u == input || SS.contains u seen
+      save : UOpNode -> (SS.SortedSet UOpId, List UOpNode) -> Either () (SS.SortedSet UOpId, List UOpNode)
+      save n (seen, rev) = if isManagedTy n.ty then Left () else Right (SS.insert n.nodeId seen, n :: rev)
+  Right (_, rev) <- pure (foldRecipes fc.fg.nodes (\u => SM.lookup u table) ready (const ()) save [result] (SS.empty, []))
+    | _ => Nothing
+  Just (InlineWord fc Refl input result (reverse rev))
+
+applyWord : (ctx : EmitCtx s) -> WordKernel ctx.mod -> LlvmVal -> ST s LlvmVal
+applyWord ctx (ClosedWord sig) x = emitWorker ctx sig [x]
+applyWord ctx (InlineWord fc same input result recipe) x = do
+  let sub = atHelper fc ctx same
+  withInlineScope sub $ do
+    bindVal sub input x
+    forEachST recipe (\n => emitScalar sub n !(materializeSrcs sub n) >>= bindVal sub n.nodeId)
+    materializeVal sub result
+
+-- One granted root submits exactly one non-stealable register. Workers
+-- without that home sleep in next until shutdown. The second pull publishes
+-- the one piece and drains the runner before it can be retired.
+pullRegister : (ctx : EmitCtx s) -> WordKernel ctx.mod -> LlvmVal -> ST s ()
+pullRegister ctx kernel runner = do
+  next <- declRtSym ctx.mod RtOrderedNext
+  piece <- emitRuntime ctx next [runner]
+  present <- emitICmp ctx "ne" piece nullPtr
+  emitIfTrue ctx present "home" $ do
+    x <- loadAt ctx lI64 piece wordBytes wordBytes
+    y <- applyWord ctx kernel x
+    storeAt ctx y piece (3 * wordBytes) wordBytes
+    ignore (emitRuntime ctx next [runner])
+
+-- The ordered ABI returns a status and a payload in a caller-owned
+-- structure. Read the payload only in the successful arm.
+ordered : EmitCtx s -> LlvmVal -> RtSym -> List LlvmVal -> ST s LlvmVal
+ordered ctx out op args = do
+  ignore (emitRuntime ctx !(declRtSym ctx.mod op) (out :: args))
+  status <- loadAt ctx lI32 out 0 4
+  emitCastInst ctx "zext" status lI64
+
+ifAccepted : EmitCtx s -> LlvmVal -> ST s LlvmVal -> ST s LlvmVal
+ifAccepted ctx status step = do
+  ok <- emitICmp ctx "eq" status (ci64 0)
+  emitIfValue ctx ok status "accepted" step
+
+addressRegister : (ctx : EmitCtx s) -> WordKernel ctx.mod -> LlvmVal ->
+                  LlvmVal -> LlvmVal -> LlvmVal -> LlvmVal -> ST s LlvmVal
+addressRegister ctx kernel entry width home x buf = do
+  slot <- emitEntryAlloca ctx "domain" lPtr wordBytes
+  out <- emitEntryAlloca ctx "outcome" orderedOutcome wordBytes
+  storeAt ctx nullPtr slot 0 wordBytes
+  w <- emitCastInst ctx "trunc" width lI32
+  h <- emitCastInst ctx "trunc" home lI32
+  opened <- ordered ctx out RtOrderedOpen [slot, entry, w, w, h]
+  ifAccepted ctx opened $ do
+    sent <- ordered ctx out RtOrderedAddress [slot, w, ci32 0, nullPtr, h, x]
+    status <- ifAccepted ctx sent $ do
+      runner <- loadAt ctx lPtr out 16 wordBytes
+      pullRegister ctx kernel runner
+      finished <- ordered ctx out RtOrderedFinish [runner]
+      ifAccepted ctx finished $ do
+        arrived <- loadAt ctx lI32 out 24 4
+        rightHome <- emitICmp ctx "eq" arrived h
+        emitIfValue ctx rightHome (ci64 6) "arrived" $ do
+          answer <- loadAt ctx lI64 out 8 wordBytes
+          storeAt ctx answer buf (arrayHeaderBytes TBuffer) 1
+          pure (ci64 0)
+    closed <- ordered ctx out RtOrderedClose [slot]
+    ifAccepted ctx closed (pure status)
+
+-- The input marker, its application and its reply form one ordered
+-- transfer. No intervening owner computation may stand in for a worker.
+physical : (fc : FnCtx s) -> UOpNode -> Maybe UOpNode -> UOpNode -> ST s ()
+physical fc input application reply = do
+  let ctx = fc.emit
+      bad = rejectPhysical ctx.mod
+  True <- pure (hwBackend ctx.mod.opts.target.hw == BackendCpu) | False => bad
+  let [raw] = input.src | _ => bad
+  let InstExtCall (BuiltinCall SymPhysicalReply) = reply.instr | _ => bad
+  let [wid, pos, arg, result, dst] = reply.src | _ => bad
+  True <- pure (arg == input.nodeId) | False => bad
+  Just kernel <- pure (resolve arg result application) | Nothing => bad
+  entry <- emitHelperFn fc.emit.mod (physicalEntry fc.fg reply) lPtr "" [plainAbi lPtr] CCC OptHot True
+    (\worker, same, args => do
+      let [start] = args | _ => rejectPhysical worker.mod
+      runner <- emitRuntime worker !(declRtSym worker.mod RtOrderedAttach) [start]
+      pullRegister worker (replace {p = WordKernel} (sym same) kernel) runner
+      ignore (emitRuntime worker !(declRtSym worker.mod RtOrderedLeave) [runner])
+      emitRet worker nullPtr)
+  width <- materializeVal fc wid
+  home <- materializeVal fc pos
+  x <- materializeVal fc raw
+  buf <- materializeVal fc dst
+  len <- loadAt ctx lI64 buf cellHeaderBytes wordBytes
+  space <- emitICmp ctx "uge" len (ci64 wordBytes)
+  fits <- emitICmp ctx "ule" width (ci64 4294967295)
+  inside <- emitICmp ctx "ult" home width
+  valid <- emitBinOp ctx "and" fits inside
+  status <- emitIfValue ctx space (ci64 6) "reply" $
+    emitIfValue ctx valid (ci64 1) "width" $
+      addressRegister fc.emit kernel (mkConst lPtr (helperRef entry)) width home x buf
+  bindVal fc reply.nodeId status
+  where
+    scalar : UOpNode -> Bool
+    scalar n = case n.instr of
+      InstReturn => True
+      _ => floatingRecipe n && not (isManagedTy n.ty)
+
+    resolve : UOpId -> UOpId -> Maybe UOpNode -> Maybe (WordKernel fc.emit.mod)
+    resolve arg result Nothing = inlineWord fc arg result
+    resolve arg result (Just call) = do
+      let InstCall fid = call.instr | _ => Nothing
+      True <- pure (call.src == [arg] && result == call.nodeId) | False => Nothing
+      kernel <- factAt fc.emit.mod.fnSigs fid
+      True <- pure (all scalar kernel.graph.nodes) | False => Nothing
+      Just (ClosedWord kernel)
+
 mutual
   emitNodeWith : List RegionNode -> FnCtx s -> UOpId -> RegionExit s -> ST s ()
   emitNodeWith remRgns fc uid retMode = do
     Just nd <- lookupST fc.scratch.nodeMap uid
       | Nothing => recordError fc.emit.mod (ErrMissingNode uid)
+    emitKnown remRgns fc nd retMode
+
+  emitKnown : List RegionNode -> FnCtx s -> UOpNode -> RegionExit s -> ST s ()
+  emitKnown remRgns fc nd retMode = do
+    let uid = nd.nodeId
     -- Floating consumers find the value in the usual scoped SSA table.
     -- A scheduled one must have been discharged by its own producer.
     case (nd.instr, !(lookupST fc.scratch.comparisons uid)) of
@@ -254,13 +386,13 @@ mutual
         uid = nd.nodeId
     srcs <- materializeSrcs fc nd
     let invoke : CallKind -> FnId -> ST s ()
-        invoke kind fn = case factAt ctx.mod.fnSigs fn of
-          Nothing => recordError ctx.mod (ErrTypeMismatch uid (TCRUnknownCallee fn))
+        invoke kind fn = case factAt fc.emit.mod.fnSigs fn of
+          Nothing => recordError fc.emit.mod (ErrTypeMismatch uid (TCRUnknownCallee fn))
           Just sig => case kind of
-            DirectCall => emitWorker ctx sig srcs >>= bindVal fc uid
+            DirectCall => emitWorker fc.emit sig srcs >>= bindVal fc uid
             TailCall => case retMode of
               RMFnReturn => emitTailReturn fc sig srcs
-              RMInlineExit _ => emitWorker ctx sig srcs >>= emitExitVal ctx retMode
+              RMInlineExit _ => emitWorker fc.emit sig srcs >>= emitExitVal fc.emit retMode
         withFirstSrc : (LlvmVal -> Ty -> ST s ()) -> ST s ()
         withFirstSrc k = do
           Just (v, ty) <- firstSrcWithTy fc nd srcs | Nothing => pure ()
@@ -325,6 +457,11 @@ mutual
       InstFrameOp kind n => emitFrameOp ctx nd kind n srcs >>= bindVal fc uid
       InstExtCall (RustCall key) => emitRust fc nd key srcs >>= bindVal fc uid
       InstExtCall (BuiltinCall sym) => case (sym, srcs) of
+          (SymPhysicalLink, []) => bindVal fc uid (ci64 1)
+          -- An input alone can also occur in a shared IO dispatcher.
+          -- It is an identity and never grants admission on its own.
+          (SymPhysicalInput, [x]) => bindVal fc uid x
+          (SymPhysicalReply, _) => rejectPhysical ctx.mod
           (SymBigCmp, [va, vb]) => emitBigCmp fc nd cmp va vb
           _ => emitExtCall ctx nd sym srcs >>= bindVal fc uid
 
@@ -332,8 +469,22 @@ mutual
                    RegionExit s -> ST s ()
   emitPlainStmts _ _ [] _ = pure ()
   emitPlainStmts remRgns fc (s :: ss) retMode = do
-    emitNodeWith remRgns fc s retMode
-    emitPlainStmts remRgns fc ss retMode
+    Just nd <- lookupST fc.nodeMap s | Nothing => recordError fc.emit.mod (ErrMissingNode s)
+    case nd.instr of
+      InstExtCall (BuiltinCall SymPhysicalInput) => case ss of
+        [] => emitKnown remRgns fc nd retMode
+        a :: more => do
+          Just first <- lookupST fc.nodeMap a | Nothing => recordError fc.emit.mod (ErrMissingNode a)
+          case first.instr of
+            InstExtCall (BuiltinCall SymPhysicalReply) =>
+              physical fc nd Nothing first >> emitPlainStmts remRgns fc more retMode
+            _ => case more of
+              b :: rest => do
+                Just reply <- lookupST fc.nodeMap b | Nothing => recordError fc.emit.mod (ErrMissingNode b)
+                physical fc nd (Just first) reply
+                emitPlainStmts remRgns fc rest retMode
+              [] => rejectPhysical fc.emit.mod
+      _ => emitKnown remRgns fc nd retMode >> emitPlainStmts remRgns fc ss retMode
 
   emitSpine : List RegionNode -> FnCtx s -> RegionNode ->
               RegionExit s -> ST s ()
@@ -462,7 +613,7 @@ definition fc = do
   let mod = fc.emit.mod
       sig = fc.fnSig
       fg = fc.fg
-  define <- defineFn mod sig.optTier sig.noInline (localFnAttrList sig.localAttrs)
+  define <- defineFn mod fg.fnName sig.optTier sig.noInline (localFnAttrList sig.localAttrs)
   let dispName = displayFnName fg.fnName
       mDbgLoc  = if isJust mod.debugCtx then firstRealLoc fg.nodes <|> moduleFileFromDispName dispName else Nothing
   (dbgHdr, dbgLoc) <- attachFnDebug mod dispName fg.fnName mDbgLoc
@@ -482,6 +633,6 @@ drainFunctions (Compiled bodies) = drainBackST bodies (\_, chunks, acc => pure (
 export
 emitAssignedFunctions : (mod : ModCtx s) -> ST s (FunctionSection mod)
 emitAssignedFunctions mod = do
-  bodies <- newSTVec (max 16 (length mod.shard.fnEntries))
+  bodies <- newSTVec (max 16 (length mod.shard.fnIds))
   forAssigned mod (\fc => definition fc >>= ignore . pushSTVec bodies)
   pure (Compiled bodies)

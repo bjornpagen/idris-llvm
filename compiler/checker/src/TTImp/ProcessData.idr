@@ -98,118 +98,6 @@ checkCon {vars} opts nest env vis tn_in tn ty_raw
 
          pure (MkWithFCNameArity fc (NoFC cn) !(getArity !(get Ctxt) Env.empty fullty) fullty)
 
--- Get the indices of the constructor type (with non-constructor parts erased)
-getIndexPats : {auto c : Ref Ctxt Defs} ->
-               ClosedTerm -> Core (List ClosedNF)
-getIndexPats tm
-    = do defs <- get Ctxt
-         (_, NTCon _ _ _ args) <- signature defs Env.empty !(nf defs Env.empty tm)
-              | _ => pure [] -- Can't happen if we defined the type successfully!
-         traverse (evalClosure defs . snd) args
-
-getDetags : {auto c : Ref Ctxt Defs} ->
-            FC -> List ClosedTerm -> Core (Maybe NatSet)
-getDetags fc [] = pure (Just NatSet.empty) -- empty type, trivially detaggable
-getDetags fc [t] = pure (Just NatSet.empty) -- one constructor, trivially detaggable
-getDetags fc tys
-   = do ps <- traverse getIndexPats tys
-        ds <- getDisjointPos 0 (transpose ps)
-        pure $ ds <$ guard (not (isEmpty ds))
-  where
-    mutual
-      disjointArgs : List ClosedClosure -> List ClosedClosure -> Core Bool
-      disjointArgs [] _ = pure False
-      disjointArgs _ [] = pure False
-      disjointArgs (a :: args) (a' :: args')
-          = if !(disjointField a a')
-               then pure True
-               else disjointArgs args args'
-
-      -- Two held counts are disjoint exactly where the counts differ
-      -- (`FieldView`); any other two fields are taken apart.
-      disjointField : ClosedClosure -> ClosedClosure -> Core Bool
-      disjointField a a' = case (fieldView a, fieldView a') of
-        (HeldField i, HeldField j) => pure (i /= j)
-        _ => do defs <- get Ctxt
-                disjoint !(evalClosure defs a) !(evalClosure defs a')
-
-      disjoint : ClosedNF -> ClosedNF -> Core Bool
-      disjoint (NDCon _ _ t _ args) (NDCon _ _ t' _ args')
-          = if t /= t'
-               then pure True
-               else disjointArgs (map snd args) (map snd args')
-      disjoint (NTCon _ n _ args) (NTCon _ n' _ args')
-          = if n /= n'
-               then pure True
-               else disjointArgs (map snd args) (map snd args')
-      disjoint (NPrimVal _ c) (NPrimVal _ c') = pure (c /= c')
-      disjoint _ _ = pure False
-
-    allDisjointWith : ClosedNF -> List ClosedNF -> Core Bool
-    allDisjointWith val [] = pure True
-    allDisjointWith (NErased {}) _ = pure False
-    allDisjointWith val (nf :: nfs)
-        = do ok <- disjoint val nf
-             if ok then allDisjointWith val nfs
-                   else pure False
-
-    allDisjoint : List ClosedNF -> Core Bool
-    allDisjoint [] = pure True
-    allDisjoint (NErased _ _ :: _) = pure False
-    allDisjoint (nf :: nfs)
-        = do ok <- allDisjoint nfs
-             if ok then allDisjointWith nf nfs
-                   else pure False
-
-    -- Which argument positions have completely disjoint contructors
-    getDisjointPos : Nat -> List (List ClosedNF) -> Core NatSet
-    getDisjointPos i [] = pure NatSet.empty
-    getDisjointPos i (args :: argss)
-        = do rest <- getDisjointPos (1 + i) argss
-             if !(allDisjoint args)
-                then pure (NatSet.insert i rest)
-                else pure rest
-
--- If exactly one argument is unerased, return its position
-getRelevantArg : {auto c : Ref Ctxt Defs} ->
-                 Defs -> Nat -> Maybe Nat -> Bool -> ClosedNF ->
-                 Core (Maybe (Bool, Nat))
-getRelevantArg defs i rel world (NBind fc _ (Pi _ rig _ val) sc)
-    = branchZero (getRelevantArg defs (1 + i) rel world
-                              !(applyScope defs sc (toClosure defaultOpts Env.empty (Erased fc Placeholder))))
-                 (case !(evalClosure defs val) of
-                       -- %World is never inspected, so might as well be deleted from data types,
-                       -- although it needs care when compiling to ensure that the function that
-                       -- returns the IO/%World type isn't erased
-                       (NPrimVal _ $ PrT WorldType) =>
-                           getRelevantArg defs (1 + i) rel False
-                               !(applyScope defs sc (toClosure defaultOpts Env.empty (Erased fc Placeholder)))
-                       _ =>
-                       -- if we haven't found a relevant argument yet, make
-                       -- a note of this one and keep going. Otherwise, we
-                       -- have more than one, so give up.
-                           maybe (do sc' <- applyScope defs sc (toClosure defaultOpts Env.empty (Erased fc Placeholder))
-                                     getRelevantArg defs (1 + i) (Just i) world sc')
-                                 (const (pure Nothing))
-                                 rel)
-                 rig
-getRelevantArg defs i rel world tm
-    = pure ((world,) <$> rel)
-
--- If there's one constructor with only one non-erased argument, flag it as
--- a newtype for optimisation
-findNewtype : {auto c : Ref Ctxt Defs} ->
-              List Constructor -> Core ()
-findNewtype [con]
-    = do defs <- get Ctxt
-         Just arg <- getRelevantArg defs 0 Nothing True !(nf defs Env.empty con.val)
-              | Nothing => pure ()
-         updateDef con.name.val $
-               \case
-                 DCon t a _ => Just $ DCon t a $ Just arg
-                 _ => Nothing
-findNewtype _ = pure ()
-
 ||| The types of a constructor's relevant arguments, in order, each read to
 ||| its head, its type read one binder at a time: what the type holds past
 ||| its last binder, the family's indices, is never evaluated, as an index
@@ -399,12 +287,6 @@ processDataDef {vars} eopts nest env fc def_vis mbtot dfc n_in mty_raw opts cons
          let ddef = MkData (MkWithFCNameArity dfc (NoFC n) arity fullty) cons
          ignore $ addData vars vis tidx ddef
 
-         -- Flag data type as a newtype, if possible (See `findNewtype` for criteria).
-         -- Skip optimisation if the data type has specified `noNewtype` in its
-         -- options list.
-         when (not (NoNewtype `elem` opts)) $
-              findNewtype cons
-
          -- Type is defined mutually with every data type undefined at the
          -- point it was declared, and every data type undefined right now
          defs <- get Ctxt
@@ -414,9 +296,6 @@ processDataDef {vars} eopts nest env fc def_vis mbtot dfc n_in mty_raw opts cons
 
          traverse_ (processDataOpt fc (Resolved tidx)) opts
          dropMutData (Resolved tidx)
-
-         detags <- getDetags fc (map val cons)
-         setDetags fc (Resolved tidx) detags
 
          traverse_ addToSave metas
          addToSave n

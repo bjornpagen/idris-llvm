@@ -208,6 +208,12 @@ mutual
       heads : List (NF vars, NF vars) -> List (Closure vars, Closure vars) -> Core Bool
       heads ready [] = allM (\(x, y) => convGen ask q defs env x y) ready
       heads ready ((a, b) :: rest) = do
+        -- Compare arguments as written before unfolding their definitions.
+        -- An erased index can name a list too large to ever materialise.
+        False <- case ask.scope of
+                   ReturnsEvery => convGen ({ scope := ReturnsReducing } ask) q defs env a b
+                   ReturnsReducing => pure False
+          | True => heads ready rest
         x <- evalClosureWith ask.scope defs a
         y <- evalClosureWith ask.scope defs b
         if !(quickConvArg x y) then heads ((x, y) :: ready) rest else pure False
@@ -361,7 +367,7 @@ mutual
       holdsUnknown cl = anyM isUnkMeta (IntMap.keys (closureMetas Nothing IntMap.empty cl))
         where
           isUnkMeta : Int -> Core Bool
-          isUnkMeta i = maybe True (\case Hole {} => True; Guess {} => True; BySearch {} => True; _ => False)
+          isUnkMeta i = maybe True (\case Hole {} => True; Guess {} => True; BySearch {} => True; Delayed => True; _ => False)
                               <$> lookupDefExact (Resolved i) (gamma defs)
 
       -- A function's own arguments, and those its value is applied to

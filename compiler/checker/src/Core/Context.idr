@@ -16,8 +16,9 @@ import        Core.TT.Stored
 
 import Hash.KT128
 import Libraries.Utils.Binary
-import Libraries.Utils.Path
+import System.Path
 
+import Idris.Package.Types
 import Idris.Syntax.Pragmas
 
 import Control.Monad.Identity
@@ -84,6 +85,8 @@ initCtxtS ids work s w
             , resolvedIn = resolving
             , unimported = unimporting
             , reachedVerdicts = empty
+            , unimportedOverrides = empty
+            , unimportedRevs = empty
             , program = empty
             , holders = empty
             , readLog = Nothing
@@ -161,6 +164,15 @@ export
 slotRevision : Int -> Context -> Int
 slotRevision idx ctxt = fromMaybe 0 (IntMap.lookup idx ctxt.slotRevs)
 
+export
+unimportedRevision : Name -> Context -> Int
+unimportedRevision n ctxt = fromMaybe 0 (NameMap.lookup n ctxt.unimportedRevs)
+
+defRevision : Name -> Context -> Int
+defRevision n ctxt = case getNameID n ctxt of
+  Just idx => slotRevision idx ctxt
+  Nothing => unimportedRevision n ctxt
+
 freshWriteRev : Context -> Core Int
 freshWriteRev ctxt = do
   rev <- coreLift (readIORef ctxt.nextWriteRev)
@@ -234,12 +246,46 @@ addCtxt n val ctxt
 shownAt : LookupScope -> Int -> Context -> ContextEntry -> Core (Maybe GlobalDef)
 shownAt scope idx ctxt entry = returnDef scope <$> decode ctxt (KeepsDecodedAt idx) entry
 
+recordQuery : Context -> QueryRead -> Core ()
+recordQuery ctxt q = case ctxt.readLog of
+  Nothing  => pure ()
+  Just ref => coreLift (modifyIORef ref { reads $= (:< q) })
+
+recordMiss : Context -> Name -> Core (Maybe a)
+recordMiss ctxt n = do
+  recordQuery ctxt (ReadDefMiss n)
+  pure Nothing
+
+bindingOrigin : Either GlobalDef LoadedDef -> (Maybe ModuleIdent, Maybe Digest, GlobalDef)
+bindingOrigin (Left gd) = (Nothing, Nothing, gd)
+bindingOrigin (Right ((m, k), gd)) = (Just m, Just k, gd)
+
+recordDefRead : LookupScope -> Context -> Either GlobalDef LoadedDef -> Int -> Core (Maybe GlobalDef)
+recordDefRead scope ctxt b rev = do
+  let (owner, dig, gd) = bindingOrigin b
+  case returnDef scope gd of
+    Just shown => do
+      recordQuery ctxt (ReadDefHit shown.fullname owner dig (collapseDefault shown.visibility) rev)
+      pure (Just shown)
+    Nothing => do
+      recordQuery ctxt (ReadDefExcluded scope gd.fullname owner dig (collapseDefault gd.visibility) rev)
+      pure Nothing
+
+rawDefById : LookupScope -> Int -> Context -> Core (Maybe GlobalDef)
+rawDefById scope idx ctxt
+    = do Just entry <- entryById idx ctxt | Nothing => pure Nothing
+         shownAt scope idx ctxt entry
+
 -- The definition at a position, of those `scope` shows, so that a caller
 -- overrides `lookupReturns` without copying the context.
 lookupCtxtExactByIdWith : LookupScope -> Int -> Context -> Core (Maybe GlobalDef)
 lookupCtxtExactByIdWith scope idx ctxt
-    = do Just entry <- entryById idx ctxt | Nothing => pure Nothing
-         shownAt scope idx ctxt entry
+    = do Just entry <- entryById idx ctxt
+           | Nothing => do
+               nm <- maybe (Resolved idx) (\case ClaimedFor n => n; HoldsEntry _ => Resolved idx) <$> slotAt ctxt idx
+               recordMiss ctxt nm
+         b <- readBinding ctxt (KeepsDecodedAt idx) entry
+         recordDefRead scope ctxt b (slotRevision idx ctxt)
 
 export
 lookupCtxtExactById : Int -> Context -> Core (Maybe GlobalDef)
@@ -256,7 +302,7 @@ lookupContextEntry n ctxt
 export
 lookupCtxtExactI : Name -> Context -> Core (Maybe (Int, GlobalDef))
 lookupCtxtExactI n ctxt
-    = do Just idx <- pure (getNameID n ctxt) | Nothing => pure Nothing
+    = do Just idx <- pure (getNameID n ctxt) | Nothing => recordMiss ctxt n
          map (idx,) <$> lookupCtxtExactById idx ctxt
 
 -- A full name the context does not resolve may be a definition of a module
@@ -308,27 +354,27 @@ export
 fileEntry : FileBinding ctx -> LoadedDef
 fileEntry (HeldHere entry) = entry
 
+lookupUnimportedBinding : Name -> Context -> Core (Maybe (Either GlobalDef LoadedDef))
+lookupUnimportedBinding n ctxt
+    = case NameMap.lookup n ctxt.unimportedOverrides of
+           Just b => pure (Just b)
+           Nothing => do Just entry <- lookupUnimported n ctxt | Nothing => pure Nothing
+                         Just <$> readBinding ctxt KeepsPrivate entry
+
 lookupBindingOf : Context -> Name -> Core (Maybe (Either GlobalDef LoadedDef, Bool))
 lookupBindingOf ctxt n
     = case getNameID n ctxt of
            Just i => do Just entry <- entryById i ctxt | Nothing => pure Nothing
                         b <- readBinding ctxt (KeepsDecodedAt i) entry
                         pure (Just (b, True))
-           Nothing => do Just entry <- lookupUnimported n ctxt | Nothing => pure Nothing
-                         b <- readBinding ctxt KeepsPrivate entry
-                         pure (Just (b, False))
+           Nothing => map (, False) <$> lookupUnimportedBinding n ctxt
 
-||| Record one positive or negative read into the active task-local ledger, if any.
-recordQuery : Context -> QueryRead -> Core ()
-recordQuery ctxt q = case ctxt.readLog of
-  Nothing  => pure ()
-  Just ref => coreLift (modifyIORef ref { reads $= (:< q) })
+mapBinding : (GlobalDef -> GlobalDef) -> Either GlobalDef LoadedDef -> Either GlobalDef LoadedDef
+mapBinding f = either (Left . f) (\(owner, gd) => Right (owner, f gd))
 
-||| Record a negative definition lookup and yield `Nothing`.
-recordMiss : Context -> Name -> Core (Maybe a)
-recordMiss ctxt n = do
-  recordQuery ctxt (ReadDefMiss n)
-  pure Nothing
+applyVerdict : Maybe Terminating -> Either GlobalDef LoadedDef -> Either GlobalDef LoadedDef
+applyVerdict Nothing = id
+applyVerdict (Just tot) = mapBinding { totality->isTerminating := tot }
 
 export
 lookupBinding : Name -> (ctx : Context) -> Core (Maybe (Either GlobalDef (FileBinding ctx)))
@@ -338,21 +384,15 @@ lookupBinding n ctx = do
                      _ => lookup n ctx.reachedVerdicts
   Just (entry, _) <- lookupBindingOf ctx n
     | Nothing => recordMiss ctx n
-  let applyVerdict : Either GlobalDef LoadedDef -> Either GlobalDef LoadedDef
-      applyVerdict (Left gd) = Left (maybe gd (\tot => { totality->isTerminating := tot } gd) verdict)
-      applyVerdict (Right (src, gd)) = Right (src, maybe gd (\tot => { totality->isTerminating := tot } gd) verdict)
-      entry' = applyVerdict entry
-      gd' = either id snd entry'
+  let entry' = applyVerdict verdict entry
+      (owner, dig, gd') = bindingOrigin entry'
       actual = gd'.fullname
       matches = case n of
         Resolved i => NameMap.lookup actual ctx.resolvedAs == Just i
         _ => actual == n
   if matches
     then do
-      let (owner, dig) = case entry' of
-            Left _            => (Nothing, Nothing)
-            Right ((m, k), _) => (Just m, Just k)
-          rev = maybe 0 (\i => slotRevision i ctx) (getNameID actual ctx)
+      let rev = defRevision actual ctx
       recordQuery ctx (ReadDefHit actual owner dig (collapseDefault gd'.visibility) rev)
       pure (Just (map HeldHere entry'))
     else recordMiss ctx n
@@ -361,25 +401,11 @@ export
 lookupCtxtExactWith : LookupScope -> Name -> Context -> Core (Maybe GlobalDef)
 lookupCtxtExactWith scope n ctxt
     = case getNameID n ctxt of
-           Just idx => do
-             Just entry <- entryById idx ctxt | Nothing => recordMiss ctxt n
-             b <- readBinding ctxt (KeepsDecodedAt idx) entry
-             let gd = either id snd b
-                 (owner, dig) = case b of
-                   Left _            => (Nothing, Nothing)
-                   Right ((m, k), _) => (Just m, Just k)
-             recordQuery ctxt (ReadDefHit gd.fullname owner dig (collapseDefault gd.visibility) (slotRevision idx ctxt))
-             pure (returnDef scope gd)
+           Just idx => lookupCtxtExactByIdWith scope idx ctxt
            Nothing => do
-             Just entry <- lookupUnimported n ctxt | Nothing => recordMiss ctxt n
-             b <- readBinding ctxt KeepsPrivate entry
-             let gd = either id snd b
-                 (owner, dig) = case b of
-                   Left _            => (Nothing, Nothing)
-                   Right ((m, k), _) => (Just m, Just k)
-                 def = maybe gd (\tot => { totality->isTerminating := tot } gd) (lookup n ctxt.reachedVerdicts)
-             recordQuery ctxt (ReadDefHit def.fullname owner dig (collapseDefault def.visibility) 0)
-             pure (returnDef scope def)
+             Just b <- lookupUnimportedBinding n ctxt | Nothing => recordMiss ctxt n
+             let b' = applyVerdict (lookup n ctxt.reachedVerdicts) b
+             recordDefRead scope ctxt b' (unimportedRevision n ctxt)
 
 export
 lookupCtxtExact : Name -> Context -> Core (Maybe GlobalDef)
@@ -390,27 +416,16 @@ export
 isHidden : Name -> Context -> Bool
 isHidden fulln ctxt = isJust $ lookup fulln (hidden ctxt)
 
-||| Whether a lookup finds the names `%hide` hid too, or skips them.
-data Hidden = FindsHidden | SkipsHidden
-
-||| Look up a possibly hidden name in the context.
-lookupCtxtName' : Hidden -> Name -> Context -> Core (List (Name, Int, GlobalDef))
-lookupCtxtName' which n ctxt
+resolveNameSet : LookupVisibility -> LookupScope -> Name -> Context -> Core (List (Name, Int, GlobalDef))
+resolveNameSet which scope n ctxt
     = case userNameRoot n of
-           Nothing => do Just (i, res) <- lookupCtxtExactI n ctxt
-                              | Nothing => pure []
-                         pure [(n, i, res)]
-           Just r =>
-              do let ps = fromMaybe [] (lookup r (possibles ctxt))
-                 res <- lookupPossibles IntMap.empty [] ps
-                 recordQuery ctxt (ReadNameSet n (map fst res))
-                 pure res
+           Nothing => pure []
+           Just r => lookupPossibles IntMap.empty [] (fromMaybe [] (lookup r (possibles ctxt)))
   where
-
     hlookup : Name -> NameMap () -> Maybe ()
     hlookup fulln hiddens = case which of
-      FindsHidden => Nothing
-      SkipsHidden => lookup fulln hiddens
+      IncludeHidden => Nothing
+      SkipHidden => lookup fulln hiddens
 
     -- Filter by name match, duplicate ID, and %hide before looking up the
     -- resolved entry so non-matching TTC entries are never decoded.
@@ -428,20 +443,33 @@ lookupCtxtName' which n ctxt
                         case hlookup fulln (hidden ctxt) of
                              Nothing =>
                                do let seen' = IntMap.insert i () seen
-                                  Just res <- lookupCtxtExactById i ctxt
+                                  Just res <- rawDefById scope i ctxt
                                        | Nothing => lookupPossibles seen' acc ps
                                   lookupPossibles seen' ((fulln, i, res) :: acc) ps
                              Just () => lookupPossibles seen acc ps
             else lookupPossibles seen acc ps
 
+||| Look up a possibly hidden name in the context.
+lookupCtxtName' : LookupVisibility -> Name -> Context -> Core (List (Name, Int, GlobalDef))
+lookupCtxtName' which n ctxt
+    = case userNameRoot n of
+           Nothing => do Just (i, res) <- lookupCtxtExactI n ctxt
+                              | Nothing => pure []
+                         pure [(n, i, res)]
+           Just _ =>
+              do res <- resolveNameSet which ctxt.lookupReturns n ctxt
+                 recordQuery ctxt (ReadNameSet which ctxt.lookupReturns n
+                                     (map (\(fn, i, gd) => (fn, collapseDefault gd.visibility, slotRevision i ctxt)) res))
+                 pure res
+
 ||| Look up a name in the context, ignoring names hidden by `%hide`.
 export
 lookupCtxtName : Name -> Context -> Core (List (Name, Int, GlobalDef))
-lookupCtxtName = lookupCtxtName' SkipsHidden
+lookupCtxtName = lookupCtxtName' SkipHidden
 
 ||| Look up a (possible hidden) name in the context.
 lookupHiddenCtxtName : Name -> Context -> Core (List (Name, Int, GlobalDef))
-lookupHiddenCtxtName = lookupCtxtName' FindsHidden
+lookupHiddenCtxtName = lookupCtxtName' IncludeHidden
 
 hideName : Name -> Context -> Context
 hideName n ctxt = { hidden $= insert n () } ctxt
@@ -1038,14 +1066,33 @@ record Loaded where
   readAs : Namespace
   localSource : Maybe (List PragmaUse, SourceSpelling)
 
-||| A module's TTC as the search found it: its path, where it was, and the
-||| module as the session numbers it.
-public export
-record CheckedFile where
-  constructor MkCheckedFile
-  file : TTCSource
-  foundIn : Found
-  numbered : ModuleNumber
+||| Whether two `Found` origins denote the same build dir, package install, or extra dir.
+export
+sameFound : Found -> Found -> Bool
+sameFound InBuild InBuild = True
+sameFound (InPackage p) (InPackage q) =
+  p.name == q.name && p.version == q.version && p.dir == q.dir
+sameFound (InExtraDir a) (InExtraDir b) = a == b
+sameFound _ _ = False
+
+||| A module's verified TTC as settled in this session: its source, where it
+||| was found, and the module number. Constructor is private so only
+||| `recordCheckedFile` can mint one after TTC verification succeeds.
+export
+data CheckedFile : Type where
+  MkCheckedFile : (file : TTCSource) -> (foundIn : Found) -> (numbered : ModuleNumber) -> CheckedFile
+
+export
+checkedSource : CheckedFile -> TTCSource
+checkedSource (MkCheckedFile src _ _) = src
+
+export
+checkedOrigin : CheckedFile -> Found
+checkedOrigin (MkCheckedFile _ origin _) = origin
+
+export
+checkedNumber : CheckedFile -> ModuleNumber
+checkedNumber (MkCheckedFile _ _ num) = num
 
 ||| What the head of a module's TTC file says: its build key, totality
 ||| requirement, whether the module was checked with warnings, and the key of
@@ -1083,14 +1130,25 @@ record ModuleFile where
 export
 data Files : Type where
 
+-- A general Error can close over the same mutable module table. Only the
+-- inputs of an installed-interface failure belong in a replayable read.
+public export
+data InterfaceFailure
+  = MissingInterface FC ModuleIdent
+  | InterfaceConflict FC String
+  | InterfaceFile String FileError
+  | InterfaceTTC TTCErrorMsg
+  | InterfaceInternal String
+
 public export
 data SnapshotRead
   = SawLocal ModuleIdent String Digest
   | UnreadableLocal String FileError
-  | ShadowedLocal ModuleIdent String
+  | ShadowedLocal ModuleIdent String Digest
   | AbsentLocal ModuleIdent
+  | AmbiguousLocal ModuleIdent (List String)
   | SawPackage ModuleIdent Found Digest
-  | RejectedPackage ModuleIdent Error
+  | RejectedPackage ModuleIdent (Maybe InterfaceFailure)
 
 ||| What the session found of the modules' TTC files, each found once and
 ||| kept by every context the session makes (a module's, a reload's, a
@@ -1106,8 +1164,9 @@ record ModuleFiles where
   next : Int
   found : IntMap CheckedFile
   images : IntMap (CheckedTTC TTCHead ModuleFile)
-  -- Of each module whose names `holders` has, by its number, its imports.
-  importsOf : IntMap (List ModuleIdent)
+  -- Of each module whose names `holders` has, by its number, the transitive
+  -- closure of modules it imports (computed once bottom-up in `holdNames`).
+  reachable : IntMap (SortedMap ModuleIdent ())
   -- The modules whose files hold each name a user wrote.
   holders : NameMap (List ModuleIdent)
   -- Two modules that each define a name, neither reading the other.
@@ -1115,15 +1174,21 @@ record ModuleFiles where
   -- The key of each module this snapshot verified or made, or `Nothing`
   -- until it has. All it imports have the keys its file records.
   settled : IntMap (Maybe Digest)
-  -- Monotonic per-session world counter passed to `newContextWorld`.
-  nextWorld : Bits64
-  -- Session-wide mutable cell shared by all worlds in this `ModuleFiles` session.
-  sessionCell : IORef Bool
   snapshotReads : Maybe (List SnapshotRead)
 
 export
 sawInput : Ref Files ModuleFiles -> SnapshotRead -> Core ()
 sawInput files read = update Files @{files} { snapshotReads $= map (read ::) }
+
+||| Register a verified `CheckedTTC` image under `files` and mint its sealed
+||| `CheckedFile`. Sole constructor of `CheckedFile` in the compiler.
+export
+recordCheckedFile : Ref Files ModuleFiles -> ModuleNumber -> TTCSource -> Found ->
+                    CheckedTTC TTCHead ModuleFile -> Core CheckedFile
+recordCheckedFile files num src origin img = do
+  let cf = MkCheckedFile src origin num
+  update Files @{files} { found $= IntMap.insert num.number cf, images $= IntMap.insert num.number img }
+  pure cf
 
 %prefix_record_projections on
 
@@ -1185,10 +1250,8 @@ data Ctxt : Type where
 ||| what the session found of the modules' files, and of the work it did.
 initDefsWith : Ref Interned Idents -> Ref Files ModuleFiles -> TimeTracer -> Core Defs
 initDefsWith ids files work
-    = do mf <- get Files @{files}
-         let wseq = mf.nextWorld + 1
-         put Files @{files} ({ nextWorld := wseq } mf)
-         gam <- initCtxt ids work (newContextWorld wseq mf.sessionCell)
+    = do w <- coreLift freshContextWorld
+         gam <- initCtxt ids work w
          opts <- defaults
          pure $ MkDefs
            { gamma = gam
@@ -1219,8 +1282,7 @@ export
 initDefs : {default TracerOff tracer : TimeTracer} -> Core Defs
 initDefs {tracer} = do
   ids <- newRef Interned !(coreLift seededSession)
-  scell <- coreLift (newIORef False)
-  files <- newRef Files (MkModuleFiles empty 0 empty empty empty empty [] empty 0 scell Nothing)
+  files <- newRef Files (MkModuleFiles empty 0 empty empty empty empty [] empty Nothing)
   initDefsWith ids files tracer
 
 ||| A module's number in the session: the one it was given when the session
@@ -1425,7 +1487,19 @@ writeUpdatedBinding : {auto c : Ref Ctxt Defs} -> Name -> Either GlobalDef Loade
 writeUpdatedBinding n binding True = ignore $ writeEntry n (Decoded binding)
 writeUpdatedBinding n binding False
     = do defs <- get Ctxt
-         coreLift (modifyIORef defs.gamma.unimported { definitions $= NameMap.insert n (Decoded binding) })
+         rev <- freshWriteRev defs.gamma
+         put Ctxt ({ gamma $= { unimportedOverrides $= NameMap.insert n binding
+                              , unimportedRevs $= NameMap.insert n rev } } defs)
+
+||| Record a termination verdict for an unimported definition rollback-safely,
+||| minting a fresh non-recycled revision so cached reads invalidate cleanly.
+export
+recordReachedVerdict : {auto c : Ref Ctxt Defs} -> Name -> Terminating -> Core ()
+recordReachedVerdict n tot
+    = do defs <- get Ctxt
+         rev <- freshWriteRev defs.gamma
+         put Ctxt ({ gamma $= { reachedVerdicts $= NameMap.insert n tot
+                              , unimportedRevs $= NameMap.insert n rev } } defs)
 
 export
 updateDef : {auto c : Ref Ctxt Defs} ->
@@ -1433,13 +1507,8 @@ updateDef : {auto c : Ref Ctxt Defs} ->
 updateDef n fdef
     = do defs <- get Ctxt
          Just (binding, inMain) <- lookupBindingOf (gamma defs) n | Nothing => pure ()
-         case fdef (definition (either id snd binding)) of
-              Nothing => pure ()
-              Just def' => do
-                let updated = either (\gd => Left ({ definition := def' } gd))
-                                     (\(owner, gd) => Right (owner, { definition := def' } gd))
-                                     binding
-                writeUpdatedBinding n updated inMain
+         whenJust (fdef (definition (either id snd binding))) $ \def' =>
+           writeUpdatedBinding n (mapBinding { definition := def' } binding) inMain
 
 -- The definition `n` names, which there must be.
 export
@@ -1457,8 +1526,7 @@ changeDef : {auto c : Ref Ctxt Defs} -> FC -> Name -> (GlobalDef -> GlobalDef) -
 changeDef fc n change
     = do defs <- get Ctxt
          (binding, inMain) <- bindingOf (gamma defs) fc n
-         let updated = either (Left . change) (\(owner, gd) => Right (owner, change gd)) binding
-         writeUpdatedBinding n updated inMain
+         writeUpdatedBinding n (mapBinding change binding) inMain
 
 export
 updateTy : {auto c : Ref Ctxt Defs} ->
@@ -1698,12 +1766,6 @@ setDetermining fc tyn args
                            ++ showSep ", " (map show ns)))
 
 export
-setDetags : {auto c : Ref Ctxt Defs} ->
-            FC -> Name -> Maybe NatSet -> Core ()
-setDetags fc tyn args
-    = changeTyCon fc tyn $ \_, a, ps, dets, fl, ms, cons, _ => pure (TCon a ps dets fl ms cons args)
-
-export
 setUniqueSearch : {auto c : Ref Ctxt Defs} ->
                   FC -> Name -> Bool -> Core ()
 setUniqueSearch fc tyn u
@@ -1756,7 +1818,6 @@ addLocalHint hintn_in
 ||| Run an action with a fresh read ledger, restoring any previous ledger on
 ||| both success and failure, and replaying captured reads into any enclosing
 ||| ledger so nested/memoized hits contribute every read they skipped.
-export
 withReadLog : {auto c : Ref Ctxt Defs} -> (Defs -> Core a) -> Core (a, List QueryRead)
 withReadLog act = do
   defs0 <- get Ctxt
@@ -1773,13 +1834,17 @@ withReadLog act = do
     Left err => throw err
     Right x  => pure (x, captured)
 
-||| Replay previously captured reads (e.g. from a memoized module hit) into a
-||| target read ledger, if active.
-export
-replayReadsTo : Maybe (IORef ReadLedger) -> List QueryRead -> Core ()
-replayReadsTo Nothing _ = pure ()
-replayReadsTo _ [] = pure ()
-replayReadsTo (Just ref) qs = coreLift (modifyIORef ref { reads $= (<>< qs) })
+observeHints : Context -> List (Name, Bool) -> Core (List ObservedHint)
+observeHints gam [] = pure []
+observeHints gam ((nm, fl) :: rest) = do
+  fn <- full gam nm
+  let rev = defRevision fn gam
+  (MkObservedHint fn fl (isHidden fn gam) rev ::) <$> observeHints gam rest
+
+recordHints : Defs -> List (Name, Bool) -> (List ObservedHint -> QueryRead) -> Core ()
+recordHints defs hs mk = when (isJust defs.gamma.readLog) $ do
+  obs <- observeHints ({ readLog := Nothing } defs.gamma) hs
+  recordQuery defs.gamma (mk obs)
 
 ||| Query namespace visibility while recording the positive or negative read.
 export
@@ -1789,76 +1854,114 @@ queryVisibleNS ctxt ns = do
   recordQuery ctxt (ReadVisibleNS ns vis)
   pure vis
 
-||| Query type hints for a resolved target name while recording the exact hint list.
+||| Query type hints for a resolved target name while recording portable hint observations.
 export
 queryTypeHints : Defs -> Name -> Core (List (Name, Bool))
 queryTypeHints defs target = do
   let hs = fromMaybe [] (NameMap.lookup target (typeHints defs))
-  recordQuery defs.gamma (ReadTypeHints target (map fst hs))
+  recordHints defs hs (ReadTypeHints target)
   pure hs
 
-||| Query auto hints while recording the exact set of hint names.
+||| Query auto hints while recording portable hint observations.
 export
 queryAutoHints : Defs -> Core (List (Name, Bool))
 queryAutoHints defs = do
   let hs = NameMap.toList (autoHints defs)
-  recordQuery defs.gamma (ReadAutoHints (map fst hs))
+  recordHints defs hs ReadAutoHints
   pure hs
 
+||| Query open hints while recording portable hint observations.
+export
+queryOpenHints : Defs -> Core (List (Name, ()))
+queryOpenHints defs = do
+  let hs = NameMap.toList (openHints defs)
+  recordHints defs (map (\(n, ()) => (n, True)) hs) ReadOpenHints
+  pure hs
+
+||| Query local hints while recording portable hint observations.
+export
+queryLocalHints : Defs -> Core (List (Name, ()))
+queryLocalHints defs = do
+  let hs = NameMap.toList (localHints defs)
+  recordHints defs (map (\(n, ()) => (n, True)) hs) ReadLocalHints
+  pure hs
+
+visOutcomeOf : Defs -> FC -> GlobalDef -> (Maybe Error, VisibilityOutcome)
+visOutcomeOf defs fc def = case def.fullname of
+  n@(NS ns x) =>
+    let encloses = \p => isParentOf p ns
+        imported = \p => isJust (SortedMap.lookup p defs.gamma.visibleNS)
+        here = case (def.belongsTo, x) of
+          (BlockOf _, CaseBlock {}) => ns == defs.ownNS
+          (BlockOf _, WithBlock {}) => ns == defs.ownNS
+          _ => False
+    in if here then (Nothing, VisAllowed)
+       else if maybe False encloses (outermost defs.currentNS)
+            || holdsForSome encloses defs.nestedNS || holdsForSome imported (parentsOf ns)
+         then if visibleInAny (defs.currentNS :: defs.nestedNS) n (collapseDefault def.visibility)
+                then (Nothing, VisAllowed)
+                else (Just (InvisibleName fc n Nothing), VisInvisible Nothing)
+         else (Just (InvisibleName fc n (Just ns)), VisInvisible (Just ns))
+  _ => (Nothing, VisAllowed)
+
+||| Check visibility in the active namespace search context and record the
+||| exact outcome (`VisAllowed` vs `VisInvisible`) when read logging is active.
+export
+checkVisibility : Defs -> FC -> GlobalDef -> Core (Maybe Error)
+checkVisibility defs fc def = do
+  let (err, out) = visOutcomeOf defs fc def
+  recordQuery defs.gamma (ReadVisibility defs.currentNS defs.nestedNS defs.ownNS def.fullname out)
+  pure err
+
 ||| Validate a list of recorded positive/negative reads against a candidate `Defs`
-||| snapshot (never mutating any active read log).
+||| snapshot (never mutating any active read log). Order is preserved because
+||| `possibles` and hint lists affect ambiguity blame and `AllowAmbig` resolution.
 export
 validateGroupReads : Defs -> List QueryRead -> Core (Either String ())
 validateGroupReads defs qs = checkAll ({ gamma->readLog := Nothing } defs) qs
   where
-    sameNameSet : List Name -> List Name -> Bool
-    sameNameSet s₁ s₂ = nub (sort s₁) == nub (sort s₂)
+    checkBinding : Defs -> String -> Maybe LookupScope -> Name ->
+                   Maybe ModuleIdent -> Maybe Digest -> Visibility -> Int -> Core (Either String ())
+    checkBinding d kind mScope n owner dig vis rev = do
+      Just entry <- lookupBinding n d.gamma
+        | Nothing => pure (Left (kind ++ " read invalidated: " ++ show n ++ " is missing"))
+      let (curOwner, curDig, curGd) = bindingOrigin (either Left (Right . fileEntry) entry)
+          scopeOk = maybe True (\sc => isNothing (returnDef sc curGd)) mScope
+      if scopeOk && curOwner == owner && curDig == dig && collapseDefault curGd.visibility == vis && defRevision n d.gamma == rev
+        then pure (Right ())
+        else pure (Left (kind ++ " read invalidated: " ++ show n ++ " changed origin/digest/visibility/revision"))
 
-    visibleCandidates : Context -> Name -> List Name
-    visibleCandidates ctxt qn =
-      case userNameRoot qn of
-        Nothing => []
-        Just r =>
-          let ps = fromMaybe [] (lookup r (possibles ctxt))
-          in mapMaybe (\(MkPossibleName spelled fulln _) =>
-               if matches qn spelled && isNothing (lookup fulln (hidden ctxt))
-                 then Just fulln else Nothing) ps
+    checkHints : Defs -> String -> List (Name, Bool) -> List ObservedHint -> Core (Either String ())
+    checkHints d label hs expected = do
+      cur <- observeHints d.gamma hs
+      pure (if cur == expected then Right () else Left (label ++ " hint read invalidated"))
 
     checkOne : Defs -> QueryRead -> Core (Either String ())
     checkOne d (ReadDefMiss n) = do
-      Nothing <- lookupCtxtExact n d.gamma
+      Nothing <- lookupCtxtExactWith ReturnsEvery n d.gamma
         | Just _ => pure (Left ("negative read invalidated: " ++ show n ++ " is now defined"))
       pure (Right ())
-    checkOne d (ReadDefHit n owner dig vis rev) = do
-      Just entry <- lookupBinding n d.gamma
-        | Nothing => pure (Left ("positive read invalidated: " ++ show n ++ " is missing"))
-      let (curOwner, curDig, curVis) = case entry of
-            Left gd => (Nothing, Nothing, collapseDefault gd.visibility)
-            Right fb => let ((m, k), gd) = fileEntry fb
-                        in (Just m, Just k, collapseDefault gd.visibility)
-          curRev = maybe 0 (\i => slotRevision i d.gamma) (getNameID n d.gamma)
-      if curOwner == owner && curDig == dig && curVis == vis && curRev == rev
-        then pure (Right ())
-        else pure (Left ("positive read invalidated: " ++ show n ++ " changed origin/digest/visibility/revision"))
-    checkOne d (ReadNameSet qn expected) =
-      let cur = visibleCandidates d.gamma qn
-      in if sameNameSet cur expected
-           then pure (Right ())
-           else pure (Left ("overload set read invalidated for " ++ show qn))
+    checkOne d (ReadDefHit n owner dig vis rev) =
+      checkBinding d "positive" Nothing n owner dig vis rev
+    checkOne d (ReadDefExcluded scope n owner dig vis rev) =
+      checkBinding d "excluded" (Just scope) n owner dig vis rev
+    checkOne d (ReadNameSet which scope qn expected) = do
+      cur <- resolveNameSet which scope qn d.gamma
+      let cur' = map (\(fn, i, gd) => (fn, collapseDefault gd.visibility, slotRevision i d.gamma)) cur
+      pure (if cur' == expected then Right () else Left ("overload set read invalidated for " ++ show qn))
     checkOne d (ReadVisibleNS ns expected) =
-      if isJust (SortedMap.lookup ns d.gamma.visibleNS) == expected
-        then pure (Right ())
-        else pure (Left ("visibility read invalidated for namespace " ++ show ns))
-    checkOne d (ReadTypeHints ty expected) =
-      let cur = map fst (fromMaybe [] (NameMap.lookup ty d.typeHints))
-      in if sameNameSet cur expected
-           then pure (Right ())
-           else pure (Left ("type hint read invalidated for " ++ show ty))
-    checkOne d (ReadAutoHints expected) =
-      let cur = NameMap.keys d.autoHints
-      in if sameNameSet cur expected
-           then pure (Right ())
-           else pure (Left ("auto hint read invalidated"))
+      pure (if isJust (SortedMap.lookup ns d.gamma.visibleNS) == expected then Right () else Left ("visibility read invalidated for namespace " ++ show ns))
+    checkOne d (ReadVisibility cns nns ons nm expected) =
+      if d.currentNS /= cns || d.nestedNS /= nns || d.ownNS /= ons
+        then pure (Left ("namespace search context changed for visibility read of " ++ show nm))
+        else do
+          Just gd <- lookupCtxtExactWith ReturnsEvery nm d.gamma
+            | Nothing => pure (Left ("visibility read invalidated: " ++ show nm ++ " is missing"))
+          pure (if snd (visOutcomeOf d EmptyFC gd) == expected then Right () else Left ("visibility read invalidated for " ++ show nm))
+    checkOne d (ReadTypeHints ty expected) = checkHints d ("type " ++ show ty) (fromMaybe [] (NameMap.lookup ty d.typeHints)) expected
+    checkOne d (ReadAutoHints expected) = checkHints d "auto" (NameMap.toList d.autoHints) expected
+    checkOne d (ReadOpenHints expected) = checkHints d "open" (map (\(n, ()) => (n, True)) (NameMap.toList d.openHints)) expected
+    checkOne d (ReadLocalHints expected) = checkHints d "local" (map (\(n, ()) => (n, True)) (NameMap.toList d.localHints)) expected
 
     checkAll : Defs -> List QueryRead -> Core (Either String ())
     checkAll _ [] = pure (Right ())
@@ -1885,7 +1988,7 @@ witnessTargetId (MkTargetWitness _ tid _) = tid
 export
 captureTarget : Int -> Context -> Core (Maybe (TargetWitness, GlobalDef))
 captureTarget tid ctxt = do
-  Just gd <- lookupCtxtExactById tid ctxt | Nothing => pure Nothing
+  Just gd <- rawDefById (lookupReturns ctxt) tid ctxt | Nothing => pure Nothing
   pure (Just (MkTargetWitness ctxt.world tid (slotRevision tid ctxt), gd))
 
 ||| Re-verify that `TargetWitness` still names the same slot revision in the same
@@ -1898,7 +2001,7 @@ verifyTarget (MkTargetWitness w tid rev) ctxt = do
   if slotRevision tid ctxt /= rev
     then pure (Left ("Stale target revision for meta " ++ show tid))
     else do
-      Just gd <- lookupCtxtExactById tid ctxt
+      Just gd <- rawDefById (lookupReturns ctxt) tid ctxt
         | Nothing => pure (Left ("Target metavariable not found: " ++ show tid))
       pure (Right gd)
 
@@ -2021,26 +2124,6 @@ inCurrentNS n
               WithBlock {} => NS (ownNS defs) n
               Nested at inner => NS (currentNS defs) (Nested at (NS (ownNS defs) inner))
               _ => NS (currentNS defs) n
-
--- A generated block lives in its file's namespace even when that file
--- declares Main. Its provenance opens only the block, never the namespace.
-export
-visibilityError : Defs -> FC -> GlobalDef -> Maybe Error
-visibilityError defs fc def = case def.fullname of
-  n@(NS ns x) =>
-    let encloses = \p => isParentOf p ns
-        imported = \p => isJust (SortedMap.lookup p defs.gamma.visibleNS)
-        here = case (def.belongsTo, x) of
-          (BlockOf _, CaseBlock {}) => ns == defs.ownNS
-          (BlockOf _, WithBlock {}) => ns == defs.ownNS
-          _ => False
-    in if here then Nothing
-       else if maybe False encloses (outermost defs.currentNS)
-            || holdsForSome encloses defs.nestedNS || holdsForSome imported (parentsOf ns)
-         then if visibleInAny (defs.currentNS :: defs.nestedNS) n (collapseDefault def.visibility)
-                then Nothing else Just (InvisibleName fc n Nothing)
-         else Just (InvisibleName fc n (Just ns))
-  _ => Nothing
 
 -- Get the next entry id in the context (this is for recording where to go
 -- back to when backtracking in the elaborator)

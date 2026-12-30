@@ -37,29 +37,34 @@ import Front.Prims.Hooks
 import Front.Prims.Types
 import Libraries.Data.NameMap
 import UOp.Arena
-import UOp.ExtSym
 import UOp.Types
 
 %default covering
-
-public export
-data RtArg : Type where
-  RtExpr : LocalEnv vars -> Term vars -> RtArg
-  RtVal  : UOpId -> RtArg
 
 total
 alreadyBound : RtArg -> Bool
 alreadyBound (RtVal {}) = True
 alreadyBound (RtExpr {}) = False
 
+||| Evaluate arguments with erased `RtArgListEnd` proof, each at its lowered parameter type.
+public export
+lowerRtArgListProof : {0 world : CheckedWorld} -> LowerCallbacks world -> FC ->
+                      (args : List RtArg) -> (tys : List Ty) -> (b : FnBuilder) ->
+                      LowerM {world} (Subset (List UOpId, FnBuilder) (\out => RtArgListEnd world args tys b out))
+lowerRtArgListProof _ _ [] [] b = ok (Element ([], b) RtArgsNil)
+lowerRtArgListProof cb fc (RtVal u :: args) (ty :: tys) b =
+  bindL (lowerRtArgListProof cb fc args tys b) $ \(Element (us, bEnd) tlOk) =>
+    ok (Element (u :: us, bEnd) (RtArgsVal tlOk))
+lowerRtArgListProof cb fc (RtExpr env tm :: args) (ty :: tys) b =
+  bindL (cb.lowerExprP fc env tm ty b) $ \(Element (u, b1) hdOk) =>
+  bindL (lowerRtArgListProof cb fc args tys b1) $ \(Element (us, bEnd) tlOk) =>
+    ok (Element (u :: us, bEnd) (RtArgsExpr hdOk tlOk))
+lowerRtArgListProof _ _ _ _ b = failE (ErrInternal (builderFnName b) Misfit)
+
 ||| Evaluate arguments, each at the type its parameter was lowered to.
 public export
 lowerRtArgList : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> List RtArg -> List Ty -> FnBuilder -> LowerM {world} (List UOpId, FnBuilder)
-lowerRtArgList _ _ [] [] b = ok ([], b)
-lowerRtArgList cb fc (arg :: args) (ty :: tys) b =
-  bindL (case arg of RtVal u => ok (u, b); RtExpr env tm => lowerExprU cb fc env tm ty b) $ \(u, next) =>
-    map (map (mapFst (u ::))) (lowerRtArgList cb fc args tys next)
-lowerRtArgList _ _ _ _ b = failE (ErrInternal (builderFnName b) Misfit)
+lowerRtArgList cb fc args tys b = map (\(Element out _) => out) <$> lowerRtArgListProof cb fc args tys b
 
 -- Each source parameter consumes zero, one, or a whole environment of
 -- runtime arguments via the single `Front.Builder.bindFormals` decoder.
@@ -567,8 +572,10 @@ mutual
         LT => PartialFn
         EQ => ReadyData
         GT => Executes
-    (Ref _ (TyCon ar) _, args) =>
-      -- A type stores nothing. Its indices describe it and never run.
+    (Ref _ (TyCon ar) n, args) => do
+      -- A type stores nothing, but non-erased arguments inside it may still
+      -- crash or diverge before the type is discarded.
+      True <- inertArgs (valueField seen) n args | False => pure Executes
       pure (if length args <= ar && extra == 0 then ReadyData else Executes)
     (Bind _ _ (Lam {}) body, []) => case extra of
       Z => pure PartialFn
@@ -909,6 +916,11 @@ templateInputs : FC -> LocalEnv vs -> RigCount -> (k : TemplateKind) -> Term vs 
                  LowerM (TemplateInput k)
 templateInputs fc env rig k arg =
   case (k, isLinear rig, unwindApp arg) of
+    (TypeOnly, False, (Local _ _ i p, [])) => case lookupLocal i env p of
+      VRefined _ TUnit tm => case unwindApp tm of
+        (Ref _ (TyCon _) _, _) => inScope fc LNil rig k tm
+        _ => original
+      _ => original
     (StrictData, False, (Local _ _ i p, xs@(_ :: _))) =>
       case lookupLocal i env p of
         VStaticCap fn caps => peelCapLams LNil fn caps [] $ \inner, body, _ => enter inner body xs
@@ -987,12 +999,12 @@ bindStaticArg cb fc env rig dom arg b =
 -- arguments or looking through any run-time call or dictionary. The
 -- function's own equation makes the two types one, so nothing is asked of
 -- the arguments it drops.
-constantIndices : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
+constantIndices : {0 vs : Scope} -> {auto c : Ref Ctxt Defs} -> Term vs -> Core (Term vs)
 constantIndices ty = case unwindApp ty of
   (Ref _ (TyCon _) _, _ :: _) => spine ty
   _ => pure ty
   where
-    index : ClosedTerm -> Core ClosedTerm
+    index : Term vs -> Core (Term vs)
     index tm = do
       (Ref _ Func fn, args@(_ :: _)) <- pure (unwindApp tm) | _ => pure tm
       defs <- get Ctxt
@@ -1006,7 +1018,7 @@ constantIndices ty = case unwindApp ty of
           pure (Ref fc (DataCon tag 0) !(toFullNames ctor))
         _ => pure tm)
 
-    spine : ClosedTerm -> Core ClosedTerm
+    spine : Term vs -> Core (Term vs)
     spine (App fc f x) = [| App (pure fc) (spine f) (index x) |]
     spine t = pure t
 
@@ -1162,7 +1174,17 @@ classifyArgs {callee} target fc (S k) opening (actual@(arg, _) :: restArgs) lenv
            SlotTemplate kind => do
              Right (Checked _ (Residual _ capTm0 caps)) <- templateInputs fc lenv rig kind arg
                | Left err => failE err
-               | Right (Checked _ Demand) => more (if isJust (shrink (force cod) (Drop Refl)) then Pass True rig dom else Unfixed dom) [RtExpr lenv arg] ph
+               | Right (Checked _ Demand) => do
+                   -- A constructor's index can be constant even when producing
+                   -- it executes code. Pay the original argument exactly once.
+                   let strict = [RtExpr lenv arg]
+                   Nothing <- pure (shrink (force cod) (Drop Refl)) | Just _ => more (Pass True rig dom) strict ph
+                   TType {} <- normaliseHead dom | _ => more (Unfixed dom) strict ph
+                   (Ref _ (TyCon _) _, _) <- pure (unwindApp arg) | _ => more (Unfixed dom) strict ph
+                   known <- constantIndices arg
+                   False <- hasRuntimeArg lenv known | True => more (Unfixed dom) strict ph
+                   v <- normaliseHead (substStaticEnv lenv known)
+                   more (Depend rig dom cod (Right (Just v))) strict v
                | Right (Checked _ TrySelector) => do
                    Just (step, caps) <- immediateSelector fc target k lenv rig cod arg restArgs
                      | Nothing => more (Pass True rig dom) [RtExpr lenv arg] ph

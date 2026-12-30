@@ -53,7 +53,7 @@ setReachedTerminating loc n tot
               Nothing =>
                 do Just _ <- lookupReached n
                      | Nothing => throw (UndefinedName loc n)
-                   update Ctxt { gamma->reachedVerdicts $= insert n tot }
+                   recordReachedVerdict n tot
 
 ||| Whether a function ends and covers, as far as is known: the verdicts
 ||| recorded with its body or, while it has none, its declaration's promise,

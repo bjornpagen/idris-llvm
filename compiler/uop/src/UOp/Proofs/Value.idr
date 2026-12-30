@@ -215,8 +215,7 @@ foldCastUIntFinInRange b {valid} n ok =
   rewrite decEqRefl decEqWidth (finBoundWidth b) in
   rewrite boolTrueRestore (isValidFinBound b) valid in
   rewrite ok in
-  rewrite boolTrueRestore (isValidFinBound b) valid in
-  rewrite ok in Refl
+  rewrite valid in rewrite ok in Refl
 
 public export
 0 packed4CodeTableLaws :
@@ -670,7 +669,10 @@ public export
   (DropTyping DropUnshare [t] -> Void, decideDropTyping DropUnshare [t] = Nothing)
 unshareRejectsStrictlyLinear t h =
   (\(DTUnshare {notLin}) => absurd (trans (sym h) notLin),
-   rewrite h in Refl)
+   rewrite reject h in Refl)
+  where
+    0 reject : {0 b : Bool} -> b = True -> decBoolFalse b = Nothing
+    reject Refl = Refl
 
 public export
 0 tokenDropOnlyReuseTok :

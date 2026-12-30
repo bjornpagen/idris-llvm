@@ -13,5 +13,9 @@ forgetLin LNil = 0
 forgetLin (LCons False xs) = S (forgetLin xs)
 forgetLin (LCons True xs) = S (forgetLin xs)
 
+consumeOnce : (1 _ : Nat) -> String
+consumeOnce Z = "linear-use:0"
+consumeOnce (S n) = "linear-use:" ++ show n
+
 main : IO ()
-main = printLn (forgetLin (LCons True (LCons False LNil)))
+main = putStrLn (consumeOnce (forgetLin (LCons True (LCons False LNil))))

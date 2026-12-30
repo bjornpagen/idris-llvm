@@ -401,7 +401,7 @@ public export
 0 holeInvalidationExact : (i : Nat) ->
   (instrInvalidatesHeapReads (InstHole HoleRoot)      = False,
    instrInvalidatesHeapReads (InstHole (HoleField i)) = False,
-   instrInvalidatesHeapReads (InstHole HoleTake)      = False,
+   instrInvalidatesHeapReads (InstHole HoleTake)      = True,
    instrInvalidatesHeapReads (InstHole HoleFill)      = True)
 holeInvalidationExact _ = (Refl, Refl, Refl, Refl)
 

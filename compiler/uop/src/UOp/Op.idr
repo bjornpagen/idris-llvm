@@ -1999,6 +1999,7 @@ allocProps kind =
 public export
 holeProps : HoleKind -> InstrProps
 holeProps HoleFill = MkInstrProps pureEff IMemWrite IOwnHole True  True llvmPure
+holeProps HoleTake = MkInstrProps pureEff IMemWrite IOwnHole True  True llvmPure
 holeProps _        = MkInstrProps pureEff IMemRead  IOwnHole False True llvmPure
 
 public export

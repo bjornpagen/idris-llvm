@@ -5,6 +5,9 @@ module Core.Termination
 import Core.Case.CaseTree
 import Core.Context.Log
 import Core.Env
+import Core.Normalise
+import Core.TT
+import Core.Value
 
 import Core.Termination.CallGraph
 import Core.Termination.Positivity
@@ -156,40 +159,55 @@ recordUnivsIn target (TForce _ _ t) g = recordUnivsIn target t g
 recordUnivsIn target (Erased _ (Dotted t)) g = recordUnivsIn target t g
 recordUnivsIn _ _ g = Right g
 
-peelCodomain : Term vars -> Maybe Name
-peelCodomain (Bind _ _ (Pi {}) sc) = peelCodomain sc
-peelCodomain (TType _ u) = Just u
-peelCodomain _ = Nothing
-
 checkDomains : Name -> Term vars -> UnivGraph -> Either String UnivGraph
 checkDomains target (Bind _ _ (Pi _ _ _ dom) sc) g
     = recordUnivsIn target dom g >>= checkDomains target sc
 checkDomains _ _ g = Right g
 
-collectSpine : List (Term vars) -> Term vars -> (Term vars, List (Term vars))
-collectSpine acc (App _ f a) = collectSpine (a :: acc) f
-collectSpine acc hd = (hd, acc)
+matchSpine : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} ->
+             Defs -> ClosedNF -> List (Term vars) -> UnivGraph ->
+             Core (Either String UnivGraph)
+matchSpine defs (NBind _ _ (Pi _ _ _ dom) sc) (a :: as) acc = do
+  Right acc1 <- case !(evalClosure defs dom) of
+                     NType _ v => pure (recordUnivsIn v a acc)
+                     _ => pure (Right acc)
+    | Left err => pure (Left err)
+  case as of
+       [] => pure (Right acc1)
+       _ => do scNF <- applyScope defs sc (toClosure defaultOpts Env.empty (Erased EmptyFC Placeholder))
+               matchSpine defs scNF as acc1
+matchSpine _ _ _ acc = pure (Right acc)
 
 walkTermUniv : {auto c : Ref Ctxt Defs} -> UnivGraph -> Term vars -> Core (Either String UnivGraph)
 walkTermUniv g tm@(App _ _ _) = do
-  let (hd, args) = collectSpine [] tm
+  let (hd, args) = getFnArgs tm
   Right g1 <- case hd of
                    Ref _ _ fn => do
                      Just fnDef <- lookupReached fn | Nothing => pure (Right g)
-                     pure (matchSpine fnDef.type args g)
+                     defs <- get Ctxt
+                     matchSpine defs !(nf defs Env.empty fnDef.type) args g
+                   Meta _ _ i margs => do
+                     Right g0 <- case !(lookupReached (Resolved i)) of
+                                      Just mDef => do
+                                        defs <- get Ctxt
+                                        matchSpine defs !(nf defs Env.empty mDef.type) (margs ++ args) g
+                                      Nothing => pure (Right g)
+                       | Left err => pure (Left err)
+                     foldlEitherC walkTermUniv g0 margs
                    _ => walkTermUniv g hd
     | Left err => pure (Left err)
   foldlEitherC walkTermUniv g1 args
-  where
-    matchSpine : {0 ws : Scope} -> Term ws -> List (Term vars) -> UnivGraph -> Either String UnivGraph
-    matchSpine (Bind _ _ (Pi _ _ _ (TType _ v)) sc) (a :: as) acc
-        = recordUnivsIn v a acc >>= matchSpine sc as
-    matchSpine (Bind _ _ (Pi {}) sc) (_ :: as) acc = matchSpine sc as acc
-    matchSpine _ _ acc = Right acc
 walkTermUniv g (Bind _ _ b sc) = do
   Right g1 <- foldlEitherC walkTermUniv g b | Left err => pure (Left err)
   walkTermUniv g1 sc
-walkTermUniv g (Meta _ _ _ args) = foldlEitherC walkTermUniv g args
+walkTermUniv g (Meta _ _ i args) = do
+  Right g1 <- case !(lookupReached (Resolved i)) of
+                   Just mDef => do
+                     defs <- get Ctxt
+                     matchSpine defs !(nf defs Env.empty mDef.type) args g
+                   Nothing => pure (Right g)
+    | Left err => pure (Left err)
+  foldlEitherC walkTermUniv g1 args
 walkTermUniv g (As _ _ a p) = do
   Right g1 <- walkTermUniv g a | Left err => pure (Left err)
   walkTermUniv g1 p
@@ -258,18 +276,19 @@ checkProofStratified roots = do
                         Delayed => pure (Left ("Delayed elaboration in proof closure: " ++ show key))
                         TCon _ _ _ _ _ mcons _ => do
                           let cons = fromMaybe [] mcons
-                          case peelCodomain def.type of
-                               Nothing => walkDefs atotal g1 (cons ++ tyRefs ++ ns)
-                               Just tUniv => do
+                          defs <- get Ctxt
+                          (_, retNF) <- signature defs Env.empty !(nf defs Env.empty def.type)
+                          case retNF of
+                               NType _ tUniv => do
                                  Right g2 <- foldlEitherC (checkCtor tUniv) g1 cons
                                    | Left err => pure (Left err)
                                  walkDefs atotal g2 (cons ++ tyRefs ++ ns)
+                               _ => walkDefs atotal g1 (cons ++ tyRefs ++ ns)
                         PMDef _ _ body => do
                           tree <- treeOf body
                           Right g2 <- walkTreeUniv g1 tree | Left err => pure (Left err)
-                          let bodyRefs = keys (CaseTree.addRefs atotal empty tree)
-                          let storedRefs = map fst (refersTo def)
-                          walkDefs atotal g2 (bodyRefs ++ storedRefs ++ tyRefs ++ ns)
+                          let bodyRefs = maybe (keys (CaseTree.addRefs atotal NameMap.empty tree)) (map fst) (refersToM def)
+                          walkDefs atotal g2 (bodyRefs ++ tyRefs ++ ns)
                         _ => walkDefs atotal g1 (map fst (refersTo def) ++ tyRefs ++ ns)
       where
         checkCtor : Name -> UnivGraph -> Name -> Core (Either String UnivGraph)

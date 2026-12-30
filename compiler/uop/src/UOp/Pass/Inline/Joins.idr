@@ -11,7 +11,7 @@ import UOp.Arena
 import UOp.Op
 import UOp.Pass.Inline.Fold
 import UOp.Pass.Inline.Graph
-import UOp.Pass.Rewrite
+import UOp.Pass.Rewrite.Body
 import UOp.Types
 
 %hide Prelude.(>>)

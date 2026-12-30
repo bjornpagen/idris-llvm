@@ -190,6 +190,7 @@ export
 indexNeutral : Ident -> Int -> Bool
 indexNeutral nm i = i >= 0 && nm == known Kx
 
+export
 outerIndexRef : {0 ss : Scope} -> Term ss -> Maybe Nat
 outerIndexRef tm = case stripWrap tm of
   Local _ _ outIdx _      => Just outIdx
@@ -223,6 +224,13 @@ spineKey = go 0
     go n (Ref _ (DataCon t a) x) = Just (x, Just t, a, n)
     go _ _ = Nothing
 
+-- An evaluated natural is its maker applied to a number.
+export
+bare : Term vs -> Term vs
+bare t = case stripWrap t of
+  App _ (Ref _ Func f) n@(PrimVal _ (BI i)) => case naturalOperationNamed f of Just OfInteger => if i >= 0 then n else t; _ => t
+  u => u
+
 public export
 meeting : ClosedTerm -> ClosedTerm -> Meeting
 meeting ctorTy valTy = peelPiBinders 0 ctorTy (\d, ret => meet d ret valTy (MkMeeting [] []))
@@ -235,13 +243,13 @@ meeting ctorTy valTy = peelPiBinders 0 ctorTy (\d, ret => meet d ret valTy (MkMe
     meet _ _ (Erased _ _) acc = acc
     meet k (As _ _ _ p) val acc = meet k p val acc
     meet k pat (As _ _ _ v) acc = meet k pat v acc
-    meet k (Local _ _ i _) val acc = maybe acc (\bp => { binds $= ((bp, val) ::) } acc) (binderPos k i)
+    meet k (Local _ _ i _) val acc = maybe acc (\bp => { binds $= ((bp, bare val) ::) } acc) (binderPos k i)
     meet k (TDelayed _ r a) (TDelayed _ s b) acc = if r == s then meet k a b acc else acc
     meet k (App _ f a) (App _ g b) acc =
       if maybe False (\key => spineKey g == Just key) (spineKey f) then args k f g (meet k a b acc) else acc
     meet k pat val acc =
-      let Just idx = outerIndexRef val | _ => acc
-          (Ref _ (DataCon _ _) cn, ts) = unwindApp pat | _ => acc
+      let Just idx = outerIndexRef (bare val) | _ => acc
+          (Ref _ (DataCon _ _) cn, ts) = unwindApp (bare pat) | _ => acc
           n = length ts
           add = mapMaybe (\(ai, a) => case a of
             Local _ _ i _ => (\bp => (idx, bp, cn, ai, n)) <$> binderPos k i
@@ -356,6 +364,33 @@ ctorErasedMask : Term vs -> List Bool
 ctorErasedMask (Bind _ _ (Pi _ rig _ _) sc) = isErased rig :: ctorErasedMask sc
 ctorErasedMask _ = []
 
+||| Per non-erased constructor field, `True` iff its type depends only on binders
+||| appearing bare in `unchanged` return slots, absent from changing return slots,
+||| with domains depending only on such fixed binders.
+export
+unchangedCtorFieldMask : NatSet -> ClosedTerm -> List Bool
+unchangedCtorFieldMask unchanged cTy = fieldMask (refineFixed (peelPiBinders 0 cTy cand) NatSet.empty 0 cTy) 0 cTy
+  where
+    freeBinders : Nat -> Term vs -> NatSet
+    freeBinders d tm = foldl (\s, db => maybe s (flip NatSet.insert s) (binderPos d db)) NatSet.empty (freeIndicesTerm 0 tm)
+    allIn : NatSet -> NatSet -> Bool
+    allIn allowed used = all (flip NatSet.elem allowed) (NatSet.toList used)
+    cand : {0 vs : Scope} -> Nat -> Term vs -> NatSet
+    cand d ret =
+      let (_, ok, bad) = foldl (\(i, g, b), arg =>
+            if NatSet.elem i unchanged
+              then (S i, case stripWrap arg of Local _ _ db _ => maybe g (flip NatSet.insert g) (binderPos d db); _ => g, b)
+              else (S i, g, NatSet.union (freeBinders d arg) b)) (0, NatSet.empty, NatSet.empty) (snd (unwindApp (stripWrap ret)))
+      in foldl (\s, bp => if NatSet.elem bp bad then s else NatSet.insert bp s) NatSet.empty (NatSet.toList ok)
+    refineFixed : {0 vs : Scope} -> NatSet -> NatSet -> Nat -> Term vs -> NatSet
+    refineFixed c acc d (Bind _ _ (Pi _ _ _ dom) sc) =
+      refineFixed c (if NatSet.elem d c && allIn acc (freeBinders d dom) then NatSet.insert d acc else acc) (S d) sc
+    refineFixed _ acc _ _ = acc
+    fieldMask : {0 vs : Scope} -> NatSet -> Nat -> Term vs -> List Bool
+    fieldMask fx d (Bind _ _ (Pi _ rig _ dom) sc) =
+      if isErased rig then fieldMask fx (S d) sc else allIn fx (freeBinders d dom) :: fieldMask fx (S d) sc
+    fieldMask _ _ _ = []
+
 ||| Compare a `Nat` constructor (`Z`/`S`) against a nonnegative integer literal.
 public export
 natConVsInt : {0 vs : Scope} -> Name -> List (Term vs) -> Integer -> Maybe (Either Bool (Term vs, Integer))
@@ -365,13 +400,6 @@ natConVsInt cn args n =
     (Just DCZ, [])  => Just (Left (n == 0))
     (Just DCS, [p]) => Just (if n == 0 then Left False else Right (p, n - 1))
     _              => Nothing
-
--- An evaluated natural is its maker applied to a number.
-export
-bare : Term vs -> Term vs
-bare t = case stripWrap t of
-  App _ (Ref _ Func f) n@(PrimVal _ (BI i)) => case naturalOperationNamed f of Just OfInteger => if i >= 0 then n else t; _ => t
-  u => u
 
 ||| Extract the rigid head descriptor of an application spine (`TyCon` or `DataCon`).
 spineHeadDesc : Term vs -> Maybe (Either (Name, Nat) (Name, Int, Nat))

@@ -38,10 +38,13 @@ Vertex = (FnId, Maybe UOpId, Maybe Nat)
 
 -- Stored content does not justify an array's extent. An element recovers
 -- its own evidence only when it is loaded.
-data Route = Copy Vertex | StoreAt Vertex | LoadFrom Vertex | MetadataOf Vertex
+data Route = Alias Vertex | Copy Vertex | StoreAt Vertex | LoadFrom Vertex | MetadataOf Vertex
 
 Edges : Type
 Edges = SortedMap Vertex (List Route)
+
+alias : Vertex -> Vertex -> Edges -> Edges
+alias a b = insertWith (++) a [Alias b]
 
 link : Vertex -> Vertex -> Edges -> Edges
 link a b = insertWith (++) a [Copy b]
@@ -90,7 +93,7 @@ routes callers roots fn fg start =
   let regions = fromList (map (\r => (r.rgnId, r)) fg.regions)
       extents = foldDefinitions (\s, u, t => if hasStoredExtent t then Seen.insert u s else s) Seen.empty fg
       exits = fromMaybe [] (lookup fn callers)
-      edges = foldl (\acc, v => link (fn, Nothing, Nothing) v acc) start exits
+      edges = foldl (\acc, v => alias (fn, Nothing, Nothing) v acc) start exits
    in foldl (add regions extents) edges fg.nodes
   where
     here : UOpId -> Vertex
@@ -104,7 +107,7 @@ routes callers roots fn fg start =
 
     forward : List UOpId -> FnId -> List UOpId -> Edges -> Edges
     forward (x :: xs) target (p :: ps) acc =
-      forward xs target ps (link (here x) (target, Just p, Nothing) acc)
+      forward xs target ps (alias (here x) (target, Just p, Nothing) acc)
     forward _ _ _ acc = acc
 
     arm : SortedMap RegionId RegionNode -> Vertex -> Edges -> RegionId -> Edges
@@ -131,7 +134,7 @@ routes callers roots fn fg start =
                  leave = link out result enter
               in forward nd.src target r.params leave
            Nothing => acc
-         InstReturn => send nd.src (Copy result) acc
+         InstReturn => send nd.src (Alias result) acc
          InstSwitch cases other =>
            foldl (arm regions out) (send nd.src (Copy out) acc) (other :: map snd cases)
          InstJump rid => case lookup rid regions of
@@ -139,7 +142,7 @@ routes callers roots fn fg start =
            Just r => forward nd.src fn r.params (link out (here r.term) acc)
          InstCon _ _ _ => linkConFields nd.nodeId 0 nd.src acc
          InstField _ _ i => case nd.src of
-           [cell] => link (fieldSlot cell i) out acc
+           [cell] => link (here cell) out (link (fieldSlot cell i) out acc)
            _ => acc
          InstLambda _ rid => case lookup rid regions of
            Just r => forward nd.src fn (drop (minus (length r.params) (length nd.src)) r.params) acc
@@ -169,6 +172,7 @@ Marks : Type
 Marks = SortedMap Vertex (Maybe Origin)
 
 step : Maybe Origin -> Route -> Maybe (Vertex, Maybe Origin)
+step tag (Alias v) = Just (v, tag)
 step tag (Copy v) = Just (v, tag)
 step (Just (Stored _)) (MetadataOf _) = Nothing
 step tag (MetadataOf v) = Just (v, tag)
@@ -177,11 +181,24 @@ step (Just (Stored src)) (LoadFrom v) = Just (v, Just src)
 step Nothing (LoadFrom v) = Just (v, Nothing)
 step _ (LoadFrom _) = Nothing
 
--- Each vertex in the finite module graph moves monotonically through the
--- 4-point lattice: Nothing -> Coordinate l _ -> Transport l -> Ambiguous (Nothing)
--- (at most 3 transitions per vertex; field slots have distinct vertices).
-fnVertBudget : FnGraph -> Nat
-fnVertBudget fg = 3 * (S (length fg.nodes + sum (map (length . (.src)) fg.nodes) + sum (map (length . (.params)) fg.regions)))
+-- A forwarded value may have a mark for each constructor field. Include
+-- those slots even for parameters and results with no local constructor.
+graphSize : (Nat, Nat) -> FnGraph -> (Nat, Nat)
+graphSize (count, width) fg =
+  let start = (S (count + sum (map (length . (.params)) fg.regions)), width)
+   in foldl add start fg.nodes
+  where
+    add : (Nat, Nat) -> UOpNode -> (Nat, Nat)
+    add (n, w) nd = (S n, case nd.instr of
+                             InstCon {} => max w (length nd.src)
+                             _ => w)
+
+routesFrom : Vertex -> Edges -> List Route
+routesFrom u@(fn, obj, Just slot) edges =
+  fromMaybe [] (lookup u edges) ++
+    mapMaybe (\case Alias (target, dest, _) => Just (Alias (target, dest, Just slot)); _ => Nothing)
+             (fromMaybe [] (lookup (fn, obj, Nothing) edges))
+routesFrom u edges = fromMaybe [] (lookup u edges)
 
 follow : Nat -> Nat ->
          Callers -> SortedMap FnId RegionNode -> SortedMap FnId FnGraph ->
@@ -194,19 +211,19 @@ follow pendLeft latLeft callers roots pending edges visited item@((u@(fn, _, _),
                      (routes callers roots fn fg edges) visited item
       Z => (visited, pending)
     Nothing =>
-      let dropHead : (Marks, SortedMap FnId FnGraph)
-          dropHead = follow pendLeft latLeft callers roots pending edges visited todo
+      let dropHead : () -> (Marks, SortedMap FnId FnGraph)
+          dropHead () = follow pendLeft latLeft callers roots pending edges visited todo
           spread : Maybe Origin -> (Marks, SortedMap FnId FnGraph)
           spread tag = case latLeft of
             S lk =>
-              let more = foldl (\xs, r => maybe xs (\x => xs :< x) (step tag r)) [<] (fromMaybe [] (lookup u edges))
+              let more = foldl (\xs, r => maybe xs (\x => xs :< x) (step tag r)) [<] (routesFrom u edges)
               in follow pendLeft lk callers roots pending edges (insert u tag visited) (more <>> todo)
             Z => (visited, pending)
        in case lookup u visited of
          Nothing => spread incoming
-         Just Nothing => dropHead
-         Just old => if old == incoming then dropHead else case (old, incoming) of
-           (Just (Transport a), Just (Coordinate b _)) => if a == b then dropHead else spread Nothing
+         Just Nothing => dropHead ()
+         Just old => if old == incoming then dropHead () else case (old, incoming) of
+           (Just (Transport a), Just (Coordinate b _)) => if a == b then dropHead () else spread Nothing
            (Just (Coordinate a _), Just (Transport b)) => if a == b then spread (Just (Transport b)) else spread Nothing
            _ => spread Nothing
 
@@ -258,7 +275,8 @@ attributePlan [] fns = map (\f => (f, Nothing)) fns
 attributePlan sites fns =
   let indexed = map (\f => (f.fnId, f)) fns
       totalFns = length fns
-      totalLat = sum (map fnVertBudget fns)
+      (count, width) = foldl graphSize (0, 0) fns
+      totalLat = 3 * count * S width
       callers = foldl calls empty indexed
       roots = fromList (mapMaybe (entry totalFns callers) indexed)
       table = fromList indexed

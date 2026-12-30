@@ -248,8 +248,11 @@ bitsLaw w s n masked digits = Back (\rest =>
   rewrite widthCodeRoundtrip w in
   rewrite signedCodeRoundtrip s in
   rewrite back digits rest in
-  rewrite masked in
-  rewrite decEqRefl decEq n in Refl)
+  validBits (decEq n (maskBits w n)))
+  where
+    validBits : (d : Dec (n = maskBits w n)) -> checkCanonBitsDec w s n rest d = Right (CBits w s n, rest)
+    validBits (Yes _) = Refl
+    validBits (No no) = void (no (sym masked))
 
 literalReads : (w : Width) -> (s : Signedness) -> (n : Integer) -> (0 digits : Reads Wire.encodeInteger Wire.decodeInteger n) ->
                Dec (maskBits w n = n) -> Either WireError (Reads Wire.encodeConst Wire.decodeConst (CBits w s n))
@@ -353,16 +356,19 @@ wireConstRejectsBadFin b v bad = do
   Right (Because (finRefusal b v bad bound value))
 
 0 openRoundtrip : (m : Bits64) -> (0 nz : (m == 0) = False) -> (rest : List Bits8) ->
-                  openFormation m rest = Right (OpenFields m nz, rest)
-openRoundtrip m nz rest with (m == 0)
-  openRoundtrip m Refl rest | False = Refl
+                  (d : BoolDec (m == 0)) -> openFormation m rest d = Right (OpenFields m nz, rest)
+openRoundtrip m nz rest (IsTrue yes) = void (absurd (trans (sym yes) nz))
+openRoundtrip m nz rest (IsFalse no) = cong (\p => Right (OpenFields m p, rest)) (same no nz)
+  where
+    same : {0 a : Bool} -> (u, v : a = False) -> u = v
+    same Refl Refl = Refl
 
 wireFormationRoundtrip : (fm : Formation) -> Either WireError (Reads Wire.encodeFormation Wire.decodeFormation fm)
 wireFormationRoundtrip FreshCell  = Right (Back (\_ => Refl))
 wireFormationRoundtrip StaticCell = Right (Back (\_ => Refl))
 wireFormationRoundtrip (OpenFields m nz) = do
   mask <- bits64Reads m
-  Right (Back (\rest => rewrite back mask rest in openRoundtrip m nz rest))
+  Right (Back (\rest => rewrite back mask rest in openRoundtrip m nz rest (decideBool (m == 0))))
 
 wireReusePlanRoundtrip : (plan : ReusePlan) -> Either WireError (Reads Wire.encodeReusePlan Wire.decodeReusePlan plan)
 wireReusePlanRoundtrip RetagCell = Right (Back (\_ => Refl))

@@ -1154,10 +1154,10 @@ export
               ((k : Nat) -> r2 (S k) = r1 k) -> RunsEquiv r0 r2
 runsDelay (nf, fwd, bwd, tf, tb) (h ** (eqZ, prefZ)) shift =
   ( \k => (fst (nf k), case k of Z => rewrite eqZ in (); S j => rewrite shift j in snd (nf j))
-  , \k0, f0 => let (k1 ** f1 ** m) = fwd k0 f0 in (S k1 ** rewrite shift k1 in f1 ** rewrite shift k1 in m)
-  , \k2, f2 => case k2 of
-      Z => absurd (noFinAtFuel eqZ f2)
-      S j => let (k0 ** f0 ** m) = bwd j (rewrite sym (shift j) in f2) in (k0 ** f0 ** rewrite shift j in m)
+  , \k0, f0 => let (k1 ** f1 ** m) = fwd k0 f0 in (S k1 ** rewrite shift k1 in (f1 ** m))
+  , \k2 => case k2 of
+      Z => \f2 => absurd (noFinAtFuel eqZ f2)
+      S j => rewrite shift j in bwd j
   , \k0 => let (k1 ** p) = tf k0 in (S k1 ** rewrite shift k1 in p)
   , \k2 => case k2 of
       Z => let (k0 ** p) = tb Z in (k0 ** rewrite eqZ in obsTracePrefixTrans prefZ p)
@@ -1466,6 +1466,10 @@ directConFieldStep _ _ _ _ _ _ sid cid idx fieldTy fv vs (MkHeap nx objs cafs fr
       rewrite decEqRefl decEqTy fieldTy in
       Refl
 
+public export
+0 afterFreshDrop : Heap -> Heap
+afterFreshDrop h = { next $= S, objects $= ((h.next, (Cells ** Dead)) ::), allocsMade $= S, rcOpsCount $= S } h
+
 export
 0 directFreshCellDropEquiv : (sid, cid : Nat) -> (vs : List Val) -> (h : Heap) ->
                            (0 nonPlain : UOp.Eval.plain (MkCtorTag sid cid) (map Whole vs) h = Nothing) ->
@@ -1473,8 +1477,10 @@ export
                            (0 cl : heapAddrsClosed h = True) ->
                            (0 clT : heapTraceClosed h = True) ->
                            (0 keys : distinctKeysBelow h.next h.objects = True) ->
-                           let (vCell, hCell) = construct FreshCell (MkCtorTag sid cid) (map Whole vs) h
-                               hAfter = { next $= S, objects $= ((h.next, (Cells ** Dead)) ::), allocsMade $= S, rcOpsCount $= S } h
+                           let cell = construct FreshCell (MkCtorTag sid cid) (map Whole vs) h
+                               vCell = fst cell
+                               hCell = snd cell
+                               hAfter = afterFreshDrop h
                            in ( dropVal VDFull (TSum sid ** vCell) hCell = Right hAfter
                               , HeapEquiv (presentAddrRel h) h hAfter )
 directFreshCellDropEquiv sid cid vs h@(MkHeap nx objs cafs frs tr am rc unc) nonPlain allPlain cl clT keys =
@@ -1497,16 +1503,24 @@ directFreshCellDropEquiv sid cid vs h@(MkHeap nx objs cafs frs tr am rc unc) non
     mapFieldWhole (x :: xs) = cong (x ::) (mapFieldWhole xs)
 
 0 releasePlainIgnored : (bound : Nat) -> (v : Val) -> (h : Heap) ->
-                        UOp.Eval.isPlainVal v = True ->
-                        evalRelease bound VDFull v h = Right h
+                        isPlainVal v = True ->
+                        (evalRelease bound VDFull v h = Right h, dropVal VDFull v h = Right h)
 releasePlainIgnored bound v h ok with (owns v)
-  releasePlainIgnored _ _ _ _  | Plain         = Refl
-  releasePlainIgnored _ _ _ _  | Writer        = Refl
+  releasePlainIgnored _ _ _ _  | Plain         = (Refl, Refl)
+  releasePlainIgnored _ _ _ _  | Writer        = (Refl, Refl)
   releasePlainIgnored _ _ _ ok | Credit _      = absurd ok
   releasePlainIgnored _ _ _ ok | Inline        = absurd ok
   releasePlainIgnored _ _ _ ok | Captures      = absurd ok
   releasePlainIgnored _ _ _ ok | Destination _ = absurd ok
   releasePlainIgnored _ _ _ ok | Storage _     = absurd ok
+
+export
+0 dropPlainFields : (vs : List Val) -> (h : Heap) ->
+                    All (\v => isPlainVal v = True) vs -> dropVals vs h = Right h
+dropPlainFields [] h _ = Refl
+dropPlainFields [v] h (ok :: _) = snd (releasePlainIgnored 0 v h ok)
+dropPlainFields (v :: x :: xs) h (ok :: rest) =
+  rewrite snd (releasePlainIgnored 0 v h ok) in dropPlainFields (x :: xs) h rest
 
 export
 0 directFreshCellOwnedChildDropEquiv :
@@ -1518,7 +1532,9 @@ export
   (0 cl : heapAddrsClosed h = True) ->
   (0 clT : heapTraceClosed h = True) ->
   (0 keys : distinctKeysBelow h.next h.objects = True) ->
-  let (vCell, hCell) = construct FreshCell (MkCtorTag sid cid) (map Whole [scalarVal, (TSum csid ** VCell child)]) h
+  let cell = construct FreshCell (MkCtorTag sid cid) (map Whole [scalarVal, (TSum csid ** VCell child)]) h
+      vCell = fst cell
+      hCell = snd cell
       hAfter = { next $= S, objects $= ((h.next, (Cells ** Dead)) ::), allocsMade $= S, rcOpsCount $= (S . S . S) } h
   in ( (dupVal (TSum csid ** VCell child) hCell >>= dropVal VDFull (TSum sid ** vCell)) = Right hAfter
      , HeapEquiv (presentAddrRel h) h hAfter )
@@ -1543,7 +1559,7 @@ directFreshCellOwnedChildDropEquiv sid cid csid scalarVal child (MkHeap nx objs 
         rewrite equalNatSelf' nx in
         rewrite equalNatSelf' nx in
         rewrite scPlain in
-        rewrite releasePlainIgnored (owed hDead.objects) scalarVal hDead scPlain in
+        rewrite fst (releasePlainIgnored (owed hDead.objects) scalarVal hDead scPlain) in
         rewrite childNeq in
         rewrite putChildHit in
         rewrite childNeq in

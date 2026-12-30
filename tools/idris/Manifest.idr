@@ -2,6 +2,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module Manifest
 
+import Data.List
 import Language.JSON
 import System
 
@@ -31,12 +32,22 @@ export
 manifest : String -> String
 manifest name = location name ++ "/" ++ name ++ ".ipkg"
 
-export
 stockCommand : IO (List String)
 stockCommand = do
-  Just root <- getEnv "IDRIS_LLVM_ROOT" | Nothing => die "missing IDRIS_LLVM_ROOT"
-  Just timeout <- getEnv "IDRIS_LLVM_TIMEOUT" | Nothing => die "missing IDRIS_LLVM_TIMEOUT"
-  pure [timeout, "300", root ++ "/.toolchain/idris2/bin/idris2", "--quiet"]
+  mScheme <- getEnv "IDRIS_BAZEL_SCHEME"
+  mSo <- getEnv "IDRIS_BAZEL_IDRIS2_SO"
+  case (mScheme, mSo) of
+    (Just scheme, Just so) => do
+      -- On macOS the command shell clears inherited loader paths.
+      let (_, '/' :: dir) = break (== '/') (reverse (unpack so))
+        | _ => die "missing directory in IDRIS_BAZEL_IDRIS2_SO"
+      let app = pack (reverse dir)
+      pure ["env", "LD_LIBRARY_PATH=" ++ app, "DYLD_LIBRARY_PATH=" ++ app,
+            scheme, "--program", so, "--quiet"]
+    _ => do
+      Just root <- getEnv "IDRIS_LLVM_ROOT" | Nothing => die "missing IDRIS_LLVM_ROOT"
+      Just timeout <- getEnv "IDRIS_LLVM_TIMEOUT" | Nothing => die "missing IDRIS_LLVM_TIMEOUT"
+      pure [timeout, "300", root ++ "/.toolchain/idris2/bin/idris2", "--quiet"]
 
 -- The pinned compiler resolves the package grammar, including multiline fields.
 export

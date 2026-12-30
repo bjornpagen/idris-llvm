@@ -25,7 +25,6 @@ import Front.Lower
 import Front.Lower.Audit
 import Front.Lower.Call
 import Front.Lower.State
-import Front.Prims.Hooks
 import Idris.Error
 import Idris.Snapshot
 import Idris.Package
@@ -34,7 +33,7 @@ import Idris.REPL.Common
 import Idris.REPL.Opts
 import Idris.SetOptions
 import Idris.Syntax
-import Libraries.Utils.Path
+import System.Path
 import Linear.Bytes
 import System
 import System.Directory
@@ -71,33 +70,47 @@ configureLibraries cfg = do
   addPkgIfPresent "prelude"
   addPkgIfPresent "base"
 
-configureInput : {auto c : Ref Ctxt Defs} -> SourceOptions -> Core ()
-configureInput cfg = do
-  configureLibraries cfg
-  when cfg.noPrelude $ updateSession { noprelude := True }
-  when cfg.totalDefault $ updateSession { totalReq := Total }
-  traverse_ (\p => if p == "contrib" then addPkgIfPresent p else addPkgDir p anyBounds) cfg.packages
+staleWarnings : {auto c : Ref Ctxt Defs} -> Core (List String)
+staleWarnings = do
+  defs <- get Ctxt
+  pure (mapMaybe (\case GenericWarn EmptyFC text => Just text; _ => Nothing) (reverse defs.warnings))
+
+configureInput : {auto c : Ref Ctxt Defs} -> IORef (List String) -> SourceOptions -> Core ()
+configureInput staleRef cfg = do
+  let capture : Core ()
+      capture = staleWarnings >>= \ws => coreLift (writeIORef staleRef ws)
+  catch (do
+    configureLibraries cfg
+    when cfg.noPrelude $ updateSession { noprelude := True }
+    when cfg.totalDefault $ updateSession { totalReq := Total }
+    traverse_ (\p => addPkgDir p anyBounds) cfg.packages
+    capture)
+    (\err => capture >> throw err)
 
 errorToRefusal : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-                 {auto o : Ref ROpts REPLOpts} -> SourceOptions -> Error -> Core FrontErr
-errorToRefusal cfg err = do
+                 {auto o : Ref ROpts REPLOpts} -> IORef (List String) -> Error -> Core FrontErr
+errorToRefusal _ (Unsupported fc r) =
+  let (what, hint) = refusalDetails r
+      kind = case r of RefusedPragma _ _ => RefPragma; _ => RefUnsupported
+  in pure (refuse kind fc what hint)
+errorToRefusal staleRef err = do
   txt <- Idris.Error.errorText err
-  -- The search passes over a package that another build checked, with a warning.
-  update Ctxt { warnings := [] }
-  traverse_ (\p => findPkgDirs p anyBounds) ("prelude" :: "base" :: cfg.packages)
-  defs <- get Ctxt
-  let refused = \k => refuse k (fromMaybe EmptyFC (getErrorLoc err)) txt
-      stale = mapMaybe (\case GenericWarn EmptyFC text => Just text; _ => Nothing) (reverse defs.warnings)
-      missing = \other => if null stale then other else joinBy "\n" stale
-  pure $ case err of
-    Unsupported _ _    => refused RefUnsupported "remove the unsupported construct"
-    ModuleNotFound _ _ => refused (if elem "contrib" cfg.packages then RefProgram else RefElaboration) (missing "ensure all imported modules are available")
-    CantFindPackage _  => refused RefElaboration (missing "install it, or name its directory with --package-path")
-    _                  => refused RefElaboration "fix the Idris 2 type or elaboration error"
+  let refused : RefusalKind -> String -> FrontErr
+      refused k = refuse k (fromMaybe EmptyFC (getErrorLoc err)) txt
+  case err of
+    ModuleCycle {}     => pure (refused RefCycle "break the import cycle by moving shared definitions into a separate module")
+    ModuleNotFound _ _ => refused RefElaboration <$> staleHint "ensure all imported modules are available"
+    CantFindPackage _  => refused RefElaboration <$> staleHint "install it, or name its directory with --package-path"
+    _                  => pure (refused RefElaboration "fix the Idris 2 type or elaboration error")
+  where
+    staleHint : String -> Core String
+    staleHint fallback = do
+      stale <- coreLift (readIORef staleRef)
+      pure (if null stale then fallback else joinBy "\n" stale)
 
-prepare : {auto c : Ref Ctxt Defs} -> SourceOptions -> String -> Core ModuleIdent
-prepare cfg inputPath = do
-    configureInput cfg
+prepare : {auto c : Ref Ctxt Defs} -> IORef (List String) -> SourceOptions -> String -> Core ModuleIdent
+prepare staleRef cfg inputPath = do
+    configureInput staleRef cfg
     let (dir, fname) = case cfg.sourceDir of
           Just dir => (dir.text, inputPath)
           Nothing   => fromMaybe (".", inputPath) (splitParent inputPath)
@@ -154,8 +167,9 @@ readSource acc = do
 -- representable entry point. The checker still checks every declaration.
 checkDraft : TimeTracer -> BuildInputs -> String -> Core (Either FrontErr ())
 checkDraft tracer inputs input = freshChecker tracer ErrorLvl $ do
+  staleRef <- coreLift (newIORef (the (List String) []))
   catch (do
-    origin <- prepare inputs.options input
+    origin <- prepare staleRef inputs.options input
     rustBindings inputs
     Right bytes <- coreLift (sourceFromFile input) | Left err => throw (FileErr input err)
     let report : GoalReporter
@@ -164,7 +178,7 @@ checkDraft tracer inputs input = freshChecker tracer ErrorLvl $ do
           coreLift (putStrLn goal)
     ignore $ traceCore "front.elaborate" "front" [("file", input)] (checkSource (Just report) origin input bytes)
     pure (Right ()))
-    (\err => Left <$> errorToRefusal inputs.options err)
+    (\err => Left <$> errorToRefusal staleRef err)
 
 -- The exported operations and their owners belong to the same reloaded world.
 loadContract : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
@@ -180,23 +194,28 @@ loadContract origin input bytes = do
 -- projection. A failed elaboration cannot publish a stale signature.
 checkInterface : TimeTracer -> BuildInputs -> String -> Core (Either FrontErr ())
 checkInterface tracer inputs input = freshChecker tracer ErrorLvl $ do
-  origin <- prepare inputs.options input
+  staleRef <- coreLift (newIORef (the (List String) []))
+  originRef <- coreLift (newIORef (the (Maybe ModuleIdent) Nothing))
   catch (do
+    origin <- prepare staleRef inputs.options input
+    coreLift (writeIORef originRef (Just origin))
     rustBindings inputs
     Right bytes <- coreLift (readSource []) | Left err => throw (FileErr input err)
     (world ** (contract, dependencies)) <- traceCore "front.elaborate" "front" [("file", input)]
                                           (loadContract origin input bytes)
     let gd = opDef (fst (head (rootDecls contract)))
-        root = worldRoot world
-    audited <- bindL (auditSource world gd) (const (auditAfterLower root gd))
+    audited <- bindL (auditSource world gd) (const (pure (auditAfterLowerWorld world gd)))
     -- Audit errors carry a location in the text but no editor span.
     send (case audited of
             Left err => diagnostic origin EmptyFC (formatFrontErr err)
             Right () => renderContract (Editor dependencies) contract)
     pure audited)
     (\err => do
-      send (diagnostic origin (fromMaybe EmptyFC (getErrorLoc err)) !(Idris.Error.errorText err))
-      Left <$> errorToRefusal inputs.options err)
+      mOrigin <- coreLift (readIORef originRef)
+      let (origin, fc) = maybe (nsAsModuleIdent emptyNS, EmptyFC)
+                               (\o => (o, fromMaybe EmptyFC (getErrorLoc err))) mOrigin
+      send (diagnostic origin fc !(Idris.Error.errorText err))
+      Left <$> errorToRefusal staleRef err)
 
 checkProduct : SourceProduct -> SourceProduct -> String -> Either FrontErr ()
 checkProduct PublicLibrary MainProgram path =
@@ -217,10 +236,11 @@ lowerSource inputs path (world ** entry) = traceCore "front.lower" "front" [] $ 
 compileFile : TimeTracer -> (inputs : BuildInputs) -> SourceProduct -> String -> String ->
               Core (Either FrontErr (Exists (Translation inputs)))
 compileFile tracer inputs product inputPath buildDir = freshChecker tracer ErrorLvl $ do
+  staleRef <- coreLift (newIORef (the (List String) []))
   catch (do
     Right () <- pure (checkProduct product (targetProduct inputs.profile) inputPath)
       | Left err => pure (Left err)
-    mainMod <- prepare inputs.options inputPath
+    mainMod <- prepare staleRef inputs.options inputPath
     setBuildDir buildDir
     rustBindings inputs
     entry <- traceCore "front.elaborate" "front" [("file", inputPath)] $
@@ -231,16 +251,17 @@ compileFile tracer inputs product inputPath buildDir = freshChecker tracer Error
         pure (w ** Library api)
       MainProgram => map (\w => (w ** Program)) (Idris.Snapshot.buildMain mainMod inputPath [])
     lowerSource inputs inputPath entry)
-    (\err => Left <$> errorToRefusal inputs.options err)
+    (\err => Left <$> errorToRefusal staleRef err)
 
 -- Only the lowered program and resolved installation paths survive the
 -- session. The linker runs in the caller's directory, as for source files.
 compilePackage : TimeTracer -> PackageAction -> BuildInputs ->
                  Core (Either FrontErr (Maybe (i : BuildInputs ** Exists (Translation i)), List String, Core ()))
 compilePackage tracer cmd inputs = freshChecker tracer InfoLvl $ do
+  staleRef <- coreLift (newIORef (the (List String) []))
   let file = inputs.command.inputPath
   catch (withCtxt $ do
-    configureInput inputs.options
+    configureInput staleRef inputs.options
     (pkg, program) <- traceCore "front.build_package" "front" [("pkg", file)] (buildPackage file (rustBindings inputs))
     install <- case cmd of
       BuildPackage => pure (pure ())
@@ -254,7 +275,7 @@ compilePackage tracer cmd inputs = freshChecker tracer InfoLvl $ do
         let out = namedOutput app.destination inputs
         map (\source => (Just (out ** source), sources, publish)) <$>
           lowerSource out app.sourceFile (app.world ** Program))
-    (\err => Left <$> errorToRefusal inputs.options err)
+    (\err => Left <$> errorToRefusal staleRef err)
 
 resolveOutputPath : String -> IO String
 resolveOutputPath p = if isAbsolute p then pure p else maybe p (</> p) <$> currentDir
@@ -347,12 +368,12 @@ perform (ActSource opts command cli) = completeTrace cli $ \tracer => do
   path <- liftIO (resolveOutputPath cli.inputPath)
   inputs <- loadInputs cli cfg
   let inspect : Core (Either FrontErr ()) -> Build (Build ())
-      inspect act = inspectOutputs cli [] $> checked packageError (ExitFailure 3) act
+      inspect act = inspectOutputs cli [path] $> checked packageError (ExitFailure 3) act
   case command of
     CheckDraft => inspect (checkDraft tracer inputs path)
     DescribeAPI => inspect (checkInterface tracer inputs path)
     Lower product => do
-      paths <- distinctOutputs inputs []
+      paths <- distinctOutputs inputs [path]
       pure (buildSource tracer product inputs paths path)
 
 main : IO ()

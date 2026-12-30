@@ -17,8 +17,8 @@ decEqRefl dec x with (dec x x)
   _ | No  neq  = void (neq Refl)
 
 export
-0 boolTrueRestore : (b : Bool) -> (0 ok : b = True) -> b = True
-boolTrueRestore True  _    = Refl
+0 boolTrueRestore : (b : Bool) -> (0 ok : b = True) -> decBoolTrue b = Just ok
+boolTrueRestore True  Refl = Refl
 boolTrueRestore False Refl impossible
 
 export

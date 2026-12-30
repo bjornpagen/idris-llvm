@@ -11,7 +11,6 @@ import Data.Maybe
 import Data.SortedSet as SS
 import Linear.ST
 import UOp.Arena
-import UOp.Pass.Body
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
@@ -21,7 +20,6 @@ import UOp.Pass.Destination
 import UOp.Pass.Inline.Graph
 import UOp.Pass.Inline.Util
 import UOp.Pass.STTables
-import UOp.Pass.Tail.Loop
 import UOp.Props
 import public UOp.Pass.ExpandReuse.Ledger
 
@@ -132,40 +130,61 @@ isFieldConsumeOp (InstSync _)      = False
 isFieldConsumeOp (InstShuffle _)   = False
 isFieldConsumeOp ins               = case (instrProps ins).memory of IMemPure => False; _ => True
 
+isEffectBarrier : UOpNode -> Bool
+isEffectBarrier n = case n.instr of
+  InstCall _ => True
+  InstExtCall _ => True
+  InstGuard _ _ _ => True
+  InstStore => True
+  InstExchange _ _ => True
+  InstArrayUpdate _ => True
+  InstSync _ => True
+  InstCrash _ _ => True
+  InstMemoForce _ => True
+  _ => False
+
 isCellBarrier : UOpId -> UOpNode -> Bool
-isCellBarrier xId nd = not (null (childRegionsOfNode nd)) || (elem xId nd.src && (nd.op == OpDup || isFieldConsumeOp nd.instr))
+isCellBarrier xId nd =
+  not (null (childRegionsOfNode nd))
+  || isEffectBarrier nd
+  || (elem xId nd.src && (nd.op == OpDup || isFieldConsumeOp nd.instr))
 
 fieldIdxOfCellST : ReuseTx s ph ds -> UOpId -> KnownTag -> UOpId -> ST s (Maybe (Nat, Ty))
 fieldIdxOfCellST st xId kt uid = map (\mnd => mnd >>= (\nd => case (nd.instr, nd.src) of
   (InstField sid cid fi, [c]) => if c == xId && sid == kt.sumId && cid == kt.ctorId then Just (fi, nd.ty) else Nothing
   _ => Nothing)) (txNodeST st.tx uid)
 
-absorbReversedST : LayoutTable -> ReuseTx s ph ds -> UOpId -> KnownTag -> List UOpId -> ST s (List FieldTransfer)
-absorbReversedST layouts st xId kt preRev = do
-  blocked <- newSTBitSet (length (ctorFields kt.ctor))
-  walk blocked preRev []
+-- A call can split this region into two functions. Only reads in the
+-- same uninterrupted suffix can witness a reset or supply a removed dup.
+unpackReadsST : LayoutTable -> ReuseTx s ph ds -> UOpId -> KnownTag -> List UOpId ->
+                ST s (STNatMap s UOpId, List FieldTransfer)
+unpackReadsST layouts st xId kt preRev = do
+  let size = S (foldl (\m, sl => max m sl.logicalIdx) 0 (ctorFields kt.ctor))
+  blocked <- newSTBitSet size
+  reads <- newSTNatMap size
+  candidates <- walk reads blocked preRev []
+  transfers <- filterListST (\t => map (== Just t.projectionId) (lookupST reads t.fieldIdx)) candidates
+  pure (reads, transfers)
   where
-    walk : STBitSet s -> List UOpId -> List FieldTransfer -> ST s (List FieldTransfer)
-    walk _ [] acc = pure acc
-    walk blocked (uid :: rest) acc = do
+    walk : STNatMap s UOpId -> STBitSet s -> List UOpId -> List FieldTransfer -> ST s (List FieldTransfer)
+    walk _ _ [] acc = pure acc
+    walk reads blocked (uid :: rest) acc = do
       Just nd <- txNodeST st.tx uid | Nothing => pure acc
       False <- pure (isCellBarrier xId nd) | True => pure acc
       case (nd.instr, nd.src) of
+        (InstField sid cid i, [x]) => do
+          whenST (x == xId && sid == kt.sumId && cid == kt.ctorId) $
+            unlessST !(containsST reads i) (insertST reads i uid)
+          walk reads blocked rest acc
         (InstDup, [v]) => do
-          Just (i, ty) <- fieldIdxOfCellST st xId kt v | Nothing => walk blocked rest acc
+          Just (i, ty) <- fieldIdxOfCellST st xId kt v | Nothing => walk reads blocked rest acc
           used <- testBitST blocked i
           setBitST blocked i
-          walk blocked rest (if used || not (isTrackedLayoutTy ty layouts) then acc else Transfer i v uid :: acc)
+          walk reads blocked rest (if used || not (isTrackedLayoutTy ty layouts) then acc else Transfer i v uid :: acc)
         _ => do
           whenST (isFieldConsumeOp nd.instr) $ forEachST nd.src (\v =>
             whenJustST !(fieldIdxOfCellST st xId kt v) (\p => setBitST blocked (fst p)))
-          walk blocked rest acc
-
-anchoredFieldsOfCellST : ReuseTx s ph ds -> UOpId -> KnownTag -> List UOpId -> ST s (STNatMap s UOpId)
-anchoredFieldsOfCellST st xId kt preKeep = do
-  ex <- newSTNatMap (S (foldl (\m, sl => max m sl.logicalIdx) 0 (ctorFields kt.ctor)))
-  forEachST preKeep (\s => whenJustST !(fieldIdxOfCellST st xId kt s) (\(fi, _) => insertST ex fi s))
-  pure ex
+          walk reads blocked rest acc
 
 emitHotUnpackPrefixST : LayoutTable -> UOpId -> KnownTag -> List FieldTransfer ->
                         STNatMap s UOpId -> RegionId -> ReuseTx s ph ds -> ST s (UOpId, List UOpId)
@@ -331,7 +350,7 @@ noEscapeST st cap ids ps post allowed = do
   allListST (safe . (.nodeId)) ps
 
 findCellST : SplitStage -> LayoutTable -> ReuseTx s ph ds -> STRef s (SS.SortedSet RegionId) -> STRef s Nat ->
-             Bound Definitions -> Bound Regions -> RegionNode -> ST s (Maybe CellPlan)
+             Bound Definitions -> Bound Regions -> RegionNode -> ST s (Maybe (CellPlan, STNatMap s UOpId))
 findCellST stage layouts st crossCloned crossBudget nCap rCap rn = go [] rn.stmts
   where
     scanReuse : UOpId -> List UOpId -> List UOpId -> ST s (Maybe (List UOpId, UOpNode, List UOpId))
@@ -406,23 +425,22 @@ findCellST stage layouts st crossCloned crossBudget nCap rCap rn = go [] rn.stmt
       (SpecializeDrops, InstDrop DropFull, [x]) => Just x
       _ => Nothing
 
-    go : List UOpId -> List UOpId -> ST s (Maybe CellPlan)
+    go : List UOpId -> List UOpId -> ST s (Maybe (CellPlan, STNatMap s UOpId))
     go _ [] = pure Nothing
     go preRev (sid :: rest) = do
       Just x <- map (\node => node >>= cell) (txNodeST st.tx sid) | Nothing => go (sid :: preRev) rest
       Just kt <- editKnownTagST layouts st rCap.size rn.rgnId x | Nothing => go (sid :: preRev) rest
-      absorbed <- absorbReversedST layouts st x kt preRev
+      (reads, absorbed) <- unpackReadsST layouts st x kt preRev
       Just p <- plan sid x kt (reverse preRev) rest absorbed | Nothing => go (sid :: preRev) rest
-      pure (Just p)
+      pure (Just (p, reads))
 
-setupHotST : LayoutTable -> RegionId -> UOpId -> KnownTag -> List UOpId -> List FieldTransfer ->
+setupHotST : LayoutTable -> STNatMap s UOpId -> RegionId -> UOpId -> KnownTag -> List UOpId -> List FieldTransfer ->
              RegionId -> ReuseTx s ph ds -> ST s (List UOpId, UOpId, UOpId, List UOpId)
-setupHotST layouts curR x kt pre absorbed hotR st = do
+setupHotST layouts existing curR x kt pre absorbed hotR st = do
   kept <- ifST (isNil absorbed) (pure pre) $ do
     bits <- newSTBitSet !(txNodeBoundST st.tx)
     forEachST absorbed (setBitST bits . dupId)
     filterListST (map not . testBitST bits) pre
-  existing <- anchoredFieldsOfCellST st x kt kept
   uniq <- freshStmtNodeST st TBool curR [x] InstIsUnique
   (tok, hot) <- emitHotUnpackPrefixST layouts x kt absorbed existing hotR st
   pure (kept, uniq, tok, hot)
@@ -464,14 +482,14 @@ cloneSubtreeArmST isHot resetId kt rn armR (Cloned midIds nodes _) descRgns tokH
     Right mv <- relocateRegionST nMap rMap ({ parent := Just (fromMaybe curR r.parent) } trimmed) | Left _ => pure ()
     txPutRegionST st.tx mv)
 
-applyCellST : LayoutTable -> ReuseTx s ph ds -> RegionNode -> CellPlan -> ST s ()
-applyCellST layouts st rn (PlanSameRegion resetId reuseId xId kt pre (Cloned midIds nodes old)
+applyCellST : LayoutTable -> ReuseTx s ph ds -> RegionNode -> STNatMap s UOpId -> CellPlan -> ST s ()
+applyCellST layouts st rn reads (PlanSameRegion resetId reuseId xId kt pre (Cloned midIds nodes old)
                                          tail absGrps rSid rCid uMask rFields) = do
   let curR = rn.rgnId
   let plan = heldReuse kt rSid rCid uMask
   mDirectTerm <- directReturnTailST st tail reuseId
   hotR <- txFreshRegionST st.tx; coldR <- txFreshRegionST st.tx
-  (preAnc, uniqNd, tokHot, hotPfx) <- setupHotST layouts curR xId kt pre absGrps hotR st
+  (preAnc, uniqNd, tokHot, hotPfx) <- setupHotST layouts reads curR xId kt pre absGrps hotR st
   coldPfx <- emitColdUnsharePrefixST xId absGrps coldR st
   nMapH <- cloneFlatSliceST hotR nodes [(resetId, tokHot)] st; hFields <- remapIdsST nMapH rFields; hMids <- remapIdsST nMapH midIds
   resHot <- freshStmtNodeST st (TSum rSid) hotR (tokHot :: hFields) (InstReuse rSid rCid plan)
@@ -498,10 +516,10 @@ applyCellST layouts st rn (PlanSameRegion resetId reuseId xId kt pre (Cloned mid
       moveTailToJoinST tail joinR (Just (reuseId, MkBlockArg u (TSum rSid) Owned)) st
       txPutRegionST st.tx (branchAt rn tail preAnc joinR uniqNd swId)
       forEachST retired (txDeleteNodeST st.tx)
-applyCellST layouts st rn (PlanCrossSubtree rid x kt pre slice@(Cloned _ _ old) ds rs) = do
+applyCellST layouts st rn reads (PlanCrossSubtree rid x kt pre slice@(Cloned _ _ old) ds rs) = do
   let curR = rn.rgnId
   hotR <- txFreshRegionST st.tx; coldR <- txFreshRegionST st.tx
-  (kept, uniq, tok, hot) <- setupHotST layouts curR x kt pre ds hotR st
+  (kept, uniq, tok, hot) <- setupHotST layouts reads curR x kt pre ds hotR st
   cold <- emitColdUnsharePrefixST x ds coldR st
   cloneSubtreeArmST True rid kt rn hotR slice rs tok hot st
   cloneSubtreeArmST False rid kt rn coldR slice rs tok cold st
@@ -509,10 +527,10 @@ applyCellST layouts st rn (PlanCrossSubtree rid x kt pre slice@(Cloned _ _ old) 
   txPutRegionST st.tx ({ stmts $= (++ [uniq]), term := sw } (retainBindings rn kept))
   forEachST (rid :: rn.term :: (map dupId ds ++ old)) (txDeleteNodeST st.tx)
   forEachST rs (txDeleteRegionST st.tx . (.rgnId))
-applyCellST layouts st rn (PlanDrop dropId x kt pre tail absorbed) = do
+applyCellST layouts st rn reads (PlanDrop dropId x kt pre tail absorbed) = do
   let curR = rn.rgnId
   joinR <- txFreshRegionST st.tx; uniqR <- txFreshRegionST st.tx; sharedR <- txFreshRegionST st.tx
-  (kept, uniq, tok, hot) <- setupHotST layouts curR x kt pre absorbed uniqR st
+  (kept, uniq, tok, hot) <- setupHotST layouts reads curR x kt pre absorbed uniqR st
   release <- freshStmtNodeST st TUnit uniqR [tok] (InstDrop DropToken)
   let arm : RegionId -> List UOpId -> ST s ()
       arm r body = do
@@ -544,7 +562,7 @@ splitCellsST layouts st stage n = do
     markCrossST _ _ _ _ _ = pure ()
 
     search : STRef s (SS.SortedSet RegionId) -> STRef s Nat -> Bound Definitions -> Bound Regions -> Bound Regions -> Nat ->
-             ST s (Maybe (Bound Regions, RegionNode, CellPlan))
+             ST s (Maybe (Bound Regions, RegionNode, CellPlan, STNatMap s UOpId))
     search _ _ _ _ _ Z = pure Nothing
     search cloned budget nodes regions at (S rest) = do
       let (i, next) = allot at
@@ -556,9 +574,9 @@ splitCellsST layouts st stage n = do
     visit _ _ _ Z changed = pure changed
     visit cloned budget first (S k) changed = do
       cap <- txRgnBoundST st.tx
-      Just (at, rn, p) <- search cloned budget !(txNodeBoundST st.tx) cap first (minus cap.size first.size)
+      Just (at, rn, p, reads) <- search cloned budget !(txNodeBoundST st.tx) cap first (minus cap.size first.size)
         | Nothing => pure changed
-      applyCellST layouts st rn p
+      applyCellST layouts st rn reads p
       newCap <- txRgnBoundST st.tx
       markCrossST cloned budget cap newCap p
       visit cloned budget at k True
@@ -615,19 +633,37 @@ newBody f ns rs = attach f.rootArgs Refl
         (cong (\bindings => MkFnSig f.fnId (maybe [] (map argSpec) bindings) f.retTy)
               (trans now (sym old))))
 
+data ReuseStep : (0 input : FnGraph) -> Type where
+  KeepClean : (0 clean : NoShallow f) -> ReuseStep f
+  EditBody  : (g : FnGraph) -> (0 sig : graphSignature g = graphSignature f) -> ReuseStep f
+
 cellAction : LayoutTable -> (cb : CheckedBody PhPostMemory ds) ->
-             Either VerifyError (BodyAction NoShallow (checkedGraph cb))
+             Either VerifyError (ReuseStep (checkedGraph cb))
 cellAction layouts cb with (editCells layouts cb)
-  _ | Nothing = Right (untouchedCell (checkedGraph cb))
+  _ | Nothing with ((pendingChecks (checkedGraph cb)).shallowResets) proof sr
+    _ | [] = Right (KeepClean (trans (pendingChecks (checkedGraph cb)).exactResets sr))
+    _ | (_ :: _) = Right (EditBody (checkedGraph cb) Refl)
   _ | Just (ns, rs) = case newBody (checkedGraph cb) ns rs of
     Left err => Left (ErrInFunction (checkedGraph cb).fnName err)
-    Right (Element g same) => Right (Recheck g same)
+    Right (Element g same) => Right (EditBody g same)
+
+walkReuse : LayoutTable -> (cbs : List (CheckedBody PhPostMemory ds)) ->
+            Either VerifyError (ReuseRevision (map UOp.Arena.checkedGraph cbs))
+walkReuse _ [] = Right (MkReuseRevision [] [] DeltaNil ReNil)
+walkReuse table (cb :: cbs) = do
+  step <- cellAction table cb
+  MkReuseRevision ys todo d edits <- walkReuse table cbs
+  case step of
+    KeepClean clean => Right (MkReuseRevision (checkedGraph cb :: ys) todo (DeltaKeep d) (ReKeep clean edits))
+    EditBody g sig  => Right (MkReuseRevision (g :: ys) (g :: todo) (DeltaReplace d) (ReEdit sig edits))
 
 export
 runDropSpecAndExpandReuse : {0 imports : RustRegistry} ->
   (table : LayoutTable) -> (m : UIRModule) ->
   (linked : LinkedProof PhPostMemory imports m) ->
   (0 paid : Charged table m.roots (linkedSignatures linked) m.fns) ->
-  Either VerifyError (BodyRevision NoShallow m.fns)
+  Either VerifyError (ReuseRevision m.fns)
 runDropSpecAndExpandReuse table _ linked _ =
-  runST (\s => editCheckedBodies {s} linked (\cb => pure (cellAction table cb)))
+  replace {p = \fs => Either VerifyError (ReuseRevision fs)}
+          (linkedBodiesGraphs linked)
+          (walkReuse table (linkedBodies linked))

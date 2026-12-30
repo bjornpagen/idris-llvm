@@ -1,4 +1,4 @@
--- expect: program, line 6
+-- expect: elaboration, line 6
 -- message: Language.JSON
 module Main
 

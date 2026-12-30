@@ -85,9 +85,10 @@ fnPartAllKeep (f :: fs) = FPKeep f (fnPartAllKeep fs)
 public export
 record DetachedPartition (0 input : List FnGraph) where
   constructor MkDetachedPartition
-  kept   : List FnGraph
+  kept    : List FnGraph
   retired : List FnId
-  0 part : FnPartition input kept retired
+  delta   : DeltaRow input kept
+  0 part  : FnPartition input kept retired
 
 export
 retireDetachedPartition : (owners : Demands) -> (candidate : FnId -> Bool) -> (m : UIRModule) ->
@@ -96,24 +97,28 @@ retireDetachedPartition owners candidate m = runST (\s => do
   let seeds = map (.fnId) (filter (\f => not (candidate f.fnId && privateBoundary owners f.fnId)) m.fns)
   table <- indexFnsST {s} m
   Right live <- liveFnsST id m.nextFn seeds table
-    | Left _ => pure (MkDetachedPartition m.fns [] (fnPartAllKeep m.fns))
-  go live m.fns [] [] [] FPNil Refl)
+    | Left _ => pure (MkDetachedPartition m.fns [] (identityDelta m.fns) (fnPartAllKeep m.fns))
+  go live m.fns [] [] [] FPNil Refl (\_, d => d))
   where
     go : VisitedView FnId s -> (rem : List FnGraph) -> (0 doneRev : List FnGraph) ->
          (keptRev : List FnGraph) -> (retRev : List FnId) ->
          (0 pRev : FnPartition doneRev keptRev retRev) ->
          (0 eqRev : reverseOnto doneRev rem = reverse m.fns) ->
+         (resume : (ks : List FnGraph) -> DeltaRow rem ks -> DeltaRow m.fns (reverseOnto ks keptRev)) ->
          ST s (DetachedPartition m.fns)
-    go _ [] doneRev keptRev retRev pRev eqRev =
+    go _ [] doneRev keptRev retRev pRev eqRev resume =
       let 0 eqInput : (reverse doneRev = m.fns)
           eqInput = trans (cong reverse eqRev) (reverseInvolutive m.fns)
       in pure (MkDetachedPartition (reverse keptRev) (reverse retRev)
+                (resume [] DeltaNil)
                 (replace {p = \xs => FnPartition xs (reverse keptRev) (reverse retRev)}
                          eqInput (fnPartRevOnto pRev FPNil)))
-    go live (f :: fs) doneRev keptRev retRev pRev eqRev = do
+    go live (f :: fs) doneRev keptRev retRev pRev eqRev resume = do
       True <- memberVisited live f.fnId
         | False => go live fs (f :: doneRev) keptRev (f.fnId :: retRev) (FPRetire f pRev) eqRev
+                     (\ks, d => resume ks (DeltaDrop d))
       go live fs (f :: doneRev) (f :: keptRev) retRev (FPKeep f pRev) eqRev
+         (\ks, d => resume (f :: ks) (DeltaKeep d))
 
 export retireDetached : (Demands, FnId -> Bool, UIRModule) -> UIRModule
 retireDetached (owners, candidate, m) = { fns := (retireDetachedPartition owners candidate m).kept } m

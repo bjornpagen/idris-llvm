@@ -467,6 +467,7 @@ switchValue (TChar ** VChar c) = Just (cast (ord c))
 switchValue (TFin _ ** VFin _ v) = Just (cast v)
 switchValue _ = Nothing
 
+public export
 scalar : Result t -> Either MachineFault (Value t)
 scalar (Exact v)    = Right v
 scalar (Modelled v) = Right v
@@ -693,6 +694,7 @@ frameWord : Val -> Maybe Integer
 frameWord (TInt W64 Signed ** ptr) = Just (number ptr)
 frameWord _ = Nothing
 
+public export
 typed : (vs : List Val) -> All Value (map DPair.fst vs)
 typed [] = []
 typed ((_ ** v) :: vs) = v :: typed vs
@@ -792,6 +794,16 @@ record FuelRem (0 budget : Nat) where
   0 bound : LTE rem budget
 
 public export
+cacheDemand : UOpId -> Val -> Scope -> Scope
+cacheDemand u v env = MkScope env.bound ((u, v) :: env.worked)
+
+public export
+finishDemand : UOpId -> UOpNode -> (List Val, Scope) -> Either MachineFault (Val, Scope)
+finishDemand u nd (vs, env) = do
+  v <- evalPureNode nd vs
+  Right ((nd.ty ** v), cacheDemand u (nd.ty ** v) env)
+
+public export
 demandOne : FnGraph -> Nat -> UOpId -> Scope -> Either MachineFault (Val, Scope)
 public export
 demandMany : FnGraph -> Nat -> List UOpId -> Scope -> Either MachineFault (List Val, Scope)
@@ -803,9 +815,7 @@ demandOne fg (S bound) u env = case worth u env of
     Nothing => Left (FaultMissingNode u)
     Just nd => do
       unless (floatingRecipe nd) (Left (FaultUnestablished u))
-      (vs, env1) <- demandMany fg bound nd.src env
-      v <- evalPureNode nd vs
-      Right ((nd.ty ** v), { worked $= ((u, (nd.ty ** v)) ::) } env1)
+      demandMany fg bound nd.src env >>= finishDemand u nd
 
 demandMany _ _ [] env = Right ([], env)
 demandMany fg bound (u :: us) env = do
@@ -1237,19 +1247,6 @@ runFnChecked fuel prog fg args h =
             leaked@(S _) => OutFault (FaultMemoryLeak leaked) h2
     other => other
 
-||| Query in-scope `(UOpId, Ty)` bindings at `(rid, uid)` through `UOp.Arena`'s
-||| single authenticated `Schedule` (zero duplicate parent/statement scan).
-public export
-inScopeAtWith : ClosEnv -> FnGraph -> RegionId -> UOpId -> List (UOpId, Ty)
-inScopeAtWith closures fg rid uid =
-  case indexFunctionSchedule closures fg of
-    Left _   => []
-    Right sc => fromMaybe [] (inScheduleScope sc rid uid)
-
-public export
-inScopeAt : FnGraph -> RegionId -> UOpId -> List (UOpId, Ty)
-inScopeAt = inScopeAtWith []
-
 public export
 plainScalarOk : Val -> Bool
 plainScalarOk (_ ** VFin b val) = isValidFinBound b && val < b
@@ -1538,13 +1535,3 @@ OutcomeHeap (OutReturned _ h)  = h
 OutcomeHeap (OutExited _ h)    = h
 OutcomeHeap (OutCrashed _ _ h) = h
 OutcomeHeap (OutFault _ h)     = h
-
--- Function replacement in a linked module.
-public export
-replaceFn : FnId -> FnGraph -> List FnGraph -> List FnGraph
-replaceFn _ _ [] = []
-replaceFn target new (f :: fs) = (if f.fnId == target then new else f) :: replaceFn target new fs
-
-public export
-replaceInMod : FnGraph -> UIRModule -> UIRModule
-replaceInMod after m = { fns := replaceFn after.fnId after m.fns } m

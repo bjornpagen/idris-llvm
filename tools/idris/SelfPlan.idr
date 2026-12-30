@@ -27,12 +27,9 @@ record Sources where
   name, dir : String
   files, imports : List String
 
-export
-readSources : String -> JSON -> IO Sources
-readSources name info = do
-  let path = manifest name
+readSourcesFrom : (path : String) -> JSON -> IO Sources
+readSourcesFrom path info = do
   Just (JString actual) <- pure (lookup "name" info) | _ => die ("missing name in " ++ path)
-  unless (actual == name) (die ("wrong package in " ++ path))
   Just (JArray mods) <- pure (lookup "modules" info) | _ => die ("missing modules in " ++ path)
   Just (JArray deps) <- pure (lookup "depends" info) | _ => die ("missing dependencies in " ++ path)
   let dir = case lookup "sourcedir" info of
@@ -42,30 +39,43 @@ readSources name info = do
     JString mod => pure (stem mod)
     _ => die ("invalid module in " ++ path)
   when (null files) (die ("empty package " ++ path))
-  pure (Declared name dir files !(traverse dependency deps))
+  pure (Declared actual dir files !(traverse dependency deps))
+
+export
+readSources : String -> JSON -> IO Sources
+readSources name info = do
+  let path = manifest name
+  pkg <- readSourcesFrom path info
+  unless (pkg.name == name) (die ("wrong package in " ++ path))
+  pure pkg
 
 -- Resolve each manifest once. The active path distinguishes a cycle from
 -- another edge to a previously frozen dependency.
-collect : List String -> List Sources -> String -> IO (List Sources)
-collect path done name = do
+collectWith : (String -> String) -> List String -> List Sources -> String -> IO (List Sources)
+collectWith resolve path done name = do
   when (elem name path) (die ("package cycle " ++ show (reverse (name :: path))))
   if any ((== name) . (.name)) done then pure done else do
-    pkg <- readSources name !(packageInfo (manifest name))
-    prior <- foldlM (collect (name :: path)) done pkg.imports
+    let mpath = resolve name ++ "/" ++ name ++ ".ipkg"
+    pkg <- readSourcesFrom mpath !(packageInfo mpath)
+    unless (pkg.name == name) (die ("wrong package in " ++ mpath))
+    prior <- foldlM (collectWith resolve (name :: path)) done pkg.imports
     pure (pkg :: prior)
 
 -- The client libraries are public even when the compiler stops using one.
 export
 clientRoots : List String
-clientRoots = ["idris-linear","idris-array","idris-concurrency","typecomb","idris-hash","idris-json"]
+clientRoots = ["idris-linear","idris-array","idris-concurrency","typecomb","idris-hash","idris-json",
+               "idris-ml","idris-ml-cpu","idris-contrib"]
+
+packageOrderWith : (String -> String) -> List String -> IO (List Sources)
+packageOrderWith resolve roots = reverse <$> foldlM (collectWith resolve []) [] ("prelude" :: "base" :: roots)
 
 export
 packageOrder : List String -> IO (List Sources)
-packageOrder roots = reverse <$> foldlM (collect []) [] ("prelude" :: "base" :: roots)
+packageOrder = packageOrderWith location
 
 -- The pipeline and emitter share a source directory. Snapshot only the
 -- declared files, so a local source cannot shadow an installed dependency.
-export
 copyDeclared : String -> String -> String -> List String -> IO ()
 copyDeclared dir src dest files = do
   let archive = dir ++ "/sources.tar"
@@ -74,24 +84,33 @@ copyDeclared dir src dest files = do
   invoke ["tar","-xf",archive,"-C",dest]
   invoke ["rm",archive]
 
+expectedInterfacesOf : Sources -> String
+expectedInterfacesOf pkg = unlines (sort (map (++ ".ttc") pkg.files))
+
 ||| The number of a checker built from the sources in `own`. It follows from the
 ||| bytes of those files, of the libraries they use and of all their manifests,
 ||| which name and order them, so no path or time enters it.
+checkerIdentityWith : (shaCmd : List String) -> (resolve : String -> String) -> (scratch, own : String) -> IO String
+checkerIdentityWith shaCmd resolve scratch own = do
+  let digests : List String -> IO (List String)
+      digests files = do
+        (out, 0) <- System.Escaped.run (shaCmd ++ files) | _ => die "cannot identify the checker's sources"
+        pure (map (substr 0 64) (lines out))
+      list = scratch ++ "/checker.sha256"
+      from = \pkg => if pkg.name == "idris-llvm-checker" then own else resolve pkg.name ++ "/" ++ pkg.dir
+      inputs = \pkg => (resolve pkg.name ++ "/" ++ pkg.name ++ ".ipkg") :: map (\file => from pkg ++ "/" ++ file ++ ".idr") pkg.files
+  Right () <- writeFile list (unlines !(digests (concatMap inputs !(packageOrderWith resolve ["idris-llvm-checker"]))))
+    | Left err => die (show err)
+  [digest] <- digests [list] | _ => die "cannot identify the checker"
+  pure ("0x" ++ substr 0 15 digest)
+
 export
 checkerIdentity : (scratch, own : String) -> IO String
 checkerIdentity scratch own = do
   Just sha <- getEnv "IDRIS_LLVM_SHA256" | _ => die "missing SHA-256"
-  let digests : List String -> IO (List String)
-      digests files = do
-        (out, 0) <- System.Escaped.run (sha :: files) | _ => die "cannot identify the checker's sources"
-        pure (map (substr 0 64) (lines out))
-      list = scratch ++ "/checker.sha256"
-      from = \pkg => if pkg.name == "idris-llvm-checker" then own else location pkg.name ++ "/" ++ pkg.dir
-      inputs = \pkg => manifest pkg.name :: map (\file => from pkg ++ "/" ++ file ++ ".idr") pkg.files
-  Right () <- writeFile list (unlines !(digests (concatMap inputs !(packageOrder ["idris-llvm-checker"]))))
-    | Left err => die (show err)
-  [digest] <- digests [list] | _ => die "cannot identify the checker"
-  pure ("0x" ++ substr 0 15 digest)
+  let cmd = words sha
+  when (null cmd) (die "empty IDRIS_LLVM_SHA256")
+  checkerIdentityWith cmd location scratch own
 
 export
 copySources : String -> String -> Sources -> IO ()
@@ -106,8 +125,7 @@ copySources dir dest pkg = do
 snapshot : String -> String -> Sources -> IO ()
 snapshot dir dest pkg = do
   copySources dir dest pkg
-  Right () <- writeFile (dir ++ "/" ++ pkg.name ++ ".interfaces")
-                         (unlines (sort (map (++ ".ttc") pkg.files)))
+  Right () <- writeFile (dir ++ "/" ++ pkg.name ++ ".interfaces") (expectedInterfacesOf pkg)
     | Left err => die (show err)
   pure ()
 
@@ -137,3 +155,48 @@ freeze dir = do
     invoke ["cp", manifest pkg.name, dest]
     pure pkg.name
   writePlan (dir ++ "/packages.plan") rows
+  unless !(exists "tests/packet-boundary") (die "missing tests/packet-boundary")
+  invoke ["cp", "-R", "tests/packet-boundary", dir ++ "/witness"]
+
+baseName : String -> String
+baseName p = case break (== '/') (reverse (unpack p)) of
+  (revBase, _) => pack (reverse revBase)
+
+subDir : String -> String -> String
+subDir base rel = if rel == "" || rel == "." then base else base ++ "/" ++ rel
+
+writeText : String -> String -> IO ()
+writeText path body = do
+  Right () <- writeFile path body | Left err => die (path ++ ": " ++ show err)
+  pure ()
+
+copyPkg : String -> String -> String -> String -> Maybe String -> IO ()
+copyPkg workDir ipkg sroot dst mExpected = do
+  pkg <- readSourcesFrom ipkg !(packageInfo ipkg)
+  copyDeclared workDir (subDir sroot pkg.dir) (subDir dst pkg.dir) (map (++ ".idr") pkg.files)
+  invoke ["cp", "-L", ipkg, dst ++ "/" ++ baseName ipkg]
+  maybe (pure ()) (\outPath => writeText outPath (expectedInterfacesOf pkg)) mExpected
+
+parseMaps : List String -> IO (List (String, String))
+parseMaps [] = pure []
+parseMaps ("--map" :: kv :: rest) = case break (== '=') (unpack kv) of
+  (k, '=' :: v) => ((pack k, pack v) ::) <$> parseMaps rest
+  _ => die ("invalid --map argument: " ++ kv)
+parseMaps (arg :: _) = die ("unexpected argument: " ++ arg)
+
+main : IO ()
+main = do
+  _ :: args <- getArgs | [] => die "usage: self-plan copy-pkg|interfaces|checker-identity ..."
+  case args of
+    ["copy-pkg", workDir, ipkg, sroot, dst] => copyPkg workDir ipkg sroot dst Nothing
+    ["copy-pkg", workDir, ipkg, sroot, dst, outPath] => copyPkg workDir ipkg sroot dst (Just outPath)
+    ["interfaces", ipkg, outPath] => do
+      pkg <- readSourcesFrom ipkg !(packageInfo ipkg)
+      writeText outPath (expectedInterfacesOf pkg)
+    ("checker-identity" :: scratch :: own :: rest) => do
+      maps <- parseMaps rest
+      Just sha <- getEnv "IDRIS_LLVM_SHA256" | Nothing => die "missing IDRIS_LLVM_SHA256"
+      let cmd = words sha
+      when (null cmd) (die "empty IDRIS_LLVM_SHA256")
+      putStrLn !(checkerIdentityWith cmd (\name => maybe (location name) id (lookup name maps)) scratch own)
+    _ => die "usage: self-plan copy-pkg WORK IPKG SROOT DST [EXPECTED] | interfaces IPKG EXPECTED | checker-identity SCRATCH OWN [--map PKG=DIR]..."

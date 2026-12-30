@@ -6,6 +6,7 @@ import Data.Maybe
 import Data.String
 import System
 import System.Directory
+import System.File
 import Manifest
 import SelfPlan
 import Language.JSON
@@ -162,10 +163,20 @@ execute cfg ArchiveContracts = do
   pure ()
 execute cfg VerifyPrefix = do
   when (null cfg.output) (die "missing hosted compiler; run ./dev build")
-  for_ !(packageOrder clientRoots) $ \pkg => do
+  packages <- packageOrder clientRoots
+  for_ packages $ \pkg => do
     let name = pkg.name
     suffix <- packageDir cfg name !(packageInfo (manifest name))
     verify (nativeStore cfg ++ suffix) name
+  -- Only the installed compiler knows which generation of each package
+  -- is active. Read every declared module through one ordinary client.
+  let source = cfg.scratch ++ "/VerifyPrefix.idr"
+      asModule = \file => "import " ++ pack (map (\c => if c == '/' then '.' else c) (unpack file))
+      header = map asModule (concatMap (.files) packages)
+  Right () <- writeFile source (unlines ("module VerifyPrefix" :: header))
+    | Left err => die (show err)
+  exec cfg ([compiler cfg,"--prefix",nativeStore cfg,"--check"] ++
+            concatMap (\pkg => ["-p",pkg.name]) packages ++ [source])
 execute cfg SelfHost = do
   code <- System.runProcessingOutput putStr "sh tools/self.sh"
   unless (code == 0) $ die "self-hosting failed"
@@ -177,7 +188,7 @@ plan target =
     "configure" => Just [Configure]
     "runtime" => Just [Configure, Runtime]
     "metal-run" => Just [Configure, Runtime, MetalRunner]
-    "devices" => Just [Seed ["idris-array-device"] []]
+    "devices" => Just [Seed ["idris-array-device", "idris-ml-metal"] []]
     "compiler" => Just build
     "uop-check" => Just [Seed [] [Proofs]]
     "check-archive" => Just [ArchiveContracts]

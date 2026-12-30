@@ -18,7 +18,7 @@ import UOp.Pass.Inline.Fold
 import public UOp.Pass.Inline.Graph
 import UOp.Pass.Layout.Representation
 import UOp.Pass.OptNotes
-import UOp.Pass.Rewrite
+import UOp.Pass.Rewrite.Body
 import UOp.Typed
 import UOp.Types
 
@@ -149,9 +149,13 @@ export
 baseOrigin : FnGraph -> SpecOrigin
 baseOrigin f = baseOriginOf f.fnId (maybe 0 (length . (.args)) (fastRootRegion f))
 
+-- A forwarded value survives the opening. Only atoms can be rematerialized
+-- at another call without introducing a fresh allocation or another owner.
+data DemandUse = Inspect | ForwardAtom
+
 data ConsumerSlot : (0 rows : ConstructorRows) -> Type where
   PlainSlot    : BlockArg -> ConsumerSlot rows
-  ObservedSlot : (a : BlockArg) -> (sid : Nat) -> OpenMode a.argMode ->
+  ObservedSlot : DemandUse -> (a : BlockArg) -> (sid : Nat) -> OpenMode a.argMode ->
                  (0 _ : a.argTy = TSum sid) -> ConsumerSlot rows
 
 isActiveSlot : ConsumerSlot rows -> Bool
@@ -183,13 +187,13 @@ record Planner (0 s : Type) (rows : ConstructorRows) (env : TypeEnv) where
 
 -- The positional index occurs once per self call. A second occurrence of
 -- the same formal must be off-position, which retires it permanently.
-data SlotUse = Watching Nat Nat Nat Bool
+data SlotUse = Watching Nat Nat Nat (Maybe DemandUse)
 
 consumerST : {rows : ConstructorRows} -> FnGraph -> ST s (Maybe (List (ConsumerSlot rows)))
 consumerST f = do
   Just root <- pure (fastRootRegion f) | Nothing => pure Nothing
   let seed : (Nat, BlockArg) -> Maybe (UOpId, SlotUse)
-      seed (k, MkBlockArg aid (TSum sid) _) = Just (aid, Watching k sid 0 False)
+      seed (k, MkBlockArg aid (TSum sid) _) = Just (aid, Watching k sid 0 Nothing)
       seed _ = Nothing
       candidates = mapMaybe seed (indexFrom 0 root.args)
   False <- pure (null candidates) | True => pure Nothing
@@ -202,32 +206,51 @@ consumerST f = do
       pure (S num)
     else do
       forEachST n.src (\u => modifyST uses u (\cur => do
-        Watching k sid hits _ <- cur
-        let seen = Just (Watching k sid hits True)
+        Watching k sid hits prev <- cur
+        let seen = Just (Watching k sid hits (prev <|> Just Inspect))
         case n.instr of
           InstTag => seen
+          InstCall _ => Just (Watching k sid hits (Just ForwardAtom))
           InstField s _ _ => if s == sid then seen else Nothing
           _ => Nothing))
       pure num) Z f.nodes
   let classify : BlockArg -> ST s (ConsumerSlot rows)
       classify a@(MkBlockArg aid (TSum sid) am) = do
-        Just (Watching _ _ hits True) <- lookupST uses aid | _ => pure (PlainSlot a)
+        Just (Watching _ _ hits (Just use)) <- lookupST uses aid | _ => pure (PlainSlot a)
+        False <- pure (case (use, calls) of (ForwardAtom, Z) => True; _ => False) | _ => pure (PlainSlot a)
         Just om <- pure (openMode am) | Nothing => pure (PlainSlot a)
-        pure (if hits == calls then ObservedSlot (MkBlockArg aid (TSum sid) am) sid om Refl else PlainSlot a)
+        pure (if hits == calls then ObservedSlot use (MkBlockArg aid (TSum sid) am) sid om Refl else PlainSlot a)
       classify a = pure (PlainSlot a)
   slots <- mapListST classify root.args
   pure (if any isActiveSlot slots then Just slots else Nothing)
 
+-- Trace a singleton projection only through a fresh, single-use wrapper.
+-- Its one input must be a literal, so this cannot discard a strict sibling.
+openingNode : CallScope s -> DemandUse -> UOpNode -> ST s (Maybe UOpNode)
+openingNode scope use n = case (n.instr, n.src) of
+  (InstField sid cid 0, [base]) => do
+    Just 1 <- readIdTable scope.uses base | _ => pure Nothing
+    Just parent <- lookupST scope.nodes base | _ => pure Nothing
+    (InstCon t c FreshCell, [x]) <- pure (parent.instr, parent.src) | _ => pure Nothing
+    True <- pure (t == sid && c == cid && parent.home == n.home) | _ => pure Nothing
+    Just leaf <- lookupST scope.nodes x | _ => pure Nothing
+    InstConst (CAtom _ _) <- pure leaf.instr | _ => pure Nothing
+    pure (Just leaf)
+  (InstConst (CAtom _ _), _) => pure (Just n)
+  _ => pure $ case use of Inspect => Just n; ForwardAtom => Nothing
+
 argument : {rows : ConstructorRows} -> {env : TypeEnv} -> Planner s rows env -> String -> CallScope s ->
            SM.SortedMap UOpId OrigConId -> UOpNode -> ((ConsumerSlot rows, (FormalPath, List OrigConId)), UOpId) -> ST s (ParamArg rows env)
-argument st callerNm scope callerCons site ((ObservedSlot a sid om eq, (_, ancSites)), u) = do
+argument st callerNm scope callerCons site ((ObservedSlot use a sid om eq, (_, ancSites)), u) = do
   let pass = PassArg a u
   -- Opening an outer constructor in a loop would consume it repeatedly.
-  Just n <- lookupST scope.nodes u | Nothing => pure pass
+  Just actual <- lookupST scope.nodes u | Nothing => pure pass
+  True <- pure (actual.home == site.home) | False => pure pass
+  Just n <- openingNode scope use actual | Nothing => pure pass
   True <- pure (n.home == site.home) | False => pure pass
   Just uses <- readIdTable scope.uses u | Nothing => pure pass
   -- A backedge cannot reopen the same concrete allocation site.
-  Just origSite <- pure (SM.lookup u callerCons) | Nothing => pure pass
+  Just origSite <- pure (SM.lookup n.nodeId callerCons) | Nothing => pure pass
   case checkPayload rows env om sid n uses of
     Left mWhy => maybe (pure ()) (\why => emitOptNoteST st.optNotes PassClosureSpec callerNm (SubjNode n.nodeId) (OptDeclined why)) mWhy >> pure pass
     Right pay =>

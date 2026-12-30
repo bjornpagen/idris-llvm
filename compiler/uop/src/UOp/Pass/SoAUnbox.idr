@@ -241,14 +241,14 @@ products fg = count productBuild fg.nodes
       _ => False
 
 unbox : LayoutTable -> List (Nat, List (List Ty)) -> STRef s SoAStats ->
-        (f : FnGraph) -> ST s (Either VerifyError (BodyAction (\_ => ()) f))
+        (f : FnGraph) -> ST s (Either VerifyError (Maybe FnGraph))
 unbox place sums stats f = case firstCandidate sums f.nodes of
-  Nothing => pure (Right (Preserve ()))
-  Just c => go f Refl (Preserve ()) c (sizeAccessible (products f))
+  Nothing => pure (Right Nothing)
+  Just c => go f Refl Nothing c (sizeAccessible (products f))
   where
     go : (fg : FnGraph) -> (0 same : graphSignature fg = graphSignature f) ->
-         BodyAction (\_ => ()) f -> Candidate -> (0 acc : Accessible LT (products fg)) ->
-         ST s (Either VerifyError (BodyAction (\_ => ()) f))
+         Maybe FnGraph -> Candidate -> (0 acc : Accessible LT (products fg)) ->
+         ST s (Either VerifyError (Maybe FnGraph))
     go fg same done c (Access rec) = do
       gi <- buildGraphIndexST fg
       (plans@(_ :: _), _) <- findDisjointSoAPlansST (Just place) sums gi c
@@ -265,16 +265,15 @@ unbox place sums stats f = case firstCandidate sums f.nodes of
         | No _ => pure (Left (ErrInFunction f.fnName (ErrBadRootRegion g.root)))
       modifySTRef stats (addSoAStats delta)
       let 0 kept = trans sig same
-          next = Recheck {stable = \_ => ()} g kept
       case firstCandidate sums g.nodes of
-        Nothing => pure (Right next)
-        Just more => go g kept next more (rec (products g) smaller)
+        Nothing => pure (Right (Just g))
+        Just more => go g kept (Just g) more (rec (products g) smaller)
 
 export
 unboxColumns : HwTarget -> (m : UIRModule) ->
-               Either VerifyError (BodyRevision (\_ => ()) m.fns, SoAStats)
+               Either VerifyError (RowEdits m.fns, SoAStats)
 unboxColumns hw m = runST (\s => do
   stats <- newSTRef {s} zeroSoAStats
-  Right rows <- editBodies m.fns (unbox (computeLayouts m hw) m.sums stats)
-    | Left err => pure (Left err)
-  pure (Right (rows, !(readSTRef stats))))
+  let place = computeLayouts m hw
+  Right pair <- editRowsST (unbox place m.sums stats) m.fns | Left err => pure (Left err)
+  pure (Right (pair, !(readSTRef stats))))

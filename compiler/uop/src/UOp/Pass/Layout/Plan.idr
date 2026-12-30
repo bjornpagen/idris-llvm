@@ -126,13 +126,32 @@ resolveSlot tbl i = case checkIndex tbl.sumCount i of
   Just fi => Right fi
   Nothing => Left (IncompletePlan tbl.sumCount i)
 
-0 allSlotsCovers : (n : Nat) -> (i : Fin n) -> Elem i (List.allFins n)
-allSlotsCovers Z i = absurd i
-allSlotsCovers (S _) FZ = Here
-allSlotsCovers (S k) (FS j) = There (elemMap FS (allSlotsCovers k j))
+export
+0 finLT : {0 lim : Nat} -> (f : Fin lim) -> LT (finToNat f) lim
+finLT FZ     = LTESucc LTEZero
+finLT (FS x) = LTESucc (finLT x)
 
+0 slotAt : (i : Fin n) -> (k : Nat) -> (p : LT k n) ->
+           finToNat i = k -> i = natToFinLT k {prf = p}
+slotAt FZ Z (LTESucc _) Refl = Refl
+slotAt (FS i) (S k) (LTESucc p) eq = cong FS (slotAt i k p (injective eq))
+
+-- The accumulator already contains [k, n) in order. Prepend its
+-- predecessor once instead of shifting every slot on each step.
 slotEnumeration : (n : Nat) -> Subset (List (Fin n)) (\xs => (i : Fin n) -> Elem i xs)
-slotEnumeration n = Element (List.allFins n) (allSlotsCovers n)
+slotEnumeration n = go n reflexive [] (\i, ge => void (LTImpliesNotGTE (finLT i) ge))
+  where
+    go : (k : Nat) -> (0 fits : LTE k n) -> (xs : List (Fin n)) ->
+         (0 covers : (i : Fin n) -> LTE k (finToNat i) -> Elem i xs) ->
+         Subset (List (Fin n)) (\ys => (i : Fin n) -> Elem i ys)
+    go Z _ xs covers = Element xs (\i => covers i LTEZero)
+    go (S k) fits xs covers =
+      go k (lteSuccLeft fits) (natToFinLT k {prf = fits} :: xs) extend
+      where
+        0 extend : (i : Fin n) -> LTE k (finToNat i) -> Elem i (natToFinLT k {prf = fits} :: xs)
+        extend i ge = case isLTE (S k) (finToNat i) of
+          Yes gt => There (covers i gt)
+          No ngt => rewrite slotAt i k fits (antisymmetric (notLTImpliesGTE ngt) ge) in Here
 
 checkStrict : {0 tbl : LayoutTable} -> (rows : Vector tbl.sumCount (SumGraphEntry tbl)) ->
               (ss : List (Fin tbl.sumCount)) ->
@@ -173,11 +192,6 @@ verifyInv inv (i :: is) comps = case index1 inv i of
       in (tot, case restE of
                  Left m => Left m
                  Right (Element () rest) => Right (Element () (rewrite sym eq in prf :: rest)))
-
-export
-0 finLT : {0 lim : Nat} -> (f : Fin lim) -> LT (finToNat f) lim
-finLT FZ     = LTESucc LTEZero
-finLT (FS x) = LTESucc (finLT x)
 
 markSlotST : {0 lim : Nat} -> STBitSet s -> STVec s (Fin lim) -> Fin lim -> ST s ()
 markSlotST bs touch t = do
@@ -273,11 +287,12 @@ buildLayoutPlan tbl with (slotEnumeration tbl.sumCount)
                     collectTy _     _              = pure ()
                     collectTyList _ [] = pure ()
                     collectTyList reach (t :: ts) = collectTy reach t >> collectTyList reach ts
-                -- Resolve each payload before its parent, even across a container.
+                -- A scalar-only cell is freed inline. Only cells with managed
+                -- fields own helpers, including when reached through a container.
                 forEachST leafFirst (\fi => do
                   let si = index1 tbl.bySlot fi
-                  ifST (not si.needsRC) (pure ()) $
-                    ifST (sumHasHeapCell si.repr) (markSlotST rBS rTouch fi) $
+                  whenST si.needsRC $
+                    ifST si.releasesFields (markSlotST rBS rTouch fi) $
                       collectTyList InlineReach (inlineFieldTys si.repr)
                   hrs <- drainTouchedST rBS rTouch
                   mrs <- drainTouchedST mBS mTouch
@@ -286,7 +301,7 @@ buildLayoutPlan tbl with (slotEnumeration tbl.sumCount)
                 -- Emit each row as soon as its managed edges are known.
                 forEachST raw (\(fi, bv) => do
                   let si = index1 tbl.bySlot fi
-                  whenST (sumHasHeapCell si.repr) $
+                  whenST si.releasesFields $
                     forEachST si.ctors (\cl =>
                       forEachST (ctorFields cl) (\sl =>
                         whenST (managedSlotWith rcOf sl) (collectTy DirectEdges sl.ty)))
@@ -374,8 +389,3 @@ checkFnClosedTys tbl fg = do
         InstField sid _ _            => checkClosedTy tbl (TSum sid)
         InstReset (TakeFields sid _) => checkClosedTy tbl (TSum sid)
         _                            => Right ()
-
-||| Admission-boundary closed-type check bound to a sealed sum vector.
-public export
-checkFnClosedTysIn : SealedSumVec tbl a -> FnGraph -> Either VerifyError ()
-checkFnClosedTysIn vec = checkFnClosedTys (sealedSumTable vec)

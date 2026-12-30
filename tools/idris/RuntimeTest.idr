@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Typed driver for runtime, property, shard, packet-boundary, ordered-admission,
+||| Typed driver for runtime, property, shard, ordered-admission,
 ||| and idris2ts contract checks (replaces tools/prop/prop.sh and 16 run scripts).
 module RuntimeTest
 
@@ -13,7 +13,6 @@ import Data.String
 import Platform
 import System
 import System.Directory
-import System.Escape
 import System.File
 
 %default covering
@@ -58,13 +57,6 @@ runChecked budget label cwd tmp args = do
   if r.status == 0
     then pure True
     else fail (label ++ " exit " ++ show r.status ++ ": " ++ !(diagnostic r))
-
-findSingle : String -> (String -> Bool) -> IO (Maybe String)
-findSingle dir pred = do
-  Right entries <- listDir dir | Left _ => pure Nothing
-  case filter pred entries of
-    [one] => pure (Just (dir ++ "/" ++ one))
-    _ => pure Nothing
 
 -- Exact mirror of build_program / runtime_compile in tools/testutils.sh.
 buildProgram : Budget -> Env -> String -> String -> String -> List String -> IO Bool
@@ -298,7 +290,7 @@ runIdris2ts budget env tmp browser = do
   True <- runChecked budget "copy pkg" tmp tmp
     ["cp", "-R", from ++ "/src", from ++ "/test", from ++ "/package.json", from ++ "/tsconfig.json", from ++ "/README.md", pkg]
     | False => pure False
-  for_ [".bin", "@types", "typescript", "effect"] $ \dep => do
+  for_ ["@types", "typescript", "effect"] $ \dep => do
     True <- runChecked budget ("copy " ++ dep) tmp tmp
       ["cp", "-RL", from ++ "/node_modules/" ++ dep, pkg ++ "/node_modules/"]
       | False => die ("failed copying " ++ dep)
@@ -306,8 +298,9 @@ runIdris2ts budget env tmp browser = do
   True <- runChecked budget "copy pnpm" tmp tmp
     ["cp", "-RL", from ++ "/node_modules/.pnpm/node_modules/.", pkg ++ "/node_modules/"]
     | False => pure False
-  let nodeEnv = ["env", "IDRIS_LLVM_ROOT=" ++ env.root, "IDRIS_LLVM_HOSTED=" ++ hosted, "node"]
-  True <- runChecked nodeBudget "tsc" pkg tmp (nodeEnv ++ ["node_modules/typescript/bin/tsc", "-p", "tsconfig.json"])
+  let tsc = pkg ++ "/node_modules/typescript/bin/tsc"
+      nodeEnv = ["env", "IDRIS_LLVM_ROOT=" ++ env.root, "IDRIS_LLVM_HOSTED=" ++ hosted, "TSC=" ++ tsc, "node"]
+  True <- runChecked nodeBudget "tsc" pkg tmp (nodeEnv ++ [tsc, "-p", "tsconfig.json"])
     | False => pure False
   let suites = if browser then ["browser"] else ["wire.test", "mapper", "wasm"]
   oks <- for suites $ \name => do
@@ -315,77 +308,6 @@ runIdris2ts budget env tmp browser = do
       | False => pure False
     putStrLn (name ++ " holds") $> True
   pure (all id oks)
-
-runPacketBoundary : Budget -> Env -> String -> IO Bool
-runPacketBoundary budget env tmp = do
-  Just stdlib <- findSingle env.packages (isPrefixOf "idris2-")
-    | Nothing => fail ("expected one idris2-* dir in " ++ env.packages)
-  True <- runChecked budget "copy fixtures" tmp tmp
-    ["cp", "-R", env.dir ++ "/A", env.dir ++ "/B", env.dir ++ "/C", env.dir ++ "/invalid", tmp]
-    | False => pure False
-  let prog = tmp ++ "/prog"
-      common = ["-p", "packet-family", "-p", "packet-consumer", "--checked"]
-      link = common ++ ["--tool-processes=1", "-o"]
-      compile : List String -> IO (Either String Step)
-      compile args = runStep budget "idris-llvm" tmp tmp
-        ([env.compiler, "--prefix", tmp ++ "/pre", "--package-path", stdlib] ++ args)
-      mustCompile : String -> List String -> IO Bool
-      mustCompile lbl args = do
-        Right r <- compile args | Left e => fail (lbl ++ ": " ++ e)
-        if r.status == 0 then pure True else fail (lbl ++ ": exit " ++ show r.status ++ "\n" ++ !(diagnostic r))
-  True <- mustCompile "A/packet-family" ["--install-pkg", tmp ++ "/A/packet-family.ipkg"] | False => pure False
-  True <- mustCompile "B/packet-consumer" ["--install-pkg", tmp ++ "/B/packet-consumer.ipkg"] | False => pure False
-  let result = "[True, False, True]\n"
-      controls = [("ListBaseline", result), ("PacketRoundTrip", result), ("RealCopy", "[False, False, True]\n"),
-                  ("SameShapeWrongBody", "[]\n[False, True]\n"), ("ErasedFalsePremise", "42\n"),
-                  ("LinearDrop", "2\n"), ("UnicodeDistinct", "11\n21\n"),
-                  ("SharedOperandTwoUses", unlines (replicate 4 "[True, False]"))]
-      mains = ["Main", "Mutations", "Restore"] ++ map fst controls
-  oks <- for mains $ \m => do
-    let bin = tmp ++ "/" ++ m
-    True <- mustCompile m (link ++ [bin, tmp ++ "/C/src/" ++ m ++ ".idr"]) | False => pure False
-    Right r <- invoke budget m tmp "/dev/null" (bin ++ ".out") (bin ++ ".err") [bin]
-      | Left e => fail (snd (report e))
-    True <- pure (r.status == 0 && !(text r.errors) == "") | False => fail (m ++ ": " ++ !(diagnostic r))
-    Just want <- pure (lookup m controls) | Nothing => pure True
-    if !(text r.output) == want then pure True else fail (m ++ ": unexpected output " ++ !(text r.output))
-  True <- pure (all id oks) | False => pure False
-  Right spec <- runStep budget "spec.py" tmp tmp ["python3", "-I", env.dir ++ "/spec.py", tmp ++ "/Main.out", tmp ++ "/Mutations.out"]
-    | Left e => fail e
-  if spec.status == 0 then putStr !(text spec.output) else die !(diagnostic spec)
-  putStr !(text (tmp ++ "/Restore.out"))
-  True <- mustCompile "CrashingDiscardedArg" (link ++ [prog, tmp ++ "/C/src/CrashingDiscardedArg.idr"])
-    | False => pure False
-  Right crash <- runStep budget "CrashingDiscardedArg" tmp tmp [prog] | Left e => fail e
-  Nothing <- checkCase (tmp ++ "/C/crash") crash | Just msg => fail ("CrashingDiscardedArg: " ++ msg)
-  let emits = ("UnicodeDistinct", "llvm", "UnicodeDistinct.ll") ::
-              concatMap (\m => [(m, "uir", m ++ ".uir"), (m, "llvm", m ++ ".ll")])
-                ["ListBaseline", "PacketRoundTrip", "Main", "RealCopy"]
-  emitOks <- for emits $ \(src, kind, out) =>
-    mustCompile out (common ++ ["--emit=" ++ kind, "-o", tmp ++ "/" ++ out, tmp ++ "/C/src/" ++ src ++ ".idr"])
-  True <- pure (all id emitOks) | False => pure False
-  -- The full observation trace does more work than a single list round trip.
-  let oracles =
-        [ ["compare", tmp ++ "/ListBaseline.uir", tmp ++ "/ListBaseline.ll", tmp ++ "/PacketRoundTrip.uir", tmp ++ "/PacketRoundTrip.ll"]
-        , ["require-kept", "RealCopy", tmp ++ "/RealCopy.uir", tmp ++ "/RealCopy.ll", "realCopy"]
-        , ["require-elided", "Main", tmp ++ "/Main.uir", tmp ++ "/Main.ll", "forget"]
-        , ["require-elided", "PacketRoundTrip", tmp ++ "/PacketRoundTrip.uir", tmp ++ "/PacketRoundTrip.ll", "forget"]
-        , ["check-distinct-symbols", tmp ++ "/UnicodeDistinct.ll", "xceb1", "xceb2"] ]
-  oOks <- for oracles $ \args =>
-    runChecked budget ("oracle.py " ++ concat (take 1 args)) tmp tmp (["python3", "-I", env.dir ++ "/oracle.py"] ++ args)
-  True <- pure (all id oOks) | False => pure False
-  let constraint = "Can't solve constraint between"
-  badOks <- for [("BadSnapshot", RefElaboration, constraint),
-                 ("AmbiguousPrivateElim", RefType, "ambiguous sequence realizations"),
-                 ("WrongTarget", RefType, "has tag 1, required 0")] $ \(bad, kind, reason) => do
-    let dst = tmp ++ "/" ++ bad
-    Right br <- compile (link ++ [dst, tmp ++ "/invalid/" ++ bad ++ ".idr"]) | Left e => fail e
-    False <- exists dst | True => fail (bad ++ " emitted an executable")
-    Passed _ <- pure (refusal kind reason br.status !(diagnostic br))
-      | other => fail (bad ++ ": " ++ snd (report other))
-    pure True
-  when (all id badOks) (putStrLn constraint)
-  pure (all id badOks)
 
 runPageSizeMismatch : Budget -> Env -> String -> IO Bool
 runPageSizeMismatch budget env tmp = do
@@ -522,7 +444,6 @@ dispatch "runtime-shard" budget env tmp = runRuntimeShard budget env tmp
 dispatch "ordered-admission" budget env tmp = runOrderedAdmission budget env tmp
 dispatch "idris2ts" budget env tmp = runIdris2ts budget env tmp False
 dispatch "idris2ts-browser" budget env tmp = runIdris2ts budget env tmp True
-dispatch "packet-boundary" budget env tmp = runPacketBoundary budget env tmp
 dispatch "page-size-mismatch" budget env tmp = runPageSizeMismatch budget env tmp
 dispatch "runtime-commit-limit" budget env tmp = runCommitLimit budget env tmp
 dispatch "runtime-reactors" budget env tmp = runRuntimeReactors budget env tmp

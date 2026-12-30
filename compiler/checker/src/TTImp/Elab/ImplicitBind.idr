@@ -7,6 +7,7 @@ module TTImp.Elab.ImplicitBind
 import Core.Case.CaseTree
 import Core.Coverage
 import Core.Env
+import Core.Normalise
 import Core.Unify
 import Core.Value
 
@@ -17,6 +18,7 @@ import TTImp.Elab.Check
 import TTImp.Elab.Delayed
 import TTImp.TTImp
 
+import Libraries.Data.IntMap
 import Libraries.Data.NameMap
 import Libraries.Data.SnocList.SizeOf
 
@@ -326,6 +328,15 @@ checkBindVar {vars} rig elabinfo nest env fc nm topexp
                 do -- Check rig is consistent with the one in bty, and
                    -- update if necessary
                    combine nm rig (bindingRig bty)
+                   let newRig = rig |+| bindingRig bty
+                   when (newRig /= bindingRig bty) $ do
+                     let setRig : (Name, ImplBinding vars) -> (Name, ImplBinding vars)
+                         setRig entry@(k, NameBinding lfc _ p t ty)
+                             = if k == n then (k, NameBinding lfc newRig p t ty) else entry
+                         setRig entry@(k, AsBinding _ p t ty pat)
+                             = if k == n then (k, AsBinding newRig p t ty pat) else entry
+                     update EST { boundNames $= map setRig, toBind $= map setRig }
+                     changeDef fc n { multiplicity := newRig }
                    let tm = bindingTerm bty
                    let ty = bindingType bty
 
@@ -385,31 +396,32 @@ unifiedParts us
 -- A delay's type no clause can write.
 unifiedIn : {auto c : Ref Ctxt Defs} ->
             (marks : List Name) -> (top : Bool) -> Term vars -> Core Unified
-unifiedIn marks top (Meta _ n i _)
-    = do let False = n `elem` marks
-               | True => pure Entirely
-         defs <- get Ctxt
-         Just (PMDef _ [] body) <- lookupDefExact (Resolved i) (gamma defs)
-              | _ => pure noneUnified
-         STerm _ soln <- treeOf body
-              | _ => pure noneUnified
-         solution soln
+unifiedIn [] _ _ = pure noneUnified
+unifiedIn marks top tm = go IntMap.empty top tm
   where
-    solution : Term vs -> Core Unified
-    solution (Bind _ _ (Lam {}) sc) = solution sc
-    solution (Bind _ _ (Let {}) sc) = solution sc
-    solution tm = unifiedIn marks top tm
-unifiedIn marks _ (As _ _ _ p) = unifiedIn marks False p
-unifiedIn marks _ (Erased _ (Dotted p)) = unifiedIn marks False p
-unifiedIn marks _ (TDelay _ _ _ v) = pure (unifiedParts [Entirely, !(unifiedIn marks False v)])
-unifiedIn marks _ (Bind _ _ (Pi _ _ _ s) t)
-    = pure (unifiedParts [!(unifiedIn marks False s), !(unifiedIn marks False t)])
-unifiedIn marks top tm
-    = do let (Ref _ nt _, args) = getFnArgs tm
-               | _ => pure noneUnified
-         if top || isJust (isCon nt)
-            then unifiedParts <$> traverse (unifiedIn marks False) args
-            else pure noneUnified
+    go : {0 vs : Scope} -> IntMap () -> Bool -> Term vs -> Core Unified
+    go seen top (Meta fc n i args)
+        = do let False = n `elem` marks
+                   | True => pure Entirely
+             let Nothing = IntMap.lookup i seen
+                   | Just () => pure noneUnified
+             defs <- get Ctxt
+             Just gdef <- lookupCtxtExact (Resolved i) (gamma defs)
+                   | Nothing => pure noneUnified
+             Just soln <- metaSolution (definition gdef)
+                   | Nothing => pure noneUnified
+             go (IntMap.insert i () seen) top (expandMeta fc soln args)
+    go seen _ (As _ _ _ p) = go seen False p
+    go seen _ (Erased _ (Dotted p)) = go seen False p
+    go seen _ (TDelay _ _ _ v) = pure (unifiedParts [Entirely, !(go seen False v)])
+    go seen _ (Bind _ _ (Pi _ _ _ s) t)
+        = pure (unifiedParts [!(go seen False s), !(go seen False t)])
+    go seen top tm
+        = do let (Ref _ nt _, args) = getFnArgs tm
+                   | _ => pure noneUnified
+             if top || isJust (isCon nt)
+                then unifiedParts <$> traverse (go seen False) args
+                else pure noneUnified
 
 export
 checkBindHere : {vars : _} ->

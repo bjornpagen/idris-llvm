@@ -153,41 +153,37 @@ quoteSpine defs env = walk zero
              Bind fc x b' <$> walk (suc sz) scNF
     walk sz v = quoteNF defs env ReturnsReducing sz v
 
-||| The binders a metavariable's type opens for a solution that abstracts
-||| `n` variables: `n` Pis, each with its places, name, quantity, how it
-||| is given, and its declared domain type, followed by the remaining
-||| codomain (`Unabstracted`). A type that opens fewer Pis than that ends
-||| `Unabstracted` early, and the solution's maker answers that it is too short.
+||| Only the binder prefix belongs to a synthesized solution. Its domains
+||| are supplied by the checked telescope, so copying the ambient types here
+||| would make them dependencies of the computation itself.
 public export
 data Abstracted : Scoped where
-  Unabstracted : (cod : Term vars) -> Abstracted vars
+  Unabstracted : Abstracted vars
   AbstractsPi : (fc : FC) -> (x : Name) -> (pfc : FC) -> RigCount -> PiInfo (Term vars) ->
-            (dom : Term vars) -> Abstracted (x :: vars) -> Abstracted vars
+            Abstracted (x :: vars) -> Abstracted vars
 
--- The binders a value opens, read one Pi at a time, retaining each domain
--- and the remaining codomain past the `n`th or past what is no Pi.
+-- The binders a value opens, read one Pi at a time: of each, only how it
+-- is given is read back, and nothing past the `n`th, or past what is no Pi.
 abstractedFrom : {auto _ : Ref Ctxt Defs} ->
                  {0 bound, vars : Scope} ->
                  Nat -> Defs -> SizeOf bound -> Env Term vars -> NF vars ->
                  Core (Abstracted (bound ++ vars))
-abstractedFrom (S n) defs sz env (NBind fc x (Pi pfc c p dom) sc)
+abstractedFrom (S n) defs sz env (NBind fc x (Pi pfc c p _) sc)
     = do scNF <- applyScope defs sc (toClosure defaultOpts env (Ref fc Bound (levelName (cast (size sz)))))
          sc' <- abstractedFrom n defs (suc sz) env scNF
          p' <- quotePi defs env ReturnsReducing sz p
-         dom' <- quoteArg defs env ReturnsReducing sz (toSharedLets dom)
-         pure (AbstractsPi fc x pfc c p' dom' sc')
-abstractedFrom _ defs sz env ty
-    = Unabstracted <$> quoteNF defs env ReturnsReducing sz (partsShareLets ty)
+         pure (AbstractsPi fc x pfc c p' sc')
+abstractedFrom _ _ _ _ _ = pure Unabstracted
 
 -- The binders a type opens: a Pi written there is one its value opens, so
 -- only what stands past the written ones is evaluated.
 abstractedIn : {auto _ : Ref Ctxt Defs} -> {0 vars : Scope} ->
                Nat -> Defs -> Env Term vars -> Term vars -> Core (Abstracted vars)
-abstractedIn Z _ _ tm = pure (Unabstracted tm)
-abstractedIn (S n) defs env (Bind fc x b@(Pi pfc c p dom) sc)
+abstractedIn Z _ _ _ = pure Unabstracted
+abstractedIn (S n) defs env (Bind fc x b@(Pi pfc c p _) sc)
     = do sc' <- abstractedIn n defs (b :: env) sc
          p' <- traverse (\t => quoteCleared defs env (toClosure defaultOpts env t)) p
-         pure (AbstractsPi fc x pfc c p' dom sc')
+         pure (AbstractsPi fc x pfc c p' sc')
 abstractedIn n defs env tm = abstractedFrom n defs zero env !(nf defs env tm)
 
 ||| The binders a closed type opens for a solution that abstracts `n`

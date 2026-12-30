@@ -162,12 +162,17 @@ checkLocal {vars} rigc elabinfo nest env fc nestdecls_in scope expty
         = INamespace fc ps (map setErased decls)
     setErased d = d
 
-getLocalTerm : {vars : _} -> FC -> Term vars -> List Name -> Core (Term vars)
-getLocalTerm fc f [] = pure f
-getLocalTerm {vars} fc f (a :: as)
-    = case isVar a vars of
-           Just v => getLocalTerm fc (App fc f (localOf fc Nothing v)) as
-           Nothing => throw (InternalError "Case Local failed")
+getLocalTerm : {vars : _} -> FC -> Term vars -> CaseArgs -> Core (Term vars)
+getLocalTerm {vars} fc f (Captured names args) = do
+  bindings <- resolve names
+  pure (apply fc f (map (instantiateAll bindings) args))
+  where
+    resolve : {0 vs : Scope} -> Subst (\_ => Name) vs [] -> Core (SubstEnv vs vars)
+    resolve [] = pure []
+    resolve (a :: ns) = case isVar a vars of
+      Just v => do rest <- resolve ns
+                   pure (localOf fc Nothing v :: rest)
+      Nothing => throw (InternalError "Case Local failed")
 
 export
 checkCaseLocal : {vars : _} ->
@@ -179,7 +184,7 @@ checkCaseLocal : {vars : _} ->
                  {auto o : Ref ROpts REPLOpts} ->
                  RigCount -> ElabInfo ->
                  NestedNames vars -> Env Term vars ->
-                 FC -> Name -> Name -> List Name -> RawImp ->
+                 FC -> Name -> Name -> CaseArgs -> RawImp ->
                  (expTy : Maybe (Glued vars)) ->
                  Core (Term vars, Glued vars)
 checkCaseLocal {vars} rig elabinfo nest env fc uname iname args sc expty
@@ -189,7 +194,7 @@ checkCaseLocal {vars} rig elabinfo nest env fc uname iname args sc expty
          let nt = getDefNameType def
          let name = Ref fc nt iname
          app <- getLocalTerm fc name args
-         log "elab.local" 5 $ "Updating case local " ++ show uname ++ " " ++ show args
+         log "elab.local" 5 $ "Updating case local " ++ show uname
          logTermNF "elab.local" 5 "To" env app
          let nest' = { names $= ((uname, (Just iname, nestedIn (\fc, nt => app))) ::) } nest
          check rig elabinfo nest' env sc expty

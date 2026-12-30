@@ -30,5 +30,9 @@ data Front : {0 k : Nat} -> Packet a k -> Type where
   More : (x : a) -> (xs : Packet a n) -> Front (Cons x xs)
 
 export
+observedTag : Nat
+observedTag = privateEquationTag
+
+export
 splitPacket : (xs : Packet a n) -> Front xs
 splitPacket xs = casePacket Front Done More xs

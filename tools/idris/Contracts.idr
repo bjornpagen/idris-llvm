@@ -108,19 +108,21 @@ runtimeShims =
   [ "runtime-api", "runtime-bigs", "runtime-checked", "runtime-doubles", "runtime-frame-stack"
   , "runtime-strings", "runtime-text", "runtime-utf8", "runtime-shard"
   , "big-cell", "big-past-gmp", "heap-region"
-  , "packet-boundary", "ordered-admission", "idris2ts", "idris2ts-browser"
+  , "ordered-admission", "idris2ts", "idris2ts-browser"
   , "page-size-mismatch", "runtime-commit-limit", "runtime-reactors", "no-environment", "builder-across-framed-calls" ]
 
 builtinShims : List String
-builtinShims = ["checker-cache", "checker-ttc-inputs", "package-builds", "wasm-library", "runtime-archive"] ++ runtimeShims
+builtinShims = ["checker-cache", "checker-ttc-inputs", "package-builds", "wasm-library", "runtime-archive", "packet-boundary"] ++ runtimeShims
 
-builtinCommand : String -> String -> String -> String -> String -> String -> Maybe (List String)
-builtinCommand tool "checker-cache" compiler packages _ _ = Just [tool, "checker-test", compiler, packages]
-builtinCommand tool "checker-ttc-inputs" compiler packages _ dir = Just [tool, "checker-inputs", compiler, packages, dir]
-builtinCommand tool "package-builds" compiler packages _ _ = Just [tool, "package-test", compiler, packages]
-builtinCommand tool "wasm-library" compiler packages _ _ = Just [tool, "wasm-check", compiler, packages]
-builtinCommand tool "runtime-archive" _ _ runtimeDir _ = Just [tool, "archive-test", runtimeDir ++ "/libidris_rt.a"]
-builtinCommand tool test compiler packages runtimeDir dir =
+builtinCommand : List String -> String -> String -> String -> String -> String -> String -> Maybe (List String)
+builtinCommand _ tool "checker-cache" compiler packages _ _ = Just [tool, "checker-test", compiler, packages]
+builtinCommand _ tool "checker-ttc-inputs" compiler packages _ dir = Just [tool, "checker-inputs", compiler, packages, dir]
+builtinCommand _ tool "package-builds" compiler packages _ _ = Just [tool, "package-test", compiler, packages]
+builtinCommand _ tool "wasm-library" compiler packages _ _ = Just [tool, "wasm-check", compiler, packages]
+builtinCommand _ tool "runtime-archive" _ _ runtimeDir _ = Just [tool, "archive-test", runtimeDir ++ "/libidris_rt.a"]
+builtinCommand flags tool "packet-boundary" compiler packages runtimeDir dir =
+  Just ([tool, "semantic-witness"] ++ (if elem "--checked" flags then ["--checked"] else []) ++ [compiler, packages, runtimeDir, dir])
+builtinCommand _ tool test compiler packages runtimeDir dir =
   if elem test runtimeShims
     then Just [tool, "runtime-test", test, compiler, packages, runtimeDir, dir]
     else Nothing
@@ -133,9 +135,9 @@ runBuiltinSubprocess : Tools -> String -> String -> String -> String -> IO Outco
 runBuiltinSubprocess tools test dir runtimeDir tmp = do
   self :: _ <- getArgs | [] => pure (Failed "missing tool path")
   tool <- fromMaybe self <$> getEnv "IDRIS_LLVM_TOOL"
-  let Just argv = builtinCommand tool test tools.compiler tools.packageRoot runtimeDir dir
+  let Just argv = builtinCommand tools.flags tool test tools.compiler tools.packageRoot runtimeDir dir
         | Nothing => pure (Failed ("unknown builtin contract: " ++ test))
-      budget = Limit tools.timer (fromMaybe (if isPrefixOf "idris2ts" test then 300 else 180) tools.timeout)
+      budget = Limit tools.timer (fromMaybe (if isPrefixOf "idris2ts" test || test == "packet-boundary" then 300 else 180) tools.timeout)
   Right res <- command budget ("builtin " ++ test) tmp argv | Left e => pure e
   case res.status of
     77 => pure (Unsupported !(text res.output))
@@ -191,7 +193,10 @@ suite start o build path args = do
   groups <- for (sort (lines found)) $ \entry => do
     let name = last (split (== '/') entry)
     -- The runtime scripts choose their own archive, so they run once.
-    script <- if not (elem "--checked" o.flags) then pure Nothing
+    -- `packet-boundary` (semantic-witness) runs in both checked and release passes.
+    let isChecked = elem "--checked" o.flags
+    script <- if name == "packet-boundary" then pure (Just (name ++ "/builtin"))
+              else if not isChecked then pure Nothing
               else if isJust (probe name) then pure (Just (name ++ "/upstream"))
               else if elem name builtinShims then pure (Just (name ++ "/builtin"))
               else if not !(exists (entry ++ "/run")) then pure Nothing

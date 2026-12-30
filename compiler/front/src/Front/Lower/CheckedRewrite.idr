@@ -25,12 +25,14 @@ import Core.TT
 import Core.TT.Binder
 import Core.TT.Primitive
 import Core.TT.Term
+import Data.DPair
 import Data.SortedMap
 import Data.List
 import Data.List.Elem
 import Data.List.Quantifiers
 import Data.List1
 import Data.Maybe
+import Data.Nat
 import Data.String
 import Decidable.Equality
 import Front.Builder
@@ -318,10 +320,6 @@ export
 applyNodeBoundaryAt : Instruction -> Ty -> ActiveValues -> ActiveValues
 applyNodeBoundaryAt ins ty act = maybe act (\bk => crossBoundary bk act) (boundaryOfNodeAt ins ty)
 
-export
-applyNodeBoundary : UOpNode -> ActiveValues -> ActiveValues
-applyNodeBoundary nd act = applyNodeBoundaryAt nd.instr nd.ty act
-
 stampScope : FnBuilder -> ActiveValues -> ActiveValues
 stampScope b = { actScope := Just (builderFrontier b) }
 
@@ -383,25 +381,23 @@ enqueueFresh (n :: ns) q seen = case NameMap.lookup n seen of
   Just () => enqueueFresh ns q seen
   Nothing => enqueueFresh ns (n :: q) (NameMap.insert n () seen)
 
-||| Enqueue-marked BFS over a finite graph whose node universe bounds the
-||| traversal. Each reachable vertex enters the worklist at most once even on
-||| complete graphs (`K_V`); fails closed if an edge leaves the finite universe.
-public export
-reachGraph : (Name -> List Name) -> List Name -> List Name -> Either Name (NameMap ())
-reachGraph neighbors universe starts =
-  let allowed = NameMap.fromList (map (\n => (n, ())) universe)
-      (q0, seen0) = enqueueFresh starts [] NameMap.empty
-  in go allowed (length universe) q0 seen0
+-- A vertex is marked on enqueue, so the number of distinct vertices
+-- bounds all removals even for a dense graph. No implicit leaves.
+reachIn : NameMap (List Name) -> Nat -> List Name -> Either Name (NameMap ())
+reachIn adjacency size starts =
+  let (q, seen) = enqueueFresh starts [] NameMap.empty in go size q seen
   where
-    go : NameMap () -> Nat -> List Name -> NameMap () -> Either Name (NameMap ())
-    go _ _ [] seen = Right seen
-    go _ Z (x :: _) _ = Left x
-    go allowed (S k) (x :: xs) seen =
-      case NameMap.lookup x allowed of
-        Nothing => Left x
-        Just () =>
-          let (q1, seen1) = enqueueFresh (neighbors x) xs seen
-          in go allowed k q1 seen1
+    go : Nat -> List Name -> NameMap () -> Either Name (NameMap ())
+    go _ [] seen = Right seen
+    go Z (x :: _) _ = Left x
+    go (S k) (x :: xs) seen = do
+      Just ns <- pure (NameMap.lookup x adjacency) | Nothing => Left x
+      let (q, seen') = enqueueFresh ns xs seen
+      go k q seen'
+
+export
+reachGraph : (Name -> List Name) -> List Name -> List Name -> Either Name (NameMap ())
+reachGraph neighbors universe = reachIn (NameMap.fromList (map (\n => (n, neighbors n)) universe)) (length universe)
 
 -- Locality, purity and re-entry traverse different edges. All three must
 -- resolve every vertex, including the last callee with no outgoing edges.
@@ -429,20 +425,24 @@ checkClosure rName starts step = do
 ||| or incomplete traversal in one enqueue-marked pass.
 buildAcyclicReach : List (Name, List Name) -> Either RewriteReject (NameMap (NameMap ()))
 buildAcyclicReach edges =
-  let adj = foldl (\m, (u, vs) => NameMap.insert u (vs ++ fromMaybe [] (NameMap.lookup u m)) m) NameMap.empty edges
-      step : Name -> List Name
-      step n = fromMaybe [] (NameMap.lookup n adj)
-      nodes = NameMap.keys adj
-  in go step nodes nodes NameMap.empty
+  let adjacency = foldl addEdges NameMap.empty edges
+      rows = NameMap.toList adjacency
+  in go (reachIn adjacency (length rows)) rows NameMap.empty
   where
-    go : (Name -> List Name) -> List Name -> List Name -> NameMap (NameMap ()) -> Either RewriteReject (NameMap (NameMap ()))
-    go _ _ [] acc = Right acc
-    go step universe (u :: us) acc = case reachGraph step universe (step u) of
+    -- Both endpoints belong to the precedence graph. A head that only
+    -- occurs on a right-hand side is a declared sink with rank zero.
+    addEdges : NameMap (List Name) -> (Name, List Name) -> NameMap (List Name)
+    addEdges rows (u, vs) =
+      foldl (\acc, v => NameMap.insertWith (++) v [] acc) (NameMap.insertWith (++) u vs rows) vs
+
+    go : (List Name -> Either Name (NameMap ())) -> List (Name, List Name) -> NameMap (NameMap ()) -> Either RewriteReject (NameMap (NameMap ()))
+    go _ [] acc = Right acc
+    go close ((u, vs) :: us) acc = case close vs of
       Left stopped => reject u (RjReachabilityIncomplete stopped) ("incomplete reachability at " ++ show stopped)
       Right reached =>
         if isJust (NameMap.lookup u reached)
           then reject u (RjPrecedenceCycle u) ("precedence cycle involving " ++ show u)
-          else go step universe us (NameMap.insert u reached acc)
+          else go close us (NameMap.insert u reached acc)
 
 ------------------------------------------------------------------------
 -- 3. Exhaustive Primitive Purity & First-Order Type Classification
@@ -705,22 +705,14 @@ mutual
         (t, dag2) = internArgs ps dag1
     in (h :: t, dag2)
 
-0 lteReflNat : {0 n : Nat} -> LTE n n
-lteReflNat {n = Z}   = LTEZero
-lteReflNat {n = S _} = LTESucc lteReflNat
-
-0 lteTransNat : {0 a, b, c : Nat} -> LTE a b -> LTE b c -> LTE a c
-lteTransNat LTEZero     _           = LTEZero
-lteTransNat (LTESucc x) (LTESucc y) = LTESucc (lteTransNat x y)
-
 0 ltPlusLeft : {0 si, i, j : Nat} -> LT si i -> LT (si + j) (i + j)
-ltPlusLeft lt = plusLteMonotone lt lteReflNat
+ltPlusLeft lt = plusLteMonotone lt reflexive
 
 0 ltPlusRight : {0 i, tj, j : Nat} -> LT tj j -> LT (i + tj) (i + j)
-ltPlusRight {i} {tj} tjLt = rewrite plusSuccRightSucc i tj in plusLteMonotone lteReflNat tjLt
+ltPlusRight {i} {tj} tjLt = rewrite plusSuccRightSucc i tj in plusLteMonotone reflexive tjLt
 
 0 ltPlusBoth : {0 si, i, tj, j : Nat} -> LT si i -> LT tj j -> LT (si + tj) (i + j)
-ltPlusBoth siLt tjLt = lteTransNat (ltPlusLeft siLt) (lteSuccLeft (ltPlusRight tjLt))
+ltPlusBoth siLt tjLt = transitive (ltPlusLeft siLt) (lteSuccLeft (ltPlusRight tjLt))
 
 mutual
   0 evalDAGKey : PrecOrder -> DAGTable -> (i : Nat) ->
@@ -856,10 +848,6 @@ lookupGtMemo i j memo = case SortedMap.lookup (i, j) memo of
     _ => Nothing
   Nothing => Nothing
 
-0 lengthMap : (fn : a -> b) -> (xs : List a) -> length (map fn xs) = length xs
-lengthMap _  [] = Refl
-lengthMap fn (_ :: xs) = cong S (lengthMap fn xs)
-
 0 mkSameLpo : {0 k1, k2 : AppKind} -> {0 r1, r2 : Nat} -> {0 a, b : List NatPat} ->
               k1 = k2 -> r1 = r2 -> length a = length b -> LexLpoLT b a ->
               AllLpoLT b (NPApp k1 r1 a) -> LpoLT (NPApp k2 r2 b) (NPApp k1 r1 a)
@@ -883,7 +871,7 @@ cmpGtAcc i j (Access rec) state = decide state
     findSub recF (BKCons cx xLT xs) st = case decEq j cx of
       Yes eq => (YesLpo (Left (rewrite eq in Here)), st)
       No _ =>
-        let (gtR, st1) = cmpGtAcc cx j (recF (cx + j) (ltPlusLeft xLT)) st
+        let (gtR, st1) = cmpGtAcc cx j (recF (cx + j) (ltPlusLeft {j} xLT)) st
         in case gtR of
           IsLpo sub => (YesLpo (Right (dagPat o t cx ** (Here, sub))), st1)
           NotLpo =>
@@ -897,7 +885,7 @@ cmpGtAcc i j (Access rec) state = decide state
                (LpoOpt (AllLpoLT (map (dagPat o t) xs) (dagPat o t i)), GtMemo o t)
     checkAll _ BKNil st = (YesLpo AllNil, st)
     checkAll recF (BKCons cx xLT xs) st =
-      let (hr, st1) = cmpGtAcc i cx (recF (i + cx) (ltPlusRight xLT)) st
+      let (hr, st1) = cmpGtAcc i cx (recF (i + cx) (ltPlusRight {i} xLT)) st
       in case hr of
         NotLpo => (NoLpo, st1)
         IsLpo h =>
@@ -981,7 +969,7 @@ cmpGtAcc i j (Access rec) state = decide state
                                      in case allRes of
                                           NoLpo => saveGt i j NotLpo st3
                                           YesLpo allP =>
-                                            let 0 pLen = trans (lengthMap _ ss) (trans lenEq (sym (lengthMap _ ts)))
+                                            let 0 pLen = trans (lengthMap ss) (trans lenEq (sym (lengthMap ts)))
                                             in saveGt i j
                                                  (IsLpo (rewrite eqI in rewrite eqJ in mkSameLpo kEq rkEq pLen lex (rewrite sym eqI in allP))) st3
                         else tryRank k f eqI kt g bkT eqJ st1
@@ -1850,8 +1838,18 @@ mutual
     matchActivePat admit b act p u env >>= matchActiveList admit b act ps us
   matchActiveList _ _ _ _ _ _ = Nothing
 
+||| Parameter ownership modes a rewritten tail call may forward without
+||| introducing borrow-lifetime evidence. Admits `Owned` and linear `Unique`
+||| (matching `RuleBinder.OnceArg`), strictly rejects `Borrow`.
+public export
+passableParamMode : OwnershipMode -> Bool
+passableParamMode Owned  = True
+passableParamMode Unique = True
+passableParamMode Borrow = False
+
 ||| Sealed output certificate constructed ONLY when a rewrite result satisfies
-||| the expected result type and (for tail calls) the exact owned parameter ABI.
+||| the expected result type and (for tail calls) function-return placement and
+||| a non-borrowed parameter ABI (`Owned`/`Unique`).
 export
 data CheckedOut : (pos : CallDest) -> (expTy : Ty) -> Type where
   CheckedExpr      : (u : UOpId) -> (b : FnBuilder) ->
@@ -1861,16 +1859,17 @@ data CheckedOut : (pos : CallDest) -> (expTy : Ty) -> Type where
                      (0 tyOk : (tyOfNode b u == Just expTy) = True) ->
                      CheckedOut DestTail expTy
   CheckedTailCall  : (fnInfo : FnInfo) -> (uids : List UOpId) -> (b : FnBuilder) ->
+                     (0 inFn : returnsFromFn b = True) ->
                      (0 retOk : (fnInfo.retTy == expTy) = True) ->
-                     (0 ownOk : Prelude.all (\(_, m) => m == Owned) fnInfo.paramTys = True) ->
+                     (0 ownOk : Prelude.all (\(_, m) => passableParamMode m) fnInfo.paramTys = True) ->
                      (0 argOk : (traverse (tyOfNode b) uids == Just (map Builtin.fst fnInfo.paramTys)) = True) ->
                      CheckedOut DestTail expTy
 
 export
 checkedOutValue : CheckedOut pos expTy -> CallOut pos
-checkedOutValue (CheckedExpr u b _)             = (u, b)
-checkedOutValue (CheckedTailYield u b _)        = (YieldValue u, b)
-checkedOutValue (CheckedTailCall fi us b _ _ _) = (TailTo fi us, b)
+checkedOutValue (CheckedExpr u b _)               = (u, b)
+checkedOutValue (CheckedTailYield u b _)          = (YieldValue u, b)
+checkedOutValue (CheckedTailCall fi us b _ _ _ _) = (TailTo fi us, b)
 
 invalidRewriteErr : FC -> String -> FrontErr
 invalidRewriteErr fc msg =
@@ -1884,13 +1883,15 @@ mkCheckedVal fc pos expTy u b with (tyOfNode b u == Just expTy) proof eq
 
 mkCheckedTailCall : FC -> (expTy : Ty) -> (fi : FnInfo) -> (uids : List UOpId) -> (b : FnBuilder) ->
                     Either FrontErr (CheckedOut DestTail expTy)
-mkCheckedTailCall fc expTy fi uids b with (fi.retTy == expTy) proof rEq
-  _ | False = Left (invalidRewriteErr fc ("rewrite tail call return type mismatch; expected " ++ show expTy))
-  _ | True with (Prelude.all (\(_, m) => m == Owned) fi.paramTys) proof oEq
-    _ | False = Left (invalidRewriteErr fc "rewrite tail call requires owned parameters")
-    _ | True with (traverse (tyOfNode b) uids == Just (map Builtin.fst fi.paramTys)) proof aEq
-      _ | False = Left (invalidRewriteErr fc "rewrite tail call argument types do not match callee ABI")
-      _ | True  = Right (CheckedTailCall fi uids b rEq oEq aEq)
+mkCheckedTailCall fc expTy fi uids b with (returnsFromFn b) proof inFn
+  _ | False = Left (invalidRewriteErr fc "rewrite tail call requires a function return region")
+  _ | True with (fi.retTy == expTy) proof rEq
+    _ | False = Left (invalidRewriteErr fc ("rewrite tail call return type mismatch; expected " ++ show expTy))
+    _ | True with (Prelude.all (\(_, m) => passableParamMode m) fi.paramTys) proof oEq
+      _ | False = Left (invalidRewriteErr fc "rewrite tail call rejects borrowed parameters")
+      _ | True with (traverse (tyOfNode b) uids == Just (map Builtin.fst fi.paramTys)) proof aEq
+        _ | False = Left (invalidRewriteErr fc "rewrite tail call argument types do not match callee ABI")
+        _ | True  = Right (CheckedTailCall fi uids b inFn rEq oEq aEq)
 
 ||| Outcome of single-site rewriting: distinguishes clean non-match,
 ||| valid checked rewrite, and explicit invalid emission.
@@ -1903,11 +1904,11 @@ data SiteNormResult : (pos : CallDest) -> (expTy : Ty) -> Type where
 ||| Single application kernel for both `DestExpr` and `DestTail`.
 ||| Returns `(boundaryReset, stepsApplied, result)`. Rules are already proved
 ||| strictly LPO-decreasing and non-weight-expanding at admission time.
-export covering
-applyRewriteKernel : {0 world : CheckedWorld} -> (pos : CallDest) -> CheckedRuleSet -> RewriteHooks world ->
-                     ActiveValues -> RewriteSite -> FnBuilder ->
-                     LowerM {world} (Bool, Nat, Maybe (CallOut pos, ActiveValues))
-applyRewriteKernel pos rs hooks rawAct site b0 = do
+covering
+applyRewriteKernelChk : {0 world : CheckedWorld} -> (pos : CallDest) -> CheckedRuleSet -> RewriteHooks world ->
+                        ActiveValues -> (site : RewriteSite) -> FnBuilder ->
+                        LowerM {world} (Bool, Nat, Maybe (CheckedOut pos site.expectedTy, ActiveValues))
+applyRewriteKernelChk pos rs hooks rawAct site b0 = do
   let (reset, act0) = syncActive False b0 rawAct
   if isNil rs.allRules || requiresPassage site.callee || not (all (isJust . tyOfNode b0) site.rtUids)
     then ok (reset, 0, Nothing)
@@ -1919,8 +1920,7 @@ applyRewriteKernel pos rs hooks rawAct site b0 = do
         else bindL (stepSite pos admit site act0 b0) $ \case
             SiteNoMatch   => ok (reset, 0, Nothing)
             SiteInvalid err => failE err
-            SiteRewritten out act1 steps =>
-              ok (reset, steps, Just (checkedOutValue out, act1))
+            SiteRewritten out act1 steps => ok (reset, steps, Just (out, act1))
   where
     lookupErased : List (Nat, ErasedArg) -> FOPat -> Maybe ErasedArg
     lookupErased sub (PVar v) = lookup v sub
@@ -1962,13 +1962,12 @@ applyRewriteKernel pos rs hooks rawAct site b0 = do
             then pure (map (\chk => (chk, act, 0)) (mkCheckedVal fc p wantTy u b))
             else failE (invalidRewriteErr fc "rewrite variable binding type mismatch")
         Nothing => failE (invalidRewriteErr fc "rewrite RHS references unbound runtime variable")
-      emitRHS p _ fc _ _ wantTy (PConst c) b act = case constToUOp c of
-        Just cv =>
-          if constTy cv == wantTy then
-            let (u, b1) = emitConst cv b
-            in pure (map (\chk => (chk, recordConstVal b1 u c wantTy act, 0)) (mkCheckedVal fc p wantTy u b1))
+      emitRHS p _ fc _ _ wantTy (PConst c) b act =
+        bindL (lowerConstant fc c b) $ \lc =>
+          if constTy lc.constVal == wantTy then
+            pure (map (\chk => (chk, recordConstVal lc.constBuilder lc.constUid c wantTy act, 0))
+                      (mkCheckedVal fc p wantTy lc.constUid lc.constBuilder))
           else failE (invalidRewriteErr fc "rewrite constant type mismatch")
-        Nothing => failE (invalidRewriteErr fc "rewrite constant cannot be lowered to UOp")
       emitRHS p admit fc erSub rtSub wantTy (PApp KCon cn es rsArgs) b act =
         case traverse (lookupErased erSub) es of
           Nothing => failE (invalidRewriteErr fc ("rewrite constructor " ++ show cn ++ " has unbound erased arg"))
@@ -1986,7 +1985,7 @@ applyRewriteKernel pos rs hooks rawAct site b0 = do
             bindL (hooks.resolveFn fc fn (map (.erStat) pairs)) $ \case
               Nothing => failE (invalidRewriteErr fc ("rewrite callee " ++ show fn ++ " could not be resolved"))
               Just fnInfo =>
-                if fnInfo.retTy /= wantTy || not (Prelude.all (\(_, m) => m == Owned) fnInfo.paramTys)
+                if fnInfo.retTy /= wantTy || not (Prelude.all (\(_, m) => passableParamMode m) fnInfo.paramTys)
                   then failE (invalidRewriteErr fc ("rewrite callee " ++ show fn ++ " ABI mismatch"))
                   else bindL (emitArgs admit fc erSub rtSub rsArgs (map Builtin.fst fnInfo.paramTys) b act) $ \(aUids, b1, act1, sArg) =>
                     bindL (stepSite p admit (MkRewriteSite fc fn pairs aUids wantTy) act1 b1) $ \case
@@ -1996,6 +1995,17 @@ applyRewriteKernel pos rs hooks rawAct site b0 = do
                         DestTail => pure (map (\chk => (chk, act1, sArg)) (mkCheckedTailCall fc wantTy fnInfo aUids b1))
                         DestExpr => bindL (pure (emitCall (fcToLoc fc) fnInfo aUids b1)) $ \(u, b2) =>
                           pure (map (\chk => (chk, recordPureCall b2 u fn pairs aUids wantTy act1, sArg)) (mkCheckedVal fc DestExpr wantTy u b2))
+
+||| Single application kernel for both `DestExpr` and `DestTail`.
+||| Returns `(boundaryReset, stepsApplied, result)`. Rules are already proved
+||| strictly LPO-decreasing and non-weight-expanding at admission time.
+export covering
+applyRewriteKernel : {0 world : CheckedWorld} -> (pos : CallDest) -> CheckedRuleSet -> RewriteHooks world ->
+                     ActiveValues -> (site : RewriteSite) -> FnBuilder ->
+                     LowerM {world} (Bool, Nat, Maybe (CallOut pos, ActiveValues))
+applyRewriteKernel pos rs hooks rawAct site b0 =
+  map (map (\(r, s, m) => (r, s, map (\(out, a) => (checkedOutValue out, a)) m)))
+      (applyRewriteKernelChk pos rs hooks rawAct site b0)
 
 ||| Single callback entrypoint delegating directly to `applyRewriteKernel`.
 export covering
@@ -2062,14 +2072,13 @@ runSessionRewrite pos rw hooks fc fullN callArgs sArgs lenv rtUids expTy b0 = do
                      Just _ => extractErasedArgs (Just sArgs) fullN callArgs lenv
       | Nothing => let (_, act0) = syncActive False b0 sess.rwActive
                    in put RW @{rw} ({ rwActive := stampScope b0 act0 } sess) >> ok Nothing
-    let site = MkRewriteSite fc fullN erArgs rtUids expTy
-    bindL (applyRewriteKernel pos sess.rwRules hooks sess.rwActive site b0) $ \(_, _, res) => case res of
+    bindL (applyRewriteKernelChk pos sess.rwRules hooks sess.rwActive (MkRewriteSite fc fullN erArgs rtUids expTy) b0) $ \(_, _, res) => case res of
       Nothing => let (_, act0) = syncActive False b0 sess.rwActive
                  in put RW @{rw} ({ rwActive := stampScope b0 act0 } sess) >> ok Nothing
       Just (out, act1) => do
         let nextAct = case pos of DestExpr => act1; DestTail => emptyActive
         put RW @{rw} ({ rwActive := nextAct } sess)
-        ok (Just out)
+        ok (Just (checkedOutValue out))
 
 covering
 recordSessionApp : {0 world : CheckedWorld} -> Ref RW RewriteSession -> Maybe (List StaticArg) ->

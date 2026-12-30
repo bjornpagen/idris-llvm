@@ -55,9 +55,6 @@ metalArity n = MetalDevice (BadArity n.nodeId n.op (length n.src))
 export
 mslType : Ty -> String
 mslType TBool = "bool"
-mslType TF8E4M3 = "uchar"
-mslType TF8E5M2 = "uchar"
-mslType (TPacked4 _) = "uchar"
 mslType (TVec n el) =
   let t = mslType el
   in if n == 2 || n == 3 || n == 4 then t ++ show n else "array<" ++ t ++ ", " ++ show n ++ ">"

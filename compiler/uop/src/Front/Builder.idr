@@ -28,7 +28,6 @@ import Core.TT.Var
 import Core.TTC
 import Data.Buffer
 import Data.DPair
-import Data.IORef
 import Data.List
 import Data.List1
 import Data.List.Elem
@@ -58,7 +57,6 @@ import public UOp.ExtSym
 import UOp.Module
 import UOp.Op
 import UOp.Proofs.Alu
-import UOp.Pass.Rewrite.Pure
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
@@ -235,26 +233,9 @@ record FnInfo where
   retTy       : Ty
 
 public export
-decEqParam : (a, b : (Ty, OwnershipMode)) -> Dec (a = b)
-decEqParam (t1, m1) (t2, m2) = case (decEqTy t1 t2, decEq m1 m2) of
-  (Yes Refl, Yes Refl) => Yes Refl
-  (No neq, _)          => No (\eq => neq (cong fst eq))
-  (_, No neq)          => No (\eq => neq (cong snd eq))
-
-public export
-decEqParams : (xs, ys : List (Ty, OwnershipMode)) -> Dec (xs = ys)
-decEqParams [] [] = Yes Refl
-decEqParams (x :: xs) (y :: ys) = case (decEqParam x y, decEqParams xs ys) of
-  (Yes Refl, Yes Refl) => Yes Refl
-  (No neq, _)          => No (\Refl => neq Refl)
-  (_, No neq)          => No (\Refl => neq Refl)
-decEqParams [] (_ :: _) = No (\Refl impossible)
-decEqParams (_ :: _) [] = No (\Refl impossible)
-
-public export
 decEqFnInfo : (a, b : FnInfo) -> Dec (a = b)
 decEqFnInfo (MkFnInfo i1 n1 p1 r1) (MkFnInfo i2 n2 p2 r2) =
-  case (decEq i1 i2, decEq n1 n2, decEqParams p1 p2, decEqTy r1 r2) of
+  case (decEq i1 i2, decEq n1 n2, decEqParamList p1 p2, decEqTy r1 r2) of
     (Yes Refl, Yes Refl, Yes Refl, Yes Refl) => Yes Refl
     (No neq, _, _, _) => No (\eq => neq (cong (.fnId) eq))
     (_, No neq, _, _) => No (\eq => neq (cong (.mangledName) eq))
@@ -1220,13 +1201,6 @@ nodeFieldSlot : Instruction -> Maybe Nat
 nodeFieldSlot (InstField _ _ fidx) = Just fidx
 nodeFieldSlot _                    = Nothing
 
-||| Relocate an occurrence kind under a region renaming and operand substitution `σ`.
-public export
-remapKind : (RegionId -> RegionId) -> (UOpId -> UOpId) -> OccurrenceKind -> OccurrenceKind
-remapKind renR σ@_ (OccFormal r u)    = OccFormal (renR r) (σ u)
-remapKind renR σ@_ (OccNode r u f)    = OccNode (renR r) (σ u) f
-remapKind renR σ@_ (OccTailExit r u)  = OccTailExit (renR r) (σ u)
-
 ||| Licensed crossing subject bound to every lowered occurrence.
 public export
 record CarrierSubject where
@@ -1280,13 +1254,6 @@ occOperand orig = case orig.occKind of
   OccTailExit _ u  => u
 
 public export
-occDefRegion : OccurrenceOrigin -> RegionId
-occDefRegion orig = case orig.occKind of
-  OccFormal r _    => r
-  OccNode r _ _    => r
-  OccTailExit r _  => r
-
-public export
 occField : OccurrenceOrigin -> Maybe Nat
 occField orig = case orig.occKind of
   OccNode _ _ f => f
@@ -1334,10 +1301,6 @@ orderedUses (NestedUse _ prior site nested _) rest =
 export
 carrierOrigin : CarrierOutcome -> OccurrenceOrigin
 carrierOrigin (Kept orig _) = orig
-
-export
-carrierKind : CarrierOutcome -> OccurrenceKind
-carrierKind = occKind . carrierOrigin
 
 export
 relocateCarrier : FnId -> CarrierOutcome -> CarrierOutcome
@@ -1717,17 +1680,6 @@ transportEntriesValid getOrig rebind before after seenIn seenOut (x :: xs) ((c, 
                         (transportEntriesValid getOrig rebind before after (originSiteKey (getOrig x) :: seenIn) seenOut' xs fs rest hr)
 
 export
-0 transportBodyOutcomesValid : (before, after : FnGraph) ->
-                             (usesBefore : List CarrierOutcome) ->
-                             (fates : List (OccurrenceOrigin, UseFate)) ->
-                             (usesAfter : List CarrierOutcome) ->
-                             transportBodyOutcomes before after usesBefore fates = Right usesAfter ->
-                             allValidUses after usesAfter = True
-transportBodyOutcomesValid before after usesBefore fates usesAfter eq with (before.fnId == after.fnId)
-  _ | False = absurd eq
-  _ | True  = transportEntriesValid carrierOrigin rebindOutcomeKind before after [] [] usesBefore fates usesAfter eq
-
-export
 0 transportBodyUsesValid : (before, after : FnGraph) ->
                          (usesBefore : List OccurrenceOrigin) ->
                          (fates : List (OccurrenceOrigin, UseFate)) ->
@@ -1737,37 +1689,6 @@ export
 transportBodyUsesValid before after usesBefore fates usesAfter eq with (before.fnId == after.fnId)
   _ | False = absurd eq
   _ | True  = transportEntriesValid id rebindSite before after [] [] usesBefore fates usesAfter eq
-
-0 relocateOutcomesGoValid : (place : FnId -> Either WireError FnId) -> (before, after : FnGraph) ->
-                            (seen : List OriginSiteKey) -> (xs : List CarrierOutcome) ->
-                            (out : List CarrierOutcome) ->
-                            relocateOutcomesGo place before after seen xs = Right out ->
-                            allValidUses after out = True
-relocateOutcomesGoValid _ _ _ _ [] _ Refl = Refl
-relocateOutcomesGoValid place before after seen (u :: us) out eq
-    with (elem (originSiteKey (carrierOrigin u)) seen)
-  _ | True = absurd eq
-  _ | False with (validOccurrence before (carrierOrigin u))
-    _ | False = absurd eq
-    _ | True with (siteRelocated place before after (carrierOrigin u).occKind)
-      _ | False = absurd eq
-      _ | True with (validOccurrence after (carrierOrigin (relocateCarrier after.fnId u))) proof hv
-        _ | False = absurd eq
-        _ | True with (relocateOutcomesGo place before after (originSiteKey (carrierOrigin u) :: seen) us) proof hr
-          _ | Left _ = absurd eq
-          _ | Right rest = case eq of
-              Refl => rewrite hv in relocateOutcomesGoValid place before after (originSiteKey (carrierOrigin u) :: seen) us rest hr
-
-export
-0 relocateBodyOutcomesValid : (place : FnId -> Either WireError FnId) -> (before, after : FnGraph) ->
-                            (usesBefore, usesAfter : List CarrierOutcome) ->
-                            relocateBodyOutcomes place before after usesBefore = Right usesAfter ->
-                            allValidUses after usesAfter = True
-relocateBodyOutcomesValid place before after usesBefore usesAfter eq with (place before.fnId)
-  _ | Left _ = absurd eq
-  _ | Right f with (f == after.fnId)
-    _ | False = absurd eq
-    _ | True  = relocateOutcomesGoValid place before after [] usesBefore usesAfter eq
 
 ||| Sealed evidence carrying licensed `CarrierOutcome`s across body identity,
 ||| function-ID relocation, single-step checked edits, and sequential composition.
@@ -1787,22 +1708,10 @@ data CarriedUses : (0 before, after : FnGraph) ->
   UsesChained   : CarriedUses f g u0 u1 -> CarriedUses g h u1 u2 ->
                   CarriedUses f h u0 u2
 
-public export
-record AuthorizedBodyEdit (0 before : FnGraph) (0 usesBefore : List CarrierOutcome) where
-  constructor MkAuthorizedBodyEdit
-  editedGraph    : FnGraph
-  editedOutcomes : List CarrierOutcome
-  0 carried      : CarriedUses before editedGraph usesBefore editedOutcomes
-
 export
 0 chainCarried : CarriedUses f g u0 u1 -> CarriedUses g h u1 u2 -> CarriedUses f h u0 u2
 chainCarried = UsesChained
 
-export
-keepBodyEdit : (fg : FnGraph) -> (uses : List CarrierOutcome) -> AuthorizedBodyEdit fg uses
-keepBodyEdit fg uses = MkAuthorizedBodyEdit fg uses (UsesUnchanged Refl)
-
-export
 authorizeBodyEdit : (before, after : FnGraph) -> (usesBefore : List CarrierOutcome) ->
                     (fates : List (OccurrenceOrigin, UseFate)) ->
                     Either TransportError (u1 : List CarrierOutcome ** CarriedUses before after usesBefore u1)
@@ -1818,19 +1727,16 @@ relocateBodyEdit place before after usesBefore with (relocateBodyOutcomes place 
   _ | Left err = Left err
   _ | Right u1 = Right (u1 ** UsesRelocated place eq)
 
-||| Single-construction node-annotation editor: applies `adjust` once and
-||| derives exact `UseSurvived`/`UseReplaced` fates for every carried outcome.
+||| Single-pass node-annotation authorization: reuses the already-built `after`
+||| graph instead of allocating a second `{ nodes $= map adjust } before` copy.
 export
-annotateBodyEdit : (before : FnGraph) -> (adjust : UOpNode -> UOpNode) ->
-                   (usesBefore : List CarrierOutcome) ->
-                   Either TransportError (AuthorizedBodyEdit before usesBefore)
-annotateBodyEdit before adjust usesBefore =
-  let after = { nodes $= map adjust } before
-      fates = map (\u => let o = carrierOrigin u
+authorizeAnnotatedEdit : (before, after : FnGraph) -> (usesBefore : List CarrierOutcome) ->
+                         Either TransportError (u1 : List CarrierOutcome ** CarriedUses before after usesBefore u1)
+authorizeAnnotatedEdit before after usesBefore =
+  let fates = map (\u => let o = carrierOrigin u
                          in (o, if sitePreserved before after o.occKind then UseSurvived else UseReplaced o.occKind))
                   usesBefore
-  in map (\(u1 ** step) => MkAuthorizedBodyEdit after u1 step)
-         (authorizeBodyEdit before after usesBefore fates)
+  in authorizeBodyEdit before after usesBefore fates
 
 public export
 substituteFates : (a -> OccurrenceOrigin) -> (oldKind, newKind : OccurrenceKind) ->
@@ -1844,91 +1750,43 @@ cloneFates : (a -> OccurrenceOrigin) -> (srcKind, k1, k2 : OccurrenceKind) -> Li
 cloneFates getOrig srcKind k1 k2 ks =
   map (\x => let o = getOrig x in (o, if o.occKind == srcKind then UseCloned k1 k2 ks else UseSurvived))
 
+-- Shared pure `Constant` -> normalized `ConstVal` conversion.
+-- Only `Db` requires buffer bit conversion (`encodeDoubleBits`).
 public export
-eliminateFates : (a -> OccurrenceOrigin) -> (deadKind : OccurrenceKind) ->
-                 List a -> List (OccurrenceOrigin, UseFate)
-eliminateFates getOrig deadKind =
-  map (\x => let o = getOrig x in (o, if o.occKind == deadKind then UseEliminated else UseSurvived))
+normConstVal : ConstVal -> ConstVal
+normConstVal (CBits w s n) = CBits w s (maskBits w n)
+normConstVal cv            = cv
 
-||| Replace every origin at `oldKind` with `newKind` (keeping distinct source
-||| origins separate even when they share `newKind`) and verify all others survive.
-export
-substituteBodyEdit : (before, after : FnGraph) -> (oldKind, newKind : OccurrenceKind) ->
-                     (usesBefore : List CarrierOutcome) ->
-                     Either TransportError (u1 : List CarrierOutcome ** CarriedUses before after usesBefore u1)
-substituteBodyEdit before after oldKind newKind usesBefore =
-  authorizeBodyEdit before after usesBefore (substituteFates carrierOrigin oldKind newKind usesBefore)
-
-||| Clone every origin at `srcKind` independently across `k1 :: k2 :: ks`
-||| without combining separate source origins; verify all others survive.
-export
-cloneBodyEdit : (before, after : FnGraph) -> (srcKind, k1, k2 : OccurrenceKind) ->
-                (ks : List OccurrenceKind) -> (usesBefore : List CarrierOutcome) ->
-                Either TransportError (u1 : List CarrierOutcome ** CarriedUses before after usesBefore u1)
-cloneBodyEdit before after srcKind k1 k2 ks usesBefore =
-  authorizeBodyEdit before after usesBefore (cloneFates carrierOrigin srcKind k1 k2 ks usesBefore)
-
-||| Eliminate only origins at genuinely dead and unreferenced `deadKind`;
-||| verify all other origins survive unchanged.
-export
-eliminateBodyEdit : (before, after : FnGraph) -> (deadKind : OccurrenceKind) ->
-                    (usesBefore : List CarrierOutcome) ->
-                    Either TransportError (u1 : List CarrierOutcome ** CarriedUses before after usesBefore u1)
-eliminateBodyEdit before after deadKind usesBefore =
-  authorizeBodyEdit before after usesBefore (eliminateFates carrierOrigin deadKind usesBefore)
-
-||| Precise structural eliminator over sealed `CarriedUses`.
-export
-0 elimCarriedUses :
-  {0 p : (before, after : FnGraph) -> (u0, u1 : List CarrierOutcome) -> Type} ->
-  ({0 f, g : FnGraph} -> {0 u : List CarrierOutcome} -> (0 same : g = f) -> p f g u u) ->
-  ({0 f, g : FnGraph} -> {0 u0, u1 : List CarrierOutcome} ->
-   (0 place : FnId -> Either WireError FnId) ->
-   (0 exact : relocateBodyOutcomes place f g u0 = Right u1) -> p f g u0 u1) ->
-  ({0 f, g : FnGraph} -> {0 u0, u1 : List CarrierOutcome} ->
-   (0 fates : List (OccurrenceOrigin, UseFate)) ->
-   (0 exact : transportBodyOutcomes f g u0 fates = Right u1) -> p f g u0 u1) ->
-  ({0 f, g, h : FnGraph} -> {0 u0, u1, u2 : List CarrierOutcome} ->
-   p f g u0 u1 -> p g h u1 u2 -> p f h u0 u2) ->
-  {0 before, after : FnGraph} -> {0 u0, u1 : List CarrierOutcome} ->
-  CarriedUses before after u0 u1 -> p before after u0 u1
-elimCarriedUses onSame _ _ _ (UsesUnchanged same) = onSame same
-elimCarriedUses _ onReloc _ _ (UsesRelocated place exact) = onReloc place exact
-elimCarriedUses _ _ onEdit _ (UsesEdited fates exact) = onEdit fates exact
-elimCarriedUses onSame onReloc onEdit onChain (UsesChained l r) =
-  onChain (elimCarriedUses onSame onReloc onEdit onChain l)
-          (elimCarriedUses onSame onReloc onEdit onChain r)
-
-export
-0 carriedUsesValid : {0 before, after : FnGraph} -> {0 u0, u1 : List CarrierOutcome} ->
-                     CarriedUses before after u0 u1 ->
-                     allValidUses before u0 = True ->
-                     allValidUses after u1 = True
-carriedUsesValid (UsesUnchanged Refl) ok0 = ok0
-carriedUsesValid (UsesRelocated place exact) _ =
-  relocateBodyOutcomesValid place before after u0 u1 exact
-carriedUsesValid (UsesEdited fates exact) _ =
-  transportBodyOutcomesValid before after u0 fates u1 exact
-carriedUsesValid (UsesChained l r) ok0 =
-  carriedUsesValid r (carriedUsesValid l ok0)
-
--- Shared pure `Constant` -> `ConstVal` conversion (reused by `Hooks.Util` and
--- `Lowered.EmitLit`). Only `Db` requires buffer bit conversion.
 public export
-constToUOp : Constant -> Maybe ConstVal
-constToUOp (I n)   = Just (CBits W64 Signed (cast n))
-constToUOp (I8 n)  = Just (CBits W8 Signed (cast n))
-constToUOp (I16 n) = Just (CBits W16 Signed (cast n))
-constToUOp (I32 n) = Just (CBits W32 Signed (cast n))
-constToUOp (I64 n) = Just (CBits W64 Signed (cast n))
-constToUOp (B8 n)  = Just (CBits W8 Unsigned (cast n))
-constToUOp (B16 n) = Just (CBits W16 Unsigned (cast n))
-constToUOp (B32 n) = Just (CBits W32 Unsigned (cast n))
-constToUOp (B64 n) = Just (CBits W64 Unsigned (cast n))
-constToUOp (BI n)  = Just (CBig n)
-constToUOp (Ch ch) = Just (CChar ch)
-constToUOp (Str s) = Just (CStr s)
-constToUOp _       = Nothing
+constToNormUOp : Constant -> Maybe ConstVal
+constToNormUOp (I n)   = Just (normConstVal (CBits W64 Signed (cast n)))
+constToNormUOp (I8 n)  = Just (normConstVal (CBits W8 Signed (cast n)))
+constToNormUOp (I16 n) = Just (normConstVal (CBits W16 Signed (cast n)))
+constToNormUOp (I32 n) = Just (normConstVal (CBits W32 Signed (cast n)))
+constToNormUOp (I64 n) = Just (normConstVal (CBits W64 Signed (cast n)))
+constToNormUOp (B8 n)  = Just (normConstVal (CBits W8 Unsigned (cast n)))
+constToNormUOp (B16 n) = Just (normConstVal (CBits W16 Unsigned (cast n)))
+constToNormUOp (B32 n) = Just (normConstVal (CBits W32 Unsigned (cast n)))
+constToNormUOp (B64 n) = Just (normConstVal (CBits W64 Unsigned (cast n)))
+constToNormUOp (BI n)  = Just (CBig n)
+constToNormUOp (Ch ch) = Just (CChar ch)
+constToNormUOp (Str s) = Just (CStr s)
+constToNormUOp _       = Nothing
+
+||| Canonical relation from a checked Idris `Constant` to the exact normalized
+||| `ConstVal` emitted into `FnBuilder`. Closes signed/unsigned widths,
+||| arbitrary integers, Unicode chars, exact strings, unit/type erasure, and
+||| IEEE-754 `Double` bit patterns via sealed `DoubleBits`.
+public export
+data ConstLowering : (0 cst : Constant) -> (0 cv : ConstVal) -> Type where
+  LowerPrimConst     : {0 cst : Constant} -> {0 cv : ConstVal} ->
+                       (0 exact : constToNormUOp cst = Just cv) ->
+                       ConstLowering cst cv
+  LowerDoubleConst   : {0 d : Double} -> {0 bits : Bits64} ->
+                       (0 bitsOk : DoubleBits d bits) ->
+                       ConstLowering (Db d) (CF64 bits)
+  LowerWorldConst    : ConstLowering WorldVal CUnit
+  LowerPrimTypeConst : {0 pt : PrimType} -> ConstLowering (PrT pt) CUnit
 
 mutual
   public export
@@ -2128,42 +1986,55 @@ liftCallOut : (m : CallDest) -> (UOpId, FnBuilder) -> CallOut m
 liftCallOut DestExpr r      = r
 liftCallOut DestTail (u, b) = (YieldValue u, b)
 
+public export
+0 ExitPreserved : (m : CallDest) -> CallOut m -> CallOut m -> Type
+ExitPreserved DestExpr _ _   = ()
+ExitPreserved DestTail r1 r2 = Builtin.fst r1 = Builtin.fst r2
+
+public export
 selected : {0 args : List (Term vs)} -> Crossing w gd args -> Term vs
 selected (Structural _ _ _ _ _ x _) = x
 
+public export
 reserve : FnBuilder -> FnBuilder
 reserve b = let Span _ i _ = b.uses in { uses := Span (S i) (S i) NoUses } b
 
-discharge : (m : CallDest) -> (args : List (Term vs)) -> Crossing w gd args ->
-            FC -> LocalEnv vs -> Ty -> FnBuilder -> Digest -> CallOut m -> Either FrontErr (CallOut m)
-discharge m args permit@(Structural decl _ _ rep dir _ _) fc env ty b key result =
+keepUse : (args : List (Term vs)) -> Crossing w gd args ->
+          FC -> LocalEnv vs -> Ty -> FnBuilder -> Digest ->
+          OccurrenceKind -> FnBuilder -> Either FrontErr FnBuilder
+keepUse args permit@(Structural decl _ _ rep dir _ _) fc env ty b key occ out = do
   let Span lo i prior = b.uses
       loc = fcToLoc fc
-      keep : OccurrenceKind -> FnBuilder -> Either FrontErr FnBuilder
-      keep occ out = do
-        True <- pure (builderFn b == builderFn out && builderRegionId b == builderRegionId out)
-          | False => Left (badOperand loc "carrier left its lexical region")
-        let Span start hi nested = out.uses
-        Yes adjacent <- pure (decNat start (S i))
-          | No _ => Left (badOperand loc "carrier returned a different reservation")
-        let orig = MkOccurrenceOrigin (builderFn b) (builderRegionId b) i (envSize env).size loc
-                                      (MkCarrierSubject (producerKey decl) rep.familyKey key rep.sourceCons.order dir ty)
-                                      m occ
-            site = Kept orig {actuals=args} {bindings=env} permit
-        Right ({ uses := Span lo hi (NestedUse i prior site nested adjacent) } out)
-  in case m of
-    DestExpr => let (u,out) = result in do
-      atSite loc (checkOperands out [u] [ty] "carrier")
-      occ <- case binding out u of
-               Just (Input defRgn arg) =>
-                 if arg.argTy == ty then Right (OccFormal defRgn u)
-                 else Left (badOperand loc "carrier formal type mismatch")
-               Just (Defined nd) =>
-                 if nd.ty == ty then Right (OccNode nd.home u (nodeFieldSlot nd.instr))
-                 else Left (badOperand loc "carrier node type mismatch")
-               Nothing => Left (badOperand loc "carrier operand is not bound in its region")
-      (u,) <$> keep occ out
-    DestTail => let (exit,out) = result in (exit,) <$> keep (OccTailExit (builderRegionId out) (nextId out)) out
+  True <- pure (builderFn b == builderFn out && builderRegionId b == builderRegionId out)
+    | False => Left (badOperand loc "carrier left its lexical region")
+  let Span start hi nested = out.uses
+  Yes adjacent <- pure (decNat start (S i))
+    | No _ => Left (badOperand loc "carrier returned a different reservation")
+  let orig = MkOccurrenceOrigin (builderFn b) (builderRegionId b) i (envSize env).size loc
+                                (MkCarrierSubject (producerKey decl) rep.familyKey key rep.sourceCons.order dir ty)
+                                (case occ of OccTailExit _ _ => DestTail; _ => DestExpr) occ
+      site = Kept orig {actuals=args} {bindings=env} permit
+  Right ({ uses := Span lo hi (NestedUse i prior site nested adjacent) } out)
+
+discharge : (m : CallDest) -> (args : List (Term vs)) -> Crossing w gd args ->
+            FC -> LocalEnv vs -> Ty -> FnBuilder -> Digest -> (result : CallOut m) ->
+            Either FrontErr (Subset (CallOut m) (\out => ExitPreserved m out result))
+discharge DestExpr args permit fc env ty b key (u, out) = do
+  let loc = fcToLoc fc
+  atSite loc (checkOperands out [u] [ty] "carrier")
+  occ <- case binding out u of
+           Just (Input defRgn arg) =>
+             if arg.argTy == ty then Right (OccFormal defRgn u)
+             else Left (badOperand loc "carrier formal type mismatch")
+           Just (Defined nd) =>
+             if nd.ty == ty then Right (OccNode nd.home u (nodeFieldSlot nd.instr))
+             else Left (badOperand loc "carrier node type mismatch")
+           Nothing => Left (badOperand loc "carrier operand is not bound in its region")
+  out' <- keepUse args permit fc env ty b key occ out
+  Right (Element (u, out') ())
+discharge DestTail args permit fc env ty b key (exit, out) = do
+  out' <- keepUse args permit fc env ty b key (OccTailExit (builderRegionId out) (nextId out)) out
+  Right (Element (exit, out') Refl)
 
 public export
 data LowerTarget = TargetReturn Ty | TargetIOReturn Ty
@@ -2189,6 +2060,19 @@ checkedCall b info ids ret kind = do
   either (Left . ErrBinding . show) Right
     (checkSignature (nextId b) sig ts ret kind)
 
+||| Whether leaving this region returns from the function. The body of a closure, a
+||| thunk or an array yields to its own reader instead.
+export
+returnsFromFn : FnBuilder -> Bool
+returnsFromFn b = go b.parents
+  where
+    go : Parents -> Bool
+    go AtRoot = True
+    go (InSub Arm _ outer) = go outer
+    go (InSub (LambdaBody _ _) _ _) = False
+    go (InSub (MemoBody _ _) _ _) = False
+    go (InSub (ArrayBody _) _ _) = False
+
 terminal : RegionExit -> FnBuilder -> Either RegionError UOpNode
 terminal exit b =
   let uid = nextId b; home = b.current.rgnId in case exit of
@@ -2200,6 +2084,7 @@ terminal exit b =
       unless (isScrutTyBool t) $ Left (ErrBinding ("invalid switch on " ++ show t))
       pure (mkTermNode uid home [u] (InstSwitch arms def)).node
     TailTo info args => do
+      unless (returnsFromFn b) $ Left (ErrBinding "tail call inside non-returning region")
       checkedCall b info args b.current.result TailCall
       pure (mkTermNode uid home args (InstTailCall info.fnId)).node
     CrashAt cause loc => crash cause loc []
@@ -2321,7 +2206,60 @@ emitArrayRepeat loc el extent value b = do
 
 export
 emitConst : ConstVal -> FnBuilder -> (UOpId, FnBuilder)
-emitConst cv = emitPure (PKConst (case cv of CBits w s n => CBits w s (maskBits w n); _ => cv)) -- as the wire spells it
+emitConst cv = emitPure (PKConst (normConstVal cv)) -- as the wire spells it
+
+export
+emitConstProof : (cv : ConstVal) -> (b0 : FnBuilder) ->
+                 Subset (UOpId, FnBuilder) (\p => emitConst cv b0 = p)
+emitConstProof cv b0 = Element (emitConst cv b0) Refl
+
+||| Constant emitted on live `FnBuilder` `b0`, carrying its erased
+||| `ConstLowering` and exact `emitConst` equality. Constructor is private so
+||| callers cannot substitute a mismatched constant, operand, or builder.
+export
+data LoweredConst : (0 cst : Constant) -> (0 b0 : FnBuilder) -> Type where
+  MkLoweredConst : {0 cst : Constant} -> {0 b0 : FnBuilder} ->
+                   (val : ConstVal) -> (uid : UOpId) -> (next : FnBuilder) ->
+                   (0 law : ConstLowering cst val) ->
+                   (0 emitted : emitConst val b0 = (uid, next)) ->
+                   LoweredConst cst b0
+
+export
+(.constVal) : LoweredConst cst b0 -> ConstVal
+(.constVal) (MkLoweredConst v _ _ _ _) = v
+
+export
+(.constUid) : LoweredConst cst b0 -> UOpId
+(.constUid) (MkLoweredConst _ u _ _ _) = u
+
+export
+(.constBuilder) : LoweredConst cst b0 -> FnBuilder
+(.constBuilder) (MkLoweredConst _ _ b _ _) = b
+
+export
+0 (.constLaw) : (lc : LoweredConst cst b0) -> ConstLowering cst lc.constVal
+(.constLaw) (MkLoweredConst _ _ _ law _) = law
+
+export
+0 (.constEmitted) : (lc : LoweredConst cst b0) -> emitConst lc.constVal b0 = (lc.constUid, lc.constBuilder)
+(.constEmitted) (MkLoweredConst _ _ _ _ em) = em
+
+export
+emitLoweredConst : {0 cst : Constant} -> (cv : ConstVal) -> (0 law : ConstLowering cst cv) ->
+                   (b0 : FnBuilder) -> LoweredConst cst b0
+emitLoweredConst cv law b0 with (emitConst cv b0) proof eq
+  _ | (u, b1) = MkLoweredConst cv u b1 law eq
+
+||| Emit any non-`Double` checked constant with its canonical `ConstLowering`.
+||| Returns `Nothing` only for `Db _` (which requires `encodeDoubleBits`).
+export
+emitStaticConst : (cst : Constant) -> (b0 : FnBuilder) -> Maybe (LoweredConst cst b0)
+emitStaticConst WorldVal b0 = Just (emitLoweredConst CUnit LowerWorldConst b0)
+emitStaticConst (PrT pt) b0 = Just (emitLoweredConst CUnit (LowerPrimTypeConst {pt}) b0)
+emitStaticConst (Db _)   _  = Nothing
+emitStaticConst cst      b0 with (constToNormUOp cst) proof eq
+  _ | Just cv = Just (emitLoweredConst cv (LowerPrimConst eq) b0)
+  _ | Nothing = Nothing
 
 export
 emitBuilder : FnBuilder -> (UOpId, FnBuilder)
@@ -2551,29 +2489,65 @@ emitFinSucc loc xU predTy dstTy b0 = do
       (b4 ** prf) <- guardFinBelow loc sumU dstBnd b3
       emitFinWrapChecked loc sumU dstBnd b4 prf dstTy
 
+export total
+finishSubProofB : (end : RegionEnd) -> Either FrontErr (Subset (RegionId, FnBuilder) (\p => finishSubRegion end = Right p))
+finishSubProofB end = go (finishSubRegion end) Refl
+  where
+    go : (r : Either RegionError (RegionId, FnBuilder)) -> (0 eq : finishSubRegion end = r) ->
+         Either FrontErr (Subset (RegionId, FnBuilder) (\p => finishSubRegion end = Right p))
+    go (Left err) _  = Left (ErrInternal (builderFnName (snd end)) (Misbuilt (show err)))
+    go (Right p)  eq = Right (Element p eq)
+
+||| Proof tying a `Fin` zero/successor branch directly to the exact `emitConst`,
+||| `emitPrimAlu AluEq`, zero and successor arm derivations, and `finishSubRegion` calls.
+public export
+data FinSwitchProof : (0 loc : Loc) -> (0 fv : FinVal) ->
+                      (0 pZ : FnBuilder -> RegionEnd -> Type) ->
+                      (0 pS : FinNonZeroVal -> RegionEnd -> Type) ->
+                      (0 end : RegionEnd) -> Type where
+  MkFinSwitchProof : {0 loc : Loc} -> {0 fv : FinVal} ->
+                     {0 pZ : FnBuilder -> RegionEnd -> Type} ->
+                     {0 pS : FinNonZeroVal -> RegionEnd -> Type} ->
+                     {0 zU, isZ : UOpId} -> {0 b1, b2, b3, b4 : FnBuilder} ->
+                     {0 zeroEnd, succEnd : RegionEnd} -> {0 zRgn, sRgn : RegionId} ->
+                     {0 nz : FinNonZeroVal} ->
+                     (0 zEm : emitConst (CBits fv.fvWidth Unsigned 0) fv.fvBuilder = (zU, b1)) ->
+                     (0 eqOk : emitPrimAlu loc AluEq TBool [fv.fvRaw, zU] b1 = Right (isZ, b2)) ->
+                     (0 zeroOk : pZ (enterArm b2) zeroEnd) ->
+                     (0 zClose : finishSubRegion zeroEnd = Right (zRgn, b3)) ->
+                     (0 nzBuilder : finNonZeroBuilder nz = enterArm b3) ->
+                     (0 succOk : pS nz succEnd) ->
+                     (0 sClose : finishSubRegion succEnd = Right (sRgn, b4)) ->
+                     FinSwitchProof loc fv pZ pS (BranchOn isZ [(1, zRgn)] sRgn, b4)
+
 ||| Branch on `fv.fvRaw == 0`: grants a builder-tied `FinNonZeroVal` ONLY inside
 ||| the successor arm (never in the zero arm), reusing the exact same test.
 export
-emitFinZeroSuccSwitch : Monad m => Loc -> (fv : FinVal) ->
-  (onZero : (bZ : FnBuilder) -> m (Either FrontErr RegionEnd)) ->
-  (onSucc : (nz : FinNonZeroVal) -> m (Either FrontErr RegionEnd)) ->
-  m (Either FrontErr RegionEnd)
+emitFinZeroSuccSwitch : Monad m =>
+  {0 pZ : FnBuilder -> RegionEnd -> Type} ->
+  {0 pS : FinNonZeroVal -> RegionEnd -> Type} ->
+  (loc : Loc) -> (fv : FinVal) ->
+  (onZero : (bZ : FnBuilder) -> m (Either FrontErr (Subset RegionEnd (\e => pZ bZ e)))) ->
+  (onSucc : (nz : FinNonZeroVal) -> m (Either FrontErr (Subset RegionEnd (\e => pS nz e)))) ->
+  m (Either FrontErr (Subset RegionEnd (\e => FinSwitchProof loc fv pZ pS e)))
 emitFinZeroSuccSwitch loc fv onZero onSucc =
-  let (zU, b1) = emitConst (CBits fv.fvWidth Unsigned 0) fv.fvBuilder
-  in case emitPrimAlu loc AluEq TBool [fv.fvRaw, zU] b1 of
-    Left err => pure (Left err)
-    Right (isZ, b2) => do
-      Right zeroEnd <- onZero (enterArm b2)
-        | Left err => pure (Left err)
-      case finishSubRegion zeroEnd of
-        Left err => pure (Left (ErrInternal (builderFnName (snd zeroEnd)) (Misbuilt (show err))))
-        Right (zRgn, b3) => do
-          let nz = MkFinNonZeroVal fv.fvRaw fv.fvWidth fv.fvBound (enterArm b3) MkFinBound
-          Right succEnd <- onSucc nz
+  case emitConstProof (CBits fv.fvWidth Unsigned 0) fv.fvBuilder of
+    Element (zU, b1) zEm =>
+      case checkE (emitPrimAlu loc AluEq TBool [fv.fvRaw, zU] b1) of
+        Left err => pure (Left err)
+        Right (Element (isZ, b2) eqOk) => do
+          Right (Element zeroEnd zeroOk) <- onZero (enterArm b2)
             | Left err => pure (Left err)
-          case finishSubRegion succEnd of
-            Left err => pure (Left (ErrInternal (builderFnName (snd succEnd)) (Misbuilt (show err))))
-            Right (sRgn, b4) => pure (Right (BranchOn isZ [(1, zRgn)] sRgn, b4))
+          case finishSubProofB zeroEnd of
+            Left err => pure (Left err)
+            Right (Element (zRgn, b3) zClose) => do
+              Right (Element succEnd succOk) <- onSucc (MkFinNonZeroVal fv.fvRaw fv.fvWidth fv.fvBound (enterArm b3) MkFinBound)
+                | Left err => pure (Left err)
+              case finishSubProofB succEnd of
+                Left err => pure (Left err)
+                Right (Element (sRgn, b4) sClose) =>
+                  pure (Right (Element (BranchOn isZ [(1, zRgn)] sRgn, b4)
+                    (MkFinSwitchProof zEm eqOk zeroOk zClose Refl succOk sClose)))
 
 ||| Sole predecessor constructor for a proved nonzero `Fin` scalar.
 ||| Takes a single builder-tied `FinNonZeroVal` (no separate `FinBound` / `raw` / `FnBuilder`
@@ -2623,11 +2597,6 @@ emitTag : Loc -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 emitTag loc cell b = do
   TSum _ <- operandTy loc b cell | t => Left (badOperand loc ("tag of " ++ show t))
   Right (emitStmt InstTag (TInt W32 Unsigned) [cell] b)
-
-||| Read the owning function identity of a builder state.
-public export
-builderFnId : FnBuilder -> FnId
-builderFnId b = b.self.fnId
 
 guardTagIfNeeded : Loc -> Bool -> CtorInfo -> UOpId -> FnBuilder -> Either FrontErr FnBuilder
 guardTagIfNeeded _   True  _  _    b = Right b
@@ -2679,6 +2648,9 @@ public export
 isServiceSym : BuiltinSym -> Bool
 isServiceSym SymIoGrant       = True
 isServiceSym SymIoJobs        = True
+isServiceSym SymPhysicalLink  = True
+isServiceSym SymPhysicalInput = True
+isServiceSym SymPhysicalReply = True
 isServiceSym SymKt128Init     = True
 isServiceSym SymKt128Update   = True
 isServiceSym SymKt128Finalize = True
@@ -2858,6 +2830,9 @@ serviceCatalogue : List ServiceSpec
 serviceCatalogue =
   [ MkServiceSpec ["Concurrent", "Process"]  "prim__grant"         SymIoGrant       Refl
   , MkServiceSpec ["Concurrent", "Process"]  "prim__jobs"          SymIoJobs        Refl
+  , MkServiceSpec ["Concurrent", "Shard"] "prim__physicalLink" SymPhysicalLink Refl
+  , MkServiceSpec ["Concurrent", "Shard"] "prim__physicalInput" SymPhysicalInput Refl
+  , MkServiceSpec ["Concurrent", "Shard"] "prim__physicalReply" SymPhysicalReply Refl
   , MkServiceSpec ["Hash", "KT128", "Internal"] "prim__kt128Init"     SymKt128Init     Refl
   , MkServiceSpec ["Hash", "KT128", "Internal"] "prim__kt128Update"   SymKt128Update   Refl
   , MkServiceSpec ["Hash", "KT128", "Internal"] "prim__kt128Finalize" SymKt128Finalize Refl
@@ -3078,19 +3053,6 @@ emitMemoForce loc thunk b = do
   Just (TMemo ty) <- pure (tyOfNode b thunk) | _ => Left (badOperand loc "force expects a delayed value")
   let (u, next) = emitStmt (InstMemoForce loc) ty [thunk] b
   pure (u, ty, next)
-
-||| Whether leaving this region returns from the function. The body of a closure, a
-||| thunk or an array yields to its own reader instead.
-export
-returnsFromFn : FnBuilder -> Bool
-returnsFromFn b = go b.parents
-  where
-    go : Parents -> Bool
-    go AtRoot = True
-    go (InSub Arm _ outer) = go outer
-    go (InSub (LambdaBody _ _) _ _) = False
-    go (InSub (MemoBody _ _) _ _) = False
-    go (InSub (ArrayBody _) _ _) = False
 
 -- Closed, deterministic recipes for compiler-synthesized helper functions.
 -- Moving these pure builders here lets `Accounted.DerivedSynth` verify that
@@ -3760,12 +3722,6 @@ record PolyMember where
   pmCapKey : List KeyNode
   pmFc     : FC
 
-||| Exact parameter ABI for a polymorphic dispatch worker.
-public export
-polyParamTys : Nat -> Either ClosedTerm (Ty, OwnershipMode) -> List (Ty, OwnershipMode)
-polyParamTys sid (Left _)         = [(TSum sid, Owned)]
-polyParamTys sid (Right (dom, m)) = [(TSum sid, Owned), (dom, m)]
-
 ||| Sealed witness tying a reserved worker `FnInfo` to its exact checked
 ||| declaration, mode, parameter binding plan, and allocated `FnId`.
 ||| Constructible ONLY via `reserveWorker` or from a sealed `Specialized`.
@@ -3800,22 +3756,22 @@ hexDigit 14 = 'e'
 hexDigit _  = 'f'
 
 hexByte : Nat -> String
-hexByte b = pack [hexDigit (divNatNZ b 16 SIsNonZero), hexDigit (modNatNZ b 16 SIsNonZero)]
+hexByte b = pack [hexDigit (divNatNZ b 16 ItIsSucc), hexDigit (modNatNZ b 16 ItIsSucc)]
 
 hexCodePoint : Nat -> String
 hexCodePoint n =
   if n < 0x80 then hexByte n
   else if n < 0x800 then
-    hexByte (0xC0 + divNatNZ n 64 SIsNonZero) ++ hexByte (0x80 + modNatNZ n 64 SIsNonZero)
+    hexByte (0xC0 + divNatNZ n 64 ItIsSucc) ++ hexByte (0x80 + modNatNZ n 64 ItIsSucc)
   else if n < 0x10000 then
-    hexByte (0xE0 + divNatNZ n 4096 SIsNonZero)
-      ++ hexByte (0x80 + modNatNZ (divNatNZ n 64 SIsNonZero) 64 SIsNonZero)
-      ++ hexByte (0x80 + modNatNZ n 64 SIsNonZero)
+    hexByte (0xE0 + divNatNZ n 4096 ItIsSucc)
+      ++ hexByte (0x80 + modNatNZ (divNatNZ n 64 ItIsSucc) 64 ItIsSucc)
+      ++ hexByte (0x80 + modNatNZ n 64 ItIsSucc)
   else
-    hexByte (0xF0 + divNatNZ n 262144 SIsNonZero)
-      ++ hexByte (0x80 + modNatNZ (divNatNZ n 4096 SIsNonZero) 64 SIsNonZero)
-      ++ hexByte (0x80 + modNatNZ (divNatNZ n 64 SIsNonZero) 64 SIsNonZero)
-      ++ hexByte (0x80 + modNatNZ n 64 SIsNonZero)
+    hexByte (0xF0 + divNatNZ n 262144 ItIsSucc)
+      ++ hexByte (0x80 + modNatNZ (divNatNZ n 4096 ItIsSucc) 64 ItIsSucc)
+      ++ hexByte (0x80 + modNatNZ (divNatNZ n 64 ItIsSucc) 64 ItIsSucc)
+      ++ hexByte (0x80 + modNatNZ n 64 ItIsSucc)
 
 mangleIdentChar : Char -> String
 mangleIdentChar '_' = "__"
@@ -3845,18 +3801,27 @@ unwrapDelayedLet (Bind bfc x b@(Let {}) sc)  = Bind bfc x b <$> unwrapDelayedLet
 unwrapDelayedLet (Bind bfc x b@(PLet {}) sc) = Bind bfc x b <$> unwrapDelayedLet sc
 unwrapDelayedLet _                           = Nothing
 
-||| Lower a checked carrier-crossing application directly using a plain
-||| operand lowerer — zero detached shadow tree.
+public export
+data CrossedOut : (m : CallDest) -> (0 p : CallOut m -> Type) -> (0 out : CallOut m) -> Type where
+  MkCrossedOut : {0 inner : CallOut m} -> (0 innerOk : p inner) ->
+                 (0 kept : ExitPreserved m out inner) -> CrossedOut m p out
+
+||| Lower a checked carrier-crossing application directly using a single
+||| unified ordinary/tail path — zero detached shadow tree.
 export
-lowerCrossing : {auto c : Ref Ctxt Defs} -> (m : CallDest) -> (args : List (Term vs)) ->
-                Crossing w gd args -> (owner : Maybe Name) -> (fc : FC) -> (env : LocalEnv vs) -> (tgtTy : Ty) ->
-                (b : FnBuilder) -> (Term vs -> FnBuilder -> Core (Either FrontErr (CallOut m))) ->
-                Core (Either FrontErr (CallOut m))
+lowerCrossing : {auto c : Ref Ctxt Defs} -> (m : CallDest) ->
+                {0 p : FnBuilder -> CallOut m -> Type} ->
+                (args : List (Term vs)) -> (law : Crossing w gd args) ->
+                (owner : Maybe Name) -> (fc : FC) -> (env : LocalEnv vs) -> (tgtTy : Ty) ->
+                (b : FnBuilder) ->
+                ((b1 : FnBuilder) -> Core (Either FrontErr (Subset (CallOut m) (\r => p b1 r)))) ->
+                Core (Either FrontErr (Subset (CallOut m) (\out => CrossedOut m (p (reserve b)) out)))
 lowerCrossing m args law owner fc env tgtTy b lower = do
   key <- application owner fc (symbols law) env args
-  Right result <- lower (selected law) (reserve b)
+  Right (Element result innerOk) <- lower (reserve b)
     | Left err => pure (Left err)
-  pure (discharge m args law fc env tgtTy b key result)
+  pure $ map (\(Element out kept) => Element out (MkCrossedOut innerOk kept))
+             (discharge m args law fc env tgtTy b key result)
   where
     symbols : Crossing w gd args -> List Name
     symbols (Structural _ fn fam rep _ _ _) =
@@ -3883,10 +3848,6 @@ evalClosedNat (App _ (Ref _ Func fn) x) =
 evalClosedNat (PrimVal _ (BI n)) = if n >= 0 then Just n else Nothing
 evalClosedNat (As _ _ _ p)       = evalClosedNat p
 evalClosedNat _                  = Nothing
-
-public export
-closedNatVal : ClosedTerm -> Maybe Nat
-closedNatVal tm = cast <$> evalClosedNat tm
 
 -- Pure, total constructor-specialization helpers (`ctorErasedMask`,
 -- `appliedFamily`, `rigidConflict`, `instCtorEqWitnesses`) live in
@@ -3925,13 +3886,6 @@ finLiteral ty bound k = do
     _ => Nothing
 
 public export
-isFinDomain : ClosedTerm -> Maybe (Maybe Integer)
-isFinDomain tm = case unwindApp (stripWrap tm) of
-  (Ref _ (TyCon _) tn, [nTm]) =>
-    if classifyTyConName tn == Just STFin then Just (cast <$> closedNatVal nTm) else Nothing
-  _ => Nothing
-
-public export
 tyConHead : ClosedTerm -> Maybe (Name, List ClosedTerm)
 tyConHead tm = case unwindApp (stripWrap tm) of
   (Ref _ (TyCon _) tn, args) => Just (tn, args)
@@ -3950,11 +3904,11 @@ isNonErasedBound bMap pos = case IntMap.lookup (cast pos) bMap of
   Just _            => True
   Nothing           => False
 
-||| Pairwise distinctness check for declaration constructor names.
-public export
-distinctNames : List Name -> Bool
-distinctNames [] = True
-distinctNames (n :: ns) = not (elem n ns) && distinctNames ns
+distinctNames : NameMap () -> List Name -> Bool
+distinctNames seen [] = True
+distinctNames seen (n :: ns) = case NameMap.lookup n seen of
+  Just _ => False
+  Nothing => distinctNames (NameMap.insert n () seen) ns
 
 public export
 data PolySiteState
@@ -4027,19 +3981,46 @@ data CtorProjection : (0 source : Name) -> Type where
   Project : {0 w : CheckedWorld} -> {0 fam : DeclHandle w} -> {0 source : Name} ->
             (0 rep : CertifiedSequence w fam) -> Name -> Nat -> List Bool -> CtorProjection source
 
+public export total
+projTag : CtorProjection src -> Nat
+projTag (Project _ _ tag _) = tag
+
+public export
+data PlacedCtor : (0 info : SumInfo) -> (0 src : Name) -> (0 ci : CtorInfo) -> Type where
+  PlacedDirect    : (0 inSum : Elem ci info.ctors) ->
+                    (0 sameSum : ci.ctorSum = info.sumId) ->
+                    (0 sameName : (ci.ctorName == src) = True) ->
+                    PlacedCtor info src ci
+  PlacedProjected : (0 proj : CtorProjection src) ->
+                    (0 inSum : Elem ci info.ctors) ->
+                    (0 sameSum : ci.ctorSum = info.sumId) ->
+                    (0 sameTag : ci.ctorId = projTag proj) ->
+                    PlacedCtor info src ci
+
+total
+getAtElem : (n : Nat) -> (xs : List a) -> Maybe (x : a ** Elem x xs)
+getAtElem _     []        = Nothing
+getAtElem Z     (x :: _)  = Just (x ** Here)
+getAtElem (S k) (_ :: xs) = map (\(y ** el) => (y ** There el)) (getAtElem k xs)
+
 ||| A certified source must fit exactly the tag and payload of the selected sum.
 export total
-placeCtor : SumInfo -> (src : Name) -> Maybe (CtorProjection src) -> Maybe (CtorInfo, Name, List Bool)
-placeCtor info src Nothing = do
-  ci <- find (\c => c.ctorName == src) info.ctors
-  Just (ci, src, ci.erasedPos)
-placeCtor info src (Just (Project _ name tag mask)) = do
+placeCtorProof : (info : SumInfo) -> (src : Name) -> Maybe (CtorProjection src) ->
+                 Maybe (Subset (CtorInfo, Name, List Bool) (\r => PlacedCtor info src (Builtin.fst r)))
+placeCtorProof info src Nothing = do
+  (ci ** (inSum, sameName)) <- findElem (\c => c.ctorName == src) info.ctors
+  case decEq ci.ctorSum info.sumId of
+    Yes sameSum => Just (Element (ci, src, ci.erasedPos) (PlacedDirect inSum sameSum sameName))
+    No _ => Nothing
+placeCtorProof info src (Just proj@(Project _ name tag mask)) = do
   guard (isExactListName info.tyName)
-  ci <- getAt tag info.ctors
+  (ci ** inSum) <- getAtElem tag info.ctors
   let layout = if tag == 0 then [True] else [True, False, False]
-  guard (ci.ctorName == name && ci.ctorId == tag && ci.ctorSum == info.sumId &&
-         ci.arity == length layout && ci.erasedPos == layout && S (length ci.fieldTys) == ci.arity)
-  Just (ci, src, mask)
+  guard (ci.ctorName == name && ci.erasedPos == layout &&
+         ci.arity == length layout && S (length ci.fieldTys) == ci.arity)
+  case (decEq ci.ctorSum info.sumId, decEq ci.ctorId (projTag proj)) of
+    (Yes sameSum, Yes sameId) => Just (Element (ci, src, mask) (PlacedProjected proj inSum sameSum sameId))
+    _ => Nothing
 
 ||| Single authoritative sum-layout registry indexed by `CheckedWorld`.
 ||| Constructor `MkSumRegistry` is private: every nominal, union, and poly sum
@@ -4048,7 +4029,7 @@ export
 record SumRegistry (0 w : CheckedWorld) where
   constructor MkSumRegistry
   srNext     : Nat
-  srNominal  : SortedMap (Name, List (List KeyNode)) Nat
+  srNominal  : SortedMap (DeclHandle w, List (List KeyNode)) Nat
   srUnion    : SortedMap UnionKey Nat
   srPoly     : SortedMap (List KeyNode) Nat
   srEntries  : IntMap SumInfo
@@ -4075,12 +4056,16 @@ export
 lookupSumCtors : Nat -> SumRegistry w -> Maybe (List CtorInfo)
 lookupSumCtors sid reg = (.ctors) <$> IntMap.lookup (cast sid) reg.srEntries
 
+public export total
+hasCtorLeaf : Name -> String -> Bool
+hasCtorLeaf n leaf = maybe False (\p => (snd p).text == leaf) (splitLeaf n)
+
 export
-requireCtorReg : Loc -> SumRegistry w -> Nat -> Nat -> Either FrontErr CtorInfo
-requireCtorReg loc reg sid cid =
-  case lookupSumCtors sid reg >>= Data.List.find (\ci => ci.ctorId == cid) of
+requireNamedCtorReg : Loc -> SumRegistry w -> (sid : Nat) -> (expectedLeaf : String) -> (cid : Nat) -> Either FrontErr CtorInfo
+requireNamedCtorReg loc reg sid expectedLeaf cid =
+  case lookupSumCtors sid reg >>= Data.List.find (\ci => ci.ctorId == cid && not ci.isImpossible && hasCtorLeaf ci.ctorName expectedLeaf) of
     Just ci => Right ci
-    Nothing => Left (refuseAt RefType loc ("missing constructor " ++ show cid ++ " of sum#" ++ show sid)
+    Nothing => Left (refuseAt RefType loc ("missing constructor " ++ expectedLeaf ++ " (#" ++ show cid ++ ") of sum#" ++ show sid)
                        "check the generated constructor layout")
 
 public export
@@ -4126,13 +4111,11 @@ coerceFinDirect loc u actTy expTy (FCFinBounded bnd) b0 = do
     then emitCast loc CastNumWiden TBig fv.fvRaw b2
     else emitFinWrapChecked loc fv.fvRaw (min fv.fvBound bnd) b2 prf expTy
 
-public export
-isPendingAt : SumRegistry w -> Nat -> Name -> List ClosedTerm -> Bool
-isPendingAt reg sid tyName keyArgs =
-  isJust (IntMap.lookup (cast sid) reg.srPending) && case IntMap.lookup (cast sid) reg.srEntries of
-    Just (MkSumInfo esid nm _ (Nominal pArgs)) =>
-      esid == sid && nm == tyName && map termKey pArgs == map termKey keyArgs
-    _ => False
+-- A reservation belongs to one declaration and instantiation of this world.
+isPendingAt : SumRegistry w -> Nat -> DeclHandle w -> List ClosedTerm -> Bool
+isPendingAt reg sid owner keyArgs =
+  isJust (IntMap.lookup (cast sid) reg.srPending) &&
+  SortedMap.lookup (owner, map termKey keyArgs) reg.srNominal == Just sid
 
 export
 isPolySumIn : SumRegistry w -> Nat -> Bool
@@ -4162,20 +4145,21 @@ reserveNominalSum : {0 w : CheckedWorld} -> {0 gd : GlobalDef} ->
                     Maybe (Either Nat (Nat, SumRegistry w))
 reserveNominalSum reg decl keyArgs = case (declarationDef decl).definition of
   TCon ar _ _ fl _ (Just dcons) _ =>
-    if fl.external || not (distinctNames dcons) || length keyArgs /= ar then Nothing
+    if fl.external || length keyArgs /= ar then Nothing
     else
       let tyName = declarationName decl
-          key = (tyName, map termKey keyArgs) in
+          key = (declarationHandle decl, map termKey keyArgs) in
       case SortedMap.lookup key reg.srNominal of
         Just existing => Just (Left existing)
-        Nothing =>
+        Nothing => do
+          guard (distinctNames NameMap.empty dcons)
           let sid = reg.srNext
               entry = MkSumInfo sid tyName [] (Nominal keyArgs)
               reg' = { srNext    := S sid
                      , srNominal $= SortedMap.insert key sid
                      , srEntries $= IntMap.insert (cast sid) entry
                      , srPending $= IntMap.insert (cast sid) () } reg
-          in Just (Right (sid, reg'))
+          pure (Right (sid, reg'))
   _ => Nothing
 
 buildNominalCtors : (sid : Nat) -> (nextTag : Nat) -> (dcons : List Name) ->
@@ -4199,7 +4183,7 @@ finalizeNominalSum reg sid decl keyArgs dconList specs =
   let tyName = declarationName decl in
   case (declarationDef decl).definition of
     TCon _ _ _ _ _ (Just dcons) _ =>
-      if isPendingAt reg sid tyName keyArgs && dconList == dcons then
+      if isPendingAt reg sid (declarationHandle decl) keyArgs && dconList == dcons then
         let cInfos = buildNominalCtors sid 0 dconList specs
             entry = MkSumInfo sid tyName cInfos (Nominal keyArgs)
             reg' = { srEntries $= IntMap.insert (cast sid) entry
@@ -4238,7 +4222,7 @@ export
 registerPolySum : SumRegistry w -> (masked : ClosedTerm) -> (mkName : Nat -> Name) ->
                   (Either Nat (Nat, Name, SumRegistry w))
 registerPolySum reg masked mkName =
-  let key = termKey masked in
+  let key = map layoutNode (termKey masked) in
   case SortedMap.lookup key reg.srPoly of
     Just sid => Left sid
     Nothing =>
@@ -4250,6 +4234,13 @@ registerPolySum reg masked mkName =
                  , srEntries  $= IntMap.insert (cast sid) entry
                  , srOpenPoly $= IntMap.insert (cast sid) () } reg
       in Right (sid, nm, reg')
+  where
+    -- The field declaration and its generated projection receive fresh
+    -- universe names. Keep the checked telescope in Functions, but index
+    -- their shared runtime family by the sort at each position.
+    layoutNode : KeyNode -> KeyNode
+    layoutNode (Level _) = Form "Type"
+    layoutNode k = k
 
 ||| Append one sequential closure-capture constructor to an open polymorphic
 ||| sum inside `SumRegistry w` (no external `MkCtorInfo` construction).
@@ -4337,7 +4328,7 @@ data TransportArmPlan : (0 w : CheckedWorld) -> (0 originTy, targetForm : Closed
                TransportArmPlan w originTy targetForm sCtor dstCtors
 
 -- Non-source helpers are determined by a recipe or a complete transport.
-public export
+export
 data SupportBody : (0 w : CheckedWorld) -> (0 b : BuiltBody) -> Type where
   DerivedSynth        : {0 w : CheckedWorld} -> {0 b : BuiltBody} -> {0 endpoint : RegionEnd} ->
                         (0 recipe : SynthRecipe) ->
@@ -4347,6 +4338,20 @@ data SupportBody : (0 w : CheckedWorld) -> (0 b : BuiltBody) -> Type where
   DerivedSumTransport : {0 w : CheckedWorld} -> {0 b : BuiltBody} ->
                         (0 cert : SumTransportCert w b) ->
                         SupportBody w b
+
+||| Sole sealed emitter and certifier for synthesized helper recipes.
+export
+buildVerifiedRecipe : {0 w : CheckedWorld} -> (info : FnInfo) -> (recipe : SynthRecipe) ->
+                      Either FrontErr (Subset BuiltBody (\g => SupportBody w g))
+buildVerifiedRecipe info recipe = do
+  Element end built <- checkE (buildSynthRecipe recipe info)
+  Element body sealed <- mapFst (ErrInternal (builderFnName (snd end)) . Misbuilt . show) (finishRootProof end)
+  case decEqFnInfo (bodyInfo body) info of
+    No _ => Left (ErrInternal info.mangledName Misfit)
+    Yes infoEq => Right (Element body
+      (DerivedSynth recipe
+        (replace {p = \i => buildSynthRecipe recipe i = Right end} (sym infoEq) built)
+        sealed))
 
 ||| Sole sealed emitter and certifier for sum-transport helper functions.
 export
@@ -4359,7 +4364,7 @@ buildSumTransport : {0 w : CheckedWorld} -> {0 originTy, targetForm : ClosedTerm
                      Core (Either FrontErr (TransportArmPlan w originTy targetForm sCtor dstInfo.ctors))) ->
                     Core (Either FrontErr (body : BuiltBody ** SupportBody w body))
 buildSumTransport loc fnI srcInfo dstInfo planArm =
-  case (decEqParams fnI.paramTys [(TSum srcInfo.sumId, Owned)],
+  case (decEqParamList fnI.paramTys [(TSum srcInfo.sumId, Owned)],
         decEqTy fnI.retTy (TSum dstInfo.sumId)) of
     (Yes _, Yes _) => case initFnBuilder fnI of
       ([srcP], b0) => case emitTag loc srcP b0 of
@@ -4372,7 +4377,7 @@ buildSumTransport loc fnI srcInfo dstInfo planArm =
             Right (defR, b3) => case finishRoot (BranchOn tagU arms defR, b3) of
               Left err => pure (Left (ErrInternal (builderFnName b3) (Misbuilt (show err))))
               Right body => case (decEqFnInfo (bodyInfo body) fnI,
-                                  decEqParams (bodyInfo body).paramTys [(TSum srcInfo.sumId, Owned)],
+                                  decEqParamList (bodyInfo body).paramTys [(TSum srcInfo.sumId, Owned)],
                                   decEqTy (bodyInfo body).retTy (TSum dstInfo.sumId)) of
                 (Yes _, Yes _, Yes _) => pure (Right (body ** DerivedSumTransport MkSumTransportCert))
                 _ => pure (Left (ErrInternal fnI.mangledName Misfit))
@@ -4391,7 +4396,7 @@ buildSumTransport loc fnI srcInfo dstInfo planArm =
     buildFields srcP sCtor i (dTy :: dTys) (coerce :: cs) b = do
       Right (fU, b1) <- pure (emitField loc sCtor i srcP b) | Left err => pure (Left err)
       Right (fU', b2) <- coerce fU b1 | Left err => pure (Left err)
-      True <- pure (tyOfNode b2 fU' == Just dTy && builderFnId b2 == builderFnId b1)
+      True <- pure (tyOfNode b2 fU' == Just dTy && builderFn b2 == builderFn b1)
         | False => pure (Left (refuseAt RefType loc "transported field failed type or function identity check"
                                  "report this internal sum transport mismatch"))
       Right (fs, b3) <- buildFields srcP sCtor (S i) dTys cs b2 | Left err => pure (Left err)

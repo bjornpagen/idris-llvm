@@ -25,7 +25,7 @@ import Idris.Package.Types
 import Idris.REPL.Opts
 import Idris.Snapshot
 import Idris.Syntax
-import Libraries.Utils.Path
+import System.Path
 import System
 import System.Directory
 import System.File
@@ -183,11 +183,6 @@ Show KernelError where
 export
 data KernelChecked : Type where
   MkKernelChecked : {0 ds : Declarations} -> CheckedBody PhPostArrays ds -> KernelChecked
-
-export
-batchBodies : {0 imports : RustRegistry} -> {0 m : UIRModule} ->
-              LinkedProof PhPostArrays imports m -> List (FnId, KernelChecked)
-batchBodies lp = map (\cb => ((checkedGraph cb).fnId, MkKernelChecked cb)) (linkedBodies lp)
 
 export kcGraph : KernelChecked -> FnGraph
 kcGraph (MkKernelChecked cb) = checkedGraph cb
@@ -553,12 +548,16 @@ verifySource order input src bound permit with (prepareArrays OptNotesOff (kerne
 
 ||| Authorized kernel source carrying an output `Permission` from `UOp.Emit.Delivery`.
 public export
-AuthorizedKernel : KernelOrder -> KernelConstruction -> Type
-AuthorizedKernel ord spec =
+AuthorizedSource : KernelOrder -> KernelSource -> Type
+AuthorizedSource ord input =
   Subset (SourceGraph (kernelHardware ord) UOp.ExtSym.noImports)
-    (\src => ((src.input.mod = kernelModule (sourceGraph (constructKernel spec)) [],
-               src.intent.artifact = EmitKernel (constructKernel spec) ord),
+    (\src => ((src.input.mod = kernelModule (sourceGraph input) [],
+               src.intent.artifact = EmitKernel input ord),
               Permission src))
+
+public export
+AuthorizedKernel : KernelOrder -> KernelConstruction -> Type
+AuthorizedKernel ord spec = AuthorizedSource ord (constructKernel spec)
 
 coreErrMsg : Error -> String
 coreErrMsg (Fatal err) = coreErrMsg err
@@ -601,10 +600,10 @@ Show KernelSourceError where
 ||| deliveries so every kernel passed to `verifySource` carries an output `Permission`.
 export
 authorizeAdmittedKernel :
-  (ord : KernelOrder) -> {0 spec : KernelConstruction} ->
+  (ord : KernelOrder) -> {0 input : KernelSource} ->
   {0 intent : Execution (kernelHardware ord) UOp.ExtSym.noImports} ->
-  {0 world : _} -> String -> AdmittedKernel ord spec intent world ->
-  Build (Either KernelSourceError (AuthorizedKernel ord spec))
+  {0 world : _} -> String -> AdmittedKernelSource ord input intent world ->
+  Build (Either KernelSourceError (AuthorizedSource ord input))
 authorizeAdmittedKernel ord requestPath (Element src prf) = do
   Just permit <- authorizeOutput (kernelHardware ord) requestPath src
     | Nothing => pure (Left NeedGenerateCode)
@@ -612,33 +611,14 @@ authorizeAdmittedKernel ord requestPath (Element src prf) = do
 
 export
 authorizeAdmittedKernelIO :
-  (ord : KernelOrder) -> {0 spec : KernelConstruction} ->
+  (ord : KernelOrder) -> {0 input : KernelSource} ->
   {0 intent : Execution (kernelHardware ord) UOp.ExtSym.noImports} ->
-  {0 world : _} -> String -> AdmittedKernel ord spec intent world ->
-  IO (Either KernelSourceError (AuthorizedKernel ord spec))
+  {0 world : _} -> String -> AdmittedKernelSource ord input intent world ->
+  IO (Either KernelSourceError (AuthorizedSource ord input))
 authorizeAdmittedKernelIO ord requestPath admitted = do
   Right out <- runEitherT (authorizeAdmittedKernel ord requestPath admitted)
     | Left err => pure (Left (DeliveryError err))
   pure out
-
-export
-deriveAndAuthorizeKernel :
-  (world : CheckedWorld) -> (env : KernelEnv world) ->
-  {0 gd : GlobalDef} -> (owner : Declaration world gd) ->
-  (mkIntent : (ord : KernelOrder) -> (spec : KernelConstruction) ->
-              Subset (Execution (kernelHardware ord) UOp.ExtSym.noImports)
-                     (\intent => intent.artifact = EmitKernel (constructKernel spec) ord)) ->
-  (requestPath : String) ->
-  IO (Either KernelSourceError
-    (ord : KernelOrder ** spec : KernelConstruction ** (ConstructedKernel spec, AuthorizedKernel ord spec)))
-deriveAndAuthorizeKernel world env owner mkIntent requestPath =
-  coreRun (deriveAndAdmitKernelWithEnv world env owner mkIntent requestPath)
-    (pure . Left . CheckerError)
-    (\case
-      Left err => pure (Left (AdmissionError err))
-      Right (ord ** spec ** _ ** (ck ** admitted)) => do
-        Right authorized <- authorizeAdmittedKernelIO ord requestPath admitted | Left err => pure (Left err)
-        pure (Right (ord ** spec ** (ck, authorized))))
 
 public export
 kernelIntent :
@@ -781,6 +761,25 @@ runCheckedSource cfg sourcePath modName declName k =
           (\err => (Left . CheckerDiagnostic) <$> errorText err))
     (pure . Left . CheckerError)
     pure
+
+||| Check the declaration once. Each graph receives its own authorized
+||| output, bound to the same owner, profile, schedule and source path.
+export covering
+checkedDagSource : ProjectCheckerConfig -> (sourcePath, modName, declName : String) ->
+                   (p : GpuProfileId) ->
+                   IO (Either KernelSourceError
+                     ((input : KernelSource) -> (grant : FpContract) ->
+                      IO (Either KernelSourceError
+                        (req : PlanRequest p ** AuthorizedSource (Grid p req grant) input))))
+checkedDagSource cfg sourcePath modName declName p =
+  runCheckedSource cfg sourcePath modName declName $ \world, owner => do
+    Right policy <- deriveGpuPolicy world owner p sourcePath | Left err => pure (Left (AdmissionError err))
+    pure $ Right $ \input, grant => do
+      Right (req ** _ ** admitted) <- pure (admitDagKernel world p policy input grant sourcePath)
+        | Left err => pure (Left (AdmissionError err))
+      Right authorized <- authorizeAdmittedKernelIO (Grid p req grant) sourcePath admitted
+        | Left err => pure (Left err)
+      pure (Right (req ** authorized))
 
 export covering
 deriveAdmittedSourceFile :

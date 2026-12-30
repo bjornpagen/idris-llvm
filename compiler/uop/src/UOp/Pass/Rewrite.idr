@@ -3,52 +3,69 @@
 ||| The settling pass computes call permissions on the post-split graph.
 module UOp.Pass.Rewrite
 
+import Data.DPair
 import Data.List
 import Data.Maybe
 import Data.SortedMap
+import UOp.Pass.Layout
 import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
-import UOp.Pass.Body
-import UOp.Pass.Inline.Fold
 import UOp.Pass.Inline.Graph
 import UOp.Pass.OptNotes
 import public UOp.Pass.Rewrite.Body
 import public UOp.Pass.Rewrite.Split
+import UOp.Pass.STTables
+import UOp.Pass.Sweep
+import UOp.Proofs.Eval
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
 
 %hide Prelude.(>>)
+%hide UOp.Arena.before
 %default total
-
-public export
-record FoldedBody where
-  constructor MkFoldedBody
-  graph : FnGraph
-  changed : Bool
-
-installOps : (f : FnGraph) -> Maybe (SpineEdit f) -> FnGraph
-installOps f Nothing = f
-installOps f (Just edit) = let (ns, rs) = editedOps edit in withGraphBody ns rs f
-
-export
-foldLocalST : LocalFold () -> FnGraph -> ST s (Either RewriteError FoldedBody)
-foldLocalST choice f = map (map (\e => MkFoldedBody (installOps f e) (isJust e))) (localEditsST choice f)
 
 addRewriteStats : RewriteStats -> RewriteStats -> RewriteStats
 addRewriteStats a b = MkRewriteStats (a.folded + b.folded) (a.csed + b.csed)
   (a.guardsEliminated + b.guardsEliminated) (a.switchesFolded + b.switchesFolded) (a.dced + b.dced)
 
-rewriteBodies : Maybe (Bound Functions, STSet FnId s, CallPermissions ShareAndDiscard) ->
-                CallPermissions ShareAndDiscard -> List Nat -> ConstructorRows -> STRef s RewriteStats ->
-                (m : UIRModule) -> ST s (Either RewriteError (BodyRevision (\_ => ()) m.fns))
-rewriteBodies prior facts plain rows stats m =
-  editBodies m.fns visit
+finishDce : {0 hw : HwTarget} -> {0 source : UIRModule} ->
+            {plain : List Nat} -> (0 plainEq : plain = plainAt Nothing hw source) ->
+            {facts : CallPermissions ShareAndDiscard} -> (0 factsEq : facts = rewritePermissions source) ->
+            {rows : ConstructorRows} -> (0 rowsEq : rows = constructorRows source.sums) ->
+            (f : FnGraph) -> (edit : Maybe (SpineEdit (SpineOptimize plain facts rows) f)) ->
+            (g : FnGraph ** (Nat, Subset () (\_ => RewriteRow hw source f g)))
+finishDce plainEq factsEq rowsEq f edit = finish (dceAndCompact facts (installOps f edit).graph) Refl
   where
-    visit : (f : FnGraph) -> ST s (Either RewriteError (BodyAction (\_ => ()) f))
-    visit f = do
+    finish : (res : (FnGraph, Nat)) -> (0 exact : dceAndCompact facts (installOps f edit).graph = res) ->
+             (g : FnGraph ** (Nat, Subset () (\_ => RewriteRow hw source f g)))
+    finish (g, dced) exact =
+      (g ** (dced, Element () (rwSpine plainEq factsEq rowsEq edit (sym (cong fst exact)))))
+
+record RewrittenRound (0 hw : HwTarget) (0 source : UIRModule) (0 before : List FnGraph) where
+  constructor MkRewrittenRound
+  outFns  : List FnGraph
+  delta   : DeltaRow before outFns
+  0 rows  : RewriteRows hw source before outFns
+  dirtyFn : List FnId
+
+rewriteBodies : {0 hw : HwTarget} -> {0 source : UIRModule} ->
+                Maybe (Bound Functions, STSet FnId s, CallPermissions ShareAndDiscard) ->
+                (facts : CallPermissions ShareAndDiscard) ->
+                (0 factsEq : facts = rewritePermissions source) ->
+                (plain : List Nat) ->
+                (0 plainEq : plain = plainAt Nothing hw source) ->
+                (rows : ConstructorRows) ->
+                (0 rowsEq : rows = constructorRows source.sums) ->
+                STRef s RewriteStats ->
+                (fs : List FnGraph) -> ST s (Either RewriteError (RewrittenRound hw source fs))
+rewriteBodies prior facts factsEq plain plainEq rows rowsEq stats = go
+  where
+    go : (fs : List FnGraph) -> ST s (Either RewriteError (RewrittenRound hw source fs))
+    go [] = pure (Right (MkRewrittenRound [] DeltaNil Nil2 []))
+    go (f :: fs) = do
       skip <- case prior of
         Nothing => pure False
         Just (cap, dirty, prevFacts) =>
@@ -56,155 +73,123 @@ rewriteBodies prior facts plain rows stats m =
             marked <- testBitST dirty f.fnId
             pure (not marked &&
                   all (\n => maybe True (samePermission prevFacts facts . (.callee)) (directCall n)) f.nodes)
-      if skip then pure (Right (Preserve ())) else do
-        Right (edit, raw) <- optimizeOpsST plain facts rows f
-          | Left err => pure (Left err)
-        let (g, dced) = dceAndCompact facts (installOps f edit)
-        modifySTRef stats (addRewriteStats ({ dced := dced } raw))
-        if raw == zeroRewriteStats && dced == 0
-          then pure (Right (Preserve ()))
-          else case sameSignatureDec g f of
-                 Yes ok => pure (Right (Recheck g ok))
-                 No _ => pure (Left (ErrInvalidSplitPlan f.fnId))
-
-applySplits : (m : UIRModule) -> SplitPlan m -> ST s ((rows : List FnGraph ** BodyDiff m.fns rows), ScalarSplitStats, STSet FnId s)
-applySplits m plan = do
-  calls <- newSTRef (the Nat 0)
-  dirty <- newSTBitSet m.nextFn
-  pair <- buildSplit calls dirty m.fns
-  pure (pair, splitStatsFor plan !(readSTRef calls), dirty)
-  where
-    expandArgs : STRef s (Bound Definitions) -> STMap UOpId s (List UOpId) -> List BlockArg -> List ParamSplit -> ST s (List BlockArg)
-    expandArgs nRef pMap (a :: as) (SplitParam _ fTys :: ps) = do
-      let newAs = freshArgs !(readSTRef nRef) (map (\t => (t, a.argMode)) fTys)
-      writeSTRef nRef (spanning (.argId) !(readSTRef nRef) newAs); insertST pMap a.argId (map argId newAs)
-      map (newAs ++) (expandArgs nRef pMap as ps)
-    expandArgs nRef pMap (a :: as) (KeepParam :: ps) = map (a ::) (expandArgs nRef pMap as ps)
-    expandArgs _ _ as _ = pure as
-    rewriteSplitFn : STRef s Nat -> STSet FnId s -> FnGraph -> ST s (Maybe FnGraph)
-    rewriteSplitFn callsRef dirty fg = do
-      let myPlan = splitAtFn plan fg.fnId
-          hasCall = any (\n => maybe False (isJust . splitAtFn plan . (.callee)) (directCall n)) fg.nodes
-      if isNothing myPlan && not hasCall then pure Nothing else do
-        setBitST dirty fg.fnId
-        let cap0 = definitionCapacity fg
-            rCap = regionCapacity fg
-        nextRef <- newSTRef cap0
-        nm <- loadNodeTblST fg.nodes
-        rm <- loadRgnTblST fg.regions
-        rVis <- newSTBitSet rCap
-        paramMap <- newSTTable cap0
-        subst <- newSTTable cap0
-        repls <- newSTTable cap0
-        added <- newSTVec 16
-        rootArgs' <- case (myPlan, fastRootRegion fg) of
-          (Just (arity, cuts), Just root) =>
-            if length root.args == arity
-              then expandArgs nextRef paramMap root.args cuts
-              else pure root.args
-          (_, Just root) => pure root.args
-          (_, Nothing) => pure []
-        whenJustST myPlan (\_ => forEachST fg.nodes (\nd => case (nd.instr, nd.src) of
-          (InstField _ 0 fi, [p]) => whenJustST !(lookupST paramMap p) (\fids =>
-            whenJustST (listNth fi fids) (\fid => insertST subst nd.nodeId fid >> insertST repls nd.nodeId (mkUnitTombstoneNode nd.nodeId nd.home, Nothing)))
-          (InstTag, [p]) => whenST !(containsST paramMap p) (insertST repls nd.nodeId (knownTag nd 0, Nothing))
-          _ => pure ()))
-        let projLoop : RegionId -> Nat -> Nat -> List Ty -> UOpId -> ST s (List UOpId)
-            projLoop _ _ _ [] _ = pure []
-            projLoop h sid fi (t :: ts) u = do
-              fid <- allotST nextRef; _ <- pushSTVec added (mkStmtNode fid t h [u] (InstField sid 0 fi) {result = Refl}).node
-              map (fid ::) (projLoop h sid (S fi) ts u)
-            fields : RegionId -> Nat -> List Ty -> UOpId -> ST s (List UOpId, List UOpId)
-            fields h sid tys u = case !(lookupST paramMap u) of
-              Just xs => pure (xs, [])
-              Nothing => do
-                let project = map (\a => (a, a)) (projLoop h sid 0 tys u)
-                Just (k, 0, xs) <- findKnownConST rCap rVis nm rm h u | _ => project
-                if k == sid && length xs == length tys then pure (xs, []) else project
-            expandCall : RegionId -> List ParamSplit -> List UOpId -> ST s (List UOpId, List UOpId)
-            expandCall h (KeepParam :: ps) (u :: us) = map (\(rs, pr) => (u :: rs, pr)) (expandCall h ps us)
-            expandCall h (SplitParam sid fTys :: ps) (u :: us) = do (xs, lds) <- fields h sid fTys u; (rs, pr) <- expandCall h ps us; pure (xs ++ rs, lds ++ pr)
-            expandCall _ _ us = pure (us, [])
-        forEachST fg.nodes (\nd => whenJustST (directCall nd) (\ct => whenJustST (splitAtFn plan ct.callee) (\(arity, cuts) =>
-          whenST (length nd.src == arity) $ do
-            (newSrc, pre) <- expandCall nd.home cuts nd.src
-            insertST repls nd.nodeId (retargetCall nd ct.callee newSrc, Just pre)
-            modifySTRef callsRef S)))
-        let remap = \nd => map (withNodeSrc nd) (remapSrcM (\u => lookupNatMapOr subst u u) nd.src)
-        baseN <- mapListST (\nd => lookupST repls nd.nodeId >>= (remap . maybe nd fst)) fg.nodes
-        extraN <- mapListST remap !(toListSTVec added)
-        rgns' <- mapListST (\rn => do
-          rn1 <- expandStmtsST (\u => case !(lookupST repls u) of
-            Nothing => pure [u]
-            Just (_, pre) => pure (maybe [] (++ [u]) pre)) rn
-          let termPre = fromMaybe (the (List UOpId) []) (!(lookupST repls rn.term) >>= Builtin.snd)
-              rn2 = if null termPre then rn1 else { stmts $= (++ termPre) } rn1
-          pure (if rn2.rgnId == fg.root then { args := rootArgs' } rn2 else rn2)) fg.regions
-        pure (Just (compactInline ({ nodes := baseN ++ extraN, regions := rgns' } fg)))
-    buildSplit : STRef s Nat -> STSet FnId s -> (fs : List FnGraph) ->
-                 ST s (rows : List FnGraph ** BodyDiff fs rows)
-    buildSplit _ _ [] = pure ([] ** DiffNil)
-    buildSplit callsRef dirty (fg :: rest) = do
-      mEdited <- rewriteSplitFn callsRef dirty fg
-      (rows ** diff) <- buildSplit callsRef dirty rest
-      case mEdited of
-        Nothing => pure (fg :: rows ** DiffKeep diff)
-        Just g  => pure (g :: rows ** DiffReplace diff)
+      case skip of
+        True => do
+          Right rest <- go fs | Left err => pure (Left err)
+          pure (Right (MkRewrittenRound (f :: rest.outFns) (DeltaKeep rest.delta) (Cons2 rwKeep rest.rows) rest.dirtyFn))
+        False => do
+          Right (edit, raw) <- optimizeOpsST plain facts rows f
+            | Left err => pure (Left err)
+          case finishDce {hw} {source} plainEq factsEq rowsEq f edit of
+            (g ** (dced, Element () rwRow)) => do
+              modifySTRef stats (addRewriteStats ({ dced := dced } raw))
+              Right rest <- go fs | Left err => pure (Left err)
+              if raw == zeroRewriteStats && dced == 0
+                then pure (Right (MkRewrittenRound (f :: rest.outFns) (DeltaKeep rest.delta) (Cons2 rwKeep rest.rows) rest.dirtyFn))
+                else pure (Right (MkRewrittenRound (g :: rest.outFns) (DeltaReplace rest.delta) (Cons2 rwRow rest.rows) (f.fnId :: rest.dirtyFn)))
 
 public export
-data SimplifiedBody : (0 input : UIRModule) -> Type where
-  SameSigs  : (out : UIRModule) -> (rev : BodyRevision (\_ => ()) input.fns) ->
-              (0 eq : out = revisedModule input rev) -> SimplifiedBody input
-  SplitSigs : (base : UIRModule) -> (0 eq : base = input) ->
-              (outFns : List FnGraph) -> (diff : BodyDiff base.fns outFns) ->
-              SimplifiedBody input
+data SimplifyError = SimplifyRewrite RewriteError | SimplifyVerify VerifyError
+
+public export
+Show SimplifyError where
+  show (SimplifyRewrite e) = show e
+  show (SimplifyVerify e)  = show e
 
 export
-data Simplified : (0 hw : HwTarget) -> (0 cfg : OptNotesConfig) -> (0 input : UIRModule) -> Type where
-  Done : SimplifiedBody input -> RewriteStats -> ScalarSplitStats -> List OptNote -> Simplified hw cfg input
+data SimplifiedBody : (0 imports : RustRegistry) -> (0 hw : HwTarget) -> (0 ph : Phase) -> (0 input : UIRModule) -> Type where
+  SingleRound : {0 outFns : List FnGraph} ->
+                (out : UIRModule) ->
+                (ok : LinkedProof PhPostArrays imports out) ->
+                (0 outEq : out = MkUIRModule input.roots input.nextFn input.sums input.closures outFns) ->
+                (0 rows : RewriteRows hw input input.fns outFns) ->
+                SimplifiedBody imports hw PhPostArrays input
+  SplitRounds : {0 mid1Fns, outFns : List FnGraph} -> {0 mid2 : UIRModule} ->
+                (mid1 : UIRModule) ->
+                (ok1 : LinkedProof PhPostArrays imports mid1) ->
+                (0 mid1Eq : mid1 = MkUIRModule input.roots input.nextFn input.sums input.closures mid1Fns) ->
+                (0 rows1 : RewriteRows hw input input.fns mid1Fns) ->
+                (0 exec : SplitExecution mid1 mid2) ->
+                (ok2 : LinkedProof PhPostArrays imports mid2) ->
+                (out : UIRModule) ->
+                (ok3 : LinkedProof PhPostArrays imports out) ->
+                (0 outEq : out = MkUIRModule mid2.roots mid2.nextFn mid2.sums mid2.closures outFns) ->
+                (0 rows2 : RewriteRows hw mid2 mid2.fns outFns) ->
+                SimplifiedBody imports hw PhPostArrays input
 
-export (.simplified) : Simplified hw cfg input -> UIRModule
-(.simplified) (Done (SameSigs out _ _) _ _ _) = out
-(.simplified) (Done (SplitSigs base _ outFns _) _ _ _) = { fns := outFns } base
-export (.rewriteStats) : Simplified hw cfg input -> RewriteStats
+export
+data Simplified : (0 imports : RustRegistry) -> (0 hw : HwTarget) ->
+                  (0 cfg : OptNotesConfig) -> (0 ph : Phase) -> (0 input : UIRModule) -> Type where
+  Done : (body : SimplifiedBody imports hw ph input) ->
+         RewriteStats -> ScalarSplitStats -> List OptNote -> Simplified imports hw cfg ph input
+
+export (.simplified) : Simplified imports hw cfg ph input -> UIRModule
+(.simplified) (Done (SingleRound out _ _ _) _ _ _) = out
+(.simplified) (Done (SplitRounds _ _ _ _ _ _ out _ _ _) _ _ _) = out
+export (.linked) : (s : Simplified imports hw cfg ph input) -> LinkedProof ph imports s.simplified
+(.linked) (Done (SingleRound _ ok _ _) _ _ _) = ok
+(.linked) (Done (SplitRounds _ _ _ _ _ _ _ ok _ _) _ _ _) = ok
+export (.rewriteStats) : Simplified imports hw cfg ph input -> RewriteStats
 (.rewriteStats) (Done _ r _ _) = r
-export (.splitStats) : Simplified hw cfg input -> ScalarSplitStats
+export (.splitStats) : Simplified imports hw cfg ph input -> ScalarSplitStats
 (.splitStats) (Done _ _ s _) = s
-export (.splitNotes) : Simplified hw cfg input -> List OptNote
+export (.splitNotes) : Simplified imports hw cfg ph input -> List OptNote
 (.splitNotes) (Done _ _ _ ns) = ns
 
 export
-0 simplifiedRoots : {0 input : UIRModule} -> (r : Simplified hw cfg input) -> r.simplified.roots = input.roots
-simplifiedRoots {input = MkUIRModule _ _ _ _ _} (Done (SameSigs _ _ eq) _ _ _) = cong (.roots) eq
-simplifiedRoots (Done (SplitSigs (MkUIRModule _ _ _ _ _) Refl _ _) _ _ _) = Refl
+0 installSimplified : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
+  {0 cfg : OptNotesConfig} -> {0 ph : Phase} -> {0 m : UIRModule} ->
+  {0 src : PassInput hw imports} ->
+  (0 lk : LinkedProof ph imports m) -> (s : Simplified imports hw cfg ph m) ->
+  Revision src Nothing Nothing ph ph m s.simplified
+installSimplified lk (Done (SingleRound _ ok Refl rows) _ _ _) =
+  admitRewriteRound lk ok rows
+installSimplified lk (Done (SplitRounds _ ok1 Refl rows1 exec ok2 _ ok3 Refl rows2) _ _ _) =
+  compose
+    (compose (admitRewriteRound lk ok1 rows1)
+             (admitSplitPass exec ok1 ok2))
+    (admitRewriteRound ok2 ok3 rows2)
 
-export
-checkSimplified : {0 imports : RustRegistry} -> (m : UIRModule) ->
-                  (lk : LinkedProof PhPostArrays imports m) ->
-                  (done : Simplified hw cfg m) ->
-                  Either VerifyError (LinkedProof PhPostArrays imports done.simplified)
-checkSimplified m lk (Done (SameSigs _ rev eq) _ _ _) =
-  replace {p = \x => Either VerifyError (LinkedProof PhPostArrays imports x)} (sym eq)
-      (checkRevision PhPostArrays imports m lk rev)
-checkSimplified (MkUIRModule rs n sums cs fs) lk (Done (SplitSigs _ Refl outFns diff) _ _ _) =
-  checkBodyDiff (UpgradeRefl PhPostArrays) imports (MkUIRModule rs n sums cs fs) lk n outFns diff
-
-export
-rewriteRows : (hw : HwTarget) -> (cfg : OptNotesConfig) -> (src : UIRModule) ->
-              List Nat -> Either RewriteError (Simplified hw cfg src)
-rewriteRows hw cfg (MkUIRModule roots next sums clos orig) plain = runST $ \s => do
-  let rows = constructorRows sums
+runRewriteRows : {0 imports : RustRegistry} -> (hw : HwTarget) -> (cfg : OptNotesConfig) -> (src : UIRModule) ->
+                 (lk : LinkedProof PhPostArrays imports src) ->
+                 (facts1 : CallPermissions ShareAndDiscard) ->
+                 (0 facts1Eq : facts1 = rewritePermissions src) ->
+                 (rows : ConstructorRows) -> (0 rowsEq : rows = constructorRows src.sums) ->
+                 Either SimplifyError (Simplified imports hw cfg PhPostArrays src)
+runRewriteRows hw cfg (MkUIRModule roots next sums clos orig) lk facts1 facts1Eq rows rowsEq = runST $ \s => do
   stats <- newSTRef {s} zeroRewriteStats
-  let facts1 = rewritePermissions (MkUIRModule roots next sums clos orig)
-  Right rev1 <- rewriteBodies Nothing facts1 plain rows stats (MkUIRModule roots next sums clos orig) | Left err => pure (Left err)
+  Right r1 <- rewriteBodies {hw} {source = MkUIRModule roots next sums clos orig}
+                Nothing facts1 facts1Eq (plainAt Nothing hw (MkUIRModule roots next sums clos orig)) Refl rows rowsEq stats orig
+    | Left err => pure (Left (SimplifyRewrite err))
+  Right ok1 <- pure (checkSameSpaceDelta (UpgradeRefl PhPostArrays) imports (MkUIRModule roots next sums clos orig) lk r1.outFns r1.delta)
+    | Left err => pure (Left (SimplifyVerify err))
   notes <- newOptNoteLog cfg
-  case !(planSplits (revisedModule (MkUIRModule roots next sums clos orig) rev1) notes) of
-    Nothing => pure (Right (Done (SameSigs (revisedModule (MkUIRModule roots next sums clos orig) rev1) rev1 Refl) !(readSTRef stats) (MkScalarSplitStats 0 0) !(readOptNotesST notes)))
-    Just plan => do
-      ((fs ** splitDiff), counts, dirty) <- applySplits (revisedModule (MkUIRModule roots next sums clos orig) rev1) plan
-      forEachST rev1.pending (\g => whenST (within next g.fnId) (setBitST dirty g.fnId))
-      let postSplit = MkUIRModule roots next sums clos fs
-          facts2 = rewritePermissions postSplit
-      Right rev2 <- rewriteBodies (Just (next, dirty, facts1)) facts2 plain rows stats (MkUIRModule roots next sums clos fs) | Left err => pure (Left err)
-      let diff = composeDiff (sameLenDiff rev1.edits) (composeDiff splitDiff (sameLenDiff rev2.edits))
-      pure (Right (Done (SplitSigs (MkUIRModule roots next sums clos orig) Refl rev2.bodies diff) !(readSTRef stats) counts !(readOptNotesST notes)))
+  case !(runSplitsST (MkUIRModule roots next sums clos r1.outFns) notes) of
+    Nothing =>
+      pure (Right (Done (SingleRound (MkUIRModule roots next sums clos r1.outFns) ok1 Refl r1.rows)
+                        !(readSTRef stats) (MkScalarSplitStats 0 0) !(readOptNotesST notes)))
+    Just (SplitRows mid2 exec) => do
+      Right ok2 <- pure (checkSplit imports (MkUIRModule roots next sums clos r1.outFns) ok1 mid2 exec)
+        | Left err => pure (Left (SimplifyVerify err))
+      dirty <- newSTBitSet next
+      forEachST (splitDirtyFns exec) (\fi => whenST (within next fi) (setBitST dirty fi))
+      forEachST r1.dirtyFn (\fi => whenST (within next fi) (setBitST dirty fi))
+      Right r2 <- rewriteBodies {hw} {source = mid2}
+                    (Just (next, dirty, facts1))
+                    (rewritePermissions mid2) Refl (plainAt Nothing hw mid2) Refl
+                    rows (trans rowsEq (sym (cong (\m => constructorRows m.sums) (splitShape exec)))) stats mid2.fns
+        | Left err => pure (Left (SimplifyRewrite err))
+      Right ok3 <- pure (checkSameSpaceDelta (UpgradeRefl PhPostArrays) imports mid2 ok2 r2.outFns r2.delta)
+        | Left err => pure (Left (SimplifyVerify err))
+      pure (Right (Done (SplitRounds
+                          (MkUIRModule roots next sums clos r1.outFns) ok1 Refl r1.rows exec ok2
+                          (MkUIRModule mid2.roots mid2.nextFn mid2.sums mid2.closures r2.outFns) ok3 Refl r2.rows)
+                        !(readSTRef stats) (splitStats exec) !(readOptNotesST notes)))
+
+-- Sole post-array production simplifier (`Sweep/Edits.simplifyLawfulBatch` retired).
+export
+simplifyAfterArrays : {0 imports : RustRegistry} ->
+                      (hw : HwTarget) -> (cfg : OptNotesConfig) -> (m : UIRModule) ->
+                      (lk : LinkedProof PhPostArrays imports m) ->
+                      Either SimplifyError (Simplified imports hw cfg PhPostArrays m)
+simplifyAfterArrays hw cfg m lk = runRewriteRows hw cfg m lk (rewritePermissions m) Refl (constructorRows m.sums) Refl

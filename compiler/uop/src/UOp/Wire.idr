@@ -961,10 +961,9 @@ encodeFormation StaticCell = [1]
 encodeFormation (OpenFields m _) = 2 :: encodeBits64LE m
 
 public export
-openFormation : Bits64 -> List Bits8 -> Either WireError (Formation, List Bits8)
-openFormation m rest with (m == 0) proof empty
-  _ | True = Left ErrEmptyFieldMask
-  _ | False = Right (OpenFields m empty, rest)
+openFormation : (m : Bits64) -> List Bits8 -> BoolDec (m == 0) -> Either WireError (Formation, List Bits8)
+openFormation m _    (IsTrue _)   = Left ErrEmptyFieldMask
+openFormation m rest (IsFalse nz) = Right (OpenFields m nz, rest)
 
 public export
 decodeFormation : List Bits8 -> Either WireError (Formation, List Bits8)
@@ -975,7 +974,7 @@ decodeFormation (b :: bs) =
     No  _ => case decEq b 1 of
       Yes _ => Right (StaticCell, bs)
       No  _ => case decEq b 2 of
-        Yes _ => bindE (decodeBits64LE bs) $ \(m, rest) => openFormation m rest
+        Yes _ => bindE (decodeBits64LE bs) $ \(m, rest) => openFormation m rest (decideBool (m == 0))
         No  _ => Left (ErrInvalidTag TagFormation b)
 
 public export

@@ -8,10 +8,13 @@ import Algebra
 import Core.Case.CaseTree
 import Core.Context
 import Core.Core
+import Core.Evaluation
 import Core.FC
+import Core.Env
 import Core.Name
 import Core.Name.Namespace
 import Core.Name.Scoped
+import Core.Normalise
 import Core.Options
 import Core.TT
 import Core.TT.Binder
@@ -66,7 +69,8 @@ workerEnv args vals = map (\e => Builtin.replace {p = LocalEnv} (appendNilRightN
 
 -- Single unified worker derivation tying declaration, `SpecializedRef`,
 -- `TreeOf`, `ProjectedTree`, `ActionMode`, `bindFormals`,
--- `prependLocalsExact`, and `finishRoot` to `b`.
+-- `prependLocalsExact`, and `TreeBody` (binding `env`, `projTree`, `bodyTgt`,
+-- live initial builder, and finished `BuiltBody`) to `b`.
 export
 data Specialized : {0 w : CheckedWorld} -> {0 gd : GlobalDef} -> Declaration w gd -> Bool -> BuiltBody -> Type where
   SpecializedWorker : {0 w : CheckedWorld} -> {0 gd : GlobalDef} -> {0 decl : Declaration w gd} ->
@@ -75,7 +79,7 @@ data Specialized : {0 w : CheckedWorld} -> {0 gd : GlobalDef} -> Declaration w g
                       {0 rawTree : CaseTree original} -> {0 projTree : CaseTree pmArgs} ->
                       {0 th : Thin pmArgs original} -> {0 bodyTgt : LowerTarget} ->
                       {0 binds : List ParamClass} -> {0 vals : List LocalVal} ->
-                      {0 env : LocalEnv pmArgs} -> {0 end : RegionEnd} ->
+                      {0 env : LocalEnv pmArgs} ->
                       (0 specRef : SpecializedRef w decl execIO binds (bodyInfo b)) ->
                       (0 pm : gd.definition = PMDef meta original source) ->
                       (0 raw : TreeOf source rawTree) ->
@@ -85,7 +89,7 @@ data Specialized : {0 w : CheckedWorld} -> {0 gd : GlobalDef} -> Declaration w g
                       (0 paramMatch : runtimeParams binds = (bodyInfo b).paramTys) ->
                       (0 boundVals : bindFormals binds (Builtin.fst (initFnBuilder (bodyInfo b))) = Just vals) ->
                       (0 bound : Front.Worker.workerEnv pmArgs vals = Just env) ->
-                      (0 sealed : finishRoot end = Right b) ->
+                      (0 lowered : TreeBody w env projTree bodyTgt (Builtin.snd (initFnBuilder (bodyInfo b))) b) ->
                       Specialized decl execIO b
 
 export
@@ -133,6 +137,8 @@ rejectSpec key err = do
   update LSt { instances $= putSpec key (SpecRejected err) }
   failE err
 
+data GrowthFlag : Type where
+
 -- The key contains closed, normalized data. Report the call before
 -- substitution so the recursive change remains visible to the caller.
 describeGrowth : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> {auto s : Ref Syn SyntaxInfo} ->
@@ -149,11 +155,64 @@ describeGrowth nm steps env args slot (prev, oldSize) (next, newSize) = do
       start = "repeated specialization growth in " ++ show nm ++ ", slot " ++ show (Prelude.S slot)
            ++ " grew from " ++ show oldSize ++ " to " ++ show newSize ++ " key nodes"
   let Just (param, arg) = specializationArg slot steps args | _ => pure start
-  term <- case closeUnderEnv localName env arg of
-    t@(Meta {}) => normaliseHead t
-    t => toFullNames t
+  term <- reveal 8 True !(get Ctxt) (closeUnderEnv localName env arg)
   pure (start ++ ". The call passes " ++ show param ++ " as " ++ show term ++ rankChange prev next)
   where
+    expose : {0 ws : Scope} -> {auto hit : Ref GrowthFlag (Bool, Bool)} -> Defs -> Term ws -> Core (Term ws)
+    expose defs t@(App {}) =
+      let (h, xs) = unwindApp t in
+      case h of
+        Ref rfc Func fn => do
+          xs' <- traverse (expose defs) xs
+          case !(lookupCtxtExactI fn defs.gamma) of
+            Just (idx, d) => case d.definition of
+              PMDef info ps _ =>
+                if length xs' >= length ps
+                  then if isSolution info.holeInfo
+                         then do update GrowthFlag (mapFst (const True)); pure (Meta rfc fn idx xs')
+                         else if info.alwaysReduce
+                           then do update GrowthFlag (mapFst (const True)); pure (foldl (App rfc) h xs')
+                           else pure (foldl (App rfc) h xs')
+                  else pure (foldl (App rfc) h xs')
+              _ => pure (foldl (App rfc) h xs')
+            Nothing => pure (foldl (App rfc) h xs')
+        _ => do
+          h' <- expose defs h
+          xs' <- traverse (expose defs) xs
+          pure (foldl (App (getLoc t)) h' xs')
+    expose defs t@(Ref rfc Func fn) =
+      case !(lookupCtxtExactI fn defs.gamma) of
+        Just (idx, d) => case d.definition of
+          PMDef info [] _ =>
+            if isSolution info.holeInfo
+              then do update GrowthFlag (mapFst (const True)); pure (Meta rfc fn idx [])
+              else if info.alwaysReduce
+                then do update GrowthFlag (mapFst (const True)); pure t
+                else pure t
+          _ => pure t
+        Nothing => pure t
+    expose defs (Meta fc n idx xs) = do
+      update GrowthFlag (mapSnd (const True))
+      Meta fc n idx <$> traverse (expose defs) xs
+    expose defs (As fc u a p) = As fc u <$> expose defs a <*> expose defs p
+    expose defs (TDelayed fc r t) = TDelayed fc r <$> expose defs t
+    expose defs (TDelay fc r ty tm) = TDelay fc r <$> expose defs ty <*> expose defs tm
+    expose defs (TForce fc r t) = TForce fc r <$> expose defs t
+    expose defs (Bind fc x b sc) = Bind fc x <$> traverse (expose defs) b <*> expose defs sc
+    expose _ t = pure t
+
+    reveal : Nat -> Bool -> Defs -> ClosedTerm -> Core ClosedTerm
+    reveal Z _ _ t = toFullNames t
+    reveal (S fuel) checkMetas defs t = do
+      flag <- newRef GrowthFlag (False, False)
+      exposed <- expose @{flag} defs t
+      (foundSol, foundMeta) <- get GrowthFlag @{flag}
+      if not foundSol && not (checkMetas && foundMeta)
+        then toFullNames t
+        else do
+          next <- normaliseOpts (MkEvaluation Unrestricted ReducesOnlyEveryHole RemovesAs) defs Env.empty exposed
+          reveal fuel False defs next
+
     rankChange : StaticArg -> StaticArg -> String
     rankChange (SAStatic x) (SAStatic y) = case (shapeRank x, shapeRank y) of
       (Just a, Just b) => ", growing it by " ++ show (minus b a) ++ " each round"
@@ -219,34 +278,19 @@ buildWorker owner exact cb fc tgt mode (MkProjectedBody args th tree proj _ ps r
   Just (Element env bound) <- pure (present (workerEnv args vals))
     | Nothing => failE (refuse RefType fc "pattern arguments do not match the specialized signature"
                           "check the function's declared arity")
-  bindL (runTree cb fc env proj tgt (Builtin.snd init)) $ \end =>
-    bindL (finishRootProofM end) $ \(Element fg sealed) =>
-      case decEqFnInfo (bodyInfo fg) info of
-        No _ => failE (ErrInternal info.mangledName Misfit)
-        Yes infoEq => ok (Element fg
-          (SpecializedWorker {binds = ps} {env} {end} {vals} {b = fg} {bodyTgt = tgt}
-            (rewrite infoEq in Builtin.fst reserved) exact rawOk projOk mode
-            (rewrite infoEq in sym (Builtin.fst (Builtin.snd reserved)))
-            (rewrite infoEq in sym (Builtin.snd (Builtin.snd reserved)))
-            (rewrite infoEq in rewrite ready in valuesOk) bound sealed))
+  bindL (runTree cb fc env proj tgt (Builtin.snd init)) $ \(Element fg lowered) =>
+    case decEqFnInfo (bodyInfo fg) info of
+      No _ => failE (ErrInternal info.mangledName Misfit)
+      Yes infoEq => ok (Element fg
+        (SpecializedWorker {binds = ps} {env} {vals} {b = fg} {bodyTgt = tgt}
+          (rewrite infoEq in Builtin.fst reserved) exact rawOk projOk mode
+          (rewrite infoEq in sym (Builtin.fst (Builtin.snd reserved)))
+          (rewrite infoEq in sym (Builtin.snd (Builtin.snd reserved)))
+          (rewrite infoEq in rewrite ready in valuesOk) bound
+          (rewrite infoEq in rewrite ready in lowered)))
 
-||| Emit a function for a non-tail `ifThenElse`, `either` or `maybe` action,
-||| so it lowers by `OpSwitch` with no closure and one continuation.
-emitExecBranchHelper : {0 world : CheckedWorld} -> Ref Bds (SortedMap FnId (Subset BuiltBody (Accounted world))) -> FC -> LocalEnv vars -> NatSet -> UOpId -> Ty -> Ty ->
-                       (UOpId -> FnBuilder -> LocalEnv vars -> Core (Either FrontErr RegionEnd)) ->
-                       FnBuilder -> LowerM {world} (UOpId, FnBuilder)
-emitExecBranchHelper bds fc lenv freeSet scrutUid scrutTy innerTy buildBranch b0 = do
-  let (captured, install) = prepareCaptures freeSet lenv
-  fnInfo <- newFn "__io_br" ((scrutTy, Owned) :: map (\(_, ty) => (ty, Owned)) captured) innerTy
-  case initFnBuilder fnInfo of
-    (scrutP :: capParams, hb0) =>
-      bindL (openCaptures hb0 (install capParams)) $ \inner =>
-      bindL (buildBranch scrutP hb0 inner) $ \end =>
-      bindL (finishRootProofM end) $ \(Element body sealed) => do
-        update Bds (SortedMap.insert (bodyGraph body).fnId (Element body (DerivedHelper sealed)))
-        pure (emitCall (fcToLoc fc) fnInfo (scrutUid :: map fst captured) b0)
-    _ => failE (ErrInternal fnInfo.mangledName Misfit)
-
+||| Emit a certified helper function for a non-tail `ifThenElse`, `either` or `maybe`
+||| action, so it lowers by `OpSwitch` with no closure and one continuation.
 buildBranch : {0 world : CheckedWorld} -> Ref Bds (SortedMap FnId (Subset BuiltBody (Accounted world))) ->
               LowerCallbacks world -> FC -> LocalEnv vars -> UOpId -> BranchShape -> Ty ->
               Term vars -> Term vars -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)
@@ -254,16 +298,27 @@ buildBranch bds cb fc lenv u shape innerTy a b b1 = do
   sa <- prepareStatic lenv a
   sb <- prepareStatic lenv b
   let scrutTy = case shape of BooleanChoice => TBool; TaggedChoice sid _ _ _ => TSum sid
-  emitExecBranchHelper bds fc lenv (NatSet.union (freeIndicesSet 0 sa) (freeIndicesSet 0 sb)) u scrutTy innerTy
-    (\p, hb0, hEnv => case shape of
-      TaggedChoice _ left ci ty =>
-        emitTwoCtorSwitch cb fc left ci ty sa sb p hEnv (TargetIOReturn innerTy) hb0
-      BooleanChoice =>
-        bindL (lowerTail cb fc hEnv sa (TargetIOReturn innerTy) (enterArm hb0)) $ \tEnd =>
-        bindL (finishSubRegionM tEnd) $ \(tArm, hb1) =>
-        bindL (lowerTail cb fc hEnv sb (TargetIOReturn innerTy) (enterArm hb1)) $ \fEnd =>
-        bindL (finishSubRegionM fEnd) $ \(fArm, hb2) =>
-          ok (BranchOn p [(1, tArm)] fArm, hb2)) b1
+      freeSet = NatSet.union (freeIndicesSet 0 sa) (freeIndicesSet 0 sb)
+      (captured, install) = prepareCaptures freeSet lenv
+  fnInfo <- newFn "__io_br" ((scrutTy, Owned) :: map (\(_, ty) => (ty, Owned)) captured) innerTy
+  case initFnBuilder fnInfo of
+    (scrutP :: capParams, hb0) =>
+      bindL (openCaptures hb0 (install capParams)) $ \hEnv =>
+        let sealCall : RegionEnd -> Core (Either FrontErr (UOpId, FnBuilder))
+            sealCall end = bindL (pure (finishRootProofE end)) $ \(Element body sealed) => do
+              update Bds (SortedMap.insert (bodyGraph body).fnId (Element body (DerivedHelper sealed)))
+              pure (emitCall (fcToLoc fc) fnInfo (u :: map fst captured) b1)
+        in case shape of
+          TaggedChoice _ left ci ty =>
+            bindL (emitTwoCtorSwitch cb fc left ci ty sa sb scrutP hEnv (TargetIOReturn innerTy) hb0) $ \(Element (tagUid, r0, r1, bEnd) _) =>
+              sealCall (BranchOn tagUid [(0, r0)] r1, bEnd)
+          BooleanChoice =>
+            bindL (lowerTailProof cb fc hEnv sa (TargetIOReturn innerTy) (enterArm hb0)) $ \(Element tEnd _) =>
+            bindL (pure (finishSubProofB tEnd)) $ \(Element (tArm, hb1) _) =>
+            bindL (lowerTailProof cb fc hEnv sb (TargetIOReturn innerTy) (enterArm hb1)) $ \(Element fEnd _) =>
+            bindL (pure (finishSubProofB fEnd)) $ \(Element (fArm, hb2) _) =>
+              sealCall (BranchOn scrutP [(1, tArm)] fArm, hb2)
+    _ => failE (ErrInternal fnInfo.mangledName Misfit)
 
 mutual
   rwHooks : (world : CheckedWorld) -> Ref Bds (SortedMap FnId (Subset BuiltBody (Accounted world))) ->
@@ -290,8 +345,8 @@ mutual
   cbs world bds rw = MkCallbacks
     (\fc, f => specialize world bds rw False f.callee f.origin Signature fc . Just)
     (\fc, f => specialize world bds rw True f.callee f.origin Signature fc . Just)
-    (\fc, env, tm, ty, b => lowerExpr (cbs world bds rw) fc env tm ty b)
-    (\fc, env, tm, tgt, b => lowerTail (cbs world bds rw) fc env tm tgt b)
+    (\fc, env, tm, ty, b => lowerExprProof (cbs world bds rw) fc env tm ty b)
+    (\fc, env, tm, tgt, b => lowerTailProof (cbs world bds rw) fc env tm tgt b)
     (\fc, env, tm, ty, b => lowerExecIO (cbs world bds rw) fc env tm ty b)
     (\fc, env, u, shape, ty, a, b, start => buildBranch bds (cbs world bds rw) fc env u shape ty a b start)
     (\fc, env, fn, args, cid, b => lowerInlineIOValue (cbs world bds rw) fc env fn args cid b)
@@ -418,8 +473,8 @@ mutual
           st0 <- get LSt
           put LSt ({ polySites $= insert key ({ paState := SiteBuiltAt (length mems) info } site) } st0)
           bindL (buildArms info polySid paArg polyUid rtUids mems b1) $ \(arms, b2) =>
-            bindL (finishSubRegionM (CrashAt CrashPremiseFalse paLoc, enterArm b2)) $ \(defArm, b3) =>
-            bindL (finishRootProofM (BranchOn tagUid arms defArm, b3)) $ \(Element fg sealed) => do
+            bindL (pure (finishSubProofB (CrashAt CrashPremiseFalse paLoc, enterArm b2))) $ \(Element (defArm, b3) _) =>
+            bindL (pure (finishRootProofE (BranchOn tagUid arms defArm, b3))) $ \(Element fg sealed) => do
               update Bds (SortedMap.insert (bodyGraph fg).fnId (Element fg (DerivedHelper sealed)))
               ok ()
       _ => failE (ErrInternal info.mangledName Misfit)
@@ -429,16 +484,18 @@ mutual
                   (paArg : Either ClosedTerm (Ty, OwnershipMode)) -> (rtUids : List UOpId) ->
                   Core (Either FrontErr RegionEnd)
       invokeArg m info ba1 capEnv bodyTm (Left arg) [] =
-        lowerTail (cbs world bds rw) m.pmFc capEnv (App m.pmFc bodyTm (weakenClosed capEnv arg)) (TargetReturn info.retTy) ba1
+        map (map (\(Element end _) => end)) $
+          lowerTailProof (cbs world bds rw) m.pmFc capEnv (App m.pmFc bodyTm (weakenClosed capEnv arg)) (TargetReturn info.retTy) ba1
       invokeArg m info ba1 capEnv bodyTm (Right (ty, _)) [u] =
-        lowerTail (cbs world bds rw) m.pmFc (LCons {x = MN (known Kx) 0} (VRuntime u ty) capEnv)
-          (App m.pmFc (weaken bodyTm) (Local m.pmFc Nothing 0 First)) (TargetReturn info.retTy) ba1
+        map (map (\(Element end _) => end)) $
+          lowerTailProof (cbs world bds rw) m.pmFc (LCons {x = MN (known Kx) 0} (VRuntime u ty) capEnv)
+            (App m.pmFc (weaken bodyTm) (Local m.pmFc Nothing 0 First)) (TargetReturn info.retTy) ba1
       invokeArg m _ _ _ _ _ _ =
         failE (refuse RefType m.pmFc "polymorphic call does not match its specialized signature"
                  "supply one operand for a runtime parameter")
 
       buildArms : (info : FnInfo) -> (polySid : Nat) -> (paArg : Either ClosedTerm (Ty, OwnershipMode)) ->
-                  (polyUid : UOpId) -> (rtUids : List UOpId) ->
+                  (pUid : UOpId) -> (rtUids : List UOpId) ->
                   (ms : List PolyMember) -> (b : FnBuilder) ->
                   Core (Either FrontErr (List (Integer, RegionId), FnBuilder))
       buildArms _ _ _ _ _ [] b = ok ([], b)
@@ -451,7 +508,7 @@ mutual
                                   "preserve the lambda binders of the captured closure")
               Just (MkPeeled _ capEnv bodyTm [] ** _) =>
                 bindL (invokeArg m info ba1 capEnv bodyTm paArg rtUids) $ \armEnd =>
-                bindL (finishSubRegionM armEnd) $ \(armR, ba3) =>
+                bindL (pure (finishSubProofB armEnd)) $ \(Element (armR, ba3) _) =>
                 bindL (buildArms info polySid paArg pUid rtUids ms ba3) $ \(rest, bFin) =>
                   ok ((cast m.pmCtor.ctorId, armR) :: rest, bFin)
               Just (_ ** _) => failE (ErrInternal info.mangledName Misfit)

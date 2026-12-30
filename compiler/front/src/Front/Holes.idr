@@ -24,11 +24,14 @@ export
 showGoal : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
            FC -> Name -> Nat -> ClosedTerm -> Core String
 showGoal fc name locals ty = do
-  (_, rows) <- collect !(get Ctxt) Env.empty locals ty
+  defs <- get Ctxt
+  (_, rows) <- collect ({ currentNS := fst (splitNS name) } defs) Env.empty locals ty
   pure (show (fcToLoc fc) ++ "\n" ++ joinBy "\n" rows)
   where
     render : {vars : _} -> Defs -> Env Term vars -> Term vars -> Core String
-    render defs env tm = show . pretty <$> resugar env !(normaliseHoles defs env tm)
+    -- A goal can precede the equation defining its type. Reduce in the
+    -- completed module's visible context before printing it.
+    render defs env tm = show . pretty <$> resugar env !(normalise defs env tm)
 
     -- Anonymous binders can carry evidence such as Show a. They are in
     -- scope even though the source cannot refer to a generated name.

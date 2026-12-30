@@ -79,6 +79,9 @@ failing "Mismatch between"
                             nodeDroppable nd = True
   negFinNarrowDroppable _ _ iEq tEq = rewrite iEq in rewrite tEq in Refl
 
+noLinArg : FnGraph -> Bool
+noLinArg fg = allList (allList (\a => classifyCapture (a.argTy, a.argMode) /= LinearCap) . (.args)) fg.regions
+
 scanBody : Lazy Bool -> Bool -> List UOpNode -> Bool
 scanBody acyclic jumped [] = not jumped || acyclic
 scanBody acyclic jumped (n :: ns) =
@@ -86,22 +89,39 @@ scanBody acyclic jumped (n :: ns) =
   (case n.instr of
      InstField _ _ _ => False
      InstLoad => False
+     InstArrayIndex => False
+     InstIsUnique => False
+     InstCon _ _ (OpenFields _ _) => False
      _ => True) &&
   scanBody acyclic (jumped || n.op == OpJump) ns
+
+canDiscardFn : Lazy Bool -> FnGraph -> Bool
+canDiscardFn acyclic fg = noLinArg fg && scanBody acyclic False fg.nodes
 
 export
 callPermissions : UIRModule -> CallPermissions Discard
 callPermissions m =
-  DiscardOnly (factsFrom False m.nextFn (map (\f => (f.fnId, scanBody (acyclicTransfers f) False f.nodes)) m.fns))
+  DiscardOnly (factsFrom False m.nextFn (map (\f => (f.fnId, canDiscardFn (acyclicTransfers f) f)) m.fns))
 
 export
 isPureAllocatingBuiltin : BuiltinSym -> Bool
 isPureAllocatingBuiltin b = elem b
   [ SymBigAdd, SymBigSub, SymBigMul, SymBigNeg, SymBigAnd, SymBigOr, SymBigXor
   , SymBigShl, SymBigShr, SymBigPred, SymNatFromBig, SymBigFromIntS, SymBigFromIntU
-  , SymBigFromDouble, SymBigFromStr, SymStrTail, SymStrReverse, SymStrSubstr, SymStrDropBytes ]
+  , SymBigFromDouble, SymBigFromStr, SymStrConcat, SymStrTail, SymStrReverse, SymStrSubstr, SymStrDropBytes ]
 
--- Forbid sharing `TSum`-returning or uniqueness/alloc/linear-capture fns (Bug #7b).
+-- Sharing a returned cell would change the caller's uniqueness observations.
+mutual
+  shareableResult : Ty -> Bool
+  shareableResult (TSum _) = False
+  shareableResult (TMemo _) = False
+  shareableResult (TProd fields) = shareableFields fields
+  shareableResult t = not (isStrictlyLinearTy t)
+
+  shareableFields : List Ty -> Bool
+  shareableFields [] = True
+  shareableFields (t :: ts) = shareableResult t && shareableFields ts
+
 export
 rewritePermissions : UIRModule -> CallPermissions ShareAndDiscard
 rewritePermissions m = runST (\s => do
@@ -110,12 +130,8 @@ rewritePermissions m = runST (\s => do
   pures <- newSTBitSet m.nextFn
   forEachST !(callComponentsST edges) (\comp => case comp of
     [fn] => whenJustST !(lookupNatMap bodies fn) (\fg =>
-      let nonSumRet = case fg.retTy of
-            TSum _ => False
-            _ => True
-          noUniqOp = not (anyList (\nd => elem nd.op [OpReset, OpReuse, OpIsUnique, OpAlloc]) fg.nodes)
-          noLinArg = allList (allList (\a => classifyCapture (a.argTy, a.argMode) /= LinearCap) . (.args)) fg.regions
-      in whenST (not (isStrictlyLinearTy fg.retTy) && nonSumRet && noUniqOp && noLinArg) $ do
+      let noUniqOp = not (anyList (\nd => elem nd.op [OpReset, OpReuse, OpIsUnique, OpAlloc]) fg.nodes)
+      in whenST (shareableResult fg.retTy && noUniqOp && noLinArg fg) $ do
         ok <- allListST (\nd => case nd.instr of
           InstConst _ => pure True
           InstWhere => pure True
@@ -135,7 +151,7 @@ rewritePermissions m = runST (\s => do
     _ => pure ())
   rows <- mapListST (\f => do
     sh <- testBitST pures f.fnId
-    pure (f.fnId, Known sh (scanBody (sh || acyclicTransfers f) False f.nodes))) m.fns
+    pure (f.fnId, Known sh (canDiscardFn (sh || acyclicTransfers f) f))) m.fns
   pure (Snapshot (factsFrom Missing m.nextFn rows)))
 
 public export
@@ -154,7 +170,12 @@ dceAndCompactWith mCarry permit fg =
   in runST (\s => do
     nodeTbl <- newSTNatMap {s} nCap
     rgnTbl <- newSTNatMap rCap
-    forEachST defs (\d => insertNatMap nodeTbl (defId d) d)
+    extraMust <- newSTNatMap rCap
+    forEachST defs (\d => do
+      insertNatMap nodeTbl (defId d) d
+      case d of
+        Result nd => whenST (floatingRecipe nd && isMustKeepNode permit nd) (consNatMap extraMust nd.home nd.nodeId)
+        _ => pure ())
     forEachST fg.regions (\rn => insertNatMap rgnTbl rn.rgnId rn)
     rootSeed <- ifST !(containsNatMap rgnTbl fg.root) (pure [fg.root]) (pure [])
     Right (liveN, liveR) <- visitTwoOnceCheckedST nCap rCap [] rootSeed
@@ -168,7 +189,8 @@ dceAndCompactWith mCarry permit fg =
         mustStmts <- filterListST (\sid => case !(lookupNatMap nodeTbl sid) of
           Just (Result nd) => pure (isMustKeepNode permit nd)
           _ => pure False) rn.stmts
-        allNs <- filterListST (containsNatMap nodeTbl) (rn.term :: map argId rn.args ++ mustStmts)
+        floatingMust <- lookupNatMapOr extraMust r []
+        allNs <- filterListST (containsNatMap nodeTbl) (rn.term :: map argId rn.args ++ mustStmts ++ floatingMust)
         pure (allNs, []))
       | Left _ => pure (fg, 0, fromMaybe SM.empty mCarry)
     nodes <- rankLive defId defs nodeIds (memberVisited liveN . defId)

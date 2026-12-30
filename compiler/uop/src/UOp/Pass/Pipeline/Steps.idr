@@ -47,13 +47,13 @@ roundTrip label ph m = do
   Right (decoded, msg)
 
 export
-fixture : ImageKind -> String -> UIRModule -> Tested (Subject UOp.TargetProofs.targetAppleM6 UOp.ExtSym.noImports)
+fixture : ImageKind -> String -> UIRModule -> Tested (PassInput UOp.TargetProofs.targetAppleM6 UOp.ExtSym.noImports)
 fixture image label m = do
   input <- assertOk label (verifyModule PhPreDefunc noImports m)
-  Right (Optimize input image True label)
+  Right (PlanInput input image True label Inspection)
 
 export
-observe : OptNotesConfig -> (src : Subject UOp.TargetProofs.targetAppleM6 UOp.ExtSym.noImports) ->
+observe : OptNotesConfig -> (src : PassInput UOp.TargetProofs.targetAppleM6 UOp.ExtSym.noImports) ->
           (VerifiedModule PhPostTRMC UOp.ExtSym.noImports ->
            PipelineResult UOp.ExtSym.noImports UOp.TargetProofs.targetAppleM6 src -> a) ->
           Either PipelineError a
@@ -71,34 +71,38 @@ observe cfg src view = do
 export
 probeMemory : UIRModule -> Tested (UIRModule, MemoryStats)
 probeMemory m = do
-  _ <- assertOk "allocation input" (checkLinked PhPostArrays noImports m)
-  let d = observeCalls m
-      layouts = computeLayouts m targetAppleM6
-  (rows, stats, _) <- assertOk "allocation" (allocateRowsWithNotes noImports OptNotesOff (const False) layouts d)
-  let out = ownedGraph d rows
-  linked <- assertOk "allocated bodies" (checkLinked PhPostMemory noImports out)
-  _ <- assertOk "uniqueness" (checkUniquenessPromises out linked)
-  _ <- assertOk "credits" (verifyModulePerceus layouts out linked)
-  Right (out, stats)
+  input <- assertOk "allocation input" (checkLinked PhPostArrays noImports m)
+  allocate (observeCalls m) (replace {p = \g => LinkedProof PhPostArrays noImports g} (sym (callsGraph m)) input)
+  where
+    allocate : (d : Demands) -> LinkedProof PhPostArrays UOp.ExtSym.noImports (demandProgram d) ->
+               Tested (UIRModule, MemoryStats)
+    allocate d lk = do
+      let layouts = computeLayouts (demandProgram d) targetAppleM6
+      alloc <- assertOk "allocation" (allocateRowsWithNotes noImports OptNotesOff (const False) layouts d)
+      let finish : (out : UIRModule) -> LinkedProof PhPostMemory UOp.ExtSym.noImports out -> Tested (UIRModule, MemoryStats)
+          finish out linked = do
+            _ <- assertOk "uniqueness" (checkUniquenessPromises layouts out linked)
+            _ <- assertOk "credits" (verifyModulePerceus layouts out linked)
+            Right (out, alloc.stats)
+      finish (ownedGraph d alloc.outFns) !(assertOk "allocated bodies"
+        (checkMemoryDelta noImports (demandProgram d) lk alloc.outFns alloc.delta))
 
 export
 probeTail : LayoutTable -> UIRModule -> Tested (UIRModule, TailStats)
 probeTail layouts m = do
   input <- assertOk "tail input" (checkLinked PhPostMemory noImports m)
   _ <- assertOk "tail input credits" (verifyModulePerceus layouts m input)
-  (ext, stats, _) <- assertOk "tail workers" (runTailPassWithNotes OptNotesOff layouts m)
-  let out = extendedModule m ext
-  linked <- assertOk "tail linkage" (checkExtension UpgradeTRMC noImports m input ext)
-  _ <- assertOk "tail credits" (verifySpecializations layouts (extendedModule m ext) linked)
-  Right (out, stats)
+  (tailOut, stats, _) <- assertOk "tail workers" (runTailPassWithNotes OptNotesOff layouts m)
+  linked <- assertOk "tail linkage" (checkModuleDelta UpgradeTRMC noImports m input m.roots tailOut.nextFn tailOut.outFns tailOut.delta)
+  _ <- assertOk "tail credits" (verifySpecializations layouts (tailModule m tailOut) linked)
+  Right (tailModule m tailOut, stats)
 
 export
-probeSimplify : (hw : HwTarget) -> (m : UIRModule) -> Tested (Simplified hw OptNotesOff m)
+probeSimplify : (hw : HwTarget) -> (m : UIRModule) ->
+                Tested (Simplified UOp.ExtSym.noImports hw OptNotesOff PhPostArrays m)
 probeSimplify hw m = do
   lk <- assertOk "rewrite input" (checkLinked PhPostArrays noImports m)
-  done <- assertOk "simplify" (simplifyAfterArrays hw OptNotesOff m)
-  _ <- assertOk "rewritten bodies" (checkSimplified m lk done)
-  Right done
+  assertOk "simplify" (mapFst simplifyError (simplifyAfterArrays hw OptNotesOff m lk))
 
 export
 rewriteEntry : UIRModule -> Tested (UIRModule, FnGraph, RewriteStats, ScalarSplitStats)

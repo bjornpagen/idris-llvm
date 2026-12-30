@@ -403,7 +403,7 @@ argVar : {vars : _} ->
          FC -> RigCount ->
          Env Term vars -> Name -> Term vars -> Core (Int, Term vars)
 argVar fc rig env n ty
-    = newMetaLets fc rig env n ty (Hole (length env) Inference) True True
+    = newMeta fc rig env n ty (Hole (length env) Inference) True
 
 -- A universe has a fresh identity for sharing and readback. The name
 -- claim itself supplies the reverse mapping needed by the TTC writer.
@@ -718,5 +718,5 @@ checkExp rig elabinfo env fc tm got (Just exp)
               Just cs => do logTerm "elab" 5 "Not solved" tm'
                             cty <- getTerm exp
                             ctm <- newConstant fc rig env tm' cty cs
-                            pure (ctm, exp)
+                            pure (ctm, resTy)
 checkExp rig elabinfo env fc tm got Nothing = pure (tm, got)

@@ -16,39 +16,21 @@ import Libraries.Data.NameMap
 
 %default covering
 
--- We run the elaborator in the given environment, but need to end up with a
--- closed term: the delayed hole's type is 'abstractEnvType', a Pi (so here a
--- Lambda) for every binder but a 'Let'.
-mkClosedElab : {vars : _} ->
-               FC -> Env Term vars ->
-               (Core (Term vars, Glued vars)) ->
-               Core ClosedTerm
-mkClosedElab fc env elab
-    = do (tm, _) <- elab
-         pure (bindAll env tm)
-  where
-    bindAll : {vs : _} -> Env Term vs -> Term vs -> ClosedTerm
-    bindAll [] tm = tm
-    bindAll (b@(Let {}) :: env) tm = bindAll env (Bind fc _ b tm)
-    bindAll (b :: env) tm
-        = bindAll env (Bind fc _ (Lam (binderLoc b) (multiplicity b) Explicit (binderType b)) tm)
-
--- Retry an elaborator with the holes it must not solve set to the given
--- ones, and the unification state's own restored after. Where it fails, its
--- scope's state is put back: whoever retries it stands outside that scope,
--- and a linear variable the failure marked used is not. It is a function of
--- its own, not code in the closure delayElab stores: a record update is a
--- local definition, applied to everything its parent binds, and there that
--- is the cell of delayed elaborators the closure is stored in.
-retrying : {auto u : Ref UST UState} -> {auto e : Ref EST (EState vars)} ->
-           IntMap () -> Core a -> Core a
-retrying nos elab
-    = do nos' <- noSolve <$> get UST
-         est <- get EST
-         update UST { noSolve := nos }
-         res <- catch elab (\err => put EST est *> update UST { noSolve := nos' } *> throw err)
-         update UST { noSolve := nos' }
-         pure res
+-- Build the retry outside the scope of the queue it will enter. Even a
+-- pattern match in the callback can close over the enclosing locals.
+-- A failed publish restores EST here. A successful one returns the same
+-- undo action to the pass in case a later item fails.
+retrying : {vars : _} -> {auto u : Ref UST UState} -> {auto e : Ref EST (EState vars)} ->
+           NoSolveGuard -> FC -> Env Term vars -> Term vars ->
+           (Ref DLY DelayedElabs -> Glued vars -> Core (Term vars, Glued vars)) ->
+           DelayedElab
+retrying nos fc env ty elab = MkDelayedElab $ \queue, publish => do
+  est <- get EST
+  withNoSolveGuard nos $
+    catch (do (tm, _) <- elab queue (gnf env ty)
+              publish (mkConstant fc env tm)
+              pure (put EST est))
+          (\err => put EST est *> throw err)
 
 -- Make a hole and elaborate it later, at the type the hole is given: the
 -- expected type, or, where there is none, a hole for it. The elaborator is
@@ -70,20 +52,15 @@ delayElab : {vars : _} ->
             (Ref DLY DelayedElabs -> Glued vars -> Core (Term vars, Glued vars)) ->
             Core (Term vars, Glued vars)
 delayElab {vars} fc rig env exp pri elab
-    = do ust <- get UST
-         let nos = noSolve ust -- remember the holes we shouldn't solve
+    = do nos <- captureNoSolve
          nm <- genName (known Kdelayed)
          expected <- mkExpected exp
          ty <- getTerm expected
-         (ci, dtm) <- newDelayed fc linear env nm ty
+         (ci, dtm) <- newDelayed fc rig env nm ty
          logGlueNF "elab.delay" 5 ("Postponing elaborator " ++ show nm ++
                       " for") env expected
          defs <- get Ctxt
-         update DLY
-                 ((pri, ci, localHints defs,
-                   MkDelayedElab $ \dl =>
-                                 mkClosedElab fc env
-                                   (retrying nos (elab dl (gnf env ty)))) :: )
+         update DLY ((pri, ci, localHints defs, retrying nos fc env ty elab) :: )
          pure (dtm, expected)
   where
     mkExpected : Maybe (Glued vars) -> Core (Glued vars)
@@ -257,6 +234,7 @@ needsType _ = False
 record Failed where
   constructor MkFailed
   solvedThen : Int
+  noSolveThen : List Int
   failure : Error
 
 -- The delayed elaborators that failed recoverably, by their holes.
@@ -264,48 +242,57 @@ Failures : Type
 Failures = IntMap Failed
 
 -- How a delayed elaborator's attempt would end, where that is known without
--- running it: an attempt that begins at the same solvedCount as its failing
--- attempt began with has had no hole or guess solved and no unknown made
--- invertible since, so it fails the same way. Each delayed elaborator may
--- retry delayed elaborators of its own, so running such a failure again at
--- every level of a nest, once in each pass, costs time exponential in the
--- nesting before the same error is reported. Any progress since, by another
--- elaborator or by solving constraints between passes, runs it again.
-knownFailure : Failures -> Int -> Int -> Maybe Failed
-knownFailure fs i now
+-- running it: an attempt that begins at the same solvedCount and noSolve
+-- guard set as its failing attempt began with has had no hole or guess solved
+-- and no unknown made invertible or guard changed since, so it fails the same
+-- way. Each delayed elaborator may retry delayed elaborators of its own, so
+-- running such a failure again at every level of a nest, once in each pass,
+-- costs time exponential in the nesting before the same error is reported.
+-- Any progress since, by another elaborator or by solving constraints between
+-- passes, runs it again.
+knownFailure : Failures -> Int -> Int -> List Int -> Maybe Failed
+knownFailure fs i now nos
     = do f <- lookup i fs
-         if solvedThen f == now
+         if solvedThen f == now && noSolveThen f == nos
             then Just f
             else Nothing
 
+undoAll : List (Core ()) -> Core ()
+undoAll [] = pure ()
+undoAll (u :: us) = u *> undoAll us
+
 -- Try all the delayed elaborators. If there's a failure, we want to
 -- show the ambiguity errors first (since that's the likely cause)
--- Return all the ones that need trying again, and what was learnt of those
--- that failed recoverably. Where it throws, what it solved before stays, so
--- every caller runs it in a trial: a refused program's local function would
--- otherwise be reported on beside the error.
+-- Return all the ones that need trying again, the EST undo actions for those
+-- that succeeded (LIFO), and what was learnt of those that failed recoverably.
+-- Where it throws, what it solved before stays, so every caller runs it in a
+-- trial: a refused program's local function would otherwise be reported on
+-- beside the error.
 retryDelayed' : {auto c : Ref Ctxt Defs} ->
                 {auto u : Ref UST UState} ->
                 {auto dl : Ref DLY DelayedElabs} ->
                 (keep : Error -> Core Bool) ->
                 (progress : Bool) ->
                 Failures ->
+                List (Core ()) ->
                 DelayedElabs ->
                 DelayedElabs ->
-                Core (Bool, Failures, DelayedElabs)
-retryDelayed' keep p fs acc [] = pure (p, fs, reverse acc)
-retryDelayed' keep p fs acc (d@(_, i, hints, elab) :: ds)
+                Core (Bool, Failures, List (Core ()), DelayedElabs)
+retryDelayed' keep p fs undos acc [] = pure (p, fs, undos, reverse acc)
+retryDelayed' keep p fs undos acc (d@(_, i, hints, elab) :: ds)
     = do defs <- get Ctxt
          Just Delayed <- lookupDefExact (Resolved i) (gamma defs)
-              | _ => retryDelayed' keep p fs acc ds
-         before <- solvedCount <$> get UST
-         let Nothing = knownFailure fs i before
+              | _ => retryDelayed' keep p fs undos acc ds
+         ust <- get UST
+         let before = solvedCount ust
+         let nosNow = noSolveKeys ust
+         let Nothing = knownFailure fs i before nosNow
               | Just f =>
                  do logC "elab.retry" 5 $ do pure $ "Not retrying unchanged delayed hole " ++ show !(getFullName (Resolved i))
                     failed f
-         Right nested <- attempt [dl] resolve
-              | Left err => failed (MkFailed before err)
-         retryDelayed' keep True (delete i fs) acc (reverse nested ++ ds)
+         Right (nested, undoEst) <- attempt [dl] resolve
+              | Left err => failed (MkFailed before nosNow err)
+         retryDelayed' keep True (delete i fs) (undoEst :: undos) acc (reverse nested ++ ds)
   where
     saysLittle : Error -> Bool
     saysLittle (GenericMsg {}) = True
@@ -314,36 +301,40 @@ retryDelayed' keep p fs acc (d@(_, i, hints, elab) :: ds)
     -- A failure `keep` accepts is kept, with what was unsolved when its
     -- attempt began, for a later pass to try again. Any other is reported,
     -- or, where it says little, a more helpful one a later elaborator gives.
-    failed : Failed -> Core (Bool, Failures, DelayedElabs)
+    failed : Failed -> Core (Bool, Failures, List (Core ()), DelayedElabs)
     failed f
         = do logC "elab" 5 $ do pure $ "Error in " ++ show !(getFullName (Resolved i))
                                        ++ " at " ++ show (getErrorLoc (failure f))
              if !(keep (failure f))
-                then retryDelayed' keep p (insert i f fs) (d :: acc) ds
+                then retryDelayed' keep p (insert i f fs) undos (d :: acc) ds
                 else if not (saysLittle (failure f))
-                then throw (failure f)
+                then undoAll undos *> throw (failure f)
                 else recover [dl]
-                       (do ignore $ retryDelayed' keep p fs [] ds
+                       (do (_, _, probeUndos, _) <- retryDelayed' keep p fs [] [] ds
+                           undoAll probeUndos
+                           undoAll undos
                            throw (failure f))
-                       (\err' => throw (if saysLittle err' then failure f else err'))
+                       (\err' => do undoAll undos
+                                    throw (if saysLittle err' then failure f else err'))
 
-    -- Fills the hole and gives the elaborators delayed inside. The trial
-    -- ends here: a later one's failure is not this one's, to handle again.
-    resolve : Core DelayedElabs
+    -- Fills the hole and gives the elaborators delayed inside together with
+    -- the EST undo action. Publication runs inside `retrying` so captured
+    -- guards remain active during obligation discharge and EST is rolled back
+    -- if publication fails.
+    resolve : Core (DelayedElabs, Core ())
     resolve
         = do logC "elab.retry" 5 $ do pure $ "Retrying delayed hole " ++ show !(getFullName (Resolved i))
              put DLY (the DelayedElabs [])
              oldHints <- localHints <$> get Ctxt
              update Ctxt { localHints := hints }
-             tm <- catch (runDelayedElab elab)
-                         (\err => do update Ctxt { localHints := oldHints }
-                                     throw err)
-             update Ctxt { localHints := oldHints }
-             True <- publishDelayedSolution (getLoc tm) i tm
-               | False => throw (GenericMsg (getLoc tm) "Rejected delayed hole solution")
-             logTerm "elab.update" 5 ("Resolved delayed hole " ++ show i) tm
-             logTermNF "elab.update" 5 ("Resolved delayed hole NF " ++ show i) Env.empty tm
-             get DLY
+             undoEst <- catch (runDelayedElab elab $ \tm => do
+                                 update Ctxt { localHints := oldHints }
+                                 True <- publishDelayedSolution (getLoc tm) i tm
+                                   | False => throw (GenericMsg (getLoc tm) "Rejected delayed hole solution")
+                                 logTerm "elab.update" 5 ("Resolved delayed hole " ++ show i) tm
+                                 logTermNF "elab.update" 5 ("Resolved delayed hole NF " ++ show i) Env.empty tm)
+                              (\err => update Ctxt { localHints := oldHints } *> throw err)
+             pure (!(get DLY), undoEst)
 
 export
 retryDelayed : {auto c : Ref Ctxt Defs} ->
@@ -356,10 +347,10 @@ retryDelayed mode ds = go IntMap.empty ds
     go : Failures -> DelayedElabs -> Core ()
     go fs ds
         = do solveConstraints mode Normal -- maybe we can resolve some interfaces now
-             (p, fs, ds) <- recover [dl] (retryDelayed' recoverable False fs [] ds) throw -- try everything again
+             (p, fs, _, ds) <- recover [dl] (retryDelayed' recoverable False fs [] [] ds) throw -- try everything again
              if p
                 then go fs ds -- progress, go around again
-                else ignore $ recover [dl] (retryDelayed' (const (pure False)) False fs [] ds) throw -- fail on all errors
+                else ignore $ recover [dl] (retryDelayed' (const (pure False)) False fs [] [] ds) throw -- fail on all errors
 
 -- Run an elaborator, then the delayed elaborators arising from it that
 -- have the given priority. The others stay delayed, for whatever retries
@@ -378,11 +369,13 @@ runDelays : {auto c : Ref Ctxt Defs} ->
 runDelays pri elab
     = do olddelayed <- get DLY
          put DLY (the DelayedElabs [])
-         tm <- elab
+         tm <- catch elab (\err => put DLY olddelayed *> throw err)
          (now, later) <- partition hasPri <$> get DLY
          put DLY (the DelayedElabs [])
          log "elab.delay" 2 $ "Rerunning delayed in elaborator"
-         (_, _, waiting) <- recover [dl] (retryDelayed' keep False IntMap.empty [] (reverse now)) throw
+         (_, _, _, waiting) <- recover [dl]
+           (retryDelayed' keep False IntMap.empty [] [] (reverse now))
+           (\err => put DLY olddelayed *> throw err)
          put DLY (reverse waiting ++ later ++ olddelayed)
          pure tm
   where

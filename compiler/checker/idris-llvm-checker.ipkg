@@ -7,7 +7,7 @@ license = "BSD-3-Clause (see LICENSE)"
 
 sourcedir = "src"
 
-depends = typecomb, idris-linear, idris-array, idris-hash
+depends = typecomb, idris-linear, idris-array, idris-hash, idris-contrib
 
 modules =
     Algebra,
@@ -121,7 +121,6 @@ modules =
     Libraries.Text.Distance.Levenshtein,
     Libraries.Text.PrettyPrint.Prettyprinter,
     Libraries.Utils.Binary,
-    Libraries.Utils.Path,
     Libraries.Utils.Shunting,
     Libraries.Utils.String,
     Parser.Lex,

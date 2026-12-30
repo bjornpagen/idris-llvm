@@ -67,11 +67,10 @@ returnSite outer = if outer then RMFnReturn else RMInlineExit ()
 -- Only the call site can discharge a frame, even for a tail-call symbol.
 -- Functions carrying `HoleRoot` stack allocas or `sret` returns stay on `CCC`.
 export
-tailConventionsST : {lays : LayoutTable} -> HwTarget -> SumOrder lays -> UIRModule -> ST s (STSet FnId s)
-tailConventionsST hw order m = do
+tailConventionsST : {lays : LayoutTable} -> HwTarget -> SumOrder lays -> UIRModule -> STMap FnId s FnGraph -> ST s (STSet FnId s)
+tailConventionsST hw order m fns = do
   bits <- newSTBitSet m.nextFn
   hasHole <- newSTBitSet m.nextFn
-  fns <- indexFnsST m
   forEachST m.fns (\f => whenST (fnHasEscapingHole f) (setBitST hasHole f.fnId))
   forEachST m.fns (\f => do
     callerHole <- testBitST hasHole f.fnId

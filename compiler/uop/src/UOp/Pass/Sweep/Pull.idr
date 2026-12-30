@@ -104,12 +104,13 @@ data PullDecision : (0 prod : UOpNode) -> Type where
 public export
 record PurePullIndex where
   constructor MkPurePullIndex
-  nodeMap  : SumTree UOpNode
-  rgnMap   : SumTree RegionNode
-  useMap   : SumTree Nat
-  idxMap   : SumTree UOpNode
-  boundMap : SumTree UOpId
-  rgnCount : Nat
+  nodeMap   : SumTree UOpNode
+  rgnMap    : SumTree RegionNode
+  useMap    : SumTree Nat
+  idxMap    : SumTree UOpNode
+  boundMap  : SumTree UOpId
+  rgnCount  : Nat
+  nodeCount : Nat
 
 public export
 bindParamsPure : SumTree RegionNode -> RegionId -> List UOpId -> SumTree UOpId -> SumTree UOpId
@@ -147,7 +148,7 @@ buildPullIndex : FnGraph -> PurePullIndex
 buildPullIndex fg =
   let rm = foldl (\tbl, r => stInsert r.rgnId.ordinal r tbl) STLeaf fg.regions
       (nm, um, im, bm) = foldl (addPullIndexNode rm) (STLeaf, STLeaf, STLeaf, STLeaf) fg.nodes
-  in MkPurePullIndex nm rm um im bm (length fg.regions)
+  in MkPurePullIndex nm rm um im bm (length fg.regions) (length fg.nodes)
 
 public export
 pullLiteral : PurePullIndex -> UOpId -> Maybe Integer
@@ -182,6 +183,49 @@ pullBindAxes idx (S rk) (p :: ps) (i :: is) (e :: es) = do
   map (pair ::) (pullBindAxes idx rk ps is es)
 pullBindAxes _   _      _         _         _         = Nothing
 
+mutual
+  droppableDeps : Nat -> SumTree UOpNode -> SumTree Bool -> List UOpId -> (Bool, SumTree Bool)
+  droppableDeps _ _ memo [] = (True, memo)
+  droppableDeps k nodeMap memo (u :: us) =
+    let (ok, memo1) = droppableDep k nodeMap memo u
+    in if ok then droppableDeps k nodeMap memo1 us else (False, memo1)
+
+  droppableDep : Nat -> SumTree UOpNode -> SumTree Bool -> UOpId -> (Bool, SumTree Bool)
+  droppableDep Z _ memo _ = (False, memo)
+  droppableDep (S k) nodeMap memo u = case stLookup u.ordinal memo of
+    Just ok => (ok, memo)
+    Nothing => case stLookup u.ordinal nodeMap of
+      Nothing => (True, stInsert u.ordinal True memo)
+      Just nd =>
+        if not (floatingRecipe nd) then (True, stInsert u.ordinal True memo)
+        else if not (nodeDroppable nd) then (False, stInsert u.ordinal False memo)
+        else let (ok, memo1) = droppableDeps k nodeMap memo nd.src
+             in (ok, stInsert u.ordinal ok memo1)
+
+droppableTree : Nat -> SumTree UOpNode -> Bool -> UOpId -> Bool
+droppableTree budget nodeMap isManaged v = case stLookup v.ordinal nodeMap of
+  Nothing => not isManaged
+  Just vn =>
+    let rootOk = if isManaged then isImmortalVal vn else nodeDroppable vn
+    in rootOk && (not (floatingRecipe vn) || fst (droppableDeps budget nodeMap STLeaf vn.src))
+
+noBarrierBetween : PurePullIndex -> RegionId -> UOpId -> UOpId -> Bool
+noBarrierBetween idx home prodId accessId = case stLookup home.ordinal idx.rgnMap of
+  Nothing => False
+  Just rn => scan False rn.stmts
+  where
+    scan : Bool -> List UOpId -> Bool
+    scan _ [] = False
+    scan False (u :: us) =
+      if u == prodId then scan True us
+      else if u == accessId then False
+      else scan False us
+    scan True (u :: us) =
+      if u == accessId then True
+      else case stLookup u.ordinal idx.nodeMap of
+        Just nd => nodeDroppable nd && not (instrInvalidatesHeapReads nd.instr) && scan True us
+        Nothing => False
+
 public export
 classifyPullFrom : PurePullIndex -> (prod : UOpNode) -> PullDecision prod
 classifyPullFrom idx prod =
@@ -193,7 +237,7 @@ classifyPullFrom idx prod =
        Just c  => case (c.op, c.src) of
          (OpArrayIndex, p :: args) =>
            if p /= prod.nodeId then MustKeepPull ResidualNoIndexConsumer
-           else if c.home /= prod.home || idx.rgnCount == 0
+           else if c.home /= prod.home || idx.rgnCount == 0 || not (noBarrierBetween idx prod.home prod.nodeId c.nodeId)
              then MustKeepPull ResidualRepeatingOrUnrelatedHome
            else case stLookup rid.ordinal idx.rgnMap of
              Nothing   => PullMalformed (ErrMissingBuildBody prod.nodeId rid)
@@ -202,9 +246,7 @@ classifyPullFrom idx prod =
                  Nothing   => PullMalformed (ErrMissingBuildTerm prod.nodeId rid body.term)
                  Just term => case (term.instr, term.src) of
                    (InstReturn, [v]) =>
-                     let immOk = case stLookup v.ordinal idx.nodeMap of
-                                   Just vn => if isManagedTy c.ty then isImmortalVal vn else nodeDroppable vn
-                                   Nothing => not (isManagedTy c.ty)
+                     let immOk = droppableTree (S idx.nodeCount) idx.nodeMap (isManagedTy c.ty) v
                      in if not immOk then MustKeepPull ResidualManagedNonImmortal
                         else if not (fitsExtents (pullUpper idx) (denseArrayLimit rank (tySize c.ty)) prod.src)
                           then MustKeepPull ResidualExtentUnproven

@@ -61,7 +61,7 @@ kinds() {
 *.md *.html -- <!-- -->
 *.idr *.ipkg -- --
 *.c *.cc *.mm *.h -- //
-*.sh */run *.py *.txt *.yaml *.toml .gitignore .editorconfig BUILD.bazel MODULE.bazel *.bzl .bazelrc -- #
+*.sh */run *.py *.txt *.yaml *.toml .gitignore .editorconfig *.bazel *.bzl .bazelrc -- #
 EOF
 }
 
@@ -74,8 +74,8 @@ ours='2026 Bjorn Pagen'
 # else is adapted from Idris, which holds Idris's files and ours.
 parts() {
   cat << EOF
-compiler/checker/src/Core/BuildKey.idr compiler/checker/src/Core/Trace.idr -- 0BSD $ours
-compiler/checker/* libs/idris-json/* compiler/front/src/Front/Holes.idr -- BSD-3-Clause
+*/BUILD.bazel compiler/checker/src/Core/BuildKey.idr compiler/checker/src/Core/Trace.idr -- 0BSD $ours
+compiler/checker/* libs/idris-json/* libs/idris-contrib/* compiler/front/src/Front/Holes.idr -- BSD-3-Clause
 * -- 0BSD $ours
 EOF
 }

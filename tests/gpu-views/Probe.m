@@ -22,7 +22,15 @@ int main(int argc, char **argv) { @autoreleasepool {
   fprintf(stdout, "[gpu-views] device=\"%s\" target=%s model=%s macOS=%s sdk=%d registry_id=0x%llx\n",
           gpu.name.UTF8String, facts.target ? facts.target : "unlisted",
           facts.model, facts.os_build, facts.sdk, (unsigned long long)gpu.registryID);
-  for (NSString *name in @[@"simple",@"pair",@"ordered",@"narrow",@"reverse",@"skip",@"wide",@"relu",@"clamp",@"ratios",@"empty"]) {
+  NSMutableSet *remaining = [NSMutableSet setWithArray:@[@"simple",@"pair",@"ordered",@"narrow",@"reverse",@"skip",@"wide",@"relu",@"clamp",@"ratios",@"empty"]];
+  char label[16];
+  while (remaining.count) {
+    MTLSize groups, threads;
+    assert(scanf("%15s %lu%lu%lu %lu%lu%lu", label, &groups.width, &groups.height, &groups.depth,
+                 &threads.width, &threads.height, &threads.depth) == 7);
+    NSString *name = @(label);
+    assert([remaining containsObject:name]);
+    [remaining removeObject:name];
     id<MTLFunction> fn = [lib newFunctionWithName:name];
     id<MTLComputePipelineState> p = [gpu newComputePipelineStateWithFunction:fn error:NULL];
     assert(p);
@@ -58,7 +66,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     id<MTLBuffer> out = [gpu newBufferWithLength:sizeof want options:MTLResourceStorageModeShared];
     memset(out.contents, 0x55, sizeof want);
     [enc setBuffer:out offset:0 atIndex:n];
-    [enc dispatchThreadgroups:MTLSizeMake(wide?3:1,1,1) threadsPerThreadgroup:(act||wide?MTLSizeMake(16,16,1):MTLSizeMake(256,1,1))];
+    [enc dispatchThreadgroups:groups threadsPerThreadgroup:threads];
     [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
     assert(cb.status == MTLCommandBufferStatusCompleted);
     assert(cb.GPUStartTime > 0.0 && cb.GPUEndTime > cb.GPUStartTime);
@@ -66,4 +74,5 @@ int main(int argc, char **argv) { @autoreleasepool {
     for (int i=0; i<count; ++i) assert(isnan(want[i]) ? isnan(got[i]) : !memcmp(got+i, want+i, sizeof(float)));
     assert(((uint32_t *)out.contents)[count] == 0x55555555u);
   }
+  assert(scanf(" %c", label) == EOF);
 }}

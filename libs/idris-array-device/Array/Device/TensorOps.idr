@@ -69,21 +69,6 @@ splitLastV : {0 len : Nat} -> Vect (S len) a -> (Vect len a, a)
 splitLastV [x] = ([], x)
 splitLastV (x :: y :: ys) = let (init, last) = splitLastV (y :: ys) in (x :: init, last)
 
--- Exact IEEE-754 binary64 bits for nonnegative integer counts (clamped safely at 2^53).
-natToF64Bits : Nat -> Bits64
-natToF64Bits Z = f64PosZeroBits
-natToF64Bits n =
-  let v : Bits64 = cast n
-      e : Nat = hb 64 0 v
-      rem = v `xor` shiftL 1 (restrict 63 (cast e))
-      frac = if e <= 52 then shiftL rem (restrict 63 (cast (minus 52 e)))
-             else shiftR rem (restrict 63 (cast (minus e 52)))
-  in shiftL (cast (1023 + e)) 52 .|. (frac .&. 0x000FFFFFFFFFFFFF)
-  where
-    hb : Nat -> Nat -> Bits64 -> Nat
-    hb Z acc _ = acc
-    hb (S f) acc x = let y = shiftR x 1 in if y == 0 then acc else hb f (S acc) y
-
 divModConst : RegionId -> UOpId -> Nat -> BuildM (UOpId, UOpId)
 divModConst r x d =
   if d <= 1 then pure (x, !(emitI64 0 r))
@@ -294,7 +279,7 @@ pool2dGraph name kind h w c kh kw strideH strideW =
            PoolAvg => emitReduce fpContractStrict AcAdd {ok = ReduceFAdd} r2 n !(floatValue TF32 f64PosZeroBits r2) rRed pK [val.ref] val
          outVal <- case kind of
            PoolMax => pure acc.ref
-           PoolAvg => emitAlu AluFDiv TF32 r2 [acc.ref, !(emitFloatBits TF32 (natToF64Bits kTot) r2)]
+           PoolAvg => emitAlu AluFDiv TF32 r2 [acc.ref, !(emitFloatBits TF32 (cast (roundBits binary64 False (cast kTot) 0)) r2)]
          st <- emitStore r2 pOut !(rowIndex r2 pos ldC ch) outVal
          pure ([by, bx], [acc.ref, st], [rgn])
 

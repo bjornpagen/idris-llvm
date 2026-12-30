@@ -10,10 +10,7 @@ import Data.String
 import Idris.Package.Types
 
 import Parser.Unlit
-
-import Hash.KT128
-import Hash.KT128.Raw
-import Libraries.Utils.Path
+import System.Path
 
 import System.Directory
 import System.File
@@ -56,16 +53,7 @@ addPackageDir : {auto c : Ref Ctxt Defs} -> PackageDir -> Core ()
 addPackageDir pkg =
   do let at = pkg.dir </> show ttcVersion
      ttc <- either (const at) (concat . (at ::) . map ("." ++) . filter (/= "") . map trim . snd) <$> coreLift (readFilePage 0 (limit 1) at)
-     update Ctxt { options->dirs->package_dirs $= ((pkg, ttc) ::) . filter (\p => (fst p).dir /= pkg.dir) }
-
-||| Whether two `Found` origins denote the same build dir, package install, or extra dir.
-export
-sameFound : Found -> Found -> Bool
-sameFound InBuild InBuild = True
-sameFound (InPackage p) (InPackage q) =
-  p.name == q.name && p.version == q.version && p.dir == q.dir
-sameFound (InExtraDir a) (InExtraDir b) = a == b
-sameFound _ _ = False
+     update Ctxt { options->dirs->package_dirs $= ((pkg, ttc) ::) . filter (\p => cleanPath (fst p).dir /= cleanPath pkg.dir) }
 
 -- The directories an installed module's TTC is searched for in, each with
 -- what finding one there says of it.
@@ -84,34 +72,19 @@ extraSearchDirectories =
 listOfExtensionsStr : List String
 listOfExtensionsStr = listOfExtensionsLiterate ++ [".idr"]
 
-||| Applies the following properties of relative directory construction:
-||| X / .  = X
-||| X / .. = .    where X =/= ..
-collapseSpecialDirs : SnocList Body -> SnocList Body
-collapseSpecialDirs path@(xs :< ParentDir) =
-  case collapseSpecialDirs xs of
-    xs :< CurDir   => xs
-    xs :< Normal _ => xs
-    _ => path
-collapseSpecialDirs (xs :< CurDir) = collapseSpecialDirs xs
-collapseSpecialDirs (xs :< Normal n) = collapseSpecialDirs xs :< Normal n
-collapseSpecialDirs [<] = [<]
-
-||| Given a path, removes trailing separators and current directory identifiers, '.'.
-cleanPath : String -> String
-cleanPath = show . the (Path -> Path) { hasTrailSep := False, body $= collapseSpecialDirs } . parse
-
--- Return the name of the first file available in the list
--- Used in LSP.
-firstAvailable : {auto c : Ref Ctxt Defs} ->
-                 List String -> Core (Maybe String)
-firstAvailable [] = pure Nothing
-firstAvailable (f :: fs)
+-- Collect every readable candidate matching a module's source extensions.
+-- Reject non-absence I/O errors immediately instead of conflating them with
+-- missing modules, so callers never silently fall back on unreadable files.
+collectLocalSources : {auto c : Ref Ctxt Defs} ->
+                      List String -> List String -> Core (List String)
+collectLocalSources [] acc = pure (reverse acc)
+collectLocalSources (f :: fs) acc
     = do log "import.file" 30 $ "Attempting to read " ++ f
          Right ok <- coreLift $ openFile f Read
-               | Left err => firstAvailable fs
+               | Left FileNotFound => collectLocalSources fs acc
+               | Left err => sawInput (!(get Ctxt)).files (UnreadableLocal f err) *> throw (FileErr f err)
          coreLift $ closeFile ok
-         pure (Just f)
+         collectLocalSources fs (f :: acc)
 
 -- The TTC of a module the project holds no source of, which is installed.
 -- The build directory is not searched: a TTC there of such a module is left
@@ -119,77 +92,72 @@ firstAvailable (f :: fs)
 -- bytes for the same module name, reject the ambiguity instead of shadowing.
 export
 installedFile : {auto c : Ref Ctxt Defs} ->
-                FC -> ModuleIdent -> ModuleNumber -> Core CheckedFile
-installedFile loc ns m = do
+                FC -> ModuleIdent -> Core (TTCSource, Found)
+installedFile loc ns = do
   dirs <- extraSearchDirectories
   hits <- collectFound (ModuleIdent.toPath ns <.> "ttc") dirs []
   case hits of
     [] => throw (ModuleNotFound loc ns)
     [only] => pure only
-    (first :: rest) => do
-      d0 <- fileDigest first.file
-      checkSame first d0 rest
-      pure first
+    (first :: rest) => checkSame first rest *> pure first
   where
-    fileDigest : TTCSource -> Core Digest
-    fileDigest (InSession _ img) = do
-      Just sl <- coreLift (slice img.buf 0 img.used)
-        | Nothing => throw (InternalError "invalid in-session TTC slice")
-      coreLift (hashRawSlices [sl])
-    fileDigest (OnDisk path) = do
-      Right bin <- coreLift (readFromFile path)
-        | Left err => throw (FileErr path err)
-      Just sl <- coreLift (slice bin.buf 0 bin.used)
-        | Nothing => throw (InternalError ("cannot slice TTC " ++ path))
-      coreLift (hashRawSlices [sl])
+    checkSame : (TTCSource, Found) -> List (TTCSource, Found) -> Core ()
+    checkSame _ [] = pure ()
+    checkSame first (cand :: more) =
+      if sourcePath (fst first) == sourcePath (fst cand) && sameFound (snd first) (snd cand)
+        then checkSame first more
+        else throw (GenericMsg loc ("ambiguous installed module " ++ show ns ++
+                                    ": found in " ++ sourcePath (fst first) ++
+                                    " and " ++ sourcePath (fst cand)))
 
-    checkSame : CheckedFile -> Digest -> List CheckedFile -> Core ()
-    checkSame _ _ [] = pure ()
-    checkSame first d0 (cand :: more) =
-      if sourcePath first.file == sourcePath cand.file && sameFound first.foundIn cand.foundIn
-        then checkSame first d0 more
-        else if not (sameFound first.foundIn cand.foundIn)
-          then throw (GenericMsg loc ("ambiguous installed module " ++ show ns ++
-                                      ": found in distinct origins " ++ sourcePath first.file ++
-                                      " and " ++ sourcePath cand.file))
-          else do
-            dc <- fileDigest cand.file
-            if dc == d0
-              then checkSame first d0 more
-              else throw (GenericMsg loc ("ambiguous installed module " ++ show ns ++
-                                          ": found in both " ++ sourcePath first.file ++
-                                          " and " ++ sourcePath cand.file))
-
-    collectFound : String -> List (String, Found) -> List CheckedFile -> Core (List CheckedFile)
+    collectFound : String -> List (String, Found) -> List (TTCSource, Found) -> Core (List (TTCSource, Found))
     collectFound _ [] acc = pure (reverse acc)
     collectFound file ((dir, w) :: dirs) acc
         = do let path = cleanPath (dir </> file)
              Right ok <- coreLift $ openFile path Read
-               | Left _ => do
+               | Left FileNotFound => do
                    let InPackage p = w | _ => collectFound file dirs acc
                    True <- coreLift (exists dir)
                      | False => throw (GenericMsg loc "package \{p.name} was replaced during this build, or is damaged: \{dir} is gone")
                    collectFound file dirs acc
+               | Left err => throw (FileErr path err)
              coreLift $ closeFile ok
-             collectFound file dirs (MkCheckedFile (OnDisk path) w m :: acc)
+             collectFound file dirs ((OnDisk path, w) :: acc)
 
-||| The source of a module of the project, by the path its name gives,
-||| relative to the working directory; none for a module the project holds
-||| no source of, which is a package's or no one's. Essential: a module is
-||| the project's or it is not.
+||| List every readable local source candidate matching `ns` under `source_dir`.
 export
-projectSource : {auto c : Ref Ctxt Defs} -> ModuleIdent -> Core (Maybe String)
-projectSource ns
+localSourceCandidates : {auto c : Ref Ctxt Defs} -> ModuleIdent -> Core (List String)
+localSourceCandidates ns
     = do d <- getDirs
          let fnameBase = cleanPath $ fromMaybe "" (source_dir d) </> ModuleIdent.toPath ns
-         firstAvailable (map ((fnameBase ++)) listOfExtensionsStr)
+         collectLocalSources (map ((fnameBase ++)) listOfExtensionsStr) []
+
+||| Resolve the unique source file of a module in the project, preserving the
+||| importer's source location and module name on competing-extension ambiguity.
+export
+projectSourceFor : {auto c : Ref Ctxt Defs} -> FC -> Maybe ModuleIdent -> ModuleIdent -> Core (Maybe String)
+projectSourceFor loc importer ns
+    = do hits <- localSourceCandidates ns
+         case hits of
+           [] => pure Nothing
+           [only] => pure (Just only)
+           (a :: b :: more) => do
+             sawInput (!(get Ctxt)).files (AmbiguousLocal ns (a :: b :: more))
+             let by = maybe "" (\imp => ", imported by " ++ show imp) importer
+             throw (GenericMsg loc ("ambiguous local module " ++ show ns ++ by ++
+                                    ": competing source files " ++
+                                    joinBy ", " (a :: b :: more)))
+
+export
+projectSource : {auto c : Ref Ctxt Defs} -> ModuleIdent -> Core (Maybe String)
+projectSource = projectSourceFor EmptyFC Nothing
 
 -- Given a namespace, return the path to the source module relative
 -- to the working directory, where a module named must be the project's.
 export
 nsToSource : {auto c : Ref Ctxt Defs} ->
              FC -> ModuleIdent -> Core String
-nsToSource loc ns = projectSource ns >>= maybe (throw (ModuleNotFound loc ns)) pure
+nsToSource loc ns = projectSourceFor loc Nothing ns >>= maybe (throw (ModuleNotFound loc ns)) pure
 
 -- A directory as the system names it: entered, and its name read back
 -- (`currentDir`), as `getWorkingDir` names the working directory, which
@@ -217,11 +185,12 @@ inSystemNamed path = case splitParent path of
 ||| Keep the filename and extension so a new shadow is still observable.
 export
 sameProjectSource : String -> String -> Core Bool
-sameProjectSource a b =
-  if a == b then pure True else do
-    wd <- getWorkingDir
-    let here = \s => cleanPath (wd </> s)
-    pure (here a == here b)
+sameProjectSource a b = do
+  wd <- getWorkingDir
+  let here = \s => lexicalPath (wd </> s)
+  pure $ case (here a, here b) of
+    (Just left, Just right) => left == right
+    _ => False
 
 -- Given a filename in the working directory + source directory, return the correct
 -- namespace for it. Its parts are a file's path, so they become identifiers
@@ -231,35 +200,19 @@ sameProjectSource a b =
 -- first: a path can reach a directory through a link (macOS's /var and
 -- /tmp are links), and only the system's names of one directory are one
 -- text.
-mbPathToNS : {auto c : Ref Ctxt Defs} ->
-             String -> Maybe String -> String -> Core (Maybe ModuleIdent)
-mbPathToNS wdir sdir fname = do
-  let sdir = fromMaybe "" sdir
-  (base, file) <- if isAbsolute fname
-                    then [| MkPair (systemNamed (wdir </> sdir)) (inSystemNamed fname) |]
-                    else pure (sdir, fname)
-  case (Path.dropBase `on` cleanPath) base file of
-       Nothing => pure Nothing
-       Just rel => do parts <- traverse intern (splitPath (Path.dropExtensions rel))
-                      pure (Just (nsAsModuleIdent (nsOf parts)))
-
-corePathToNS : {auto c : Ref Ctxt Defs} ->
-               String -> Maybe String -> String -> Core ModuleIdent
-corePathToNS wdir sdir fname = do
-  let err = UserError $
-          "Source file "
-       ++ show (cleanPath fname)
-       ++ " is not in the source directory "
-       ++ show (cleanPath (wdir </> fromMaybe "" sdir))
-  Just ns <- mbPathToNS wdir sdir fname
-    | Nothing => throw err
-  pure ns
-
 export
 ctxtPathToNS : {auto c : Ref Ctxt Defs} -> String -> Core ModuleIdent
 ctxtPathToNS fname = do
   defs <- get Ctxt
-  corePathToNS !getWorkingDir defs.options.dirs.source_dir fname
+  wdir <- getWorkingDir
+  let sdir = fromMaybe "" defs.options.dirs.source_dir
+  (base, file) <- if isAbsolute fname
+                    then [| MkPair (systemNamed (wdir </> sdir)) (inSystemNamed fname) |]
+                    else pure (sdir, fname)
+  case (Path.dropBase `on` cleanPath) base file of
+    Nothing => throw (UserError ("Source file " ++ show (cleanPath fname) ++
+                                 " is not in the source directory " ++ show (cleanPath (wdir </> sdir))))
+    Just rel => nsAsModuleIdent . nsOf <$> traverse intern (splitPath (Path.dropExtensions rel))
 
 dirExists : String -> IO Bool
 dirExists dir = do Right d <- openDir dir

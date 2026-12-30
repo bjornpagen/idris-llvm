@@ -192,13 +192,26 @@ openInput rows st count (r, a, sid) = do
     pure (if s0 == sid && c == k && p.argTy == n.ty then Just (u, p.argId) else Nothing)) projections
     | Nothing => pure count
   writeSTRef st.nCapRef !(readSTRef next)
-  forEachST fields (\(u, v) => insertST st.subst u v)
+  forEachST fields (\(u, v) => do
+    insertST st.subst u v
+    whenJustST !(lookupST st.readers u) (\rs => do
+      modifyST st.readers v (\old => Just (rs ++ fromMaybe [] old))
+      deleteST st.readers u))
   forEachST forms (\(b, _) => do
     ss <- filterListST (map not . containsST st.subst) b.stmts
+    let dropped = minus (length b.stmts) (length ss)
+    whenST (dropped > 0) (modifyST st.sizes b.rgnId (map (\n => minus n dropped)))
     insertST st.rm b.rgnId (retainBindings b ss)
     forEachST b.args (\arg => insertST st.ps arg.argId arg))
-  forEachST edges (\e => insertST st.nm e.jump.nodeId
-    (mkTermNode e.jump.nodeId e.jump.home (map Builtin.snd e.fields) (InstJump e.target)).node)
+  deleteST st.incoming r.rgnId
+  forEachST edges (\e => do
+    let newJump = (mkTermNode e.jump.nodeId e.jump.home (map Builtin.snd e.fields) (InstJump e.target)).node
+    insertST st.nm e.jump.nodeId newJump
+    consNatMap st.incoming e.target newJump
+    case e.jump.src of
+      [oldCon] => forEachST e.fields (\(_, v) =>
+        modifyST st.readers v (\old => Just (e.jump.nodeId :: filter (/= oldCon) (fromMaybe [] old))))
+      _ => forEachST e.fields (\(_, v) => consNatMap st.readers v e.jump.nodeId))
   case dest of
     Direct _ => pure ()
     SelectTag _ _ _ => do

@@ -87,6 +87,60 @@ count (_ :: ps) = S (count ps)
 sumTwo : sumF (ItIsF {w = 1} :: ItIsF {w = 2} :: []) = 3
 sumTwo = Refl
 
+-- Each Match fixes a delayed group before its own pattern is checked.
+-- The item index ys ++ xs is inferred in both patterns, never a test.
+data Item : List Nat -> Type where
+  Wrap : Nat -> Item xs
+
+data Group : List Nat -> Type where
+  GroupOf : {ys : List Nat} -> List (Item (ys ++ xs)) -> Group xs
+
+data Matches : Group xs -> Type where
+  Match : Matches (GroupOf {ys} (Wrap n :: more))
+  NoMatch : Matches g
+
+both : (a, b : Group xs) -> Matches a -> Matches b -> Nat
+both (GroupOf (Wrap n :: rest)) (GroupOf (Wrap m :: more)) Match Match = n + m
+both _ _ _ _ = 0
+
+paired : both (GroupOf {ys=[]} {xs=[]} [Wrap 3]) (GroupOf {ys=[]} [Wrap 4]) Match Match = 7
+paired = Refl
+
+-- The helper requires the proof of the original comparison, whereas
+-- same still requires a reflexive proof about the branch value.
+remember : Bool -> Bool
+remember b with (not b) proof seen
+  _ | True  = False
+  _ | False = True
+
+same : (b : Bool) -> b = b -> Bool
+same True _ = True
+same False _ = False
+
+0 remembered : (b : Bool) -> b = False ->
+               (remember b, same (not b) Refl) = (False, True)
+remembered b eq with (not b) proof val
+  _ | True  = Refl
+  _ | False = absurd (trans (sym val) (cong not eq))
+
+failing "Mismatch between"
+  0 invalid : (b : Bool) -> b = False ->
+                 (remember b, same (not b) Refl) = (False, True)
+  invalid b eq with (not b) proof val
+    _ | True  = Refl
+    _ | False = absurd (the (False = True) Refl)
+
+-- The pair binds its fields. Its erased List argument does not bind a.
+repack : (List a, Nat) -> (List a, Nat)
+repack = \(xs, n) => (xs, n)
+
+0 repacked : (xs : List a) -> repack (xs, 0) = (xs, 0)
+repacked xs = Refl
+
+failing "Mismatch between"
+  0 wrongTag : (xs : List a) -> repack (xs, 0) = (xs, 1)
+  wrongTag xs = Refl
+
 main : IO ()
 main = do
   let xs = the (All IsF [F 40, F 1, F 1]) [ItIsF, ItIsF, ItIsF]

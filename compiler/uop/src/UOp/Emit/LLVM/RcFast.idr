@@ -152,7 +152,7 @@ record InlineSumOps (0 s : Type) (v : Type) where
   onEither    : v -> LlvmTy -> (same : Bool) -> (v -> ST s ()) -> (v -> ST s ()) -> ST s ()
 
 ||| Shared inline/null-niched sum traversal reused by `Drop.dropTyAt`,
-||| `Drop.visitCafAt`, `RcFast.emitDup`, and `RcFast.countDupRetains`.
+||| `Drop.visitCafAt`, and `RcFast.emitDup`.
 public export
 walkInlineSum : {tbl : LayoutTable} -> (order : SumOrder tbl) -> PhysSumTable order ->
                 InlineSumOps s v -> SumLayoutInfo -> v ->
@@ -256,28 +256,6 @@ emitDup ctx val ty =
   let b = sumCount ctx.mod.layouts
   in walkDupAt b (sizeAccessible b) ctx.mod.sumOrder ctx.mod.physSums (llvmDupSink ctx) val ty
 
-||| Count retain sites emitted by `emitDup` without constructing a sealed `ModCtx`.
-export
-countDupRetains : {tbl : LayoutTable} -> (order : SumOrder tbl) -> PhysSumTable order -> Ty -> Either VerifyError Nat
-countDupRetains {tbl} order phys ty = runST (\s => do
-  cnt <- newSTRef (the Nat 0)
-  err <- newSTRef (the (Maybe VerifyError) Nothing)
-  let bump : ST s ()
-      bump = modifySTRef cnt S
-      inOps : InlineSumOps s ()
-      inOps = MkInlineSumOps
-        (\e => modifySTRef err (\cur => maybe (Just e) Just cur))
-        (\_, _, _, k => k ())
-        (\_, _, k => k ())
-        (\_, k => k)
-        (\_, _, same, k0, k1 => ifST same (k0 ()) (k0 () >> k1 ()))
-      sink : DupSink s ()
-      sink = MkDupSink inOps (\_ => bump) (\_, _ => bump) (\_ => bump) (\_ => bump)
-      b = sumCount tbl
-  walkDupAt b (sizeAccessible b) order phys sink () ty
-  Nothing <- readSTRef err | Just e => pure (Left e)
-  Right <$> readSTRef cnt)
-
 public export
 emitIsUnique : EmitCtx s -> LlvmVal -> Ty -> ST s LlvmVal
 emitIsUnique ctx val (TSum sid) =
@@ -285,4 +263,16 @@ emitIsUnique ctx val (TSum sid) =
     Just si => ifST (si.maxCellBytes == 0) (pure (boolVal False))
                  (emitOnSumHeapValue ctx val si (boolVal False) "uniq" (emitIsUniqueFast ctx val))
     Nothing => failEmitVal ctx (ErrOpenType (TSum sid))
-emitIsUnique ctx val _ = emitIsUniqueFast ctx val
+emitIsUnique ctx val TBig = do
+  low <- emitBinOp ctx "and" val (ci64 1)
+  isHeap <- emitICmp ctx "eq" low (ci64 0)
+  emitIfElseValue ctx isHeap "uniq.big"
+    (emitCastInst ctx "inttoptr" val lPtr >>= emitIsUniqueFast ctx)
+    (pure (boolVal False))
+emitIsUnique ctx val TStr          = emitIsUniqueFast ctx val
+emitIsUnique ctx val TBuffer       = emitIsUniqueFast ctx val
+emitIsUnique ctx val (TIORef _)    = emitIsUniqueFast ctx val
+emitIsUnique ctx val (TIOArray _)  = emitIsUniqueFast ctx val
+emitIsUnique ctx val (TArray _ _)  = emitIsUniqueFast ctx val
+emitIsUnique ctx val (TLArray _ _) = emitIsUniqueFast ctx val
+emitIsUnique ctx _ ty              = failEmitVal ctx (ErrOpenType ty)

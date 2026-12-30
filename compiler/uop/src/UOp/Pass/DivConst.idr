@@ -95,6 +95,14 @@ data PeepExpr : Type where
   PBin : (op : AluOp) -> {auto 0 two : aluArity op = 2} -> Ty -> PeepExpr -> PeepExpr -> PeepExpr
   PCast : (op : CastOp) -> (t : Ty) -> PeepExpr -> {auto 0 scalar : scalarCast op t = True} -> PeepExpr
 
+public export
+peepVars : PeepExpr -> List UOpId
+peepVars (PVar u) = [u]
+peepVars (PConst _) = []
+peepVars (PUnary _ _ x) = peepVars x
+peepVars (PBin _ _ x y) = peepVars x ++ peepVars y
+peepVars (PCast _ _ x) = peepVars x
+
 widenW : Width -> Maybe Width; widenW W8 = Just W16; widenW W16 = Just W32; widenW W32 = Just W64; widenW W64 = Nothing
 
 public export

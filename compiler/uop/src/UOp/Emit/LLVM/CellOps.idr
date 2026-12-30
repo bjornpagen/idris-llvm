@@ -31,7 +31,8 @@ storeCtorFieldsWithHoles ctx nd cell cl vals keepMask holesMask = go 0 (ctorFiel
     hasBit m i = i < 64 && prim__and_Bits64 (prim__shr_Bits64 m (cast i)) 1 /= 0
 
     go : Nat -> List FieldSlot -> List LlvmVal -> ST s ()
-    go _ [] _ = pure ()
+    go _ [] [] = pure ()
+    go _ [] (_ :: _) = recordError ctx.mod (malformed nd)
     go i (_ :: slots) vs =
       if hasBit holesMask i then go (S i) slots vs
       else if hasBit keepMask i then go (S i) slots (drop 1 vs)
@@ -171,7 +172,7 @@ emitHole fc nd kind srcs = let ctx = fc.emit in case kind of
     THolePtr el <- pure nd.ty | _ => bad
     withLlvmTyVal ctx el $ \elTy => do
       slot <- emitEntryAlloca ctx "trmc.root" elTy 0
-      storeAt ctx (mkConst elTy "zeroinitializer") slot 0 0
+      storeAt ctx (mkConst elTy "zeroinitializer") slot 0 1
       pure slot
   HoleField fIdx => case (nd.src, srcs) of
     (sId :: _, s0 :: _) => do
@@ -180,10 +181,15 @@ emitHole fc nd kind srcs = let ctx = fc.emit in case kind of
       gep8 ctx s0 slot.byteOffset
     _ => bad
   HoleFill => case srcs of
-    [hp, val] => do storeInv ctx val hp 0 0; pure unitVal
+    [hp, val] => do
+      al <- holeAlign fc nd.src
+      storeAt ctx val hp 0 al
+      pure unitVal
     _ => bad
   HoleTake => case srcs of
-    [hp] => withLlvmTyVal ctx nd.ty (\lt => loadAt ctx lt hp 0 0)
+    [hp] => do
+      al <- holeAlign fc nd.src
+      withLlvmTyVal ctx nd.ty (\lt => loadAt ctx lt hp 0 al)
     _ => bad
   where
     bad : ST s LlvmVal
@@ -198,6 +204,18 @@ emitHole fc nd kind srcs = let ctx = fc.emit in case kind of
         InstReuse s c _ => Just (s, c)
         _ => Nothing
       sumCtor layouts sid cid >>= findLogicalField fi . snd
+
+    holeAlign : FnCtx s -> List UOpId -> ST s Nat
+    holeAlign fc' (hpId :: _) = do
+      Just hpNd <- lookupST fc'.nodeMap hpId | Nothing => pure 1
+      case hpNd.instr of
+        InstHole (HoleField fIdx) => case hpNd.src of
+          (sId :: _) => do
+            Just src <- lookupST fc'.nodeMap sId | Nothing => pure 1
+            pure (maybe 1 (\slot => max (alignBytes slot.align) 1) (holeSlot fc'.emit.mod.layouts src fIdx))
+          _ => pure 1
+        _ => pure 1
+    holeAlign _ _ = pure 1
 
 -- Frame bases have word alignment. Omitting align would promise the
 -- native ABI alignment of a wide vector or product, even after an odd

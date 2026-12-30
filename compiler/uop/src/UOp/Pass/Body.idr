@@ -4,6 +4,7 @@ module UOp.Pass.Body
 
 import Data.DPair
 import Decidable.Equality
+import Front
 import UOp.ExtSym
 import UOp.Types
 import Linear.ST
@@ -15,15 +16,24 @@ import UOp.TargetProofs
 %hide Prelude.(>>)
 %default total
 
--- The optimizer consumes precisely the verified graph and the choices
--- visible to passes. Permission to emit stays with the source issuer.
+-- The same passes may be observed on a linked graph. Only the exact
+-- frontend issuance indexes an emission image, even for identical bodies.
 public export
-record Subject (0 hw : HwTarget) (0 imports : RustRegistry) where
-  constructor Optimize
+data OriginFor : (0 hw : HwTarget) -> {0 imports : RustRegistry} ->
+                 (0 graph : VerifiedModule PhPreDefunc imports) ->
+                 (0 image : ImageKind) -> (0 improve : Bool) -> (0 label : String) -> Type where
+  FromSource : (0 src : SourceGraph hw imports) ->
+               OriginFor hw src.input src.product src.intent.improve src.origin
+  Inspection : OriginFor hw graph image True label
+
+public export
+record PassInput (0 hw : HwTarget) (0 imports : RustRegistry) where
+  constructor PlanInput
   input : VerifiedModule PhPreDefunc imports
   product : ImageKind
   improve : Bool
   origin : String
+  0 issued : OriginFor hw input product improve origin
 
 public export
 data Verdict : (0 stable, task : Type) -> Type where
@@ -35,99 +45,120 @@ planned : (job : Maybe a) -> Verdict (job = Nothing) a
 planned Nothing = Reuse Refl
 planned (Just work) = Run work
 
--- A retained row proves why it can skip the residual check. A changed
--- row must include its exact output in that check, in source order.
-public export
-data BodyAction : (0 stable : FnGraph -> Type) -> (0 input : FnGraph) -> Type where
-  Preserve : (0 ok : stable f) -> BodyAction stable f
-  Recheck : (g : FnGraph) -> (0 sig : graphSignature g = graphSignature f) -> BodyAction stable f
+-- A retained row proves why it can skip the residual check. A replaced row
+-- must carry a closed lawful derivation (`BodyLaw ph f g`) over the exact
+-- old and new bodies — never signature equality alone. Raw constructors private.
+export
+data BodyAction : (0 ph : Phase) -> (0 stable : FnGraph -> Type) -> (0 input : FnGraph) -> Type where
+  Preserve : (0 ok : stable f) -> BodyAction ph stable f
+  Replace  : (g : FnGraph) -> (0 law : BodyLaw ph f g) -> BodyAction ph stable f
 
 export
-editBodies : {0 err : Type} -> (source : List FnGraph) ->
-             ((f : FnGraph) -> ST s (Either err (BodyAction stable f))) ->
-             ST s (Either err (BodyRevision stable source))
-editBodies source visit = walk source [] [] (\_, _, rest => rest)
-  where
-    walk : (fs, out, todo : List FnGraph) ->
-           (resume : (xs, ys : List FnGraph) -> BodyEdits stable fs xs ys ->
-             BodyEdits stable source (reverseOnto xs out) (reverseOnto ys todo)) ->
-           ST s (Either err (BodyRevision stable source))
-    walk [] out todo resume =
-      pure (Right (Revised (reverse out) (reverse todo) (resume [] [] Unedited)))
-    walk (f :: fs) out todo resume = do
-      Right action <- visit f | Left err => pure (Left err)
-      case action of
-        Preserve ok => walk fs (f :: out) todo
-          (\xs, ys, rest => resume (f :: xs) ys (RetainedBody ok rest))
-        Recheck g sig => walk fs (g :: out) (g :: todo)
-          (\xs, ys, rest => resume (g :: xs) (g :: ys) (ReplacedBody sig rest))
+preserveBody : (0 ok : stable f) -> BodyAction ph stable f
+preserveBody = Preserve
+
+export
+replaceBody : (g : FnGraph) -> (0 law : BodyLaw ph f g) -> BodyAction ph stable f
+replaceBody = Replace
 
 export
 decEqParams : (xs, ys : List (Ty, OwnershipMode)) -> Dec (xs = ys)
-decEqParams [] [] = Yes Refl
-decEqParams [] (_ :: _) = No (\case Refl impossible)
-decEqParams (_ :: _) [] = No (\case Refl impossible)
-decEqParams ((t1, m1) :: xs) ((t2, m2) :: ys) =
-  case decEqTy t1 t2 of
-    No bad => No (\case Refl => bad Refl)
-    Yes Refl => case decEq m1 m2 of
-      No bad => No (\case Refl => bad Refl)
-      Yes Refl => case decEqParams xs ys of
-        No bad => No (\case Refl => bad Refl)
-        Yes Refl => Yes Refl
+decEqParams = decEqParamList
 
 public export
 sameSignatureDec : (a, b : FnGraph) -> Dec (graphSignature a = graphSignature b)
-sameSignatureDec a b =
-  case decEq a.fnId b.fnId of
-    No bad => No (\eq => bad (cong (.fnId) eq))
-    Yes idEq => case decEqParams a.params b.params of
-      No bad => No (\eq => bad (cong (.params) eq))
-      Yes psEq => case decEqTy a.retTy b.retTy of
-        No bad => No (\eq => bad (cong (.retTy) eq))
-        Yes retEq => Yes (irrelevantEq (mkEq idEq psEq retEq))
-  where
-    0 mkEq : {0 s1, s2 : FnSig} -> s1.fnId = s2.fnId -> s1.params = s2.params -> s1.retTy = s2.retTy -> s1 = s2
-    mkEq {s1 = MkFnSig _ _ _} {s2 = MkFnSig _ _ _} Refl Refl Refl = Refl
+sameSignatureDec a b = decEqFnSig (graphSignature a) (graphSignature b)
 
--- Decide once per original function. A selected worker may inspect a
--- site and decline, but cannot install a change under a different ABI.
-export
-selectBodies : {0 stable, task : FnGraph -> Type} -> (m : UIRModule) ->
-               ((f : FnGraph) -> ST s (Verdict (stable f) (task f))) ->
-               ((f : FnGraph) -> task f -> ST s (Maybe FnGraph)) ->
-               ST s (Either VerifyError (BodyRevision (\f => Verdict (stable f) (task f)) m.fns))
-selectBodies m decide worker = editBodies m.fns $ \f => do
-  case !(decide f) of
-    Reuse why => pure (Right (Preserve (Reuse why)))
-    Run job => do
-      Just g <- worker f job | Nothing => pure (Right (Preserve (Run job)))
-      pure $ case sameSignatureDec g f of
-        Yes ok => Right (Recheck g ok)
-        No _ => Left (ErrInFunction f.fnName (ErrBadRootRegion g.root))
-
-||| Edit every verified body inside a `LinkedProof` directly, preserving
-||| unchanged rows without re-checking them. Result aligns directly with `m.fns`.
+||| Sole checked body walker: edits every verified body inside a `LinkedProof`
+||| directly, preserving unchanged rows without re-checking them and requiring
+||| a `BodyLaw ph` for every replacement. Result aligns directly with `m.fns`.
 export
 editCheckedBodies : {0 ph : Phase} -> {0 imports : RustRegistry} -> {0 m : UIRModule} ->
+                    {0 err : Type} -> {0 stable : FnGraph -> Type} ->
                     (lp : LinkedProof ph imports m) ->
                     ((cb : CheckedBody ph (linkedDeclarations lp)) ->
-                       ST s (Either VerifyError (BodyAction stable (checkedGraph cb)))) ->
-                    ST s (Either VerifyError (BodyRevision stable m.fns))
+                       ST s (Either err (BodyAction ph stable (checkedGraph cb)))) ->
+                    ST s (Either err (BodyRevision ph stable m.fns))
 editCheckedBodies lp visit =
-  replace {p = \fs => ST s (Either VerifyError (BodyRevision stable fs))} (linkedBodiesGraphs lp)
+  replace {p = \fs => ST s (Either err (BodyRevision ph stable fs))} (linkedBodiesGraphs lp)
       (walk (linkedBodies lp) [] [] (\_, _, rest => rest))
   where
     walk : (cbs : List (CheckedBody ph (linkedDeclarations lp))) -> (out, todo : List FnGraph) ->
-           (resume : (xs, ys : List FnGraph) -> BodyEdits stable (map UOp.Arena.checkedGraph cbs) xs ys ->
-             BodyEdits stable (map UOp.Arena.checkedGraph (linkedBodies lp)) (reverseOnto xs out) (reverseOnto ys todo)) ->
-           ST s (Either VerifyError (BodyRevision stable (map UOp.Arena.checkedGraph (linkedBodies lp))))
+           (resume : (xs, ys : List FnGraph) -> BodyEdits ph stable (map UOp.Arena.checkedGraph cbs) xs ys ->
+             BodyEdits ph stable (map UOp.Arena.checkedGraph (linkedBodies lp)) (reverseOnto xs out) (reverseOnto ys todo)) ->
+           ST s (Either err (BodyRevision ph stable (map UOp.Arena.checkedGraph (linkedBodies lp))))
     walk [] out todo resume =
-      pure (Right (Revised (reverse out) (reverse todo) (resume [] [] Unedited)))
+      pure (Right (sealRevision (reverse out) (reverse todo) (resume [] [] emptyEdits)))
     walk (cb :: cbs) out todo resume = do
-      Right action <- visit cb | Left err => pure (Left err)
+      Right action <- visit cb | Left e => pure (Left e)
       case action of
         Preserve ok => walk cbs (checkedGraph cb :: out) todo
-          (\xs, ys, rest => resume (checkedGraph cb :: xs) ys (RetainedBody ok rest))
-        Recheck g sig => walk cbs (g :: out) (g :: todo)
-          (\xs, ys, rest => resume (g :: xs) (g :: ys) (ReplacedBody sig rest))
+          (\xs, ys, rest => resume (checkedGraph cb :: xs) ys (retainEdit ok rest))
+        Replace g law => walk cbs (g :: out) (g :: todo)
+          (\xs, ys, rest => resume (g :: xs) (g :: ys) (replaceEdit law rest))
+
+||| Sole shared batched add-zero editor for CPU rewrites (05) and GPU
+||| proposals (08), reporting exact input-edge visit and body-rebuild metrics
+||| separately from output node count. Untouched bodies (`[]`) are retained
+||| without re-check or graph copy; touched bodies validate all requests in
+||| O(k) against `cb`, apply ONE graph replacement per touched body, and
+||| sparse-verify via `checkRevision`.
+export
+editAddZeroBatchMeasured :
+  {0 imports : RustRegistry} ->
+  (ph : Phase) -> (m : UIRModule) -> (lp : LinkedProof ph imports m) ->
+  (requestsFor : CheckedBody ph (linkedDeclarations lp) -> List AddZeroRequest) ->
+  Either VerifyError (rev : BodyRevision ph (\_ => ()) m.fns ** (LinkedProof ph imports (revisedModule m rev), BatchEditMetrics))
+editAddZeroBatchMeasured ph m lp requestsFor = do
+  (rev, metrics) <- runST $ \s => do
+    mRef <- newSTRef {s} emptyBatchMetrics
+    res <- editCheckedBodies {s} lp (\cb => case requestsFor cb of
+      [] => pure (Right (preserveBody ()))
+      reqs => case admitAddZeroBatchMeasured cb reqs of
+        Left err => pure (Left (ErrInFunction (checkedGraph cb).fnName err))
+        Right measured => do
+          modifySTRef mRef (addBatchMetrics measured.metrics)
+          pure (Right (replaceBody measured.edit.after measured.edit.law)))
+    case res of
+      Left err => pure (Left err)
+      Right rev => do
+        tot <- readSTRef mRef
+        pure (Right (rev, tot))
+  lp' <- checkRevision ph imports m lp rev
+  Right (rev ** (lp', metrics))
+
+||| Sole shared batched add-zero editor for CPU rewrites (05) and GPU
+||| proposals (08). Delegates directly to `editAddZeroBatchMeasured`.
+export
+editAddZeroBatch :
+  {0 imports : RustRegistry} ->
+  (ph : Phase) -> (m : UIRModule) -> (lp : LinkedProof ph imports m) ->
+  (requestsFor : CheckedBody ph (linkedDeclarations lp) -> List AddZeroRequest) ->
+  Either VerifyError (rev : BodyRevision ph (\_ => ()) m.fns ** LinkedProof ph imports (revisedModule m rev))
+editAddZeroBatch ph m lp requestsFor = do
+  (rev ** (lp', _)) <- editAddZeroBatchMeasured ph m lp requestsFor
+  Right (rev ** lp')
+
+export
+0 moduleEta : (m : UIRModule) -> MkUIRModule m.roots m.nextFn m.sums m.closures m.fns = m
+moduleEta (MkUIRModule _ _ _ _ _) = Refl
+
+-- Shape-changing workers propose one replacement per body. The delta
+-- identifies untouched definitions. Only the producing stage and its
+-- linkage check together can admit that proposal to a revision.
+public export
+record RowEdits (0 before : List FnGraph) where
+  constructor RevisedRows
+  functions : List FnGraph
+  changes : DeltaRow before functions
+
+export
+editRowsST : (FnGraph -> ST s (Either VerifyError (Maybe FnGraph))) ->
+             (fs : List FnGraph) -> ST s (Either VerifyError (RowEdits fs))
+editRowsST _ [] = pure (Right (RevisedRows [] DeltaNil))
+editRowsST edit (f :: fs) = do
+  Right next <- edit f | Left err => pure (Left err)
+  Right (RevisedRows ys ds) <- editRowsST edit fs | Left err => pure (Left err)
+  pure $ Right $ case next of
+    Nothing => RevisedRows (f :: ys) (DeltaKeep ds)
+    Just g => RevisedRows (g :: ys) (DeltaReplace ds)

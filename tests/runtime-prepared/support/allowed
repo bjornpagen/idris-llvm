@@ -122,6 +122,6 @@ tcsetattr
 time
 tmpfile
 unsetenv
-waitpid
+wait4
 write
 writev

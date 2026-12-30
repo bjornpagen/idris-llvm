@@ -30,17 +30,17 @@ plannedGraph (Measured _ _ exact _) = exact
 export plannedLink : (r : DemandPlan imports) -> LinkedProof PhPostDefunc imports (programModule (plannedProgram r))
 plannedLink (Measured _ _ _ ok) = ok
 
-0 afterPromotionOk : (p : Promotion imports input) -> LinkedProof PhPostArrays imports (demandProgram (observeCalls p.promoted))
-afterPromotionOk p = replace {p = \m => LinkedProof PhPostArrays imports m} (sym (callsGraph p.promoted)) (promotionOk p)
-
-export afterPromotion : Promotion imports input -> PromotedCalls imports
-afterPromotion p = promotedCalls (observeCalls p.promoted) (afterPromotionOk p)
-
-export 0 promotedGraph : (p : Promotion imports input) -> demandProgram (originalCalls (afterPromotion p)) = p.promoted
-promotedGraph p = trans (promotedInput (observeCalls p.promoted) (afterPromotionOk p)) (callsGraph p.promoted)
+export
+afterPromotion : (p : Promotion imports prePromotion) ->
+                 Subset (PromotedCalls imports) (\calls => demandProgram (originalCalls calls) = p.promoted)
+afterPromotion p with (observeCalls p.promoted) proof seen
+ _ | observed =
+  let 0 same = trans (cong demandProgram (sym seen)) (callsGraph p.promoted)
+      ok = replace {p = \m => LinkedProof PhPostArrays imports m} (sym same) (promotionOk p)
+  in Element (promotedCalls observed ok) (trans (promotedInput observed ok) same)
 
 export
-discoverDemands : (0 src : Subject hw registry) -> (imports : RustRegistry) ->
+discoverDemands : (0 src : PassInput hw registry) -> (imports : RustRegistry) ->
                   {auto 0 same : registry = imports} -> (p : Program PhPostDefunc imports) ->
                   (linked : LinkedProof PhPostDefunc imports (programModule p)) ->
                   Either VerifyError (Change {a=DemandPlan imports} src Nothing Nothing PhPostDefunc PhPostDefunc
@@ -58,7 +58,7 @@ discoverDemands src imports {same=Refl} p0 linked =
       ok <- linkProgram p
       let 0 sameGraph = openedGraph PhPostDefunc imports (demandProgram d) exact
       Right (Pass.Revised (Measured p d (sym sameGraph) ok)
-            (recordStep (CarrierImage before ok (replace {p=CarrierStep m} (sym sameGraph) step))))
+            (admitCarrierImage before ok (replace {p=CarrierStep m} (sym sameGraph) step)))
 
     lower : (d : Demands) -> (0 exact : demandProgram d = programModule p0) ->
             Either VerifyError (Change {a=DemandPlan imports} src Nothing Nothing PhPostDefunc PhPostDefunc

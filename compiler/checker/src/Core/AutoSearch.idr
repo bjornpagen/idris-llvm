@@ -402,7 +402,8 @@ getSearchData defs defaults target u
                     pure [(RequireUnique, defns)]
             else do tyHs <- queryTypeHints defs !(toFullNames target)
                     hs <- filterVisible noHidden gam tyHs
-                    opens <- visibleNames noHidden gam (NameMap.toList (openHints defs))
+                    openHs <- queryOpenHints defs
+                    opens <- visibleNames noHidden gam openHs
                     autoHs <- queryAutoHints defs
                     autos <- visibleNames noHidden gam (filter (not . snd) autoHs)
                     let tyPol = if uniqueAuto u then RequireUnique else AllowAmbig

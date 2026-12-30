@@ -16,6 +16,7 @@ module Main
 
 import Prelude
 import Data.String
+import Data.Fin
 
 seed : Maybe String -> Integer
 seed given =
@@ -32,6 +33,20 @@ parsed given =
     Just s => s
     Nothing => 0
 
+-- The bind waits for the conditional. The match knows the shape of Either
+-- before it knows the type of got. The comparison needs the read's Int.
+clipRead : HasIO io => Int -> io (Either String Int) -> io (Either String Int)
+clipRead limit readResult = do
+  res <- if limit == 0
+           then pure {f = io} (Right {a = String} (the Int 0))
+           else readResult
+  liftIO (pure ())
+  case res of
+    Left err => pure (Left err)
+    Right got => do
+      let actual = if got < 0 then 0 else min got limit
+      pure (Right actual)
+
 main : IO ()
 main = do
   printLn (seed (Just "42"))
@@ -39,3 +54,8 @@ main = do
   printLn (seed Nothing)
   printLn (parsed (Just "-7"))
   printLn (parsed Nothing)
+  printLn !(clipRead 0 (pure (Left "empty")))
+  printLn !(clipRead 4 (pure (Right (-1))))
+  printLn !(clipRead 4 (pure (Right 2)))
+  printLn !(clipRead 4 (pure (Right 7)))
+  printLn !(clipRead 4 (pure (Left "read")))

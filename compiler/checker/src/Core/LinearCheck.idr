@@ -150,6 +150,9 @@ mutual
                  {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
                  HoleOp vars -> Env Term vars -> Var vars ->
                  Term vs -> List (Term vars) -> Core (Bool, Term vs)
+  scanHoleType op envΓ var (Bind fc n b@(Let {}) sc) args = do
+    (found, rest) <- scanHoleType op envΓ var sc args
+    pure (found, Bind fc n b rest)
   scanHoleType op envΓ var (Bind bfc nm (Pi fc' c e ty) sc) (Local _ _ v _ :: as) =
     if varIdx var == v
        then case op of
@@ -382,7 +385,7 @@ checkUseMode OpenElab fc nm binderRig rig used pos envΓ usage zs tm affine = do
 checkUseMode (FinalAdmit _) fc nm binderRig rig used pos envΓ usage _ tm affine = do
   let True = not (isErased rig) && isLinear binderRig && not (isLinear used) | False => pure False
   let okAff = isErased used && force affine
-  found <- if isErased used && not okAff && not (IntMap.isEmpty (holes !(get UST)))
+  found <- if isErased used && not (IntMap.isEmpty (holes !(get UST)))
               then scanHoles ProbeHoles envΓ pos tm
               else pure False
   unless (okAff || (isErased used && found)) $
@@ -391,16 +394,16 @@ checkUseMode (FinalAdmit _) fc nm binderRig rig used pos envΓ usage _ tm affine
 
 checkEnvUsage : {done : SnocList Name} -> {vars : Scope} ->
                 {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-                FC -> Env Term (done <>> vars) ->
+                CheckMode out obs -> FC -> Env Term (done <>> vars) ->
                 (held : List (Maybe (Var (done <>> vars)))) -> SizeOf done -> RigCount ->
                 Env Term vars -> Usage (done <>> vars) -> Uses (done <>> vars) ->
                 Term (done <>> vars) -> Core (Usage (done <>> vars))
-checkEnvUsage fc _ held s rig [] _ _ _ = pure []
-checkEnvUsage fc fullEnv held s rig {vars = nm :: xs} (b :: envΓ) usage uses tm = do
+checkEnvUsage m fc _ held s rig [] _ _ _ = pure []
+checkEnvUsage m fc fullEnv held s rig {vars = nm :: xs} (b :: envΓ) usage uses tm = do
   let pos = mkVarChiply s
-  taken <- checkUseMode OpenElab fc nm (multiplicity b) rig (uses !! binderOf pos)
+  taken <- checkUseMode m fc nm (multiplicity b) rig (uses !! binderOf pos)
                         pos fullEnv usage [] tm (elem (Just pos) held)
-  rest <- checkEnvUsage fc fullEnv held (s :< nm) rig envΓ usage uses tm
+  rest <- checkEnvUsage m fc fullEnv held (s :< nm) rig envΓ usage uses tm
   pure (if taken then pos :: rest else rest)
 
 -- The outermost application of a spine instantiates its codomain only for a further elimination.
@@ -566,11 +569,21 @@ mutual
     logC "quantity" 15 $ pure "synth Ref \{show nt} \{show !(toFullNames fn)}"
     ty <- lcheckDef fc rig fn
     pure (tm, observed need (GlueClosed envΓ [] ty), [], ())
-  synthCore m@(FinalAdmit _) need rig envΓ (Ref fc nt fn) = do
+  synthCore m@(FinalAdmit visiting) need rig envΓ (Ref fc nt fn) = do
     Nothing <- unlisted nt fn | Just sol => synthCore m need rig envΓ (embed sol)
     Just gdef <- lookupCtxtExact fn (gamma !(get Ctxt)) | Nothing => throw (UndefinedName fc fn)
     when (gdef.multiplicity < rig) $ throw (LinearMisuse fc !(getFullName fn) gdef.multiplicity rig)
-    pure ((), observed need (GlueClosed envΓ [] gdef.type), [], [])
+    -- The case telescope still includes captures its clauses can discharge.
+    -- Project their usage here without rewriting the pending definition.
+    let done : ClosedTerm -> List TypeObligation -> Core ((), result vars, Usage vars, List TypeObligation)
+        done = \ty, obs => pure ((), observed need (GlueClosed envΓ [] ty), [], obs)
+    let PMDef _ _ (PendingCase _ cs) = gdef.definition | _ => done gdef.type []
+    let False = isErased rig | True => done gdef.type []
+    let Just idx = getNameID fn (gamma !(get Ctxt)) | Nothing => throw (UndefinedName fc fn)
+    when (isJust (IntMap.lookup idx visiting)) $
+      throw (GenericMsg fc "Cyclic pending case")
+    (use, _, _, obs) <- getArgUsage (FinalAdmit (IntMap.insert idx () visiting)) linear gdef.type cs
+    done (fst (applyUses 0 gdef.eraseArgs gdef.type use)) obs
   synthCore OpenElab need rig envΓ (Meta fc n idx args) = do
     defs <- get Ctxt
     Just gdef <- lookupCtxtExact (Resolved idx) (gamma defs) | _ => throw (UndefinedName fc n)
@@ -598,10 +611,19 @@ mutual
     when (isJust (IntMap.lookup idx visiting)) $
       throw (GenericMsg fc ("Cyclic metavariable reference: " ++ show n))
     Just gdef <- lookupCtxtExact (Resolved idx) (gamma !(get Ctxt)) | Nothing => throw (UndefinedName fc n)
-    let argRig = case definition gdef of { Hole {} => erased; _ => rig }
-    (_, res, uses, obs) <- elimSpine (FinalAdmit (IntMap.insert idx () visiting)) need argRig envΓ fc
-                                     (GlueClosed envΓ [] gdef.type) (map (fc,) args)
-    pure ((), res, uses, obs)
+    let m = FinalAdmit (IntMap.insert idx () visiting)
+    -- Check every supplied argument, even an unused one. Only the body
+    -- determines which captures the instantiated solution actually spends.
+    sol <- if isErased rig then pure Nothing else metaSolution gdef.definition
+    case sol of
+      Just fn => do
+        (_, res, _, obs) <- elimSpine m InferType erased envΓ fc (GlueClosed envΓ [] gdef.type) (map (fc,) args)
+        (uses, extra) <- checkCore m Z rig envΓ (expandMeta fc fn args) res
+        pure ((), observed need res, uses, obs ++ extra)
+      Nothing => do
+        let argRig = case definition gdef of { Hole {} => erased; _ => rig }
+        (_, res, uses, obs) <- elimSpine m need argRig envΓ fc (GlueClosed envΓ [] gdef.type) (map (fc,) args)
+        pure ((), res, uses, obs)
   synthCore m need rig envΓ (Bind fc x b sc) = do
     (b', scRig, env0, wrapTy, usedb, obsB) <- checkBinder m rig envΓ b
     let bodyEnv = extend x b' env0
@@ -679,7 +701,7 @@ mutual
     bodyExp <- weakenGlued bEnv exp
     (scUses, scObs) <- checkCore m innerAmb rig bEnv sc bodyExp
     let (usedIn, usedOut) = closeScope scUses
-    ignore $ checkUseMode m fc x letQ rig usedIn first bEnv scUses [] sc affine
+    unless (affine && isErased usedIn) $ ignore $ checkUseMode m fc x letQ rig usedIn first bEnv scUses [] sc affine
     pure (interleave valUses usedOut, tyObs ++ valObs ++ scObs)
 
   checkCore : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
@@ -715,7 +737,7 @@ mutual
         other => throw (CantConvert lfc (gamma defs) envΓ (Bind fc x (Lam lfc q info dom) sc) !(quoteCleared defs envΓ other))
     (scUses, scObs) <- checkCore m innerAmb bodyRig bodyEnv sc bodyExp
     let (usedIn, usedOut) = closeScope scUses
-    ignore $ checkUseMode m fc x pq bodyRig usedIn first bodyEnv scUses [] sc affine
+    unless (affine && isErased usedIn) $ ignore $ checkUseMode m fc x pq bodyRig usedIn first bodyEnv scUses [] sc affine
     pure (usedOut, domObs ++ scObs)
     where
       checkDom : Defs -> Term vars -> Glued vars -> Core (List TypeObligation)
@@ -742,23 +764,25 @@ mutual
     (uses,) . (obs1 ++) <$> expectConv (getLoc tm) envΓ !(getNF got) !(getNF exp)
 
   getArgUsage : {auto c : Ref Ctxt Defs} -> {auto e : Ref UST UState} ->
-                RigCount -> (ty : ClosedTerm) -> List Clause -> Core (CaseUse ty, List Clause, Bool)
-  getArgUsage rig ty pats = do
-    (use, cl, changed) :: rest <- traverse getPUsage pats | [] => pure (KeepRest, [], False)
-    traverse_ (\(other, _, _) => agree ty use other) rest
-    pure (use, cl :: map (\(_, c, _) => c) rest, changed || any (\(_, _, ch) => ch) rest)
+                (m : CheckMode out obs) -> RigCount -> (ty : ClosedTerm) -> List Clause -> Core (CaseUse ty, List Clause, Bool, obs)
+  getArgUsage m rig ty pats = do
+    (use, cl, changed, firstObs) :: rest <- traverse getPUsage pats | [] => pure (KeepRest, [], False, noObs m)
+    traverse_ (\(other, _, _, _) => agree ty use other) rest
+    let extra = foldr (\(_, _, _, o), acc => joinObs m o acc) (noObs m) rest
+    pure (use, cl :: map (\(_, c, _, _) => c) rest, changed || any (\(_, _, ch, _) => ch) rest, joinObs m firstObs extra)
     where
-      getPUsage : Clause -> Core (CaseUse ty, Clause, Bool)
+      getPUsage : Clause -> Core (CaseUse ty, Clause, Bool, obs)
       getPUsage (MkClause penv lhs rhs un) = do
         logEnv "quantity" 10 "Env" penv
         logTerm "quantity" 10 "LHS" lhs
         logTerm "quantity" 5 "Linear check in case RHS" rhs
-        (rhs', _, used, ()) <- synthCore OpenElab CountUses rig penv rhs
+        (out, _, used, extra) <- synthCore m CountUses rig penv rhs
+        let rhs' = fromOut m out rhs
         log "quantity" 10 $ "Used: " ++ show used
         let held = map heldIn (getArgs lhs)
         let uses = usesOf used
-        taken <- checkEnvUsage (getLoc rhs) penv held [<] rig penv used uses rhs'
-        pure (caseUses ty held uses taken, MkClause penv lhs rhs' un, rhs /= rhs')
+        taken <- checkEnvUsage m (getLoc rhs) penv held [<] rig penv used uses rhs'
+        pure (caseUses ty held uses taken, MkClause penv lhs rhs' un, rhs /= rhs', extra)
 
       agree : (t : Term ns) -> CaseUse t -> CaseUse t -> Core ()
       agree _ KeepRest KeepRest = pure ()
@@ -778,7 +802,7 @@ mutual
     let PMDef info args (PendingCase tree cs) = def.definition | _ => pure def.type
     let False = isErased rig | True => pure def.type
     let Just idx = getNameID n (gamma defs) | Nothing => throw (UndefinedName fc n)
-    Right (use, checked, changed) <- attempt [] (getArgUsage (if isErased rig then erased else linear) def.type cs)
+    Right (use, checked, changed, ()) <- attempt [] (getArgUsage OpenElab linear def.type cs)
       | Left err => throw err
     let (ty, es) = applyUses 0 def.eraseArgs def.type use
     let revised = { type := ty, eraseArgs := es } def
@@ -810,7 +834,7 @@ linearCheck fc rig envΓ tm = do
   logEnv "quantity" 5 "In env" envΓ
   (tm', used) <- usedArg rig envΓ tm
   log "quantity" 5 $ "Used: " ++ show used
-  ignore $ checkEnvUsage fc envΓ [] [<] rig envΓ used (usesOf used) tm'
+  ignore $ checkEnvUsage OpenElab fc envΓ [] [<] rig envΓ used (usesOf used) tm'
   pure tm'
 
 ||| Bidirectional QTT acceptance check of a closed candidate solution against

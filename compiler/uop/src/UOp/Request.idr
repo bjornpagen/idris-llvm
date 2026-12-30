@@ -8,6 +8,7 @@ import UOp.Typed
 import Control.Monad.Identity
 import Data.List
 import Data.List1
+import Data.Maybe
 import Data.Nat
 import Data.String
 import Decidable.Equality
@@ -328,15 +329,69 @@ export
 requestByteLengthCanonical hw src (eq, _) =
   trans (requestByteLengthExact hw src) (cong length eq)
 
+||| Parsed kernel dispatch order from `UIRQ 22` Section 4.
+public export
+data CheckedKernelOrder
+  = OrderCpuArray
+  | OrderCpuMatrix Nat Nat
+  | OrderGpuGrid GpuProfileId FpContract
+
+||| Parsed target artifact kind from `UIRQ 22` Section 4.
+public export
+data CheckedArtifactKind
+  = ArtifactExe
+  | ArtifactObj
+  | ArtifactLlvm
+  | ArtifactAsm
+  | ArtifactUir
+  | ArtifactKernel ConcreteTarget CheckedKernelOrder
+
+||| Parsed and validated physical layout section (`UIRQ 22` Section 4).
+public export
+record CheckedLayoutSection where
+  constructor MkCheckedLayoutSection
+  target   : ConcreteTarget
+  profile  : Maybe GpuProfileId
+  units    : Nat
+  debug    : Bool
+  thin     : Bool
+  artifact : CheckedArtifactKind
+
+||| Parsed and validated `UIRQ 22` claim sections (replaces Unit-blind
+||| `checkClaimSections` so parsed fields are retained once at admission).
+public export
+record CheckedClaimSections where
+  constructor MkCheckedClaimSections
+  discharges    : List (FnId, List Bits8)
+  hasKernelSite : Bool
+  improve       : Bool
+  rules         : List String
+  layout        : CheckedLayoutSection
+  checked       : Bool
+  kernelFp      : Maybe FpContract
+  providers     : List String
+  grant         : Maybe Nat
+
+||| Verification evidence minted once at `decodeRequestEnvelope` (inspection-only;
+||| cannot manufacture a `SourceGraph` or bypass `FromSource`).
+public export
+data EnvelopeVerification : (0 decoded : UIRModule) -> Type where
+  VerifiedNoRust   : LinkedProof PhPreDefunc UOp.ExtSym.noImports decoded -> EnvelopeVerification decoded
+  VerifiedRustHost : (0 decoded : UIRModule) -> EnvelopeVerification decoded
+
 ||| Inspection-only view of a decoded `UIRQ 22` envelope (grants NO authority).
 public export
 record RequestEnvelope where
   constructor MkRequestEnvelope
-  version : Bits8
+  version         : Bits8
   libraryContract : Maybe (List Bits8)
-  roots : List1 FnId
-  grantBytes : List Bits8
-  bodyBytes : List Bits8
+  roots           : List1 FnId
+  claims          : CheckedClaimSections
+  grant           : Maybe Nat
+  grantBytes      : List Bits8
+  decoded         : UIRModule
+  verified        : EnvelopeVerification decoded
+  bodyBytes       : List Bits8
 
 public export
 readFramedTake : Bits8 -> Nat -> (List Bits8, List Bits8) -> Either RequestError (List Bits8, List Bits8)
@@ -437,26 +492,213 @@ readDischarges bs = case mapFst ErrRequestWire (decodeNat bs) of
   Left err => Left err
   Right (n, r0) => readDischargesGo n r0
 
-checkClaimSections : ClaimSections -> Either RequestError ()
-checkClaimSections secs = do
-  (_, cr1) <- readDischarges secs.carrier
-  (_, crEnd) <- mapFst ErrRequestWire (decodeMaybe readKernelSite cr1)
-  unless (null crEnd) (Left (ErrMalformedRequestSection 2))
-  (_, eq1) <- mapFst ErrRequestWire (decodeBool secs.equations)
-  (_, eqEnd) <- mapFst ErrRequestWire (decodeList decodeString eq1)
-  unless (null eqEnd) (Left (ErrMalformedRequestSection 3))
-  (_, num1) <- mapFst ErrRequestWire (decodeBool secs.numeric)
-  case num1 of
-    [0]    => Right ()
-    [1, b] => maybe (Left (ErrMalformedRequestSection 5)) (const (Right ())) (fpFromCode b)
-    _      => Left (ErrMalformedRequestSection 5)
-  (_, effEnd) <- mapFst ErrRequestWire (decodeList decodeString secs.effects)
-  unless (null effEnd) (Left (ErrMalformedRequestSection 6))
-  (_, grEnd) <- mapFst ErrRequestWire (decodeMaybe decodeNat secs.grant)
-  unless (null grEnd) (Left (ErrMalformedRequestSection 7))
+readByte4 : List Bits8 -> Either RequestError (Bits8, List Bits8)
+readByte4 (b :: rest) = Right (b, rest)
+readByte4 []          = Left (ErrMalformedRequestSection 4)
 
-hasRustCall : UIRModule -> Bool
-hasRustCall m = any (\f => any (\n => case n.instr of InstExtCall (RustCall _) => True; _ => False) f.nodes) m.fns
+skipMany4 : Nat -> (List Bits8 -> Either RequestError (a, List Bits8)) -> List Bits8 -> Either RequestError (List Bits8)
+skipMany4 Z _ rest = Right rest
+skipMany4 (S k) dec bs = do
+  (_, r1) <- dec bs
+  skipMany4 k dec r1
+
+skipNats4 : Nat -> List Bits8 -> Either RequestError (List Bits8)
+skipNats4 k = skipMany4 k (mapFst ErrRequestWire . decodeNat)
+
+skipIds4 : Nat -> List Bits8 -> Either RequestError (List Bits8)
+skipIds4 k = skipMany4 k (mapFst ErrRequestWire . decodeId {space = Definitions})
+
+requireFp4 : List Bits8 -> Either RequestError (FpContract, List Bits8)
+requireFp4 bs = do
+  (b, rest) <- readByte4 bs
+  case fpFromCode b of
+    Just fp => Right (fp, rest)
+    Nothing => Left (ErrMalformedRequestSection 4)
+
+requireColRead4 : List Bits8 -> Either RequestError (List Bits8)
+requireColRead4 (0 :: rest) = Right rest
+requireColRead4 (1 :: rest) = Right rest
+requireColRead4 _           = Left (ErrMalformedRequestSection 4)
+
+gpuProfileFromCode4 : Bits8 -> Maybe GpuProfileId
+gpuProfileFromCode4 b = find (\p => gpuProfileCode p == b) allGpuProfiles
+
+skipRowExtent4 : List Bits8 -> Either RequestError (List Bits8)
+skipRowExtent4 (0 :: rest) = map snd (mapFst ErrRequestWire (decodeNat rest))
+skipRowExtent4 (1 :: rest) = Right rest
+skipRowExtent4 _           = Left (ErrMalformedRequestSection 4)
+
+skipConstruction4 : List Bits8 -> Either RequestError (List Bits8)
+skipConstruction4 (0 :: rest) = do
+  (_, r1) <- mapFst ErrRequestWire (decodeString rest)
+  r2 <- skipRowExtent4 r1
+  r3 <- skipNats4 2 r2
+  (prec, r4) <- readByte4 r3
+  unless (prec <= 6) (Left (ErrMalformedRequestSection 4))
+  r5 <- case r4 of
+    0 :: more => Right more
+    1 :: more => Right more
+    2 :: more => do
+      (bn, after) <- mapFst ErrRequestWire (decodeNat more)
+      unless (isPow2Block bn) (Left (ErrMalformedRequestSection 4))
+      Right after
+    _         => Left (ErrMalformedRequestSection 4)
+  (_, r6) <- requireFp4 r5
+  map snd (mapFst ErrRequestWire (decodeBits64LE r6))
+skipConstruction4 (1 :: rest) = do
+  (_, r1) <- mapFst ErrRequestWire (decodeString rest)
+  r2 <- skipRowExtent4 r1
+  r3 <- skipNats4 4 r2
+  map snd (mapFst ErrRequestWire (decodeBits64LE r3))
+skipConstruction4 (2 :: rest) = do
+  (_, r1) <- mapFst ErrRequestWire (decodeString rest)
+  r2 <- skipRowExtent4 r1
+  r3 <- skipNats4 4 r2
+  (_, r4) <- requireFp4 r3
+  (_, r5) <- mapFst ErrRequestWire (decodeBits64LE r4)
+  case r5 of
+    0 :: more => Right more
+    1 :: more => map snd (mapFst ErrRequestWire (decodeBits64LE more))
+    2 :: more => map snd (mapFst ErrRequestWire (decodeBits64LE more))
+    _         => Left (ErrMalformedRequestSection 4)
+skipConstruction4 (3 :: rest) = do
+  (_, r1) <- mapFst ErrRequestWire (decodeString rest)
+  r2 <- skipRowExtent4 r1
+  map snd (mapFst ErrRequestWire (decodeBits64LE r2))
+skipConstruction4 _ = Left (ErrMalformedRequestSection 4)
+
+skipDesc4 : List Bits8 -> Either RequestError (List Bits8)
+skipDesc4 bs = do
+  r1 <- skipIds4 5 bs
+  r2 <- case r1 of
+    0 :: more => do
+      (_, a) <- mapFst ErrRequestWire (decodeBool more)
+      skipIds4 1 a
+    1 :: more => map snd (mapFst ErrRequestWire (decodeNat more))
+    _         => Left (ErrMalformedRequestSection 4)
+  (_, r3) <- mapFst ErrRequestWire (decodeMaybe decodeNat r2)
+  r4 <- skipNats4 3 r3
+  r5 <- skipMany4 3 (mapFst ErrRequestWire . decodeTy) r4
+  (rnd, r6) <- readByte4 r5
+  unless (rnd == 0 || rnd == 1) (Left (ErrMalformedRequestSection 4))
+  r7 <- case r6 of
+    0 :: more => Right more
+    1 :: more => skipIds4 1 more
+    2 :: more => do
+      a1 <- skipIds4 2 more
+      a2 <- skipNats4 2 a1
+      a3 <- requireColRead4 a2
+      a4 <- case a3 of
+        0 :: rest => Right rest
+        1 :: rest => do
+          (_, b1) <- mapFst ErrRequestWire (decodeNat rest)
+          requireColRead4 b1
+        _         => Left (ErrMalformedRequestSection 4)
+      a5 <- skipNats4 3 a4
+      map snd (requireFp4 a5)
+    _         => Left (ErrMalformedRequestSection 4)
+  map snd (requireFp4 r7)
+
+skipConstructionClaim4 : List Bits8 -> Either RequestError (List Bits8)
+skipConstructionClaim4 (0 :: rest) = Right rest
+skipConstructionClaim4 (1 :: rest) = do
+  r1 <- skipConstruction4 rest
+  map snd (mapFst ErrRequestWire (decodeString r1))
+skipConstructionClaim4 (2 :: rest) = do
+  r1 <- skipConstruction4 rest
+  r2 <- skipDesc4 r1
+  (_, r3) <- mapFst ErrRequestWire (decodeBits64LE r2)
+  skipIds4 2 r3
+skipConstructionClaim4 (3 :: rest) = do
+  r1 <- skipConstruction4 rest
+  skipIds4 2 r1
+skipConstructionClaim4 _ = Left (ErrMalformedRequestSection 4)
+
+skipGpuReq4 : GpuProfileId -> List Bits8 -> Either RequestError (List Bits8)
+skipGpuReq4 _ (0 :: rest) = Right rest
+skipGpuReq4 _ (1 :: rest) = Right rest
+skipGpuReq4 (ProfMetal _) (2 :: rest) = Right rest
+skipGpuReq4 _ (3 :: tk :: rest) = do
+  unless (isJust (tileKindFromCode tk)) (Left (ErrMalformedRequestSection 4))
+  r1 <- skipNats4 13 rest
+  skipMany4 4 (mapFst ErrRequestWire . decodeBool) r1
+skipGpuReq4 _ _ = Left (ErrMalformedRequestSection 4)
+
+readKernelOrder4 : ConcreteTarget -> List Bits8 -> Either RequestError (CheckedKernelOrder, List Bits8)
+readKernelOrder4 kTgt (0 :: rest) = do
+  unless (kTgt /= TgtWasm64 && isNothing (executionProfile kTgt)) (Left (ErrMalformedRequestSection 4))
+  Right (OrderCpuArray, rest)
+readKernelOrder4 kTgt (1 :: rest) = do
+  unless (kTgt /= TgtWasm64 && isNothing (executionProfile kTgt)) (Left (ErrMalformedRequestSection 4))
+  (m, r0) <- mapFst ErrRequestWire (decodeNat rest)
+  (n, r1) <- mapFst ErrRequestWire (decodeNat r0)
+  Right (OrderCpuMatrix m n, r1)
+readKernelOrder4 kTgt (2 :: pByte :: fpByte :: rest) = do
+  Just p <- pure (gpuProfileFromCode4 pByte) | Nothing => Left (ErrMalformedRequestSection 4)
+  unless (kTgt == TgtGpu p) (Left (ErrMalformedRequestSection 4))
+  Just fp <- pure (fpFromCode fpByte) | Nothing => Left (ErrMalformedRequestSection 4)
+  r1 <- skipGpuReq4 p rest
+  Right (OrderGpuGrid p fp, r1)
+readKernelOrder4 _ _ = Left (ErrMalformedRequestSection 4)
+
+readArtifact4 : List Bits8 -> Either RequestError (CheckedArtifactKind, List Bits8)
+readArtifact4 (0 :: rest) = Right (ArtifactExe, rest)
+readArtifact4 (1 :: rest) = Right (ArtifactObj, rest)
+readArtifact4 (2 :: rest) = Right (ArtifactLlvm, rest)
+readArtifact4 (3 :: rest) = Right (ArtifactAsm, rest)
+readArtifact4 (4 :: rest) = Right (ArtifactUir, rest)
+readArtifact4 (7 :: kTgtByte :: rest) = do
+  Just kTgt <- pure (concreteTargetFromCode kTgtByte) | Nothing => Left (ErrMalformedRequestSection 4)
+  r1 <- skipConstructionClaim4 rest
+  (ord, r2) <- readKernelOrder4 kTgt r1
+  Right (ArtifactKernel kTgt ord, r2)
+readArtifact4 _ = Left (ErrMalformedRequestSection 4)
+
+||| Semantically parse and validate `UIRQ 22` Section 4 (target, GPU profile,
+||| units, flags, artifact, kernel construction claim, order, and trailing bytes).
+public export
+parseLayoutSection : List Bits8 -> Either RequestError CheckedLayoutSection
+parseLayoutSection bs = do
+  (tByte, r0) <- readByte4 bs
+  Just tgt <- pure (concreteTargetFromCode tByte) | Nothing => Left (ErrMalformedRequestSection 4)
+  (mProf, r1) <- case executionProfile tgt of
+    Nothing => Right (Nothing, r0)
+    Just expP => do
+      (pByte, rP) <- readByte4 r0
+      Just p <- pure (gpuProfileFromCode4 pByte) | Nothing => Left (ErrMalformedRequestSection 4)
+      unless (p == expP) (Left (ErrMalformedRequestSection 4))
+      Right (Just p, rP)
+  (units, r2) <- mapFst ErrRequestWire (decodeNat r1)
+  (dbg, r3) <- mapFst ErrRequestWire (decodeBool r2)
+  (thin, r4) <- mapFst ErrRequestWire (decodeBool r3)
+  (art, rEnd) <- readArtifact4 r4
+  unless (null rEnd) (Left (ErrMalformedRequestSection 4))
+  Right (MkCheckedLayoutSection tgt mProf units dbg thin art)
+
+parseClaimSections : ClaimSections -> Either RequestError CheckedClaimSections
+parseClaimSections secs = do
+  (dischs, cr1) <- readDischarges secs.carrier
+  (mSite, crEnd) <- mapFst ErrRequestWire (decodeMaybe readKernelSite cr1)
+  unless (null crEnd) (Left (ErrMalformedRequestSection 2))
+  (imp, eq1) <- mapFst ErrRequestWire (decodeBool secs.equations)
+  (rules, eqEnd) <- mapFst ErrRequestWire (decodeList decodeString eq1)
+  unless (null eqEnd) (Left (ErrMalformedRequestSection 3))
+  lay <- parseLayoutSection secs.layout
+  (chk, num1) <- mapFst ErrRequestWire (decodeBool secs.numeric)
+  kFp <- case num1 of
+    [0]    => Right Nothing
+    [1, b] => maybe (Left (ErrMalformedRequestSection 5)) (Right . Just) (fpFromCode b)
+    _      => Left (ErrMalformedRequestSection 5)
+  let layFp : Maybe FpContract
+      layFp = case lay.artifact of
+        ArtifactKernel _ (OrderGpuGrid _ fp) => Just fp
+        _ => Nothing
+  unless (kFp == layFp) (Left (ErrMalformedRequestSection 5))
+  (effs, effEnd) <- mapFst ErrRequestWire (decodeList decodeString secs.effects)
+  unless (null effEnd) (Left (ErrMalformedRequestSection 6))
+  (gr, grEnd) <- mapFst ErrRequestWire (decodeMaybe decodeNat secs.grant)
+  unless (null grEnd) (Left (ErrMalformedRequestSection 7))
+  Right (MkCheckedClaimSections dischs (maybe False (const True) mSite) imp rules lay chk kFp effs gr)
 
 ||| Validate and inspect a `UIRQ 22` byte stream without minting any executable
 ||| graph. Refuses `UIRQ <= 21`, truncated/reordered section frames, malformed
@@ -467,12 +709,10 @@ decodeRequestEnvelope : List Bits8 -> Either RequestError RequestEnvelope
 decodeRequestEnvelope bytes = do
   (secs, bodyBytes) <- readClaimPrefix bytes
   claimRoots <- readClosureRoots secs.closure
-  checkClaimSections secs
+  claims <- parseClaimSections secs
   decoded <- mapFst ErrRequestWire (decodeModule bodyBytes)
   checkPlacements decoded
-  mapFst (ErrRequestWire . ErrModuleIdentity) (distinctLabels decoded.fns)
   unless (claimRoots == decoded.roots) (Left ErrMismatchedRequestRoots)
-  traverse_ (\fg => traverse_ (mapFst (ErrRequestVerify . ErrInFunction fg.fnName) . checkNodePhase PhPreDefunc) fg.nodes) decoded.fns
   case secs.abi of
     Nothing => case forget decoded.roots of
       [_] => Right ()
@@ -483,13 +723,9 @@ decodeRequestEnvelope bytes = do
         | Nothing => Left (ErrMalformedRequestSection 0)
       _ <- mapFst (const (ErrMalformedRequestSection 0)) (admitLibraryContract contractBytes decoded.sums rootFns)
       Right ()
-  unless (hasRustCall decoded) $
-    mapFst ErrRequestVerify (dropLP (checkLinked PhPreDefunc noImports decoded))
-  Right (MkRequestEnvelope requestVersion secs.abi claimRoots secs.grant bodyBytes)
-  where
-    dropLP : Either e a -> Either e ()
-    dropLP (Left err) = Left err
-    dropLP (Right _)  = Right ()
+  link <- mapFst ErrRequestVerify (inspectPreDefunc decoded)
+  let verified = maybe (VerifiedRustHost decoded) VerifiedNoRust link
+  Right (MkRequestEnvelope requestVersion secs.abi claimRoots claims claims.grant secs.grant decoded verified bodyBytes)
 
 0 pushed : (as : List Bits8) -> {0 bs, tail, all : List Bits8} -> bs ++ tail = all -> (as ++ bs) ++ tail = as ++ all
 pushed as {bs} {tail} same = trans (sym (appendAssociative as bs tail)) (cong (as ++) same)

@@ -64,17 +64,19 @@ IdrisStageInfo = provider(
         "request_uirm": "File: canonical .uirm request saved during this stage's compiler build.",
         "build_dir": "File (tree artifact): compiler .idris-build TTC tree produced during this stage.",
         "prefix_dir": "File (tree artifact): isolated stage-local installed TTC prefix.",
+        "expected_interfaces": "File: frozen expected .ttc manifest verified against this stage.",
         "runfiles_depset": "depset[File]: artifacts required to invoke this stage.",
     },
 )
 
 IdrisCompilerToolchainInfo = provider(
-    doc = "Verified idris-llvm compiler paired with its checker ttcVersion and NativeArchiveInfo.",
+    doc = "Verified idris-llvm compiler paired with its checker ttcVersion, parity receipt, and NativeArchiveInfo.",
     fields = {
         "compiler": "File: native stage-3 executable payload.",
         "compiler_files": "depset[File]",
         "prefix_dir": "File (tree artifact): stage-3 installed TTC prefix.",
         "ttc_version_file": "File",
+        "parity_receipt": "File: seed-judged parity and semantic-witness receipt.",
         "runtime_info": "NativeArchiveInfo",
     },
 )
@@ -165,6 +167,25 @@ def _local_toolchain_repo_impl(rctx):
     cargo_lock_path = rctx.path(rctx.attr.rust_cargo_lock)
     rctx.watch(cargo_lock_path)
 
+    # Bootstrap uses a project rustup home. Resolve the pinned compiler there
+    # before copying it and its sibling Cargo into the action inputs.
+    for script in ["tools/toolchain.sh", "tools/host.sh"]:
+        rctx.watch(ws_root.get_child(script))
+    rust = rctx.execute(["sh", "-ec", """
+root=$1
+unset IDRIS_LLVM_TOOLCHAIN
+. "$root/tools/toolchain.sh"
+compiler=$(project_rustc)
+printf '%s\\n' "$compiler"
+"$compiler" -vV | sed -n 's/^host: //p'
+""", "_", str(ws_root)], timeout = 30)
+    lines = rust.stdout.splitlines()
+    if rust.return_code or len(lines) != 2 or not lines[0].startswith(str(tc) + "/rustup/"):
+        fail("missing or stale project Rust toolchain; run tools/bootstrap.sh rust")
+    rust_bin = str(rctx.path(lines[0]).dirname)[len(str(tc)) + 1:]
+    for tool in ["rustc", "cargo"]:
+        rctx.watch(tc.get_child(rust_bin + "/" + tool))
+
     # Watch upstream/*/*.patch so patch edits invalidate the toolchain repo.
     patch_list_res = rctx.execute(
         ["sh", "-c", "find \"$1\" -maxdepth 2 -name '*.patch' -type f | LC_ALL=C sort", "_", str(ws_root.get_child("upstream"))],
@@ -198,8 +219,12 @@ def _local_toolchain_repo_impl(rctx):
     cargo_lock_sha = _sha256_cmd(rctx, [cargo_lock_path])
 
     # Materialize CoW physical copies with zero symlinks.
-    for sub in ["llvm", "sysroot", "snmalloc", "simdutf", "chez", "idris2", "rustup", "cargo"]:
+    for sub in ["llvm", "sysroot", "simdutf", "chez", "idris2", "rustup", "cargo"]:
         _physical_copy(rctx, tc.get_child(sub), rctx.path(sub), is_darwin)
+    # The upstream checkout is a Bazel package, which would hide its headers
+    # from this repository's glob. Install just the include tree.
+    rctx.file("snmalloc/provenance.json", rctx.read(tc.get_child("snmalloc/provenance.json")), executable = False)
+    _physical_copy(rctx, tc.get_child("snmalloc/src/src"), rctx.path("snmalloc/src"), is_darwin)
     rctx.file("cargo/.bazel-cargo-home", "ok\n")
 
     rctx.file(
@@ -238,7 +263,7 @@ llvm_toolchain_def(
     lld = "llvm/bin/lld",
     clang_cfg = "llvm/bin/{triple}.cfg",
     gmp_archive = "sysroot/usr/lib/libgmp.a",
-    snmalloc_hdrs = glob(["snmalloc/src/**"], allow_empty = True),
+    snmalloc_hdrs = glob(["snmalloc/src/**"], allow_empty = False),
     simdutf_srcs = glob(["simdutf/src/**"], allow_empty = True),
     llvm_tree_files = glob(["llvm/**", "sysroot/**"], allow_empty = True),
     toolchain_digest = "{tc_digest}",
@@ -252,8 +277,8 @@ toolchain(
 
 rust_rt_toolchain_def(
     name = "rust_rt_toolchain_impl",
-    rustc = "rustup/bin/rustc",
-    cargo = "rustup/bin/cargo",
+    rustc = "{rust_bin}/rustc",
+    cargo = "{rust_bin}/cargo",
     cargo_home_marker = "cargo/.bazel-cargo-home",
     host_triple = "{rust_host}",
     rustc_commit = "{rustc_commit}",
@@ -294,7 +319,8 @@ toolchain(
             apple_ver = apple_ver,
             page_str = page_str,
             tc_digest = tc_digest,
-            rust_host = st_rust.get("host", triple),
+            rust_host = lines[1],
+            rust_bin = rust_bin,
             rustc_commit = want_rustc,
             cargo_lock_sha = cargo_lock_sha,
             idris_version = st_idris.get("version", "0.8.0"),
@@ -454,6 +480,7 @@ def _idris_compiler_toolchain_impl(ctx):
             compiler_files = stage.runfiles_depset,
             prefix_dir = stage.prefix_dir,
             ttc_version_file = ctx.file.ttc_version_file,
+            parity_receipt = ctx.file.parity_receipt,
             runtime_info = ctx.attr.runtime,
         ),
     )]
@@ -463,6 +490,7 @@ idris_compiler_toolchain = rule(
     attrs = {
         "compiler": attr.label(mandatory = True, providers = [IdrisStageInfo], cfg = "exec"),
         "ttc_version_file": attr.label(mandatory = True, allow_single_file = True),
+        "parity_receipt": attr.label(mandatory = True, allow_single_file = True),
         "runtime": attr.label(mandatory = True),
     },
 )

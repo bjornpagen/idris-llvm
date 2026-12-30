@@ -47,16 +47,42 @@ data Glued : Scoped where
 
 ||| Each argument crosses the preceding binders once, at its Pi.
 ||| A let adds a binder without consuming an argument.
+||| Any `Local` marked `Just False` that refers to a `Pi` converted to a `Let`
+||| is updated to `Just True` so `outerLetTail`, `localBlocker`, and `Convert`
+||| never treat the newly-defined variable as rigid.
 export
 useVarsClosed : {0 vs : Scope} -> List (Term vs) -> ClosedTerm -> Term vs
-useVarsClosed = go zero
+useVarsClosed = go zero []
   where
-    go : {0 bound : Scope} -> SizeOf bound -> List (Term vs) -> Term bound -> Term (bound ++ vs)
-    go sz (a :: as) (Bind fc x (Pi loc q _ ty) sc)
-        = Bind fc x (Let loc q (weakenNs sz a) (embed ty)) (go (suc sz) as sc)
-    go sz args@(_ :: _) (Bind fc x b@(Let {}) sc)
-        = Bind fc x (scopeBinder RenEmbed b) (go (suc sz) args sc)
-    go _ _ tm = embed tm
+    markLets : {0 ws : Scope} -> List Bool -> Term ws -> Term ws
+    markLets marks tm
+        = if not (any id marks)
+             then tm
+             else case mapTermOpt step tm of
+                       Just tm' => tm'
+                       Nothing => tm
+      where
+        isConverted : Nat -> List Bool -> Bool
+        isConverted Z (b :: _) = b
+        isConverted (S k) (_ :: bs) = isConverted k bs
+        isConverted _ [] = False
+
+        step : {0 ext : Scope} -> SizeOf ext -> Term (ext ++ ws) -> Maybe (Term (ext ++ ws))
+        step ext (Local fc (Just False) idx p)
+            = let depth = size ext in
+              if idx >= depth && isConverted (minus idx depth) marks
+                 then Just (Local fc (Just True) idx p)
+                 else Nothing
+        step _ _ = Nothing
+
+    go : {0 bound : Scope} -> SizeOf bound -> List Bool -> List (Term vs) -> Term bound -> Term (bound ++ vs)
+    go sz marks (a :: as) (Bind fc x (Pi loc q _ ty) sc)
+        = Bind fc x (Let loc q (weakenNs sz a) (markLets marks (embed ty)))
+                    (go (suc sz) (True :: marks) as sc)
+    go sz marks args@(_ :: _) (Bind fc x b@(Let {}) sc)
+        = Bind fc x (map (markLets marks) (scopeBinder RenEmbed b))
+                    (go (suc sz) (False :: marks) args sc)
+    go sz marks _ tm = markLets marks (embed tm)
 
 export
 isFromTerm : Glued vars -> Bool
@@ -250,10 +276,10 @@ logEnv s n msg env
 
 replace' : {auto c : Ref Ctxt Defs} ->
            {0 vars : Scope} ->
-           LookupScope -> Int -> Defs -> Env Term vars ->
+           LookupScope -> Maybe (Var vars) -> Int -> Defs -> Env Term vars ->
            (lhs : NF vars) -> (parg : Term vars) -> (exp : NF vars) ->
            Core (Term vars)
-replace' scope tmpi defs env lhs parg tm
+replace' scope witness tmpi defs env lhs parg tm
     = do same <- case scope of
                       ReturnsEvery => convert defs env lhs tm
                       ReturnsReducing => convertCleared defs env lhs tm
@@ -272,29 +298,51 @@ replace' scope tmpi defs env lhs parg tm
       (HeldField _, NTCon {}) => readBack
       (HeldField _, NPrimVal {}) => readBack
       (HeldField _, NType {}) => readBack
-      _ => replace' scope tmpi defs env lhs parg !(evalClosureWith scope defs c)
+      _ => replace' scope witness tmpi defs env lhs parg !(evalClosureWith scope defs c)
       where
         readBack : Core (Term vars)
         readBack = quoteCleared defs env !(evalClosureWith scope defs c)
+
+    -- Abstracting the scrutinee changes a dependent argument's domain.
+    -- In a remembered equality original = value, Refl value no longer
+    -- fits. Keep it for reflexive domains and use the local witness
+    -- only when the instantiated Pi actually asks for its type.
+    repApply : Term vars -> (FC, Closure vars) -> Core (Term vars)
+    repApply f (fc, arg) = do
+      a <- repArg arg
+      let unchanged = App fc f a
+      let Just (MkVar p) = witness | _ => pure unchanged
+      let Local _ _ i _ = parg | _ => pure unchanged
+      let App _ (App _ (Ref _ (DataCon _ _) n) _) (Local _ _ j _) = a
+        | _ => pure unchanged
+      True <- pure (i == j && !(getFullName n) == NS builtinNS (knownUN KRefl))
+        | _ => pure unchanged
+      let (Ref _ _ fn, args) = getFnArgs f | _ => pure unchanged
+      Just ty <- lookupTyExact fn (gamma defs) | _ => pure unchanged
+      NBind _ _ (Pi _ _ _ domain) _ <- nfWith scope defs env (useVarsClosed args ty)
+        | _ => pure unchanged
+      want <- evalClosureWith scope defs domain
+      given <- nfWith scope defs env !(getTerm (gnfLocal p env))
+      fits <- case scope of
+                   ReturnsEvery => convert defs env want given
+                   ReturnsReducing => convertCleared defs env want given
+      pure (if fits then App fc f (Local fc (Just False) _ p) else unchanged)
 
     repSub : NF vars -> Core (Term vars)
     repSub (NBind fc x b scfn)
         = do b' <- traverse (\c => repSub !(evalClosureWith scope defs c)) b
              let x' = MN (known Ktmp) tmpi
-             sc' <- replace' scope (tmpi + 1) defs env lhs parg
+             sc' <- replace' scope witness (tmpi + 1) defs env lhs parg
                              !(applyScopeWith scope defs scfn (toClosure defaultOpts env (Ref fc Bound x')))
              pure (Bind fc x b' (refsToLocals (Add x x' None) sc'))
     repSub (NApp fc hd [])
         = quoteCleared defs env (NApp fc hd [])
     repSub (NApp fc hd args)
-        = do args' <- traverse (traversePair repArg) args
-             pure $ applyStackWithFC
-                        !(replace' scope tmpi defs env lhs parg (NApp fc hd []))
-                        args'
+        = foldlC repApply !(replace' scope witness tmpi defs env lhs parg (NApp fc hd [])) args
     repSub (NDCon fc n t a args)
-        = applyStackWithFC (Ref fc (DataCon t a) n) <$> traverse (traversePair repArg) args
+        = foldlC repApply (Ref fc (DataCon t a) n) args
     repSub (NTCon fc n a args)
-        = applyStackWithFC (Ref fc (TyCon a) n) <$> traverse (traversePair repArg) args
+        = foldlC repApply (Ref fc (TyCon a) n) args
     repSub (NAs fc s a p)
         = do a' <- repSub a
              p' <- repSub p
@@ -303,8 +351,8 @@ replace' scope tmpi defs env lhs parg tm
         = do tm' <- repSub tm
              pure (TDelayed fc r tm')
     repSub (NDelay fc r ty tm)
-        = do ty' <- replace' scope tmpi defs env lhs parg !(evalClosureWith scope defs ty)
-             tm' <- replace' scope tmpi defs env lhs parg !(evalClosureWith scope defs tm)
+        = do ty' <- replace' scope witness tmpi defs env lhs parg !(evalClosureWith scope defs ty)
+             tm' <- replace' scope witness tmpi defs env lhs parg !(evalClosureWith scope defs tm)
              pure (TDelay fc r ty' tm')
     repSub (NForce fc r tm args)
         = do args' <- traverse (traversePair repArg) args
@@ -318,10 +366,10 @@ replace' scope tmpi defs env lhs parg tm
 export
 replaceWith : {auto c : Ref Ctxt Defs} ->
               {0 vars : Scope} ->
-              LookupScope -> Defs -> Env Term vars ->
+              LookupScope -> Maybe (Var vars) -> Defs -> Env Term vars ->
               (orig : NF vars) -> (new : Term vars) -> (tm : NF vars) ->
               Core (Term vars)
-replaceWith scope = replace' scope 0
+replaceWith scope witness = replace' scope witness 0
 
 export
 replace : {auto c : Ref Ctxt Defs} ->
@@ -329,7 +377,7 @@ replace : {auto c : Ref Ctxt Defs} ->
           Defs -> Env Term vars ->
           (orig : NF vars) -> (new : Term vars) -> (tm : NF vars) ->
           Core (Term vars)
-replace = replaceWith ReturnsEvery
+replace = replaceWith ReturnsEvery Nothing
 
 -- If the term is an application of a primitive conversion (fromInteger etc)
 -- and it's applied to a constant, fully normalise the term. The conversion

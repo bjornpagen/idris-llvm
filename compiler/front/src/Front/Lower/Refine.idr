@@ -17,6 +17,7 @@ import Core.TT.Primitive
 import Core.TT.Term
 import Core.TT.Term.Subst
 import Core.Value
+import Data.DPair
 import Data.List
 import Data.Maybe
 import Data.SortedMap
@@ -62,14 +63,6 @@ emitPredN : FC -> Nat -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder
 emitPredN fc Z     u b = Right (u, b)
 emitPredN fc (S d) u b = emitBuiltin (fcToLoc fc) SymBigPred [u] b >>= uncurry (emitPredN fc d)
 
-public export
-emitUnmatchedCrash : FC -> FnBuilder -> LowerM RegionEnd
-emitUnmatchedCrash fc b = do
-  st <- get LSt
-  let Just fn = st.activeFn.partialName | Nothing => ok (CrashAt CrashPremiseFalse (crashLoc st fc), b)
-      (text, b1) = emitConst (CStr ("no clause matched in " ++ show fn)) b
-  ok (CrashMessage (crashLoc st fc) text, b1)
-
 ||| Whether a constructor of this type may build a value of a closed type. False
 ||| is a proof that it does not. A type that is not of the constructor's family says nothing.
 fitsType : {auto c : Ref Ctxt Defs} -> ClosedTerm -> ClosedTerm -> Core Bool
@@ -82,6 +75,33 @@ fitsType cTy ty = do
 export
 mayBuild : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> ClosedTerm -> Name -> Core Bool
 mayBuild ty cn = maybe (pure True) (\cTy => fitsType cTy ty) !(constructorType cn)
+
+-- A runtime tag can force a constructor of an erased selector. Its
+-- family argument still has to agree with this specialization. Reopen
+-- only domains mentioning the discriminant in its original telescope.
+export
+selectorConflict : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
+                   Maybe Nat -> LocalEnv vs -> Core Bool
+selectorConflict Nothing _ = pure False
+selectorConflict (Just i) env = do
+  scope <- (.activeFn) <$> get LSt
+  let ar = scope.curFnArity
+  False <- pure (null scope.selectors) | True => pure False
+  let depth = (envSize env).size
+      offset = minus depth ar
+  if depth < ar || i < offset then pure False else anyM (conflicts (minus i offset) offset) scope.selectors
+  where
+    conflicts : Nat -> Nat -> (ps : Scope ** Term ps) -> Core Bool
+    conflicts slot base (ps ** dom) = do
+      let n = length ps
+      True <- pure (slot < n && NatSet.elem (minus n (S slot)) (freeIndicesSet 0 dom)) | False => pure False
+      let at = \j => maybe (Erased EmptyFC Placeholder) staticValTerm (valueAt (base + j) env)
+      Just (sub, []) <- pure (substEnvFor ps (reverse (map at [0 .. minus n 1]))) | _ => pure False
+      ty <- normaliseHead (instantiateAll sub dom)
+      (Ref _ (TyCon ar) tn, args) <- pure (unwindApp ty) | _ => pure False
+      True <- pure (length args == ar) | False => pure False
+      Just (TCon _ _ _ flags _ (Just cs@(_ :: _)) _) <- lookupDefExact tn (!(get Ctxt)).gamma | _ => pure False
+      if flags.external then pure False else not <$> anyM (mayBuild ty) cs
 
 agreed : (a -> a -> Bool) -> List a -> Maybe a
 agreed _ [] = Nothing
@@ -117,16 +137,22 @@ resolveBindings env edges fields = gather (rows fields) (rows (edges ++ map (\(i
 ||| Resolve a source data constructor against a lowered `SumInfo`, mapping
 ||| certified sequence constructors onto their verified `List` carrier constructors.
 public export
-resolveSumCtor : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                 FC -> SumInfo -> Name -> Core (Either FrontErr (Maybe (CtorInfo, Name, List Bool)))
-resolveSumCtor fc sinfo fullC = case placeCtor sinfo fullC Nothing of
+resolveSumCtorProof : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
+                      FC -> (sinfo : SumInfo) -> (fullC : Name) ->
+                      Core (Either FrontErr (Maybe (Subset (CtorInfo, Name, List Bool) (\r => PlacedCtor sinfo fullC (Builtin.fst r)))))
+resolveSumCtorProof fc sinfo fullC = case placeCtorProof sinfo fullC Nothing of
   Just match => ok (Just match)
   Nothing => case !(lookupSequenceCtor fullC) of
     Left rej => failE (refuseSequenceRep fc rej)
     Right Nothing => ok Nothing
-    Right use => case placeCtor sinfo fullC use of
+    Right use => case placeCtorProof sinfo fullC use of
       Just placed => ok (Just placed)
       Nothing => failE (refuseSequenceRep fc (RejMissingCarrier fullC))
+
+public export
+resolveSumCtor : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
+                 FC -> SumInfo -> Name -> Core (Either FrontErr (Maybe (CtorInfo, Name, List Bool)))
+resolveSumCtor fc sinfo fullC = map (map (\(Element r _) => r)) <$> resolveSumCtorProof fc sinfo fullC
 
 -- Keep sole/tag-checked payload selection in Front.Builder (single source of truth).
 

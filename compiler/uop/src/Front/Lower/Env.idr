@@ -306,6 +306,18 @@ captureRow free i v = if not (NatSet.elem i free) then [] else case v of
   VStaticCap _ caps => caps
   _ => maybe [] (\x => [x]) (rtValOf v)
 
+expandIndexFree : NatSet -> LocalEnv vars -> NatSet
+expandIndexFree free = go 0 free
+  where
+    go : Nat -> NatSet -> LocalEnv vs -> NatSet
+    go _ acc LNil = acc
+    go i acc (LCons _ rest) = go (S i) acc rest
+    go i acc (LTerm _ _ rest) = go (S i) acc rest
+    go i acc (LWitness _ rest) = go i acc rest
+    go i acc (LIndex ref rest) =
+      let acc' = if NatSet.elem i acc then NatSet.insert (S (i + ref.varIdx)) acc else acc
+      in go (S i) acc' rest
+
 captureSlots : NatSet -> LocalEnv vars -> List (Nat, UOpId, Ty)
 captureSlots free = go 0
   where
@@ -323,7 +335,9 @@ captureSlots free = go 0
 -- parameter exactly once. A parent id has no meaning inside an isolated body.
 export
 prepareCaptures : NatSet -> LocalEnv vars -> (List (UOpId, Ty), List UOpId -> Maybe (LocalEnv vars))
-prepareCaptures free env = (map snd (captureSlots free env), go 0 env)
+prepareCaptures free env =
+  let effFree = expandIndexFree free env
+  in (map snd (captureSlots effFree env), go effFree 0 env)
   where
     takeRow : List (UOpId, Ty) -> List UOpId -> Maybe (List (UOpId, Ty), List UOpId)
     takeRow [] ids = Just ([], ids)
@@ -341,16 +355,16 @@ prepareCaptures free env = (map snd (captureSlots free env), go 0 env)
     relocate v@(VStaticCap _ (_ :: _)) _ = VStatic (staticValTerm v)
     relocate v _ = v
 
-    go : Nat -> LocalEnv vs -> List UOpId -> Maybe (LocalEnv vs)
-    go _ LNil ids = toMaybe (isNil ids) LNil
-    go i (LIndex ref rest) ids = LIndex ref <$> go (S i) rest ids
-    go i (LWitness eqs rest) ids = LWitness eqs <$> go i rest ids
-    go i (LCons v rest) ids = do
-      (us, more) <- takeRow (captureRow free i v) ids
-      LCons (relocate v us) <$> go (S i) rest more
-    go i (LTerm tm v rest) ids = do
-      (us, more) <- takeRow (captureRow free i v) ids
-      LTerm tm (relocate v us) <$> go (S i) rest more
+    go : NatSet -> Nat -> LocalEnv vs -> List UOpId -> Maybe (LocalEnv vs)
+    go _ _ LNil ids = toMaybe (isNil ids) LNil
+    go effFree i (LIndex ref rest) ids = LIndex ref <$> go effFree (S i) rest ids
+    go effFree i (LWitness eqs rest) ids = LWitness eqs <$> go effFree i rest ids
+    go effFree i (LCons v rest) ids = do
+      (us, more) <- takeRow (captureRow effFree i v) ids
+      LCons (relocate v us) <$> go effFree (S i) rest more
+    go effFree i (LTerm tm v rest) ids = do
+      (us, more) <- takeRow (captureRow effFree i v) ids
+      LTerm tm (relocate v us) <$> go effFree (S i) rest more
 
 public export
 peelCapLams : {0 vars : Scope} -> LocalEnv vars -> Term vars -> List (UOpId, Ty) -> List (Term vars) ->
@@ -417,14 +431,14 @@ abstractRuntimeLocals fc lenv (Local _ _ idx p) =
     VStaticCap cTm cCaps => (cTm, cCaps); VStatic sTm => (sTm, []); VErased => (Erased fc Placeholder, [])
     VRuntime u t => (idLam, [(u, t)]);  VRefined u t _ => (idLam, [(u, t)])
 abstractRuntimeLocals fc lenv tm =
-  let slots = captureSlots (liveFreeIndicesSet 0 tm) lenv
+  let slots = captureSlots (expandIndexFree (liveFreeIndicesSet 0 tm) lenv) lenv
   in (template (captureScope (length slots)) slots, map snd slots)
   where
     template : (sc : Scope) -> List (Nat, UOpId, Ty) -> ClosedTerm
     template sc slots =
       -- rows prepends. Visit the innermost parameter first to restore source order.
       let owned : SortedMap Nat (List (Term sc)) = rows (zipWith (\(i, _), var => (i, localOf fc Nothing var)) (List.reverse slots) (Var.allVars sc))
-          mentioned = freeIndicesSet 0 tm
+          mentioned = expandIndexFree (freeIndicesSet 0 tm) lenv
           -- A value is brought into the scope only for a slot that `tm` mentions.
           fill : Nat -> LocalVal -> Term sc
           fill i v = if not (NatSet.elem i mentioned) then Erased fc Placeholder else

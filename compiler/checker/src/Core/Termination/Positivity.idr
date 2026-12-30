@@ -174,7 +174,7 @@ mutual
   nameIn : {auto c : Ref Ctxt Defs} ->
            Defs -> Question -> ClosedNF -> Core Bool
   nameIn defs tyns (NBind fc x b sc)
-      = if !(nameInClosure defs tyns (binderType b))
+      = if !(anyM (nameInClosure defs tyns) (toList b))
            then pure True
            else do i <- intern ("NAMEIN_" ++ show x)
                    let nm = Ref fc Bound (MN i 0)
@@ -189,6 +189,10 @@ mutual
            False <- tyns.reaches [n]
              | True => pure True
            anyM (nameInClosure defs tyns . snd) args
+  nameIn defs tyns (NApp _ (NMeta _ _ margs) args)
+      = if !(anyM (nameInClosure defs tyns) margs)
+           then pure True
+           else anyM (nameInClosure defs tyns . snd) args
   nameIn defs tyns (NApp _ _ args) = anyM (nameInClosure defs tyns . snd) args
   nameIn defs tyns (NForce _ _ tm args)
       = if !(nameIn defs tyns tm)
@@ -209,8 +213,13 @@ mutual
       isField : Int -> Name -> Bool
       isField k (MN _ j) = j == k
       isField _ _ = False
+  nameIn defs tyns (NAs _ _ _ tm) = nameIn defs tyns tm
   nameIn defs tyns (NDelayed fc lr ty) = nameIn defs tyns ty
-  nameIn defs tyns (NDelay fc lr ty tm) = nameInClosure defs tyns tm
+  nameIn defs tyns (NDelay fc lr ty tm)
+      = if !(nameInClosure defs tyns ty)
+           then pure True
+           else nameInClosure defs tyns tm
+  nameIn defs tyns (NErased _ (Dotted tm)) = nameIn defs tyns tm
   nameIn defs tyns _ = pure False
 
   -- A closure's value read for the checked names (`nameIn`) where it may

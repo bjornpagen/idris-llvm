@@ -24,7 +24,7 @@ import Front.Diag
 import Front.Lower.Env
 import Front.Lower.RelParam
 import Front.Lower.State
-import Front.Lower.SumType as SumType
+import Front.Lower.SumType
 import Front.Prims.Hooks
 import Front.Prims.Types
 import Idris.Snapshot
@@ -64,24 +64,24 @@ checkEscapes fc sp = case find (\i => namesHatch i.text) sp.identifiers of
             Left (refuse RefEscapeHatch fc ("escape hatch " ++ shown ++ " is forbidden in user code")
                     "remove unchecked casts, crashes, and totality assertions")
 
--- A freshly parsed root has its own spelling. A reloaded root is among
--- the local imports, in the order the context records them.
-auditLoadedWith : (FC -> List PragmaUse -> SourceSpelling -> Either FrontErr ()) ->
-                  FC -> Defs -> Either FrontErr ()
-auditLoadedWith f fc defs = do
-  f fc defs.pragmaUses defs.sourceSpelling
-  go defs.allImported
-  where
-    go : List Loaded -> Either FrontErr ()
-    go [] = Right ()
-    go (l :: ls) = case l.localSource of
-      Nothing => go ls
-      Just (ps, sp) => do
-        f (MkFC (PhysicalIdrSrc l.ident) (0, 0) (0, 0)) ps sp
-        go ls
-
 mainFcOf : ModuleIdent -> GlobalDef -> FC
 mainFcOf mainMod mainDef = if mainDef.location == EmptyFC then MkFC (PhysicalIdrSrc mainMod) (0, 0) (0, 0) else mainDef.location
+
+-- Audit every local source recorded in the immutable `CheckedWorld`
+-- (immune to mutable `defs.allImported` dropping `Loaded.localSource`).
+auditWorldWith : (FC -> List PragmaUse -> SourceSpelling -> Either FrontErr ()) ->
+                 CheckedWorld -> GlobalDef -> Either FrontErr ()
+auditWorldWith f world mainDef = go (worldLocalSources world)
+  where
+    root : ModuleIdent
+    root = worldRoot world
+
+    go : List (ModuleIdent, List PragmaUse, SourceSpelling) -> Either FrontErr ()
+    go [] = Right ()
+    go ((m, ps, sp) :: rest) = do
+      let fc = if m == root then mainFcOf m mainDef else MkFC (PhysicalIdrSrc m) (0, 0) (0, 0)
+      f fc ps sp
+      go rest
 
 export
 auditMain : {auto c : Ref Ctxt Defs} -> ModuleIdent -> Name -> GlobalDef -> Core (Either FrontErr ())
@@ -104,12 +104,11 @@ auditMain mainMod mainName mainDef = do
       pure (if isIO then Right ()
             else Left (refuse RefProgram mainFc ("main must be an IO action, got " ++ show normMainTy) "give main the type IO ()"))
 
-||| Post-lowering audit catching erased-only escape hatches in user source.
+||| Post-lowering audit over immutable `CheckedWorld` catching erased-only escape hatches in user source.
 export
-auditAfterLower : {auto c : Ref Ctxt Defs} -> ModuleIdent -> GlobalDef -> Core (Either FrontErr ())
-auditAfterLower mainMod mainDef = do
-  defs <- get Ctxt
-  pure (auditLoadedWith (\fc, _, sp => checkEscapes fc sp) (mainFcOf mainMod mainDef) defs)
+auditAfterLowerWorld : CheckedWorld -> GlobalDef -> Either FrontErr ()
+auditAfterLowerWorld world mainDef =
+  auditWorldWith (\fc, _, sp => checkEscapes fc sp) world mainDef
 
 -- The checked tree keeps calls in erased arguments. Audit its references
 -- and the signature of every local declaration, including private imports.
@@ -117,9 +116,9 @@ export
 auditSource : {auto c : Ref Ctxt Defs} -> CheckedWorld -> GlobalDef -> Core (Either FrontErr ())
 auditSource world mainDef = do
   defs <- get Ctxt
-  let mainMod = worldRoot world
-  Right () <- pure (auditLoadedWith checkSource (mainFcOf mainMod mainDef) defs) | Left err => pure (Left err)
-  Nothing <- externalHole defs | Just (h,fc) => pure (unsolvedHole h fc)
+  Right () <- pure (auditWorldWith checkSource world mainDef) | Left err => pure (Left err)
+  Nothing <- externalHole ({ externalHoleSites := worldExternalHoles world } defs)
+    | Just (h,fc) => pure (unsolvedHole h fc)
   decls <- localDeclarations world
   audit (map fst decls)
   where
@@ -140,13 +139,6 @@ auditSource world mainDef = do
       case mapMaybe (forbidden gd.location) refs of
         [] => audit gds
         e :: _ => pure (Left e)
-
-public export
-driveProofClosure : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
-                    {auto ls : Ref LSt (LowerState world)} ->
-                    (roots : List (DeclHandle world)) ->
-                    Core (Maybe (TrustedClosure world roots))
-driveProofClosure = SumType.driveProofClosure
 
 -- A builtin must present the same evidence as a local definition. Its
 -- name can force a refusal, never select an operand or the cast direction.
@@ -204,6 +196,9 @@ projection leaf path offset atArg (Case i _ ty [ConCase cn tag args sc]) = do
   Just (TCon _ _ _ flags _ (Just [only]) _) <- lookupDefExact parent (!(get Ctxt)).gamma | _ => bad
   True <- pure (not flags.external && !(toFullNames only) == d.fullCtor) | False => bad
   pure (Just p)
+projection leaf path offset atArg (Case i _ _ [DelayCase _ _ sc]) = do
+  False <- pure (i == offset + atArg) | True => pure Nothing
+  projection leaf path (offset + 2) atArg sc
 projection _ _ _ _ _ = pure Nothing
 
 export
@@ -221,20 +216,27 @@ export
 checksPayload : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> Name -> GlobalDef -> Core Bool
 checksPayload n gd = isJust <$> passage n gd
 
--- All three terms live in the caller's scope. In particular, a dynamic
--- limit can refer to a real local instead of a closed placeholder.
-export total
-crossing : Passage -> List (Term vs) -> Maybe (Term vs, Term vs, Term vs)
-crossing (Transfer bs v src dst) args = do
-  (env, []) <- substEnvFor bs (reverse args) | _ => Nothing
-  pure (instantiateAll env src, Core.TT.Subst.Var.index env v, instantiateAll env dst)
-crossing UnverifiedTransfer _ = Nothing
-
 -- Integer and Nat share a carrier. Only the inclusion into Integer is free.
 export
 integerToNat : ClosedTerm -> ClosedTerm -> Bool
 integerToNat (PrimVal _ (PrT IntegerType)) (Ref _ (TyCon _) n) = classifyTyConName n == Just STNat
 integerToNat _ _ = False
+
+-- natToFin consumes the full signed coordinate and checks both bounds.
+-- Only an immediate, single-payload projection can share that check.
+export
+finCandidate : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
+               LocalEnv vs -> Term vs -> Core (Term vs)
+finCandidate env arg = do
+  (Ref _ Func n, args) <- pure (unwindApp arg) | _ => pure arg
+  name <- toFullNames n
+  Just call <- fileCall name | Nothing => pure arg
+  Nothing <- pure call.selection | Just _ => pure arg
+  Just path <- passage name call.callee | Nothing => pure arg
+  Just (src, value, dst) <- pure (crossing path args) | Nothing => pure arg
+  from <- normaliseHead (substStaticEnv env src)
+  to <- normaliseHead (substStaticEnv env dst)
+  pure (if integerToNat from to then value else arg)
 
 -- Recognize witnesses whose only constructor identifies two indices,
 -- including user-defined equalities. A normal erased parameter transports
@@ -280,13 +282,16 @@ transportSite fc gd args env = go gd.type args
 export
 noteTransport : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                 (m : CallDest) -> FC -> GlobalDef -> List (Term vars) -> LocalEnv vars ->
-                CallOut m -> Core (Either FrontErr (CallOut m))
-noteTransport m fc gd args env result = do
-  Just (Transport loc) <- transportSite fc gd args env | _ => ok result
-  case m of
-    DestExpr => let (u, b) = result in ok (u, remember (Transport loc) u b)
-    DestTail => let (exit, b) = result in
-      if returnsFromFn b then ok (exit, rememberResult (ReturnedTransport loc) b)
-      else case exit of
-        YieldValue u => ok (exit, remember (Transport loc) u b)
-        _ => ok result
+                (res : CallOut m) ->
+                Core (Either FrontErr (Subset (CallOut m) (\out => ExitPreserved m out res)))
+noteTransport DestExpr fc gd args env (u, b) = do
+  Just (Transport loc) <- transportSite fc gd args env | _ => ok (Element (u, b) ())
+  ok (Element (u, remember (Transport loc) u b) ())
+noteTransport DestTail fc gd args env (YieldValue u, b) = do
+  Just (Transport loc) <- transportSite fc gd args env | _ => ok (Element (YieldValue u, b) Refl)
+  let b' = if returnsFromFn b then rememberResult (ReturnedTransport loc) b else remember (Transport loc) u b
+  ok (Element (YieldValue u, b') Refl)
+noteTransport DestTail fc gd args env (exit, b) = do
+  Just (Transport loc) <- transportSite fc gd args env | _ => ok (Element (exit, b) Refl)
+  let b' = if returnsFromFn b then rememberResult (ReturnedTransport loc) b else b
+  ok (Element (exit, b') Refl)

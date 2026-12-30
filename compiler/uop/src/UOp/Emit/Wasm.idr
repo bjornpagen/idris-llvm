@@ -7,6 +7,7 @@ module UOp.Emit.Wasm
 import Array
 import Front
 import UOp.Emit.LLVM.PieceLayout
+import Data.DPair
 import Data.List
 import Data.List.Elem
 import Data.SortedSet as SS
@@ -104,19 +105,22 @@ replyOf lays entry ok (Just err) = do
   (True, [failure], [success]) <- pure (l.ctorId == 0 && r.ctorId == 1 && ctorTotalBytes l >= cellHeaderBytes && ctorTotalBytes r >= cellHeaderBytes, ctorFields l, ctorFields r) | _ => bad
   Fallible <$> checkArm lays entry.fnName l failure err <*> checkArm lays entry.fnName r success ok
 
-record Exported where
+record Exported (0 m : UIRModule) where
   constructor MkExported
   index : Nat
-  entry : FnEmitSig
+  entry : FnEmitSig m
   arguments : List Field
   reply : Reply
 
-checkArgs : LayoutTable -> String -> List WireShape -> List (Ty, a) -> Either CompileError (List Field)
+checkArgs : LayoutTable -> String -> List WireShape -> List (Ty, OwnershipMode) -> Either CompileError (List Field)
 checkArgs _ _ [] [] = Right []
-checkArgs lays fn (s :: ss) ((t, _) :: ts) = (::) <$> checkField lays fn s t <*> checkArgs lays fn ss ts
+checkArgs lays fn (s :: ss) ((t, own) :: ts) =
+  if own == Borrow && isTrackedLayoutTy t lays
+    then refuse fn (RefUnsupportedWireTy t)
+    else (::) <$> checkField lays fn s t <*> checkArgs lays fn ss ts
 checkArgs _ fn _ _ = refuse fn RefContractArityMismatch
 
-signature : ModCtx s -> LayoutTable -> (WireOp, FnId) -> Either CompileError Exported
+signature : (ctx : ModCtx s) -> LayoutTable -> (WireOp, FnId) -> Either CompileError (Exported ctx.uir)
 signature ctx lays (op, root) = do
   Just sig <- pure (factAt ctx.fnSigs root) | Nothing => refuse (invokeName op.id) RefMissingLibraryRoot
   args <- checkArgs lays sig.graph.fnName op.args sig.graph.params
@@ -265,8 +269,8 @@ emitArmReply ctx cell a = case a.slot.byteSize of
   Z   => writeAnswer ctx unitVal a.payload
   S _ => let (_, ty, _, _) = fieldAbi a.payload in loadInv ctx ty cell a.slot.byteOffset (alignBytes a.slot.align) >>= \v => writeAnswer ctx v a.payload
 
-emitInvokeHelper : (mod : ModCtx s) -> Exported -> ST s (RuntimeFn mod)
-emitInvokeHelper mod op = emitHelperFn mod (invokeName op.index) lI32 "" [] CCC OptHot False (\ctx, _ => do
+emitInvokeHelper : (mod : ModCtx s) -> Exported mod.uir -> ST s (RuntimeFn mod)
+emitInvokeHelper mod op = emitHelperFn mod (invokeName op.index) lI32 "" [] CCC OptHot False (\ctx, same, _ => do
   args <- mapListST (readArgument ctx) op.arguments
   state <- callWasm ctx RtWasmReady []
   valid <- emitICmp ctx "eq" state (ci32 0)
@@ -275,7 +279,7 @@ emitInvokeHelper mod op = emitHelperFn mod (invokeName op.index) lI32 "" [] CCC 
   emitCondBr ctx valid invBB badBB
   setInsertPoint ctx badBB >> emitRet ctx state
   setInsertPoint ctx invBB
-  res <- emitWorker ctx op.entry args
+  res <- emitWorker ctx (replace {p = \m => FnEmitSig m.uir} (sym same) op.entry) args
   case op.reply of
     Direct ty => writeAnswer ctx res ty >>= emitRet ctx
     Fallible l r => do
@@ -291,14 +295,14 @@ emitInvokeHelper mod op = emitHelperFn mod (invokeName op.index) lI32 "" [] CCC 
       setInsertPoint ctx rBB
       emitArmReply ctx res r >>= emitRet ctx)
 
-emitBoundary : ModCtx s -> List Exported -> List String -> ST s ()
+emitBoundary : (mod : ModCtx s) -> List (Exported mod.uir) -> List String -> ST s ()
 emitBoundary mod ops ds = do
   addGlobal mod $ fastUnlines $
     [ "%idris_slot = type { i64, i64, i64, ptr }", "%idris_ctor = type { i64, i64, ptr }"
     , "%idris_shape = type { i64, i64, i64, ptr }", "@idris_wasm_count = constant i32 " ++ show (length ops) ] ++ ds
-  ctx <- beginBlocks mod
-  entries <- mapListST (\op => (op,) <$> emitInvokeHelper ctx.mod op) ops
-  define <- defineFn mod OptHot False []
+  Element ctx same <- beginBlocks mod
+  entries <- mapListST (\op => (op,) <$> emitInvokeHelper ctx.mod (replace {p = \m => Exported m.uir} (sym same) op)) ops
+  define <- defineFn mod "run" OptHot False []
   let hdr = define (formatFnHeader mod.opts.target.hw LinkExported CCC (plainAbi lI32) "@run" [(plainAbi lI32, "%handle")]) ""
   opCode <- callWasm ctx RtWasmOperation [mkReg lI32 "%handle"]
   staleBB <- mkBB ctx "stale"
@@ -309,33 +313,38 @@ emitBoundary mod ops ds = do
   addGlobal mod (fastConcat (hdr :: !(finishBlocks ctx Nothing)))
 
 export
-openShard : (kind : ImageKind) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
-            (work : Distribution opts image) -> PlanIndex work -> (shard : CguShard) ->
+openShard : (opts : LlvmEmitOptions) -> (image : Image src opts) ->
+            (work : Distribution opts image) -> PlanIndex work ->
+            (shard : CguShard (emissionModule image.result) (emissionLayouts image.result)) ->
             (0 assigned : Elem shard (codeUnits (partitionPlan work))) ->
-            ST s (Either CompileError (ModCtx s, Either FnEmitSig (ST s ())))
-openShard kind opts image work idx shard assigned = do
-  ctx <- ctxFromPlanIndex kind opts image work idx shard assigned
-  let lays = emissionLayouts image.result
-  pure $ if lays.target /= opts.target.hw then Left WrongImage else case (entryPlan work, lays.image) of
-    (ProgramRoot root _, ProgramImage) =>
-      if hwBackend opts.target.hw /= BackendCpu then Left WrongImage
-      else case shard.role of
-        ShardMultiLeaf => Right (ctx, Right (pure ()))
-        _ => map (\entry => (ctx, Left entry)) (mapFst BrokenGraph (imageEntry ProgramImage root (.graph) (factAt ctx.fnSigs root)))
-    (WireRoots contract ops _ wireIdx boundary, LibraryImage imgC) =>
-      if hwBackend opts.target.hw /= BackendWasm64 || imgC /= contract then Left WrongImage
-      else if opts.checkedRuntime then Left CheckedWasm
-      else case shard.role of
+            ST s (Either CompileError (ctx : ModCtx s ** Either (FnEmitSig ctx.uir) (ST s ())))
+openShard opts image work idx shard assigned = do
+  ctx <- ctxFromPlanIndex opts image work idx shard assigned
+  pure $ case dispatch ctx (entryPlan work) of
+    Left err => Left err
+    Right act => Right (ctx ** act)
+  where
+    dispatch : {0 k : ImageKind} -> (ctx : ModCtx s) ->
+               EntryPlan k (emissionLayouts image.result) (emissionModule image.result).roots ->
+               Either CompileError (Either (FnEmitSig ctx.uir) (ST s ()))
+    dispatch ctx (ProgramRoot root _) =
+      case shard.role of
+        ShardMultiLeaf => Right (Right (pure ()))
+        _ => do
+          entry <- mapFst BrokenGraph (imageEntry ProgramImage root (.graph) (factAt ctx.fnSigs root))
+          Right (Left entry)
+    dispatch ctx (WireRoots contract ops _ wireIdx boundary) =
+      case shard.role of
         ShardSingle => do
           () <- traverse_ (\f => checkNodeTy f.fnName f.retTy
                         *> traverse_ (\r => traverse_ (checkNodeTy f.fnName . (.argTy)) r.args) f.regions
                         *> traverse_ (checkNode f.fnName) f.nodes) ctx.uir.fns
+          let lays = emissionLayouts image.result
           entries <- traverse (signature ctx lays) ops
           ds <- descriptors (emissionLayouts image.result) wireIdx boundary
-          Right (ctx, Right $ do
+          Right (Right $ do
             let quoted = formatLlvmBytes contract
             ident <- internMd ctx ("!{!\"idris2ts\", !" ++ substr 1 (length quoted) quoted ++ "}")
             addGlobal ctx ("!wasm.custom_sections = !{!" ++ show ident ++ "}")
             emitBoundary ctx entries ds)
         _ => Left WrongUnits
-    _ => Left WrongImage

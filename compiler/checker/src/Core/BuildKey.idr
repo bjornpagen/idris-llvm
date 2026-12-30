@@ -48,14 +48,15 @@ public export
 classifyLitSource : String -> LitClass
 classifyLitSource path = maybe LitPlain (.litClass) (isLitFile path)
 
-totalReqByte : TotalReq -> Bits8
-totalReqByte PartialOK    = 0
-totalReqByte CoveringOnly = 1
-totalReqByte Total        = 2
-
-boolByte : Bool -> Bits8
-boolByte False = 0
-boolByte True  = 1
+export
+feedList : Hasher s -> (a -> IO (Either String ())) -> List a -> IO (Either String ())
+feedList h f xs = do
+  updateU64LE h (cast (length xs))
+  go xs
+  where
+    go : List a -> IO (Either String ())
+    go [] = pure (Right ())
+    go (y :: ys) = f y >>= \case { Left err => pure (Left err); Right () => go ys }
 
 export
 feedString : Hasher s -> String -> IO (Either String ())
@@ -72,16 +73,7 @@ feedString h str = do
       pure (Right ())
 
 feedModuleIdent : Hasher s -> ModuleIdent -> IO (Either String ())
-feedModuleIdent h m = do
-  let parts = unsafeUnfoldModuleIdent m
-  updateU64LE h (cast (length parts))
-  go parts
-  where
-    go : List Ident -> IO (Either String ())
-    go [] = pure (Right ())
-    go (p :: ps) = do
-      Right () <- feedString h p.text | Left err => pure (Left err)
-      go ps
+feedModuleIdent h m = feedList h (\p => feedString h p.text) (unsafeUnfoldModuleIdent m)
 
 export
 feedDigest : Hasher s -> Digest -> IO ()
@@ -104,18 +96,17 @@ feedSourceBuf h sb = do
       update h sl
       pure (Right ())
 
-||| Content-addressed KT128 digest of a logical source buffer paired with its path.
-||| Fails explicitly on buffer/slice failure (never hashes empty fallback on OOM).
+hashCore : (forall s . Hasher s -> IO (Either String ())) -> Core Digest
+hashCore k = do
+  (res, dig) <- coreLift (withTtcInput (\_, h => k h))
+  either (throw . InternalError) (\() => pure dig) res
+
 export
 hashSourceBuf : String -> SourceBuf -> Core Digest
-hashSourceBuf path sb = do
-  (res, dig) <- coreLift $ withTtcInput $ \_, h => do
-    updateU8 h 0x51
-    Right () <- feedString h path | Left err => pure (Left err)
-    feedSourceBuf h sb
-  case res of
-    Left err => throw (InternalError err)
-    Right () => pure dig
+hashSourceBuf path sb = hashCore $ \h => do
+  updateU8 h 0x51
+  Right () <- feedString h path | Left err => pure (Left err)
+  feedSourceBuf h sb
 
 export
 feedOrigin : Hasher s -> Found -> IO (Either String ())
@@ -123,75 +114,85 @@ feedOrigin h InBuild = updateU8 h 0x10 $> Right ()
 feedOrigin h (InPackage pkg) = do
   updateU8 h 0x11
   Right () <- feedString h pkg.name | Left err => pure (Left err)
-  case pkg.version of
-    Nothing => updateU8 h 0 $> Right ()
-    Just v => do
-      updateU8 h 1
-      feedString h (show v)
-feedOrigin h (InExtraDir dir) = do
-  updateU8 h 0x12
-  feedString h dir
+  maybe (updateU8 h 0 $> Right ()) (\v => updateU8 h 1 *> feedString h (show v)) pkg.version
+feedOrigin h (InExtraDir dir) = updateU8 h 0x12 *> feedString h dir
 
 feedDep : Hasher s -> (Import, Found, Digest) -> IO (Either String ())
 feedDep h (dep, origin, key) = do
   Right () <- feedModuleIdent h dep.path | Left err => pure (Left err)
-  updateU8 h (boolByte dep.reexport)
+  updateU8 h (if dep.reexport then 1 else 0)
   Right () <- feedString h (show dep.nameAs) | Left err => pure (Left err)
   Right () <- feedOrigin h origin | Left err => pure (Left err)
   feedDigest h key
   pure (Right ())
 
-feedDeps : Hasher s -> List (Import, Found, Digest) -> IO (Either String ())
-feedDeps _ [] = pure (Right ())
-feedDeps h (d :: ds) = do
-  Right () <- feedDep h d | Left err => pure (Left err)
-  feedDeps h ds
+||| Canonical semantic scope governing both TTC build keys and resident reuse.
+public export
+record TrustScope where
+  constructor MkTrustScope
+  scopeTtcVersion       : Int
+  scopeTotalReq         : TotalReq
+  scopeNoPrelude        : Bool
+  scopeIgnoreMissingPkg : Bool
+  scopeWarningsAsErr    : Bool
+  scopeShowShadowing    : Bool
+  scopeNativeSourceKey  : Maybe String
 
-||| Compute the canonical 32-byte KT128 `BuildKey` for a module snapshot by
-||| streaming every semantic input directly into `Hash.KT128.withTtcInput`. Of
-||| the options, only the session's differ where a module's checking starts
-||| (`Core.Options.sessionOptions`). Fails explicitly on buffer/slice failure.
+totalReqOrd : TotalReq -> Int
+totalReqOrd PartialOK    = 0
+totalReqOrd CoveringOnly = 1
+totalReqOrd Total        = 2
+
+scopeTuple : TrustScope -> (Int, Int, Bool, Bool, Bool, Bool, Maybe String)
+scopeTuple a = (a.scopeTtcVersion, totalReqOrd a.scopeTotalReq, a.scopeNoPrelude,
+                a.scopeIgnoreMissingPkg, a.scopeWarningsAsErr, a.scopeShowShadowing,
+                a.scopeNativeSourceKey)
+
+public export
+Eq TrustScope where
+  a == b = scopeTuple a == scopeTuple b
+
+public export
+Ord TrustScope where
+  compare a b = compare (scopeTuple a) (scopeTuple b)
+
 export
-computeBuildKey : (ttcFmtVersion : Int) ->
-                  Session ->
-                  (nativeSourceKey : Maybe String) ->
-                  ModuleIdent ->
-                  LitClass ->
-                  SourceBuf ->
-                  List (Import, Found, Digest) ->
-                  Core BuildKey
+trustScopeOf : Int -> Session -> Maybe String -> TrustScope
+trustScopeOf ver opts nativeKey =
+  MkTrustScope ver opts.totalReq opts.noprelude opts.ignoreMissingPkg
+               opts.warningsAsErrors opts.showShadowingWarning nativeKey
+
+||| Feed sections `0x05` (semantic session options) and `0x06` (native source key)
+||| from the single canonical `TrustScope`.
+export
+feedSemanticOptions : Hasher s -> TrustScope -> IO (Either String ())
+feedSemanticOptions h scope = do
+  -- 0x05: Effective checker options
+  updateU8 h 0x05
+  updateU8 h (cast (totalReqOrd scope.scopeTotalReq))
+  updateU8 h (if scope.scopeNoPrelude then 1 else 0)
+  updateU8 h (if scope.scopeIgnoreMissingPkg then 1 else 0)
+  updateU8 h (if scope.scopeWarningsAsErr then 1 else 0)
+  updateU8 h (if scope.scopeShowShadowing then 1 else 0)
+  -- 0x06: Verified Rust package binding key
+  updateU8 h 0x06
+  case scope.scopeNativeSourceKey of
+    Nothing => updateU8 h 0 $> Right ()
+    Just nk => do
+      updateU8 h 1
+      feedString h nk
+
+export
+computeBuildKey : (ttcFmtVersion : Int) -> Session -> (nativeSourceKey : Maybe String) ->
+                  ModuleIdent -> LitClass -> SourceBuf -> List (Import, Found, Digest) -> Core BuildKey
 computeBuildKey ttcFmtVersion opts nativeSourceKey modIdent litClass sb deps = do
-  (res, dig) <- coreLift $ withTtcInput $ \_, h => do
-    -- 0x01: The checker and its format
-    updateU8 h 0x01
-    updateU64LE h (cast ttcFmtVersion)
-    -- 0x02: Structured module identity
+  let scope = trustScopeOf ttcFmtVersion opts nativeSourceKey
+  MkBuildKey <$> hashCore (\h => do
+    updateU8 h 0x01 *> updateU64LE h (cast scope.scopeTtcVersion)
     updateU8 h 0x02
     Right () <- feedModuleIdent h modIdent | Left err => pure (Left err)
-    -- 0x03: Literate source classification
-    updateU8 h 0x03
-    updateU8 h (litClassTag litClass)
-    -- 0x04: Exact logical source bytes (borrowed directly from SourceBuf)
+    updateU8 h 0x03 *> updateU8 h (litClassTag litClass)
     updateU8 h 0x04
     Right () <- feedSourceBuf h sb | Left err => pure (Left err)
-    -- 0x05: Effective checker options
-    updateU8 h 0x05
-    updateU8 h (totalReqByte opts.totalReq)
-    updateU8 h (boolByte opts.noprelude)
-    updateU8 h (boolByte opts.ignoreMissingPkg)
-    updateU8 h (boolByte opts.warningsAsErrors)
-    updateU8 h (boolByte opts.showShadowingWarning)
-    -- 0x06: Verified Rust package binding key
-    updateU8 h 0x06
-    Right () <- (case nativeSourceKey of
-      Nothing => updateU8 h 0 $> Right ()
-      Just nk => do
-        updateU8 h 1
-        feedString h nk) | Left err => pure (Left err)
-    -- 0x07: Ordered named direct effective dependencies with distinct origins
-    updateU8 h 0x07
-    updateU64LE h (cast (length deps))
-    feedDeps h deps
-  case res of
-    Left err => throw (InternalError err)
-    Right () => pure (MkBuildKey dig)
+    Right () <- feedSemanticOptions h scope | Left err => pure (Left err)
+    updateU8 h 0x07 *> feedList h (feedDep h) deps)

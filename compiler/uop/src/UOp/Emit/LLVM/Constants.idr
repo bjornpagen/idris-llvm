@@ -40,8 +40,9 @@ cellArgAttrs d = fmtAttrs [(True, "nonnull align 8"), (d > 0, "dereferenceable("
 ||| Opens the definition of a function, given its signature and metadata.
 ||| Only this writes a program's definitions, so LLVM reports every frame.
 export
-defineFn : ModCtx s -> FnOptTier -> Bool -> List (Bool, String) -> ST s (String -> String -> String)
-defineFn mod tier noInline extra = do
+defineFn : ModCtx s -> String -> FnOptTier -> Bool -> List (Bool, String) -> ST s (String -> String -> String)
+defineFn mod symName tier noInline extra = do
+  recordDefinedSym mod symName
   group <- internAttrGroup mod (fmtAttrs ((True, mod.targetBaseAttrs) :: tierFnAttrs tier noInline ++ extra))
   pure (\signature, metadata =>
     "define " ++ signature ++ maybe "" (\g => " #" ++ show g) group ++ metadata ++ " {")
@@ -247,7 +248,7 @@ export
 data RuntimeFn : (0 mod : ModCtx s) -> Type where
   Registered : ExternDecl -> RuntimeFn mod
 
--- Emit a call using ONLY required ABI extensions (`zeroext`/`signext`),
+-- Emit a call using only required ABI attributes,
 -- never declaration-only attributes (`allocptr`, `readonly`, `captures(none)`, etc.).
 invoke : EmitCtx s -> Transfer -> CallConv -> RetAbi -> String -> List String -> String -> ST s LlvmVal
 invoke ctx transfer cc ret ref args site =
@@ -282,26 +283,25 @@ export
 emitRuntime : (ctx : EmitCtx s) -> RuntimeFn ctx.mod -> List LlvmVal -> ST s LlvmVal
 emitRuntime ctx fn values = runtimeCall ctx fn values ""
 
-callWorker : EmitCtx s -> Transfer -> FnEmitSig -> List LlvmVal -> ST s LlvmVal
+callWorker : (ctx : EmitCtx s) -> Transfer -> FnEmitSig ctx.mod.uir -> List LlvmVal -> ST s LlvmVal
 callWorker ctx transfer fn values =
   invokeChecked ctx transfer fn.cc fn.ret fn.graph.fnName fn.globalRef (map (.abi) fn.params) values ""
 
 export
-emitWorker : EmitCtx s -> FnEmitSig -> List LlvmVal -> ST s LlvmVal
+emitWorker : (ctx : EmitCtx s) -> FnEmitSig ctx.mod.uir -> List LlvmVal -> ST s LlvmVal
 emitWorker ctx = callWorker ctx RetainFrame
 
 -- Only the stack model's decision on this caller and callee can replace
 -- a frame. The call and return are emitted together.
 export
-emitTailReturn : FnCtx s -> FnEmitSig -> List LlvmVal -> ST s ()
+emitTailReturn : (fc : FnCtx s) -> FnEmitSig fc.emit.mod.uir -> List LlvmVal -> ST s ()
 emitTailReturn fc callee values = do
-  let ctx = fc.emit
-      transfer = tailTransfer ctx.mod.opts.target.hw ctx.mod.sumOrder (returnSite True)
+  let transfer = tailTransfer fc.emit.mod.opts.target.hw fc.emit.mod.sumOrder (returnSite True)
                               fc.fnSig.cc callee.cc fc.fg.retTy callee.graph.retTy
-  res <- callWorker ctx transfer callee values
+  res <- callWorker fc.emit transfer callee values
   case callee.ret.ty of
-    LVoid => emitRetVoid ctx
-    _     => emitRet ctx res
+    LVoid => emitRetVoid fc.emit
+    _     => emitRet fc.emit res
 
 public export
 data ReleaseTarget = FullRelease Nat ReleaseKind | ChildRelease Nat
@@ -401,14 +401,14 @@ helperRef (Registered decl) = llvmGlobalRef decl.name
 
 export
 emitHelperFn : (mod : ModCtx s) -> String -> LlvmTy -> String -> List ParamAbi -> CallConv -> FnOptTier -> Bool ->
-               (EmitCtx s -> List LlvmVal -> ST s ()) -> ST s (RuntimeFn mod)
+               ((ctx : EmitCtx s) -> (0 _ : ctx.mod = mod) -> List LlvmVal -> ST s ()) -> ST s (RuntimeFn mod)
 emitHelperFn mod name retTy retAttrs params cc tier noInline body = do
-  define <- defineFn mod tier noInline []
+  define <- defineFn mod name tier noInline []
   (dbgHdr, dbgLoc) <- attachFnDebug mod name name Nothing
   let (ps, argVals) = numberAbiParams params
       retAbi = MkAbiSlot retTy ExtNone retAttrs
       mkHdr  = \link => define (formatFnHeader mod.opts.target.hw link cc retAbi (llvmGlobalRef name) ps) dbgHdr
-  withHelperFnBuf mod mkHdr dbgLoc (\subCtx => body subCtx argVals)
+  withHelperFnBuf mod mkHdr dbgLoc (\subCtx, same => body subCtx same argVals)
   pure (Registered (MkExternDecl name retAbi params "" True cc))
 
 emitBranchPair : EmitCtx s -> LlvmVal -> String -> ST s () -> Maybe (ST s ()) -> ST s ()
@@ -488,6 +488,18 @@ declRt : (mod : ModCtx s) -> String -> LlvmTy -> List LlvmTy -> MemEffect -> Boo
 declRt mod nm rt ats me nr c fa =
   declRtFull mod nm rt (if fa then "noalias nonnull align 8" else "") (map (\t => (t, "")) ats) me nr c ""
 
+-- OrderedOutcome is a C-layout aggregate returned indirectly on every
+-- supported native target. The call and declaration need the same sret.
+public export
+orderedOutcome : LlvmTy
+orderedOutcome = LStruct False [lI32, lI32, lI64, lPtr, lI32, lI64, lPtr, lI64]
+
+orderedCall : (mod : ModCtx s) -> String -> List LlvmTy -> ST s (RuntimeFn mod)
+orderedCall mod name params = do
+  let out = MkAbiSlot lPtr (ExtSRet orderedOutcome) "align 8"
+      fn  = MkExternDecl name (plainAbi lVoid) (out :: map plainAbi params) "nounwind" True CCC
+  Registered fn <$ declareExtern mod fn
+
 ||| Closed runtime symbol table: one canonical declaration per `idris_rt_*` and
 ||| `idris_wasm_*` entry prevents attribute drift and `ErrDuplicateLabel` collisions
 ||| (e.g. `idris_rt_str_scalar_bytes` across `MemoStr` and `ExtSym`).
@@ -507,6 +519,8 @@ data RtSym
   | RtWasmOperation | RtWasmWord | RtWasmText | RtWasmBuffer
   | RtWasmReadVariant | RtWasmWriteVariant | RtWasmReady
   | RtWasmReply | RtWasmReplyText | RtWasmReplyBuffer
+  | RtOrderedOpen | RtOrderedAddress | RtOrderedFinish | RtOrderedClose
+  | RtOrderedAttach | RtOrderedNext | RtOrderedLeave
 
 export
 declRtSym : (mod : ModCtx s) -> RtSym -> ST s (RuntimeFn mod)
@@ -524,6 +538,13 @@ declRtSym mod sym =
       crash  = \nm, ps => declRt mod nm lVoid ps MemWrite True True False
   in case sym of
     RtStart isChk      => declRt mod (if isChk then "idris_rt_start_checked" else "idris_rt_start") lVoid [lPtr, lI32, lPtr] MemWrite True False False
+    RtOrderedOpen    => orderedCall mod "idris_rt_ordered_open" [lPtr, lPtr, lI32, lI32, lI32]
+    RtOrderedAddress => orderedCall mod "idris_rt_ordered_address" [lPtr, lI32, lI32, lPtr, lI32, lI64]
+    RtOrderedFinish  => orderedCall mod "idris_rt_addressed_finish" [lPtr]
+    RtOrderedClose   => orderedCall mod "idris_rt_ordered_close" [lPtr]
+    RtOrderedAttach  => rt "idris_rt_ordered_attach" lPtr [lPtr]
+    RtOrderedNext    => rt "idris_rt_ordered_next" lPtr [lPtr]
+    RtOrderedLeave   => rt "idris_rt_ordered_leave" lVoid [lPtr]
     RtAllocCell        => declRt mod "idris_rt_cell" lPtr [lI64] MemWrite False False True
     RtFreeToken        => freeFn "idris_rt_free_token" True []; RtFreeMaybeToken => freeFn "idris_rt_free_maybe_token" False []
     RtFreeStr          => declRtFull mod "idris_rt_free_str" lVoid "" [(lPtr, "nonnull align 8")] MemWrite False False ""
@@ -662,7 +683,10 @@ atomConstant ctx u si cl = do
       mInner <- lookupSumEntry mod.atomPool sumId
       inner <- case mInner of
                  Just t  => pure t
-                 Nothing => do t <- newSTNatMap (the Nat 4); ignore (putSumEntryChecked mod.atomPool sumId t); pure t
+                 Nothing => do
+                   t <- newSTNatMap (the Nat 4)
+                   whenJustST !(putSumEntryChecked mod.atomPool sumId t) (recordError mod)
+                   pure t
       mGv <- lookupST inner ctorId
       case mGv of
         Just gv => pure (mkConst lPtr (llvmGlobalRef gv))
@@ -683,14 +707,18 @@ emitAtomConstant ctx u sid cid = do
 public export
 emitStaticCellConstant : ModCtx s -> CtorLayout -> List LlvmVal -> ST s LlvmVal
 emitStaticCellConstant mod cl fieldVals = do
-  uid <- freshUnique mod
   let row = slotsOf fieldVals
-      (tys, vals, cur) = foldl (pack row) ([< "{ i32, i32 }"], [< staticHeaderConst cl.ctorId], 8) (ctorFields cl)
-      (tysF, valsF)    = padTo (ctorTotalBytes cl) cur tys vals
-      gv               = "__idris_static_cell." ++ show uid
-  addGlobal mod (llvmGlobalRef gv ++ " = private unnamed_addr constant <{ " ++ fastJoinBy ", " (tysF <>> [])
-                 ++ " }> <{ " ++ fastJoinBy ", " (valsF <>> []) ++ " }>, align " ++ show (max (alignBytes (ctorAlign cl)) 8))
-  pure (mkConst lPtr (llvmGlobalRef gv))
+  case foldlM (pack row) ([< "{ i32, i32 }"], [< staticHeaderConst cl.ctorId], 8) (ctorFields cl) of
+    Nothing => do
+      recordHelperError mod "static-cell"
+      pure unitVal
+    Just (tys, vals, cur) => do
+      uid <- freshUnique mod
+      let (tysF, valsF) = padTo (ctorTotalBytes cl) cur tys vals
+          gv            = "__idris_static_cell." ++ show uid
+      addGlobal mod (llvmGlobalRef gv ++ " = private unnamed_addr constant <{ " ++ fastJoinBy ", " (tysF <>> [])
+                     ++ " }> <{ " ++ fastJoinBy ", " (valsF <>> []) ++ " }>, align " ++ show (max (alignBytes (ctorAlign cl)) 8))
+      pure (mkConst lPtr (llvmGlobalRef gv))
   where
     padTo : Nat -> Nat -> SnocList String -> SnocList String -> (SnocList String, SnocList String)
     padTo t c ts vs =
@@ -698,11 +726,11 @@ emitStaticCellConstant mod cl fieldVals = do
       else let pt = "[" ++ show (minus t c) ++ " x i8]" in (ts :< pt, vs :< (pt ++ " zeroinitializer"))
 
     pack : UOp.Pass.Inline.Graph.Slots LlvmVal -> (SnocList String, SnocList String, Nat) ->
-           FieldSlot -> (SnocList String, SnocList String, Nat)
+           FieldSlot -> Maybe (SnocList String, SnocList String, Nat)
     pack row acc@(ts, vs, c) s =
-      if s.byteSize == 0 then acc else case slotAt s.logicalIdx row of
-        Nothing => acc
+      if s.byteSize == 0 then Just acc else case slotAt s.logicalIdx row of
+        Nothing => Nothing
         Just fv =>
           let (ts1, vs1) = padTo s.byteOffset c ts vs
               ty = showLlvmTy fv.ty
-          in (ts1 :< ty, vs1 :< (ty ++ " " ++ fv.repr), s.byteOffset + s.byteSize)
+          in Just (ts1 :< ty, vs1 :< (ty ++ " " ++ fv.repr), s.byteOffset + s.byteSize)

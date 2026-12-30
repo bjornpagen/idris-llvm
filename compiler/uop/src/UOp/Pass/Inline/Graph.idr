@@ -13,6 +13,7 @@ import Linear.ST
 import UOp.Arena
 import UOp.Pass.STTables
 import UOp.Op
+import UOp.Props
 import public UOp.Pass.Inline.Util
 import UOp.Types
 
@@ -414,3 +415,20 @@ staticDependencies nodeAt needed spine = do
       forEachST n.src (setBitST needed)
       modifySTRef cells (n ::))
   readSTRef cells
+
+-- Scheduled inputs still run at their original sites. A floating input
+-- can disappear only if every unscheduled dependency can disappear too.
+export
+discardInputs : UOpNode -> Maybe (List UOpId)
+discardInputs n = if nodeDroppable n then Just n.src else Nothing
+
+export
+discardableST : Bound Definitions -> List UOpId ->
+                (UOpId -> ST s (Maybe (List UOpId))) -> ST s Bool
+discardableST _ [] _ = pure True
+discardableST bound roots dependencies = do
+  safe <- newSTRef True
+  Right _ <- visitOnceCheckedST bound roots (\u => do
+    Just deps <- dependencies u | Nothing => writeSTRef safe False $> []
+    pure deps) | Left _ => pure False
+  readSTRef safe

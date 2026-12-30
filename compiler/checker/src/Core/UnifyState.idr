@@ -257,6 +257,21 @@ export
 Monoid Waits where
   neutral = MkWaits neutral neutral
 
+||| Active no-solve guards storing extra nesting depth (`Z` = 1 active owner,
+||| `S k` = `S (S k)` active owners). Presence in the map is equivalent to
+||| being guarded, so a stale zero-count entry is unrepresentable.
+export
+data NoSolve : Type where
+  MkNoSolve : IntMap Nat -> NoSolve
+
+||| A delayed elaborator captures which holes must be guarded, independently of depth.
+export
+data NoSolveGuard : Type where
+  MkNoSolveGuard : List Int -> NoSolveGuard
+
+emptyNoSolve : NoSolve
+emptyNoSolve = MkNoSolve empty
+
 public export
 record UState where
   constructor MkUState
@@ -268,7 +283,7 @@ record UState where
                                    -- The holes each elaboration left, latest
                                    -- first. `holes` says which are still open
   constraints : IntMap Constraint -- map for finding constraints by ID
-  noSolve : IntMap () -- Names not to solve
+  noSolve : NoSolve -- Names not to solve
                       -- If we're checking an LHS, then checking an argument can't
                       -- solve its own type, or we might end up with something
                       -- less polymorphic than it should be
@@ -284,7 +299,7 @@ record UState where
   -- Monotonic revision counter bumped on every solve, alias, or invertibility/noSolve change.
   solvedCount : Int
   -- Monotonic ticket-validity epoch bumped on every UST or tracked hole mutation
-  -- (including addNoSolve, clearGuesses, closeDots, constraint and entry edits).
+  -- (including withNoSolve, clearGuesses, closeDots, constraint and entry edits).
   epoch : Int
   -- Number of ambient environment binders wrapped around each open entry.
   ambientVars : IntMap Nat
@@ -301,7 +316,7 @@ initUState = MkUState
   , currentHoles = empty
   , delayedHoles = []
   , constraints = empty
-  , noSolve = empty
+  , noSolve = emptyNoSolve
   , polyConstraints = []
   , dotConstraints = []
   , openDots = Nothing
@@ -377,7 +392,8 @@ data DLY : Type where
 public export
 data DelayedElab : Type where
      MkDelayedElab : (Ref DLY (List (DelayReason, Int, NameMap (), DelayedElab)) ->
-                      Core ClosedTerm) ->
+                      (ClosedTerm -> Core ()) ->
+                      Core (Core ())) ->
                      DelayedElab
 
 -- The 'Int' is the resolved name of the hole the elaborator will fill.
@@ -388,8 +404,8 @@ DelayedElabs = List (DelayReason, Int, NameMap (), DelayedElab)
 
 export
 runDelayedElab : {auto dl : Ref DLY DelayedElabs} ->
-                 DelayedElab -> Core ClosedTerm
-runDelayedElab {dl} (MkDelayedElab elab) = elab dl
+                 DelayedElab -> (ClosedTerm -> Core ()) -> Core (Core ())
+runDelayedElab {dl} (MkDelayedElab elab) publish = elab dl publish
 
 export
 resetNextVar : {auto u : Ref UST UState} ->
@@ -591,19 +607,70 @@ removeHoleName n
     = do defs <- get Ctxt
          whenJust (getNameID n defs.gamma) removeHole
 
+||| Whether `i` is currently guarded against solving.
 export
-addNoSolve : {auto u : Ref UST UState} ->
-             Int -> Core ()
-addNoSolve i = update UST { noSolve $= insert i (), epoch $= (+ 1) }
+isNoSolve : Int -> UState -> Bool
+isNoSolve i ust = let MkNoSolve m = ust.noSolve in isJust (lookup i m)
 
+||| Canonically ordered hole IDs currently guarded against solving.
 export
-removeNoSolve : {auto u : Ref UST UState} ->
-                Int -> Core ()
-removeNoSolve i
-    = update UST $ \ust =>
-        case lookup i ust.noSolve of
-             Nothing => ust
-             Just _ => wake i UnknownChanged ({ noSolve $= delete i } ust)
+noSolveKeys : UState -> List Int
+noSolveKeys ust = let MkNoSolve m = ust.noSolve in IntMap.keys m
+
+||| Active nested guard depth for `i` (`0` when unguarded).
+export
+noSolveDepth : Int -> UState -> Nat
+noSolveDepth i ust = let MkNoSolve m = ust.noSolve in maybe 0 S (lookup i m)
+
+||| Snapshot currently guarded hole IDs (one entry per unique guarded hole)
+||| for a delayed elaborator.
+export
+captureNoSolve : {auto u : Ref UST UState} -> Core NoSolveGuard
+captureNoSolve = MkNoSolveGuard . noSolveKeys <$> get UST
+
+acquireOne : Int -> IntMap Nat -> IntMap Nat
+acquireOne i m = case lookup i m of
+  Nothing => insert i Z m
+  Just k  => insert i (S k) m
+
+releaseOne : Int -> UState -> UState
+releaseOne i ust =
+  let MkNoSolve m = ust.noSolve in
+  case lookup i m of
+    Nothing    => ust
+    Just Z     => wake i UnknownChanged ({ noSolve := MkNoSolve (delete i m) } ust)
+    Just (S k) => { noSolve := MkNoSolve (insert i k m), epoch $= (+ 1) } ust
+
+releaseNoSolves : {auto u : Ref UST UState} -> List Int -> Core ()
+releaseNoSolves ids = update UST (\ust => foldl (\acc, i => releaseOne i acc) ust ids)
+
+||| Release exactly the layers acquired here, even on failure.
+||| Only the outermost release wakes blocked guesses.
+withNoSolves : {auto u : Ref UST UState} ->
+               List Int -> Core a -> Core a
+withNoSolves [] act = act
+withNoSolves ids act = do
+  update UST $ \ust =>
+    let MkNoSolve m = ust.noSolve
+        m' = foldl (\acc, i => acquireOne i acc) m ids
+    in { noSolve := MkNoSolve m', epoch $= (+ 1) } ust
+  res <- catch act (\err => releaseNoSolves ids *> throw err)
+  releaseNoSolves ids
+  pure res
+
+||| Restore only missing guards. A still-live lexical owner already covers its hole.
+export
+withNoSolveGuard : {auto u : Ref UST UState} ->
+                   NoSolveGuard -> Core a -> Core a
+withNoSolveGuard (MkNoSolveGuard ids) act = do
+  ust <- get UST
+  withNoSolves (filter (\i => not (isNoSolve i ust)) ids) act
+
+||| Guard a single hole `i` for the exact dynamic extent of `act`.
+export
+withNoSolve : {auto u : Ref UST UState} ->
+              Int -> Core a -> Core a
+withNoSolve i = withNoSolves [i]
 
 export
 saveHoles : {auto u : Ref UST UState} ->
@@ -741,8 +808,14 @@ registerEntry kind bind nocyc fc rig env n ty def
     = do let hty = case bind of
                         KeepLets => abstractFullEnvType fc env ty
                         DropLets => abstractEnvType fc env ty
+         let args = scopeArgs bind fc env
+         -- A hole abstracts just its supplied locals. An omitted refinement
+         -- must never grant affine use of the first lambda of the answer.
+         let entry = case def of
+                         Hole k flavour => Hole (min k (length args)) flavour
+                         _ => def
          let gdef = { noCycles := nocyc }
-                      (newDef fc n rig Scope.empty hty (specified Public) def)
+                      (newDef fc n rig Scope.empty hty (specified Public) entry)
          idx <- addDef n gdef
          let ambCount = length env
          case kind of
@@ -751,7 +824,7 @@ registerEntry kind bind nocyc fc rig env n ty def
                                         ambientVars $= insert idx ambCount, epoch $= (+ 1) }
               GuessEntry => update UST { guesses $= insertReady idx (fc, n), openDots $= map (idx ::),
                                          ambientVars $= insert idx ambCount, epoch $= (+ 1) }
-         pure (idx, hty, Meta fc n idx (scopeArgs bind fc env))
+         pure (idx, hty, Meta fc n idx args)
 
 -- Create a new metavariable with the given name and return type,
 -- and return a term which is the metavariable applied to the environment.
@@ -771,10 +844,14 @@ newMeta : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
           Bool -> Core (Int, Term vars)
 newMeta fc r env n ty def cyc = newMetaLets fc r env n ty def cyc False
 
+-- A refinement in a clause is a definition, so closing a term keeps it as
+-- a let, matching abstractEnvType and the arguments supplied by scopeArgs.
+export
 mkConstant : {vars : _} -> FC -> Env Term vars -> Term vars -> ClosedTerm
 mkConstant fc [] tm = tm
+mkConstant fc (b@(Let {}) :: env) tm = mkConstant fc env (Bind fc _ b tm)
 mkConstant {vars = x :: _} fc (b :: env) tm
-    = mkConstant fc env (Bind fc x (Lam fc (multiplicity b) Explicit (binderType b)) tm)
+    = mkConstant fc env (Bind fc x (Lam (binderLoc b) (multiplicity b) Explicit (binderType b)) tm)
 
 -- Given a term and a type, add a new guarded constant to the global context
 -- by applying the term to the current environment.
@@ -786,7 +863,7 @@ newConstant : {vars : _} -> {auto u : Ref UST UState} -> {auto c : Ref Ctxt Defs
 newConstant fc rig env tm ty constrs
     = do cn <- genName (known Kpostpone)
          let def = Guess (mkConstant fc env tm) (length env) (postponedIds constrs)
-         (_, defty, res) <- registerEntry GuessEntry KeepLets False fc rig env cn ty def
+         (_, defty, res) <- registerEntry GuessEntry DropLets False fc rig env cn ty def
          log "unify.constant" 5 $ "Adding new constant " ++ show (cn, fc, rig)
          logTerm "unify.constant" 10 ("New constant type " ++ show cn) defty
          pure res

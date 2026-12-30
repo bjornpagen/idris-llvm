@@ -20,7 +20,6 @@ import public Front.Lower.Hooks.Util
 import Front.Lower.Hooks.Strings
 import Front.Lower.State
 import Front.Lower.SumType
-import Front.Prims.Arith
 import Front.Prims.Hooks
 import UOp.Arena
 import UOp.Bits
@@ -103,12 +102,6 @@ exitCall loc code = emitHookOp loc OpExit [code]
 exitBody : Loc -> UOpId -> FnBuilder -> Either FrontErr RegionEnd
 exitBody loc code b = (\(_, ended) => (CrashAt CrashPremiseFalse loc, ended)) <$> exitCall loc code b
 
-total
-0 exitContinuation : (loc : Loc) -> (code, value : UOpId) -> (b, ended : FnBuilder) ->
-                     (0 ran : exitCall loc code b = Right (value, ended)) ->
-                     exitBody loc code b = Right (CrashAt CrashPremiseFalse loc, ended)
-exitContinuation loc code value b ended ran = rewrite ran in Refl
-
 -- Only the exit primitive lacks a returning edge. The status is a strict
 -- input to action creation. The status check and exit await the World.
 exitAction : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> Nat -> FnBuilder ->
@@ -173,7 +166,8 @@ lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 =
         maybe (failE (refuse RefPrimitive fc "expected a Fin result" "check return type")) ok
       lowerMaybeFin : String -> Term vars -> Term vars -> Bool -> Core (Either FrontErr (UOpId, FnBuilder))
       lowerMaybeFin label nTm xTm isStrengthen =
-        let bad = failE (refuse RefPrimitive fc (label ++ " expects Maybe (Fin n)") "check return type") in
+        let bad : Core (Either FrontErr (UOpId, FnBuilder))
+            bad = failE (refuse RefPrimitive fc (label ++ " expects Maybe (Fin n)") "check return type") in
         case expTy of
           TSum maySid => bindL (lookupSumInfo maySid) $ \case
             Just si => case (si.ctors, si.origin) of
@@ -234,10 +228,10 @@ lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 =
                  coerceBig cause bound u (if mark then remember (Coordinate (fcToLoc fc) bound) u b1 else b1)
       _ => lowerPartialApp cb fc Func fullN 3 args lenv expTy b0
   FinNatToFin => case args of
-      [xTm, nTm] => lowerMaybeFin "Data.Fin.natToFin" nTm xTm False
+      [xTm, nTm] => do
+        input <- finCandidate lenv xTm
+        lowerMaybeFin "Data.Fin.natToFin" nTm input False
       _ => lowerPartialApp cb fc Func fullN 2 args lenv expTy b0
   FinStrengthen => case args of
       [nTm, xTm] => lowerMaybeFin "Data.Fin.strengthen" nTm xTm True
       _ => lowerPartialApp cb fc Func fullN 2 args lenv expTy b0
-lowerExternalHook _ fc _ fullN _ _ _ _ =
-  failE (refuse RefPrimitive fc (show fullN ++ " received unexpected arity") "check primitive arguments")

@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+load("//bazel:idris.bzl", "idris_library")
+
+idris_library(
+    name = "idris_ml_cpu",
+    package_name = "idris-ml-cpu",
+    version = "0.1.0",
+    ipkg = "idris-ml-cpu.ipkg",
+    srcs = ["ML/Safetensors.idr", "ML/UNet/Reference.idr"],
+    deps = [
+        "//bazel/stdlib:base",
+        "//libs/idris-linear:idris_linear",
+        "//libs/idris-array:idris_array",
+        "//libs/idris-json:idris_json",
+        "//libs/idris-ml:idris_ml",
+    ],
+    compiler_mode = "seed",
+    visibility = ["//visibility:public"],
+)

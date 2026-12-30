@@ -296,20 +296,25 @@ withSum : EmitCtx s -> Nat -> (SumLayoutInfo -> ST s LlvmVal) -> ST s LlvmVal
 withSum ctx sid k = maybe (failEmitVal ctx (ErrOpenType (TSum sid))) k (findSum sid ctx.mod.layouts)
 
 public export emitField : EmitCtx s -> UOpNode -> (sid, cid, fidx : Nat) -> LlvmVal -> ST s LlvmVal
-emitField ctx nd sid cid fidx cell = withSum ctx sid $ \si => withLlvmTyVal ctx nd.ty $ \dstTy => case si.repr of
+emitField ctx nd sid cid fidx cell = withSum ctx sid $ \si => withLlvmTyVal ctx nd.ty $ \dstTy =>
+  let zeroOrFail : ST s LlvmVal
+      zeroOrFail = if dstTy == lI8 then pure unitVal else failEmitVal ctx (malformed nd)
+  in case si.repr of
         SLNullPtrOption _ payCid pIdx _ =>
-          if cid == payCid && fidx == pIdx then pure cell else pure unitVal
+          if cid == payCid && fidx == pIdx
+            then if cell.ty == dstTy then pure cell else failEmitVal ctx (malformed nd)
+            else zeroOrFail
         SLScalarNiche _ payCid pIdx _ _ _ =>
           if cid == payCid && fidx == pIdx
             then emitCastInst ctx "trunc" cell dstTy
-            else pure unitVal
+            else zeroOrFail
         SLScalarEither _ idx0 hi0 _ idx1 pw _ =>
           if cid == 0 && fidx == idx0 then
             emitCastInst ctx "trunc" cell dstTy
           else if cid == 1 && fidx == idx1 then do
             unshifted <- emitBinOpFlags ctx "sub" "nuw" cell (mkConstInt (widthBits pw) hi0)
             emitCastInst ctx "trunc" unshifted dstTy
-          else pure unitVal
+          else zeroOrFail
         SLBitPacked slots pw _ =>
           case find (\(li, _, _, _) => li == fidx) slots of
             Just (_, _, off, fbw) => do
@@ -321,18 +326,18 @@ emitField ctx nd sid cid fidx cell = withSum ctx sid $ \si => withLlvmTyVal ctx 
                            then emitBinOp ctx "and" shifted (mkConstInt bw (pow2Nat fbw - 1))
                            else pure shifted
               emitCastInst ctx "trunc" masked dstTy
-            Nothing => pure unitVal
+            Nothing => zeroOrFail
         SLInlineProd slots _ =>
-          maybe (pure unitVal) (\pos => emitExtractValue ctx cell pos dstTy) (findInlineSlotPos fidx slots)
+          maybe zeroOrFail (\pos => emitExtractValue ctx cell pos dstTy) (findInlineSlotPos fidx slots)
         SLInlineOption _ payCid slots _ =>
           if cid == payCid
-            then maybe (pure unitVal) (\pos => emitExtractValue ctx cell (S pos) dstTy) (findInlineSlotPos fidx slots)
-            else pure unitVal
+            then maybe zeroOrFail (\pos => emitExtractValue ctx cell (S pos) dstTy) (findInlineSlotPos fidx slots)
+            else zeroOrFail
         SLInlineEither _ idx0 _ idx1 _ =>
           let want = if cid == 0 then idx0 else idx1 in
           if fidx == want
             then emitExtractValue ctx cell 1 dstTy
-            else pure unitVal
+            else zeroOrFail
         _ => case findCtor cid si >>= findLogicalField fidx of
           Nothing => failEmitVal ctx (malformed nd)
           Just slot =>

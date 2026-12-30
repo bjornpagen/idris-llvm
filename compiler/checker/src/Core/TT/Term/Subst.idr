@@ -31,7 +31,3 @@ substs dropped σ@_ tm = substTerm zero dropped σ tm
 public export
 subst : Term vars -> Term (Scope.bind vars x) -> Term vars
 subst val tm = substs (suc zero) [val] tm
-
-public export
-composeSubst : SubstEnv mid vars -> SubstEnv src mid -> SubstEnv src vars
-composeSubst σ@_ = mapSubst (instantiateAll σ)

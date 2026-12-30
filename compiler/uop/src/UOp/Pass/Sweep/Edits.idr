@@ -3,6 +3,7 @@
 module UOp.Pass.Sweep.Edits
 
 import Data.List
+import Concurrent.Parallel
 import Data.List.Elem
 import Data.List.Quantifiers
 import Data.DPair
@@ -10,21 +11,19 @@ import Data.Maybe
 import Data.Nat
 import Decidable.Equality
 import UOp.Arena
-import Concurrent.Parallel
+import UOp.Effects
 import UOp.ExtSym
-import UOp.Eval
 import UOp.Id.Numbered
 import UOp.Op
+import UOp.Pass.Body
+import UOp.Props
 import UOp.Typed
 import UOp.Types
 import Linear.ST
 import UOp.Proofs.Pass.Sweep
 import public UOp.Pass.Sweep.Pull
 import public UOp.Pass.Sweep.Definitions
-import UOp.Pass.Body
 import UOp.Pass.Layout
-import UOp.Pass.OptNotes
-import UOp.Pass.Rewrite
 import UOp.TargetProofs
 import UOp.Pass.Inline.Graph
 
@@ -252,9 +251,101 @@ public export
 plainAt : Maybe LayoutTable -> HwTarget -> UIRModule -> List Nat
 plainAt place hw m = mapMaybe (\s => if s.needsRC then Nothing else Just s.sumId) (fromMaybe (computeLayouts m hw) place).sums
 
+-- Transitive-effect CAF purity certificate preventing CafWrapStep / wrapPureCaf
+-- from memoizing impure, crashing, diverging, memory-observing, uniqueness-
+-- sensitive, or impure-callee nullary functions even if selection is bypassed.
 public export
-copied : HwTarget -> UIRModule -> List Nat
-copied = plainAt Nothing
+isPureFnMember : SumTree () -> FnId -> Bool
+isPureFnMember tbl fn = isJust (stLookup fn.ordinal tbl)
+
+public export
+0 isJustUnit : (m : Maybe ()) -> isJust m = True -> m = Just ()
+isJustUnit (Just ()) _ = Refl
+isJustUnit Nothing   h = absurd h
+
+public export
+cafNodePureWith : (FnId -> Bool) -> UOpNode -> Bool
+cafNodePureWith calleeOk nd =
+  not (isBlockOp nd.op && nd.op /= OpMemoDelay) &&
+  not (elem nd.op
+    [ OpLoad, OpStore, OpExchange, OpShuffle, OpCrash, OpGuard, OpMemoForce
+    , OpIsUnique, OpAlloc, OpReset, OpReuse, OpDup, OpDrop, OpHole, OpFrameOp
+    , OpArrayBuild, OpArrayIndex, OpArrayUpdate, OpSync, OpApply ]) &&
+  case nd.instr of
+    InstExtCall (BuiltinCall bs) =>
+      canEliminate (builtinExtSym bs).effects && not (elem bs
+        [ SymHandleFileTimeAtimeSec, SymHandleFileTimeAtimeNsec
+        , SymHandleFileTimeMtimeSec, SymHandleFileTimeMtimeNsec
+        , SymHandleFileTimeCtimeSec, SymHandleFileTimeCtimeNsec
+        , SymHandleHoldsString, SymStrFreeze
+        , SymStrPutS, SymStrPutC, SymStrPutI, SymStrPutU, SymStrPutD, SymStrPutB ])
+    InstExtCall (RustCall _) => False
+    InstCall callee => calleeOk callee
+    InstTailCall callee => calleeOk callee
+    InstReturn => True
+    InstJump _ => True
+    InstSwitch _ _ => True
+    _ => nodeDroppable nd
+
+public export
+cafNodePureIn : SumTree () -> UOpNode -> Bool
+cafNodePureIn pureFns = cafNodePureWith (isPureFnMember pureFns)
+
+public export
+cafNodeLocalPure : UOpNode -> Bool
+cafNodeLocalPure = cafNodePureWith (const True)
+
+public export
+0 FnCafPureClosed : (0 pureFns : SumTree ()) -> (0 mod : UIRModule) -> (0 ord : Nat) -> Type
+FnCafPureClosed pureFns mod ord =
+  (g : FnGraph ** (Elem g mod.fns, g.fnId.ordinal = ord, All (\nd => cafNodePureIn pureFns nd = True) g.nodes))
+
+public export
+0 ClosedCafPureEnv : (0 mod : UIRModule) -> (0 pureFns : SumTree ()) -> Type
+ClosedCafPureEnv mod pureFns = MapAll (\ord, _ => FnCafPureClosed pureFns mod ord) pureFns
+
+public export
+record CafAdmissible (0 mod : UIRModule) (0 fg : FnGraph) where
+  constructor MkCafAdmissible
+  pureFns     : SumTree ()
+  0 envClosed : ClosedCafPureEnv mod pureFns
+  0 nodesPure : All (\nd => cafNodePureIn pureFns nd = True) fg.nodes
+  0 nonUnit   : (fg.retTy /= TUnit) = True
+  0 nullary   : fg.rootArgs = Just []
+
+checkBoolTrue : (b : Bool) -> Maybe (Subset () (\_ => b = True))
+checkBoolTrue b = case decideBool b of
+  IsTrue ok => Just (Element () ok)
+  IsFalse _ => Nothing
+
+matchJustNil : {0 x : Maybe (List a)} -> (m : Maybe (List a)) -> (0 eq : x = m) ->
+               Maybe (Subset () (\_ => x = Just []))
+matchJustNil (Just []) eq = Just (Element () eq)
+matchJustNil _         _  = Nothing
+
+export
+checkClosedCafPureEnv : (mod : UIRModule) -> (pureFns : SumTree ()) ->
+                        Maybe (Subset () (\_ => ClosedCafPureEnv mod pureFns))
+checkClosedCafPureEnv mod pureFns =
+  let byOrd = indexElemMap mod.fns (\g => g.fnId.ordinal)
+  in checkMap0 (\ord, _ => case stLookup ord byOrd of
+       Nothing => Nothing
+       Just (Element g gIn) => case decNat g.fnId.ordinal ord of
+         No _ => Nothing
+         Yes ordEq => case checkAll0 (\nd => checkBoolTrue (cafNodePureIn pureFns nd)) g.nodes of
+           Nothing => Nothing
+           Just (Element () nodesOk) =>
+             Just (Element () (g ** (gIn, ordEq, nodesOk)))) pureFns
+
+export
+checkCafAdmissible : (0 mod : UIRModule) -> (pureFns : SumTree ()) ->
+                     (0 envClosed : ClosedCafPureEnv mod pureFns) ->
+                     (fg : FnGraph) -> Maybe (CafAdmissible mod fg)
+checkCafAdmissible mod pureFns envClosed fg = do
+  Element () nonUnit <- checkBoolTrue (fg.retTy /= TUnit)
+  Element () nullary <- matchJustNil fg.rootArgs Refl
+  Element () nodesOk <- checkAll0 (\nd => checkBoolTrue (cafNodePureIn pureFns nd)) fg.nodes
+  Just (MkCafAdmissible pureFns envClosed nodesOk nonUnit nullary)
 
 -- Closed semantic rule algebra over checked graph edits.
 export
@@ -269,12 +360,13 @@ data Rule : (0 place : Maybe LayoutTable) -> (0 at : Phase) -> (0 plain : List N
              (0 nonEmpty : NonEmpty ps) ->
              (0 valid : ValidPullTable before (pullApplyGraph tbl before) ps tbl) ->
              (0 shrinks : LT (countBuilds (pullApplyGraph tbl before)) (countBuilds before)) ->
+             (0 denseLaw : PullDenseLaw) ->
              Rule Nothing PhPostDefunc plain before (pullApplyGraph tbl before)
                (GStep (cong (.fnId) sig) Refl (pullExactFate before tbl valid) [])
-  CafWrapStep : {0 before : FnGraph} ->
+  CafWrapStep : {0 mod : UIRModule} -> {0 before : FnGraph} ->
                 (0 sig : graphSignature (cafWrapGraph before) = graphSignature before) ->
-                (0 nullary : before.rootArgs = Just []) ->
                 (0 noTails : anyList ((== OpTailCall) . (.op)) before.nodes = False) ->
+                (0 wit : CafAdmissible mod before) ->
                 (0 law : let (m, f, r) = cafIds before in
                          CafWrapSteps before.retTy before.root (cafWrapNewRoot before) m f r) ->
                 Rule Nothing PhPostArrays plain before (cafWrapGraph before)
@@ -288,13 +380,6 @@ data Rule : (0 place : Maybe LayoutTable) -> (0 at : Phase) -> (0 plain : List N
                    Rule Nothing PhPostArrays plain before (tailToCallGraph byTerm byRgn edits before)
                      (GStep (cong (.fnId) sig) Refl
                             (tailToCallFate byTerm byRgn edits before) (tailToCallIntros byTerm byRgn edits before))
-
-export
-0 ruleSignature : Rule place p plain before after grp -> graphSignature after = graphSignature before
-ruleSignature (RSeq r1 r2) = trans (ruleSignature r2) (ruleSignature r1)
-ruleSignature (PullStep sig _ _ _ _) = sig
-ruleSignature (CafWrapStep sig _ _ _) = sig
-ruleSignature (TailToCallStep sig _ _ _) = sig
 
 export
 data Edit : (0 place : Maybe LayoutTable) -> (0 at : Phase) -> (0 plain : List Nat) -> (0 f : FnGraph) -> Type where
@@ -356,7 +441,7 @@ finishPullRound {plain} fg0 live exact fusable cands ne tbl =
                   0 lower = replace {p = \n => LT n live} (sym counted) lt
                   0 drops = replace {p = \n => LT (countBuilds after) n} (sym exact) lower
                   0 smaller = replace {p = \g => LT (countBuilds g) (countBuilds fg0)} eqAfter drops
-                  0 rule = PullStep {plain} {before = fg0} {tbl} sigP cands ne valid smaller
+                  0 rule = PullStep {plain} {before = fg0} {tbl} sigP cands ne valid smaller pullDenseSound
               in FusedPullStep after eqAfter rule (length fusable) remaining counted smaller
 
 export
@@ -416,36 +501,39 @@ admitCaf fg result issue = case sameSignatureDec result fg of
   No _ => keep
   Yes sig => issue result Refl sig
 
-wrapNoTails : {0 plain : List Nat} -> (fg : FnGraph) ->
+wrapNoTails : {0 plain : List Nat} -> {0 mod : UIRModule} -> (fg : FnGraph) ->
+              (0 wit : CafAdmissible mod fg) ->
               (0 noTails : anyList ((== OpTailCall) . (.op)) fg.nodes = False) ->
               Edit Nothing PhPostArrays plain fg
-wrapNoTails fg noTails with (fg.rootArgs) proof rEq
-  _ | Just [] = admitCaf fg (cafWrapGraph fg) $ \wrapped, same, sig =>
-    let 0 law = cafWrapSteps fg.retTy fg.root (cafWrapNewRoot fg)
-                  (fst (cafIds fg)) (fst (snd (cafIds fg))) (snd (snd (cafIds fg)))
-    in chainEdit wrapped {eqG = same} (CafWrapStep {before = fg} sig rEq noTails law) keep
-  _ | _ = keep
+wrapNoTails fg wit noTails = admitCaf fg (cafWrapGraph fg) $ \wrapped, same, sig =>
+  let 0 law = cafWrapSteps fg.retTy fg.root (cafWrapNewRoot fg)
+                (fst (cafIds fg)) (fst (snd (cafIds fg))) (snd (snd (cafIds fg)))
+  in chainEdit wrapped {eqG = same} (CafWrapStep {mod} {before = fg} sig noTails wit law) keep
 
-wrapTailResult : {0 plain : List Nat} -> (fg : FnGraph) ->
+wrapTailResult : {0 plain : List Nat} -> {0 mod : UIRModule} -> (fg : FnGraph) ->
+                 (wit : CafAdmissible mod fg) ->
                  (byTerm, byRgn : SumTree TailCallEdit) -> (edits : List TailCallEdit) ->
                  (0 ne : NonEmpty edits) -> (0 sources : All (TailOrigin fg) edits) ->
                  Edit Nothing PhPostArrays plain fg
-wrapTailResult fg byTerm byRgn edits ne sources =
+wrapTailResult fg wit byTerm byRgn edits ne sources =
   case checkValidTailEdits byTerm byRgn edits fg sources of
     Nothing => keep
     Just (Element () valid) => admitCaf fg (tailToCallGraph byTerm byRgn edits fg) $ \out, same, sig =>
       case decideBool (anyList ((== OpTailCall) . (.op)) out.nodes) of
         IsTrue _ => keep
-        IsFalse noTails1 =>
-          let 0 r1 = TailToCallStep {plain} {before = fg} {byTerm} {byRgn} {edits}
-                       sig ne valid (allTailLaws fg.retTy edits)
-          in chainEdit out {eqG = same} r1
-               (replace {p = \g => Edit Nothing PhPostArrays plain g} same (wrapNoTails out noTails1))
+        IsFalse noTails1 => case checkCafAdmissible mod wit.pureFns wit.envClosed out of
+          Nothing => keep
+          Just outWit =>
+            let 0 r1 = TailToCallStep {plain} {before = fg} {byTerm} {byRgn} {edits}
+                         sig ne valid (allTailLaws fg.retTy edits)
+            in chainEdit out {eqG = same} r1
+                 (replace {p = \g => Edit Nothing PhPostArrays plain g} same (wrapNoTails out outWit noTails1))
 
 export
-wrapPureCaf : {0 plain : List Nat} -> (fg : FnGraph) -> Edit Nothing PhPostArrays plain fg
-wrapPureCaf {plain} fg = case decideBool (anyList ((== OpTailCall) . (.op)) fg.nodes) of
-  IsFalse noTails => wrapNoTails fg noTails
+wrapPureCaf : {0 plain : List Nat} -> {0 mod : UIRModule} -> (fg : FnGraph) ->
+              (wit : CafAdmissible mod fg) -> Edit Nothing PhPostArrays plain fg
+wrapPureCaf {plain} fg wit = case decideBool (anyList ((== OpTailCall) . (.op)) fg.nodes) of
+  IsFalse noTails => wrapNoTails fg wit noTails
   IsTrue _ =>
     let edits : Subset (List TailCallEdit) (All (TailOrigin fg))
         edits = runST (\s => do
@@ -466,13 +554,7 @@ wrapPureCaf {plain} fg = case decideBool (anyList ((== OpTailCall) . (.op)) fg.n
       Element (e :: es) sources =>
         let byTerm = foldl (\m, ed => stInsert ed.termId.ordinal ed m) STLeaf (e :: es)
             byRgn = foldl (\m, ed => stInsert ed.rgnId.ordinal ed m) STLeaf (e :: es)
-        in wrapTailResult fg byTerm byRgn (e :: es) IsNonEmpty sources
-
--- General projection and dead-code elimination run uniformly in Rewrite.Body.
-export
-simplifyAfterArrays : (hw : HwTarget) -> (cfg : OptNotesConfig) -> (m : UIRModule) ->
-                      Either RewriteError (Simplified hw cfg m)
-simplifyAfterArrays hw cfg m = rewriteRows hw cfg m (copied hw m)
+        in wrapTailResult fg wit byTerm byRgn (e :: es) IsNonEmpty sources
 
 export
 useEdit : Edit place p plain f -> Lazy r ->

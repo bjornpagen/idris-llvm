@@ -174,6 +174,7 @@ mutual
   eqError (LexFail fc1 x1) (LexFail fc2 x2) = fc1 == fc2 && x1 == x2
   eqError (ParseFail xs1) (ParseFail xs2) = xs1 == xs2
   eqError (ModuleNotFound fc1 x1) (ModuleNotFound fc2 x2) = fc1 == fc2 && x1 == x2
+  eqError (ModuleCycle fc x xs) (ModuleCycle fc' y ys) = fc == fc' && x == y && xs == ys
   eqError (InternalError x1) (InternalError x2) = x1 == x2
   eqError (Unsupported fc1 r1) (Unsupported fc2 r2) = fc1 == fc2 && r1 == r2
   eqError (UserError x1) (UserError x2) = x1 == x2
@@ -494,6 +495,27 @@ cantPair msg fc gam env l r = withCtxt gam $ do
   l' <- pshow env l
   r' <- pshow env r
   atLoc fc (hsep [reflow msg <+> colon, l', "and", r' <+> dot])
+
+||| The checker prints these together. A compiler can report them in separate fields.
+export
+refusalDetails : CheckerRefusal -> (String, String)
+refusalDetails (RefusedPragma p why) =
+  let (reason, hint) = purpose why in ("the pragma %" ++ Pragma.spelling p ++ " " ++ reason, hint)
+  where
+    foreignExport : (String, String)
+    foreignExport = ("names a function for a foreign language to call, and this compiler has no foreign interface",
+                     "remove the foreign export pragma; foreign code cannot call into Idris in this compiler.")
+    purpose : Refused kw -> (String, String)
+    purpose RunsScript = ("runs an explicit elaborator script, which this compiler does not support",
+                          "write the generated definitions directly instead of running elaborator reflection.")
+    purpose Exports = foreignExport
+    purpose ExportsByOldName = foreignExport
+    purpose Starts = ("names an expression for a REPL session to run, and this compiler runs no REPL",
+                      "define `main : IO ()` instead of a `%start` REPL entry point.")
+refusalDetails (RefusedElab op) = ("unsupported elaborator operation " ++ show op,
+                                    "use a pure expression macro with supported elaborator operations.")
+refusalDetails (Script p _) = ("the package field `\{propertySpelling p}` runs a shell script, which this compiler does not run",
+                               "remove the package build hook and run build steps outside the `.ipkg` file.")
 
 mutual
   inStage : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
@@ -839,31 +861,13 @@ mutual
              <+> (if others == 0 then emptyDoc else pretty "... (\{show others} others)")
   perrorRaw (ModuleNotFound fc ns)
       = atLoc fc ("Module" <++> pretty ns <++> reflow "not found")
+  perrorRaw (ModuleCycle fc first via)
+      = atLoc fc (pretty ("Module imports form a cycle: " ++ joinBy " -> " (map show (first :: via ++ [first]))))
   perrorRaw (InternalError str) = pure $ (reflow "INTERNAL ERROR" <+> colon) <++> pretty str
   perrorRaw (Unsupported fc r)
-      = pure $ !(atLoc fc (pretty ("unsupported: " ++ refusal r) <+> dot))
-          <+> line <+> reflow ("Suggestion: " ++ guidance r)
-    where
-      -- Why the pragma is refused: what it would have the checker do.
-      reason : Refused p -> String
-      reason RunsScript = "runs an explicit elaborator script, which this compiler does not support"
-      reason Exports = "names a function for a foreign language to call, and this compiler has no foreign interface"
-      reason ExportsByOldName = "names a function for a foreign language to call, and this compiler has no foreign interface"
-      reason Starts = "names an expression for a REPL session to run, and this compiler runs no REPL"
-
-      refusal : CheckerRefusal -> String
-      refusal (RefusedPragma p why) = "the pragma %" ++ Pragma.spelling p ++ " " ++ reason why
-      refusal (RefusedElab op) = "unsupported elaborator operation " ++ show op
-      refusal (Script p _)
-          = "the package field `\{propertySpelling p}` runs a shell script, which this compiler does not run"
-
-      guidance : CheckerRefusal -> String
-      guidance (RefusedPragma _ RunsScript) = "write the generated definitions directly instead of running elaborator reflection."
-      guidance (RefusedElab _) = "use a pure expression macro with supported elaborator operations."
-      guidance (RefusedPragma _ Exports) = "remove the foreign export pragma; foreign code cannot call into Idris in this compiler."
-      guidance (RefusedPragma _ ExportsByOldName) = "remove the foreign export pragma; foreign code cannot call into Idris in this compiler."
-      guidance (RefusedPragma _ Starts) = "define `main : IO ()` instead of a `%start` REPL entry point."
-      guidance (Script _ _) = "remove the package build hook and run build steps outside the `.ipkg` file."
+      = let (what, hint) = refusalDetails r in
+        pure $ !(atLoc fc (pretty ("unsupported: " ++ what) <+> dot))
+          <+> line <+> reflow ("Suggestion: " ++ hint)
   perrorRaw (UserError str) = pure $ pretty str
   perrorRaw (BadMultiline fc str)
     = atLoc fc (reflow "While processing multi-line string" <+> dot <++> pretty str <+> dot)

@@ -58,7 +58,10 @@ TTC Namespace where
 export
 TTC ModuleIdent where
   toBuf = toBuf . unsafeUnfoldModuleIdent
-  fromBuf = Core.map unsafeFoldModuleIdent $ fromBuf
+  fromBuf = do
+    parts@(_ :: _) <- the (Core (List Ident)) fromBuf
+      | [] => corrupt "ModuleIdent"
+    pure (unsafeFoldModuleIdent parts)
 
 export
 TTC VirtualIdent where
@@ -1136,8 +1139,8 @@ frozenDefinition gam mult n (PMDef pi args body)
                              case cs of
                                   Nothing => tag 0
                                   Just cs' => do tag 1; writeCounted writeClausePos cs'
-frozenDefinition gam _ _ (Guess tm envb cs)
-    = pure ((\t => do tag 8; writePos t; toBuf envb; toBuf cs) <$> freeze tm)
+frozenDefinition gam _ n (Guess _ _ _)
+    = throw (InternalError ("Cannot serialize unresolved Guess for " ++ show n))
 frozenDefinition gam _ _ None = pure (pure (tag 0))
 frozenDefinition gam _ _ (ExternDef a) = pure (pure (do tag 2; toBuf a))
 frozenDefinition gam _ _ (ForeignDef a cs) = pure (pure (do tag 3; toBuf a; toBuf cs))
@@ -1186,27 +1189,22 @@ readDefinition r a
            12 => pure (Hole !fromBuf ImplicitBinder)
            13 => pure (Hole !fromBuf WrittenGoal)
            7 => [| BySearch fromBuf (refName r) |]
-           8 => do tm <- Stored.decode zero <$> readRoot a zero
-                   [| Guess (pure tm) fromBuf fromBuf |]
+           8 => corrupt "Def.Guess"
            9 => pure ImpBind
            10 => pure Context.Delayed
            11 => UniverseLevel <$> fromBuf
            _ => corrupt "Def"
 
--- A solved hole can occur in a proof's signature. Its dependencies and
--- coverage remain observable after reload even when its name is generated.
+-- Preserve full type, dependencies and coverage on every saved definition
+-- (including generated `MN`/`PV` helpers and open holes) so cold and warm
+-- checking observe identical declaration facts after TTC reload.
 frozenGlobal : {auto b : BinCursor} -> {auto sp : Spelling} ->
                Context -> GlobalDef -> Core (FrozenTerms, (Pos [], Core (), CoveringAt))
 frozenGlobal gam gdef
-    = do let keep = case gdef.definition of
-                      PMDef info _ _ => isSolution info.holeInfo || isUserName gdef.fullname
-                      _ => isUserName gdef.fullname
-         let ty = if keep then gdef.type else Erased (location gdef) Placeholder
-         defAt <- frozenDefinition gam (multiplicity gdef) (fullname gdef) (definition gdef)
-         let cov = if keep then (totality gdef).isCovering else IsCovering
-         pure (frozenArena (do tyAt <- freeze ty
+    = do defAt <- frozenDefinition gam (multiplicity gdef) (fullname gdef) (definition gdef)
+         pure (frozenArena (do tyAt <- freeze gdef.type
                                d <- defAt
-                               c <- frozenCovering cov
+                               c <- frozenCovering (totality gdef).isCovering
                                pure (tyAt, d, c)))
 
 ||| What a definition belongs to (`Belonging`), as its file holds it: the
@@ -1319,4 +1317,4 @@ decodeFrozenEntry tracer (Coded (MkFileOrigin _ _ tables _) name bin)
     = do def <- readWhole "definition" bin (\b => readGlobal {ids = tables} (ReadFrozen tracer))
          unless (name == def.fullname) (corrupt "TTC definition identity")
          pure def
-decodeFrozenEntry _ (Decoded binding) = pure (either id snd binding)
+decodeFrozenEntry _ (Decoded _) = throw (InternalError "decodeFrozenEntry: expected Coded TTC entry, got Decoded")

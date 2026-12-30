@@ -168,9 +168,9 @@ compactFnArenaST arena removedBS = do
 -- Canonical tail-call demotion (`InstTailCall fn` -> `InstCall fn` + `InstReturn`).
 -- Single source of truth replacing duplicate demoters across Borrow, Perceus, Tail, FrameCycles.
 export
-demoteTailCallST : STFnArena s -> RegionId -> UOpId -> FnId -> List UOpId -> ST s UOpId
-demoteTailCallST arena rid termId callee args = do
-  callId <- appendFreshStmtST arena arena.retTy rid args (InstCall callee) {result = Refl}
+demoteTailCallST : STFnArena s -> RegionId -> UOpId -> FnId -> Ty -> List UOpId -> ST s UOpId
+demoteTailCallST arena rid termId callee retTy args = do
+  callId <- appendFreshStmtST arena retTy rid args (InstCall callee) {result = Refl}
   whenJustST !(lookupRegionST arena rid) (\rn => putRegionST arena ({ stmts := rn.stmts ++ [callId] } rn))
   putNodeST arena (mkTermNode termId rid [callId] InstReturn).node
   pure callId

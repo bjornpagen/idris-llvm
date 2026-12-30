@@ -3,6 +3,16 @@ module Sequence
 
 %default total
 
+privateTag : Nat
+privateTag = 17
+
+secretOffset : Nat
+secretOffset = 3
+
+export
+privateEquationTag : Nat
+privateEquationTag = privateTag + secretOffset
+
 public export
 data Packet : Type -> Nat -> Type where
   Empty : Packet a Z

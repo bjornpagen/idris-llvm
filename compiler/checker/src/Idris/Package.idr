@@ -20,7 +20,7 @@ import Libraries.Data.StringMap
 import Libraries.Data.WithDefault
 import Libraries.Text.Bounded
 import Libraries.Text.PrettyPrint.Prettyprinter
-import Libraries.Utils.Path
+import System.Path
 
 import Idris.CommandLine
 import Idris.Error
@@ -61,9 +61,7 @@ data DescField  : Type where
   -- package being built is a request to execute it.
   PUnsupported  : FC -> CheckerRefusal -> DescField
 
---------------------------------------------------------------------------------
 -- Compact `.ipkg` Lexer & Recursive-Descent Parser over `SourceBuf`
---------------------------------------------------------------------------------
 
 data PkgTokKind
   = PKEq | PKIdent String | PKDotIdent (List1 String) | PKProp Property String
@@ -205,23 +203,25 @@ parseBoundOne ts = pkgErr "Expected version bound" ts
 
 parseBounds : (Int, Int) -> List PkgTok -> Either ParsingError (PkgVersionBounds, (Int, Int), List PkgTok)
 parseBounds defEnd ts = case ts of
-  (MkPkgTok k _ _ :: _) => if isBoundOp k then do
-      (b0, e0, r0) <- parseBoundOne ts
-      (bs, e1, r1) <- more b0 e0 r0
-      bnds <- applyBounds bs anyBounds r1
-      Right (bnds, e1, r1)
-    else Right (anyBounds, defEnd, ts)
-  [] => Right (anyBounds, defEnd, [])
+  (MkPkgTok PKLte _ _ :: _) => parseAll
+  (MkPkgTok PKGte _ _ :: _) => parseAll
+  (MkPkgTok PKLt _ _ :: _) => parseAll
+  (MkPkgTok PKGt _ _ :: _) => parseAll
+  (MkPkgTok PKEqOp _ _ :: _) => parseAll
+  _ => Right (anyBounds, defEnd, ts)
   where
-    isBoundOp : PkgTokKind -> Bool
-    isBoundOp PKLte = True; isBoundOp PKGte = True; isBoundOp PKLt = True
-    isBoundOp PKGt = True; isBoundOp PKEqOp = True; isBoundOp _ = False
-
     more : List PkgBound -> (Int, Int) -> List PkgTok -> Either ParsingError (List PkgBound, (Int, Int), List PkgTok)
     more acc lastE (MkPkgTok PKAndOp _ _ :: r) = do
       (bn, en, r') <- parseBoundOne r
       more (acc ++ bn) en r'
     more acc lastE r = Right (acc, lastE, r)
+
+    parseAll : Either ParsingError (PkgVersionBounds, (Int, Int), List PkgTok)
+    parseAll = do
+      (b0, e0, r0) <- parseBoundOne ts
+      (bs, e1, r1) <- more b0 e0 r0
+      bnds <- applyBounds bs anyBounds r1
+      Right (bnds, e1, r1)
 
 parseSep : (List PkgTok -> Either ParsingError (a, List PkgTok)) -> List PkgTok -> Either ParsingError (List a, List PkgTok)
 parseSep item ts = do
@@ -248,20 +248,13 @@ parseField fname (MkPkgTok (PKProp p _) start end :: ts) =
   in case p of
     PropPackage     => pkgErr "Expected property" (MkPkgTok (PKProp p "") start end :: ts)
     PropLangVersion => do (bnds, e, r) <- parseBounds end ts; Right (PLangVersions (fcSpan fname start e) bnds, r)
-    PropAuthors     => strField describes ts
-    PropMaintainers => strField describes ts
-    PropLicense     => strField describes ts
-    PropBrief       => strField describes ts
-    PropReadme      => strField describes ts
-    PropHomepage    => strField describes ts
-    PropSourceLoc   => strField describes ts
-    PropBugTracker  => strField describes ts
-    PropOptions     => strField POpts ts
-    PropOpts        => strField POpts ts
-    PropSourceDir   => strField PSourceDir ts
-    PropDataDir     => strField PDataDir ts
-    PropBuildDir    => strField PBuildDir ts
-    PropOutputDir   => strField POutputDir ts
+    PropAuthors     => strField describes ts; PropMaintainers => strField describes ts
+    PropLicense     => strField describes ts; PropBrief       => strField describes ts
+    PropReadme      => strField describes ts; PropHomepage    => strField describes ts
+    PropSourceLoc   => strField describes ts; PropBugTracker  => strField describes ts
+    PropOptions     => strField POpts ts;     PropOpts        => strField POpts ts
+    PropSourceDir   => strField PSourceDir ts;  PropDataDir     => strField PDataDir ts
+    PropBuildDir    => strField PBuildDir ts;   PropOutputDir   => strField POutputDir ts
     PropPrebuild    => strField (script PropPrebuild BeforeBuild) ts
     PropPostbuild   => strField (script PropPostbuild AfterBuild) ts
     PropPreinstall  => strField (script PropPreinstall BeforeInstall) ts
@@ -369,10 +362,12 @@ addFields setSrc xs desc = do
   when setSrc $ setSourceDir (sourcedir added)
   ms <- get ParsedMods
   mmod <- get MainMod
-  pure $
-    { modules := !(traverse toSource ms)
-    , mainmod := !(traverseOpt toSource mmod)
-    } added
+  if setSrc
+    then pure $
+      { modules := !(traverse toSource ms)
+      , mainmod := !(traverseOpt toSource mmod)
+      } added
+    else pure added
   where
     toSource : (FC, ModuleIdent) -> Core (ModuleIdent, String)
     toSource (loc, ns) = pure (ns, !(nsToSource loc ns))
@@ -400,9 +395,7 @@ parsePkgFile setSrc file = do
               throw (UserError (show doc))
     addFields setSrc fs (initPkgDesc pname)
 
---------------------------------------------------------------------------------
---          Dependency Resolution
---------------------------------------------------------------------------------
+-- Dependency Resolution
 
 -- Choices of packages that no solution has together, and a requirement that
 -- fails under them, with the version found for it.
@@ -444,7 +437,10 @@ addDeps pkg = do
     requires : PackageDir -> Core (List Depends)
     requires p = do
       let file = p.dir </> p.name <.> "ipkg"
-      True <- coreLift (exists file) | False => pure []
+      Right h <- coreLift (openFile file Read)
+        | Left FileNotFound => pure []
+        | Left err => throw (FileErr file err)
+      coreLift (closeFile h)
       (.depends) <$> parsePkgFile False file
 
     -- The shortest way from the package to one that asks for `want`, each
@@ -502,17 +498,25 @@ addDeps pkg = do
             (_, q :: qs) => tryAll here.choices q qs
             (_, []) => pure (Left here)
 
---------------------------------------------------------------------------------
---          Processing Options
---------------------------------------------------------------------------------
+-- Processing Options
 
-processOptions : {auto c : Ref Ctxt Defs} ->
-                 Maybe (FC, String) -> Core ()
-processOptions Nothing = pure ()
-processOptions (Just (fc, opts))
-    = do let Right clopts = getOpts (words opts)
-                | Left err => throw (GenericMsg fc err)
-         preOptions clopts
+processPackageOptions : {auto c : Ref Ctxt Defs} ->
+                        PkgDesc -> Core (List Depends)
+processPackageOptions pkg = case pkg.options of
+  Nothing => pure []
+  Just (fc, opts) => do
+    let Right clopts = getOpts (words opts) | Left err => throw (GenericMsg fc err)
+    go fc clopts [] []
+  where
+    go : FC -> List CLOpt -> List Depends -> List CLOpt -> Core (List Depends)
+    go _ [] deps rest = preOptions (reverse rest) *> pure (reverse deps)
+    go fc (PkgPath p :: xs) deps rest = go fc xs (MkDepends p anyBounds :: deps) rest
+    go fc (x@(SourceDir d) :: xs) deps rest = do
+      when (cleanPath d /= cleanPath (fromMaybe "" pkg.sourcedir)) $
+        throw (GenericMsg fc ("package opts sets --source-dir " ++ d ++
+                              " after sourcedir was resolved; use the sourcedir field"))
+      go fc xs deps (x :: rest)
+    go fc (x :: xs) deps rest = go fc xs deps (x :: rest)
 
 ||| Emit captured warnings from inner scope and clear them
 ||| afterwards (to avoid emitting them in some unrelated
@@ -566,22 +570,23 @@ buildPackage file bindings = do
   assertIdrisCompatibility pkg
   whenJust pkg.builddir setBuildDir
   setOutputDir pkg.outputdir
-  processOptions pkg.options
-  withWarnings $ addDeps pkg
+  extraDeps <- processPackageOptions pkg
+  let pkg' = { depends $= (++ extraDeps) } pkg
+  withWarnings $ addDeps pkg'
   bindings
-  case pkg.executable of
+  case pkg'.executable of
     Nothing => do
-      buildAll (packageModules pkg)
-      pure (pkg, Nothing)
+      buildAll (packageModules pkg')
+      pure (pkg', Nothing)
     Just exe => do
-      let Just (entry, source) = pkg.mainmod
+      let Just (entry, source) = pkg'.mainmod
         | Nothing => throw (UserError "A package executable requires a main module")
       dirs <- getDirs
       let out = fromMaybe (dirs.build_dir </> "exec") dirs.output_dir
-      world <- buildMain entry source pkg.modules
+      world <- buildMain entry source pkg'.modules
       Right _ <- coreLift (mkdirAll out) | Left err => throw (FileErr out err)
       cwd <- getWorkingDir
-      pure (pkg, Just (MkPackageProgram world (cwd </> source) (cwd </> out </> exe)))
+      pure (pkg', Just (MkPackageProgram world (cwd </> source) (cwd </> out </> exe)))
 
 -- Each install writes a folder of its own, "$T.1", "$T.2" and so on, and one
 -- rename replaces the file "$T", which says which is current: a package is always
@@ -600,12 +605,12 @@ install pkg src ttcDir = do
       sh """
         N=\{escapeArg new}; O=$T.$(cat "$T" 2>/dev/null); P="${T%/*}/"\{escapeArg pkg.name}.ipkg
         if diff -r "$O" "$N" >/dev/null 2>&1 && diff "$P" "$N.ipkg" >/dev/null 2>&1; then /bin/rm -rf "$N" "$N.ipkg"; exit; fi
-        printf %s "${N##*.}" > "$N.now" && /bin/mv -f "$N.now" "$T" || exit 1
         /bin/mv -f "$N.ipkg" "$P" || exit 1
+        printf %s "${N##*.}" > "$N.now" && /bin/mv -f "$N.now" "$T" || exit 1
         /bin/mv "$O" "$O.old" 2>/dev/null && /bin/rm -rf "$O.old"; :
         """
     | Right _ => pure ()
-  sh "N=\{escapeArg new}; /bin/rm -rf \"$N\" \"$N.ipkg\" \"$N.now\"; /bin/rmdir \"${T%/*}\" 2>/dev/null; :" *> throw err
+  sh "N=\{escapeArg new}; [ \"$(cat \"$T\" 2>/dev/null)\" = \"${N##*.}\" ] || /bin/rm -rf \"$N\"; /bin/rm -rf \"$N.ipkg\" \"$N.now\"; /bin/rmdir \"${T%/*}\" 2>/dev/null; :" *> throw err
   where
     sh : String -> Core String
     sh cmd = do

@@ -7,7 +7,7 @@ import public Core.Options.Log
 import Core.Trace
 import Core.TT
 
-import Libraries.Utils.Path
+import System.Path
 import Idris.Package.Types
 import Idris.Syntax.Pragmas
 

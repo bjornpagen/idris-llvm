@@ -367,11 +367,11 @@ combineReads ReadsState LocalCredits = LocalCredits
 combineReads ReadsState _ = ReadsState
 combineReads LocalCredits _ = LocalCredits
 
-localRead : Instruction -> Maybe Mobility
-localRead ins = case ins of
+localRead : UOpNode -> Maybe Mobility
+localRead n = case n.instr of
   InstConst _ => Just StableRead
   InstAlu op => if aluRequiresNonZero op then Nothing else Just StableRead
-  InstCast c => if castNeedsFinite c then Nothing else Just StableRead
+  InstCast c => if castNeedsGuard c n.ty then Nothing else Just StableRead
   InstWhere => Just StableRead
   InstTag => Just StableRead
   InstField _ _ _ => Just StableRead
@@ -464,7 +464,7 @@ computeMotionST mod cg = do
           Just (Inside k) => scan facts m ((k, n.src) :: calls) ns
           Just (Returns r) => scan facts (combineReads m r) calls ns
           _ => pure Nothing
-      Nothing => case localRead n.instr of
+      Nothing => case localRead n of
         Just r => scan facts (combineReads m r) calls ns
         Nothing => pure Nothing
 
@@ -498,7 +498,7 @@ moveAcrossCallST (Summary plain totalFns) fg body = do
       canMove inside nd = case nd.instr of
         InstJump to => testBitST inside to
         InstCall fn => map permit (returned totalFns fn)
-        _ => pure (permit (localRead nd.instr))
+        _ => pure (permit (localRead nd))
   pure (Just (safe, canMove))
 
 -- For both x || r and x && r the absorbing bit determines the operation,
@@ -546,17 +546,39 @@ lowerBoolAccumInFnST layouts motion fg = do
         let True = length c.src == arity && c.ty == TBool | False => pure Nothing
         subBS <- computeDescRgnsST arena.rgnMap fg.regions rCap c.home
         Just callRn <- lookupRegionST arena c.home | Nothing => pure Nothing
-        afterSet <- newSTBitSet nCap
-        forEachST (stmtsAfter c.nodeId callRn.stmts) (setBitST afterSet)
+        let (beforeStmts, tailStmts) = case break (== c.nodeId) callRn.stmts of
+              (bs, _ :: ts) => (bs, ts)
+              _             => ([], stmtsAfter c.nodeId callRn.stmts)
+        beforeSet <- newSTBitSet nCap
+        forEachST beforeStmts (setBitST beforeSet)
+        seedVec <- newSTVec 16
+        forEachST (callRn.term :: tailStmts) (ignore . pushSTVec seedVec)
+        forEachST fg.nodes (\n =>
+          whenST (n.home /= c.home && !(testBitST subBS n.home)) $
+            forEachST n.src (ignore . pushSTVec seedVec))
+        seeds <- toListSTVec seedVec
+        Right afterUsed <- visitOnceCheckedST nCap seeds (\u =>
+          ifST (u == c.nodeId || !(testBitST beforeSet u)) (pure []) $ do
+            Just n <- lookupNodeST arena u | Nothing => pure []
+            pure (if n.home == c.home then n.src else []))
+          | Left _ => pure Nothing
         -- Another self-call anywhere in the subtree blocks the arm.
-        -- Only the part after this call must move and have a unique exit.
+        -- Only the part after this call (and any floating c.home node used
+        -- after it) must move and have a unique exit.
         let inspect : ExitScan -> UOpNode -> ST s ExitScan
             inspect BlockedExit _ = pure BlockedExit
             inspect seen nd = do
               True <- testBitST subBS nd.home | False => pure seen
-              let False = nd.nodeId /= c.nodeId && nd.instr == InstCall fg.fnId | True => pure BlockedExit
-              True <- ifST (nd.home /= c.home || nd.nodeId == callRn.term)
-                           (pure True) (testBitST afterSet nd.nodeId) | False => pure seen
+              let False = nd.nodeId == c.nodeId | True => pure seen
+              let False = nd.instr == InstCall fg.fnId | True => pure BlockedExit
+              -- An earlier binding can supply a value to the suffix without
+              -- moving the operation that computed it across the call.
+              True <- ifST (nd.home /= c.home)
+                           (pure True)
+                           (ifST !(testBitST beforeSet nd.nodeId)
+                                 (pure False)
+                                 (memberVisited afterUsed nd.nodeId))
+                | False => pure seen
               True <- canMove subBS nd | False => pure BlockedExit
               let OpReturn = nd.op | _ => pure seen
               pure (case seen of NoExit => OneExit nd; _ => BlockedExit)
@@ -772,9 +794,20 @@ lowerSelfST f _ = do
   forEachST edges (\n => putNodeST arena (mkTermNode n.nodeId n.home n.src (InstJump body.rgnId)).node)
   Just <$> freezeFnArenaST arena
 
+public export
+record TailOutput (0 input : UIRModule) where
+  constructor MkTailOutput
+  nextFn : Bound Functions
+  outFns : List FnGraph
+  delta  : DeltaRow input.fns outFns
+
+public export
+tailModule : (m : UIRModule) -> TailOutput m -> UIRModule
+tailModule m out = MkUIRModule m.roots out.nextFn m.sums m.closures out.outFns
+
 export
 runTailPassWithNotes : OptNotesConfig -> LayoutTable -> (mod1 : UIRModule) ->
-                       Either VerifyError (BodyExtension (\f => Verdict (recurs f = False) (Recurrent f)) mod1, TailStats, List OptNote)
+                       Either VerifyError (TailOutput mod1, TailStats, List OptNote)
 runTailPassWithNotes cfg layouts mod1 = runST (\s => do
     cg <- computeCallGraphST {s} mod1
     multi <- newSTBitSet mod1.nextFn
@@ -811,12 +844,27 @@ runTailPassWithNotes cfg layouts mod1 = runST (\s => do
               Nothing <- lowerAccumInFnST CountedResult f | Just (_, g) => emit ({ accumLoopsLowered $= S }) g
               Nothing <- lowerBoolAccumInFnST layouts motion f | Just g => emit ({ accumLoopsLowered $= S }) g
               maybe (pure Nothing) (emit ({ selfLoopsLowered $= S })) !(lowerSelfST f edge)
-    Right done <- selectBodies {stable = \f => recurs f = False} {task = \f => Recurrent f} mod1 tailGate lower
-      | Left err => pure (Left err)
-    -- New workers follow their entries and never enter this input sweep.
-    extra <- readSTRef workers
+        walk : (fs : List FnGraph) -> ST s (Either VerifyError (outFns : List FnGraph ** DeltaRow fs outFns))
+        walk [] = do
+          extra <- readSTRef workers
+          pure $ case extra of
+            [] => Right ([] ** DeltaNil)
+            _  => Right (reverse extra ** DeltaAdd)
+        walk (f :: fs) = case !(tailGate f) of
+          Reuse _ => do
+            Right (ys ** tl) <- walk fs | Left err => pure (Left err)
+            pure (Right (f :: ys ** DeltaKeep tl))
+          Run edge => do
+            mEdited <- lower f edge
+            case mEdited of
+              Nothing => do
+                Right (ys ** tl) <- walk fs | Left err => pure (Left err)
+                pure (Right (f :: ys ** DeltaKeep tl))
+              Just g => case sameSignatureDec g f of
+                No _ => pure (Left (ErrInFunction f.fnName (ErrBadRootRegion g.root)))
+                Yes _ => do
+                  Right (ys ** tl) <- walk fs | Left err => pure (Left err)
+                  pure (Right (g :: ys ** DeltaReplace tl))
+    Right (outFns ** delta) <- walk mod1.fns | Left err => pure (Left err)
     end <- readSTRef next
-    let ext = case extra of
-                [] => SameSpace done
-                _  => ExtendedSpace end done (reverse extra)
-    pure (Right (ext, !(readSTRef stats), !(readOptNotesST noteLog))))
+    pure (Right (MkTailOutput end outFns delta, !(readSTRef stats), !(readOptNotesST noteLog))))

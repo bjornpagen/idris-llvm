@@ -8,20 +8,32 @@ llvm=$IDRIS_LLVM_ROOT/.toolchain/llvm/bin
 references() {
   "$llvm/llvm-nm" --no-llvm-bc --undefined-only --just-symbol-name "$1"
 }
-"$llvm/clang" -O2 -c "$src/calls.c" -o calls.o
+"$llvm/clang" -O2 -c "$src/support/calls.c" -o calls.o
 references calls.o > entries
 for suffix in enter held leave; do grep -Eq "^_?idris_rt_peak_$suffix$" entries; done
 ./prog > Grown.idr
 cp "$src/Consumer.idr" Main.idr
-"$cc" "$@" --tool-processes=1 --save-request=tree.uir Main.idr -o tree
+"$cc" "$@" --tool-processes=1 --save-request=exe.uir Main.idr -o tree
 ./tree
-# Replay the exact checked translation against source and package prefix.
-"$cc" "$@" --emit=obj --replay-request=tree.uir Main.idr -o tree.o
-# Trailing-byte replay must refuse without writing an object file.
+# The executable request includes the delivery choice. Only the exact
+# object request may produce tree.o, even from the same source and prefix.
+refuse() {
+  request=$1; shift
+  if "$cc" "$@" --emit=obj --replay-request="$request" Main.idr -o tree.o >diag 2>&1; then exit 1; fi
+  grep -Fq "request differs from the current checked translation: $request" diag
+}
+refuse exe.uir "$@"
+test ! -e tree.o
+"$cc" "$@" --emit=obj --save-request=tree.uir Main.idr -o tree.o
+mv tree.o tree.o.original
+# Keep the destination fixed so only the trailing byte invalidates replay.
 cp tree.uir tree.bad.uir && printf '\000' >> tree.bad.uir
-if "$cc" "$@" --emit=obj --replay-request=tree.bad.uir Main.idr -o tree.bad.o >/dev/null 2>&1 || [ -e tree.bad.o ]; then exit 1; fi
+refuse tree.bad.uir "$@"
+test ! -e tree.o
+"$cc" "$@" --emit=obj --replay-request=tree.uir Main.idr -o tree.o
 cp tree.o tree.o.before
-if "$cc" "$@" --emit=obj --replay-request=tree.bad.uir Main.idr -o tree.o >/dev/null 2>&1 || ! cmp -s tree.o.before tree.o; then exit 1; fi
+refuse tree.bad.uir "$@"
+cmp tree.o.before tree.o
 references tree.o > refs
 # Checked increments are calls. Release increments now expand in the
 # emitter. Witness the large body in both via the actual allocation sites.

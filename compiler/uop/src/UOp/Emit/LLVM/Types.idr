@@ -9,11 +9,14 @@ import Control.Monad.Identity
 import Array
 import Front
 import Data.Bits
+import Data.DPair
 import Data.Fin
 import Data.List
+import Data.List1
 import Data.List.Elem
 import Data.Maybe
 import Data.String
+import Decidable.Equality
 import Linear.ST
 import Linear.String.Iterator as StrIter
 import UOp.Arena
@@ -183,8 +186,11 @@ translateLlvmTyListM onSum (t :: ts) = do
   map (map (lt ::)) (translateLlvmTyListM onSum ts)
 
 ||| Single-lookup physical type and pointer-fact resolver bound to `phys`.
+||| Reads cached recursive `PtrFacts` directly for `TSum` (no recomputation).
 export
 resolvePhysTy : PhysSumTable order -> Ty -> Either VerifyError (LlvmTy, PtrFacts)
+resolvePhysTy (MkPhysSumTable sv) (TSum sid) =
+  maybe (Left (ErrOpenType (TSum sid))) Right (lookupSealedSum sv sid)
 resolvePhysTy (MkPhysSumTable sv) ty = do
   let tbl = sealedSumTable sv
   lt <- runIdentity (translateLlvmTyM (\sid => Id $ maybe (Left (ErrOpenType (TSum sid))) (Right . Builtin.fst) (lookupSealedSum sv sid)) ty)
@@ -272,8 +278,7 @@ nullPtr = mkConst lPtr "null"
 
 public export
 nullOptionVal : Ty -> LlvmVal
-nullOptionVal TBig = mkConstInt 64 0
-nullOptionVal _    = nullPtr
+nullOptionVal pty = if nullOptionIsInt64 pty then mkConstInt 64 0 else nullPtr
 
 public export
 zeroVal : LlvmTy -> LlvmVal
@@ -378,17 +383,18 @@ showLinkage LinkInternal dso = if dso then "internal dso_local " else "internal 
 showLinkage LinkHidden   dso = if dso then "dso_local hidden " else "hidden "
 showLinkage LinkExported dso = if dso then "dso_local " else ""
 
-||| Required C-ABI small-integer extensions. Kept separate from declaration-only
-||| attributes so call sites ALWAYS keep `zeroext`/`signext` and NEVER receive
+||| Required C-ABI attributes. Kept separate from declaration-only
+||| attributes so call sites keep `sret`, `zeroext` and `signext` and never receive
 ||| `allocptr`, `readonly`, `captures(none)`, `noalias`, `dereferenceable`, or `range`.
 public export
-data AbiExt = ExtNone | ExtZExt | ExtSExt
+data AbiExt = ExtNone | ExtZExt | ExtSExt | ExtSRet LlvmTy
 
 public export
 Eq AbiExt where
   ExtNone == ExtNone = True
   ExtZExt == ExtZExt = True
   ExtSExt == ExtSExt = True
+  (ExtSRet t) == (ExtSRet u) = t == u
   _       == _       = False
 
 public export
@@ -396,6 +402,7 @@ showAbiExt : AbiExt -> String
 showAbiExt ExtNone = ""
 showAbiExt ExtZExt = "zeroext"
 showAbiExt ExtSExt = "signext"
+showAbiExt (ExtSRet t) = "sret(" ++ showLlvmTy t ++ ")"
 
 public export
 rustExtToAbi : RustExtension -> AbiExt
@@ -547,35 +554,37 @@ targetBaseFnAttrs opts =
        , (True, "\"warn-stack-size\"=\"0\"")
        , (opts.target.prefer256BitVec, "\"prefer-vector-width\"=\"256\"") ]
 
-||| Unified per-function signature computed once in `PlanIndex`.
+||| Unified per-function signature computed once in `PlanIndex`, indexed by
+||| the exact sealed `UIRModule` whose `fns` contains `fg`.
 ||| Drives body parameters, return attributes, calling convention, linkage,
 ||| cross-CGU declarations, worker call checks, and Wasm wrappers.
 export
-data FnEmitSig : Type where
-  Resolved : FnGraph -> String -> CallConv -> RetAbi -> List FnParamSpec ->
-             FnOptTier -> Bool -> LocalFnAttrs -> FnLinkage -> FnEmitSig
+data FnEmitSig : (0 m : UIRModule) -> Type where
+  Resolved : {0 m : UIRModule} -> (fg : FnGraph) -> (0 inMod : Elem fg m.fns) ->
+             String -> CallConv -> RetAbi -> List FnParamSpec ->
+             FnOptTier -> Bool -> LocalFnAttrs -> FnLinkage -> FnEmitSig m
 
 namespace FnEmitSig
-  export (.graph) : FnEmitSig -> FnGraph
-  (.graph) (Resolved v _ _ _ _ _ _ _ _) = v
-  export (.globalRef) : FnEmitSig -> String
-  (.globalRef) (Resolved _ v _ _ _ _ _ _ _) = v
-  export (.cc) : FnEmitSig -> CallConv
-  (.cc) (Resolved _ _ v _ _ _ _ _ _) = v
-  export (.ret) : FnEmitSig -> RetAbi
-  (.ret) (Resolved _ _ _ v _ _ _ _ _) = v
-  export (.params) : FnEmitSig -> List FnParamSpec
-  (.params) (Resolved _ _ _ _ v _ _ _ _) = v
-  export (.optTier) : FnEmitSig -> FnOptTier
-  (.optTier) (Resolved _ _ _ _ _ v _ _ _) = v
-  export (.noInline) : FnEmitSig -> Bool
-  (.noInline) (Resolved _ _ _ _ _ _ v _ _) = v
-  export (.localAttrs) : FnEmitSig -> LocalFnAttrs
-  (.localAttrs) (Resolved _ _ _ _ _ _ _ v _) = v
-  export (.linkage) : FnEmitSig -> FnLinkage
-  (.linkage) (Resolved _ _ _ _ _ _ _ _ v) = v
+  export (.graph) : FnEmitSig m -> FnGraph
+  (.graph) (Resolved v _ _ _ _ _ _ _ _ _) = v
+  export (.globalRef) : FnEmitSig m -> String
+  (.globalRef) (Resolved _ _ v _ _ _ _ _ _ _) = v
+  export (.cc) : FnEmitSig m -> CallConv
+  (.cc) (Resolved _ _ _ v _ _ _ _ _ _) = v
+  export (.ret) : FnEmitSig m -> RetAbi
+  (.ret) (Resolved _ _ _ _ v _ _ _ _ _) = v
+  export (.params) : FnEmitSig m -> List FnParamSpec
+  (.params) (Resolved _ _ _ _ _ v _ _ _ _) = v
+  export (.optTier) : FnEmitSig m -> FnOptTier
+  (.optTier) (Resolved _ _ _ _ _ _ v _ _ _) = v
+  export (.noInline) : FnEmitSig m -> Bool
+  (.noInline) (Resolved _ _ _ _ _ _ _ v _ _) = v
+  export (.localAttrs) : FnEmitSig m -> LocalFnAttrs
+  (.localAttrs) (Resolved _ _ _ _ _ _ _ _ v _) = v
+  export (.linkage) : FnEmitSig m -> FnLinkage
+  (.linkage) (Resolved _ _ _ _ _ _ _ _ _ v) = v
 
-export (.retTy) : FnEmitSig -> LlvmTy
+export (.retTy) : FnEmitSig m -> LlvmTy
 (.retTy) sig = sig.ret.ty
 
 export
@@ -583,7 +592,7 @@ localFnAttrList : LocalFnAttrs -> List (Bool, String)
 localFnAttrList a = [(a.noFree, "nofree"), (a.noSync, "nosync"), (a.mustProgress, "mustprogress")]
 
 export
-sigToExternDecl : FnEmitSig -> ExternDecl
+sigToExternDecl : FnEmitSig m -> ExternDecl
 sigToExternDecl sig =
   let attrs = fmtAttrs ((True, "nounwind") :: tierFnAttrs sig.optTier sig.noInline ++ localFnAttrList sig.localAttrs)
   in MkExternDecl sig.graph.fnName sig.ret (map (.abi) sig.params) attrs True sig.cc
@@ -610,6 +619,10 @@ cAbiExt tp ty = if not (needsSmallIntExt tp) then ExtNone else case ty of
   TInt W8 Signed    => ExtSExt
   TInt W16 Unsigned => ExtZExt
   TInt W16 Signed   => ExtSExt
+  TFin b            => case finBoundWidth b of
+                         W8  => ExtZExt
+                         W16 => ExtZExt
+                         _   => ExtNone
   _                 => ExtNone
 
 -- 4. Flat Linear.ST Basic Block, PHI, and Function IR Buffer
@@ -801,18 +814,19 @@ record DebugCtx (0 s : Type) where
 -- Shards share immutable signatures, single-issuer `SumOrder`, and dense O(1)
 -- physical type & pointer-fact vectors. No mutable table escapes indexing.
 export
-data PlanIndex : {0 opts : LlvmEmitOptions} -> {0 image : Image src kind opts} ->
+data PlanIndex : {0 opts : LlvmEmitOptions} -> {0 image : Image src opts} ->
                  (0 work : Distribution opts image) -> Type where
-  IndexedPlan : {0 image : Image src kind opts} -> {0 work : Distribution opts image} ->
+  IndexedPlan : {0 image : Image src opts} -> {0 work : Distribution opts image} ->
             (order : SumOrder (emissionLayouts image.result)) ->
             (phys : PhysSumTable order) ->
-            FnFacts (Maybe FnEmitSig) -> List (Nat, SumUnsizedState) ->
+            FnFacts (Maybe (FnEmitSig (emissionModule image.result))) -> List (Nat, SumUnsizedState) ->
             List (Nat, ReleaseKind) -> Bool -> PlanIndex work
 
 record Buffers (0 s : Type) where
   constructor MkBuffers
   targetBaseAttrs     : String
   unsizedCells        : SumTable s (UnsizedCells s)
+  definedSeenRef      : STRef s (StrMap ())
   externSeenRef       : STRef s (StrMap (Bool, ExternDecl))
   externDecls, globals : STVec s String
   helperFns           : STVec s (List String)
@@ -834,36 +848,35 @@ record Buffers (0 s : Type) where
 -- A helper can change linkage without replacing any part of that image.
 export
 data ModCtx : (0 s : Type) -> Type where
-  MkModCtx : (kind : ImageKind) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
-             {0 work : Distribution opts image} -> PlanIndex work -> (shard : CguShard) ->
+  MkModCtx : (opts : LlvmEmitOptions) -> (image : Image src opts) ->
+             {0 work : Distribution opts image} -> PlanIndex work ->
+             (shard : CguShard (emissionModule image.result) (emissionLayouts image.result)) ->
              (0 assigned : Elem shard (codeUnits (partitionPlan work))) -> FnLinkage -> Buffers s -> ModCtx s
 
 export
 hiddenHelpers : ModCtx s -> ModCtx s
-hiddenHelpers (MkModCtx k opts image ix sh atSh _ buf) = MkModCtx k opts image ix sh atSh LinkHidden buf
+hiddenHelpers (MkModCtx opts image ix sh atSh _ buf) = MkModCtx opts image ix sh atSh LinkHidden buf
 
 buffers : ModCtx s -> Buffers s
-buffers (MkModCtx _ _ _ _ _ _ _ buf) = buf
+buffers (MkModCtx _ _ _ _ _ _ buf) = buf
 
 namespace ModCtx
-  export (.product) : ModCtx s -> ImageKind
-  (.product) (MkModCtx k _ _ _ _ _ _ _) = k
-  export (.shard) : ModCtx s -> CguShard
-  (.shard) (MkModCtx _ _ _ _ sh _ _ _) = sh
   export (.uir) : ModCtx s -> UIRModule
-  (.uir) (MkModCtx _ _ image _ _ _ _ _) = emissionModule image.result
+  (.uir) (MkModCtx _ image _ _ _ _ _) = emissionModule image.result
   export (.layouts) : ModCtx s -> LayoutTable
-  (.layouts) (MkModCtx _ _ image _ _ _ _ _) = emissionLayouts image.result
+  (.layouts) (MkModCtx _ image _ _ _ _ _) = emissionLayouts image.result
+  export (.shard) : (m : ModCtx s) -> CguShard m.uir m.layouts
+  (.shard) (MkModCtx _ _ _ sh _ _ _) = sh
   export (.opts) : ModCtx s -> LlvmEmitOptions
-  (.opts) (MkModCtx _ opts _ _ _ _ _ _) = opts
-  export (.fnSigs) : ModCtx s -> FnFacts (Maybe FnEmitSig)
-  (.fnSigs) (MkModCtx _ _ _ (IndexedPlan _ _ sigs _ _ _) _ _ _ _) = sigs
+  (.opts) (MkModCtx opts _ _ _ _ _ _) = opts
+  export (.fnSigs) : (m : ModCtx s) -> FnFacts (Maybe (FnEmitSig m.uir))
+  (.fnSigs) (MkModCtx _ _ (IndexedPlan _ _ sigs _ _ _) _ _ _ _) = sigs
   export (.sharedPop) : ModCtx s -> Bool
-  (.sharedPop) (MkModCtx _ _ _ (IndexedPlan _ _ _ _ _ pop) _ _ _ _) = pop
+  (.sharedPop) (MkModCtx _ _ (IndexedPlan _ _ _ _ _ pop) _ _ _ _) = pop
   export (.sumOrder) : (m : ModCtx s) -> SumOrder m.layouts
-  (.sumOrder) (MkModCtx _ _ _ (IndexedPlan ord _ _ _ _ _) _ _ _ _) = ord
+  (.sumOrder) (MkModCtx _ _ (IndexedPlan ord _ _ _ _ _) _ _ _ _) = ord
   export (.physSums) : (m : ModCtx s) -> PhysSumTable m.sumOrder
-  (.physSums) (MkModCtx _ _ _ (IndexedPlan _ phys _ _ _ _) _ _ _ _) = phys
+  (.physSums) (MkModCtx _ _ (IndexedPlan _ phys _ _ _ _) _ _ _ _) = phys
   export llvmTyChecked : ModCtx s -> Ty -> Either VerifyError LlvmTy
   llvmTyChecked m ty = fst <$> resolvePhysTy m.physSums ty
   export ptrFactsChecked : ModCtx s -> Ty -> Either VerifyError PtrFacts
@@ -941,19 +954,20 @@ export (.mod) : EmitCtx s -> ModCtx s
 
 export
 data FnCtx : (0 s : Type) -> Type where
-  MkFnCtx : (ctx : EmitCtx s) -> (fg : FnGraph) -> (sig : FnEmitSig) -> Bound Regions ->
-            (0 assigned : Elem fg ctx.mod.shard.fnEntries) ->
-            (0 selected : factAt ctx.mod.fnSigs fg.fnId = Just sig) -> FnCtx s
+  MkFnCtx : (ctx : EmitCtx s) -> (fid : FnId) -> (sig : FnEmitSig ctx.mod.uir) -> Bound Regions ->
+            (0 assigned : Elem fid ctx.mod.shard.fnIds) ->
+            (0 selected : factAt ctx.mod.fnSigs fid = Just sig) ->
+            (0 exactId : sig.graph.fnId = fid) -> FnCtx s
 
 namespace FnCtx
   export (.emit) : FnCtx s -> EmitCtx s
-  (.emit) (MkFnCtx ctx _ _ _ _ _) = ctx
+  (.emit) (MkFnCtx ctx _ _ _ _ _ _) = ctx
+  export (.fnSig) : (fc : FnCtx s) -> FnEmitSig fc.emit.mod.uir
+  (.fnSig) (MkFnCtx _ _ sig _ _ _ _) = sig
   export (.fg) : FnCtx s -> FnGraph
-  (.fg) (MkFnCtx _ fg _ _ _ _) = fg
-  export (.fnSig) : FnCtx s -> FnEmitSig
-  (.fnSig) (MkFnCtx _ _ sig _ _ _) = sig
+  (.fg) (MkFnCtx _ _ sig _ _ _ _) = sig.graph
   export (.rgnCap) : FnCtx s -> Bound Regions
-  (.rgnCap) (MkFnCtx _ _ _ cap _ _) = cap
+  (.rgnCap) (MkFnCtx _ _ _ cap _ _ _) = cap
   export (.scratch) : FnCtx s -> FnScratch s
   (.scratch) fc = fc.emit.mod.scratch
 
@@ -965,6 +979,12 @@ namespace FnCtx
 
   public export (.rgnEntryBB)  : FnCtx s -> STMap RegionId s (STBlock s)
   (.rgnEntryBB) fc = fc.scratch.rgnEntryBB
+
+-- A helper may emit a recipe from its caller's graph in the same shard.
+export
+atHelper : (fc : FnCtx s) -> (ctx : EmitCtx s) -> (0 same : fc.emit.mod = ctx.mod) -> FnCtx s
+atHelper (MkFnCtx (MkEmitCtx m _) i sig cap own selected eq) (MkEmitCtx _ fb) Refl =
+  MkFnCtx (MkEmitCtx m fb) i sig cap own selected eq
 
 resetFnScratch : FnScratch s -> ST s ()
 resetFnScratch sc = do
@@ -1011,39 +1031,39 @@ describeParams tp phys ((t, own) :: rest) = do
   slot <- abiSlotOf tp phys t
   (MkFnParamSpec t own slot ::) <$> describeParams tp phys rest
 
-describeAllFns : {0 tbl : LayoutTable} -> {0 order : SumOrder tbl} ->
+describeAllFns : {0 m : UIRModule} -> {0 tbl : LayoutTable} -> {0 order : SumOrder tbl} ->
                  PhysSumTable order -> LlvmEmitOptions -> FnFacts CallConv -> FnLinkage ->
-                 List FnGraph -> Either VerifyError (List (FnId, Maybe FnEmitSig))
-describeAllFns _ _ _ _ [] = Right []
-describeAllFns phys@(MkPhysSumTable sv) opts callConvs linkage (fg :: rest) = do
-  () <- checkFnClosedTysIn sv fg
+                 (todo : List FnGraph) ->
+                 (0 inMod : {0 fg : FnGraph} -> Elem fg todo -> Elem fg m.fns) ->
+                 Either VerifyError (List (FnId, Maybe (FnEmitSig m)))
+describeAllFns _ _ _ _ [] _ = Right []
+describeAllFns phys opts callConvs linkage (fg :: rest) inMod = do
   retAbi <- abiSlotOf opts.target phys fg.retTy
   paramSpecs <- describeParams opts.target phys fg.params
   let local = computeLocalFnAttrs fg
       (tier, noInl) = roleTier (factAt opts.frameRoles fg.fnId)
-      sig = (fg.fnId, Just (Resolved fg (llvmGlobalRef fg.fnName) (factAt callConvs fg.fnId)
+      sig = (fg.fnId, Just (Resolved fg (inMod Here) (llvmGlobalRef fg.fnName) (factAt callConvs fg.fnId)
                                      retAbi paramSpecs tier noInl local linkage))
-  (sig ::) <$> describeAllFns phys opts callConvs linkage rest
+  (sig ::) <$> describeAllFns phys opts callConvs linkage rest (\p => inMod (There p))
 
 export
-buildPlanIndex : (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
+buildPlanIndex : (opts : LlvmEmitOptions) -> (image : Image src opts) ->
                  (work : Distribution opts image) ->
                  Either VerifyError (PlanIndex work)
 buildPlanIndex opts image work = do
   let order = sumOrderOf work
-      graph = emissionModule image.result
       units = codeUnits (partitionPlan work)
       linkage = case units of
                   [_] => LinkInternal
                   _   => LinkHidden
       callConvs = tailConventionsOf work
   phys <- buildPhysSumTable (emissionLayouts image.result) order
-  sigList <- describeAllFns phys opts callConvs linkage graph.fns
-  let sigs = factsFrom Nothing graph.nextFn sigList
+  sigList <- describeAllFns {m = emissionModule image.result} phys opts callConvs linkage (emissionModule image.result).fns (\p => p)
+  let sigs = factsFrom Nothing (emissionModule image.result).nextFn sigList
       us = unsizedEntries (emissionUnsizedCtors image.result)
       groups = concatMap (.releases) units
   Right (IndexedPlan order phys sigs us
-                 [(si.sumId, g.releaseKind) | g <- groups, si <- g.members]
+                 [((index1 (emissionLayouts image.result).bySlot fi).sumId, g.releaseKind) | g <- groups, fi <- forget g.members]
                  (any needsSharedPop groups))
 
 fmtDiFile : String -> String -> String
@@ -1060,20 +1080,23 @@ splitDebugPath path =
     _ => (".", if path == "" then "idris_module.idr" else path)
 
 export
-ctxFromPlanIndex : (kind : ImageKind) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
-                   (0 work : Distribution opts image) -> PlanIndex work -> (shard : CguShard) ->
+ctxFromPlanIndex : (opts : LlvmEmitOptions) -> (image : Image src opts) ->
+                   (0 work : Distribution opts image) -> PlanIndex work ->
+                   (shard : CguShard (emissionModule image.result) (emissionLayouts image.result)) ->
                    (0 assigned : Elem shard (codeUnits (partitionPlan work))) -> ST s (ModCtx s)
-ctxFromPlanIndex kind opts image work ix@(IndexedPlan _ _ _ us st _) shard assigned = do
+ctxFromPlanIndex opts image work ix@(IndexedPlan _ _ _ us st _) shard assigned = do
   let lays = emissionLayouts image.result
+  errRef <- newSTRef (the (Maybe AdmitError) Nothing)
   unsized <- newSumTable lays
   forEachST us (\(sid, state) => case state of
-    RawSumUnsized => ignore (putSumEntryChecked unsized sid RawSum)
-    ReusedCtorIds cs => fromListNatMap (length cs) (map (, ()) cs) >>= ignore . putSumEntryChecked unsized sid . ReusedCtors)
+    RawSumUnsized => whenJustST !(putSumEntryChecked unsized sid RawSum) (\err => modifySTRef errRef (<|> Just (ErrAdmitVerify err)))
+    ReusedCtorIds cs => fromListNatMap (length cs) (map (, ()) cs) >>= \m =>
+      whenJustST !(putSumEntryChecked unsized sid (ReusedCtors m)) (\err => modifySTRef errRef (<|> Just (ErrAdmitVerify err))))
   releases <- newSumTable lays
-  errRef <- newSTRef (the (Maybe AdmitError) Nothing)
   forEachST st (\(sid, release) => do
     whenJustST !(insertOwner releases sid release) (\err => modifySTRef errRef (<|> Just (ErrAdmitVerify err))))
   scratch <- newFnScratch
+  definedSeenRef <- newSTRef (the (StrMap ()) smEmpty)
   externSeenRef <- newSTRef (the (StrMap (Bool, ExternDecl)) smEmpty)
   externDecls <- newSTVec 32
   globals <- newSTVec 32
@@ -1102,8 +1125,8 @@ ctxFromPlanIndex kind opts image work ix@(IndexedPlan _ _ _ us st _) shard assig
   attrGroupMapRef <- newSTRef (the (StrMap Nat) smEmpty)
   attrGroupList <- newSTVec 16
   uniqueCounterRef <- newSTRef (the Nat 0)
-  pure (MkModCtx kind opts image ix shard assigned LinkInternal
-    (MkBuffers (targetBaseFnAttrs opts) unsized externSeenRef externDecls globals helperFns
+  pure (MkModCtx opts image ix shard assigned LinkInternal
+    (MkBuffers (targetBaseFnAttrs opts) unsized definedSeenRef externSeenRef externDecls globals helperFns
       strPoolRef textPoolRef atomPool sumReleaseKnown sumReleaseChildDone releases
       cafGlobals mdPoolRef mdList mDbg attrGroupMapRef attrGroupList uniqueCounterRef errRef scratch))
 
@@ -1145,6 +1168,11 @@ recordError mod err = modifySTRef (buffers mod).errRef (<|> Just (ErrAdmitVerify
 export
 recordHelperError : ModCtx s -> String -> ST s ()
 recordHelperError mod name = modifySTRef (buffers mod).errRef (<|> Just (ErrHelperArity name))
+
+export
+rejectPhysical : ModCtx s -> ST s ()
+rejectPhysical mod = modifySTRef (buffers mod).errRef
+  (<|> Just (ErrInvalidContract "physical dispatch requires a native scalar worker with a closed, pure word transfer"))
 
 public export
 hasError : ModCtx s -> ST s Bool
@@ -1201,19 +1229,31 @@ freshSelfRefLoopMd mod extras = do
   ignore (pushSTVec (buffers mod).mdList ("distinct !{" ++ refs ++ "}"))
   pure lid
 
+export
+recordDefinedSym : ModCtx s -> String -> ST s ()
+recordDefinedSym mod name = do
+  defs <- readSTRef (buffers mod).definedSeenRef
+  exts <- readSTRef (buffers mod).externSeenRef
+  whenST (isJust (smLookup name defs) || isJust (smLookup name exts))
+    (modifySTRef (buffers mod).errRef (<|> Just (ErrDuplicateLabel name)))
+  writeSTRef (buffers mod).definedSeenRef (smInsert name () defs)
+
 declareExternWith : Bool -> ModCtx s -> ExternDecl -> ST s ()
 declareExternWith hidden mod decl = do
-  seen <- readSTRef (buffers mod).externSeenRef
-  case smLookup decl.name seen of
-    Just (visibility, prior) => do
-      unlessST (visibility == hidden && prior.cc == decl.cc && prior.dsoLocal == decl.dsoLocal &&
-                prior.ret == decl.ret && prior.params == decl.params &&
-                prior.fnAttrs == decl.fnAttrs)
-        (modifySTRef (buffers mod).errRef (<|> Just (ErrDuplicateLabel decl.name)))
-    Nothing => do
-      mGrp <- internAttrGroup mod decl.fnAttrs
-      ignore (pushSTVec (buffers mod).externDecls (formatExternDecl mod.opts.target.hw hidden mGrp decl))
-      modifySTRef (buffers mod).externSeenRef (smInsert decl.name (hidden, decl))
+  defs <- readSTRef (buffers mod).definedSeenRef
+  ifST (isJust (smLookup decl.name defs))
+    (modifySTRef (buffers mod).errRef (<|> Just (ErrDuplicateLabel decl.name))) $ do
+      seen <- readSTRef (buffers mod).externSeenRef
+      case smLookup decl.name seen of
+        Just (visibility, prior) => do
+          unlessST (visibility == hidden && prior.cc == decl.cc && prior.dsoLocal == decl.dsoLocal &&
+                    prior.ret == decl.ret && prior.params == decl.params &&
+                    prior.fnAttrs == decl.fnAttrs)
+            (modifySTRef (buffers mod).errRef (<|> Just (ErrDuplicateLabel decl.name)))
+        Nothing => do
+          mGrp <- internAttrGroup mod decl.fnAttrs
+          ignore (pushSTVec (buffers mod).externDecls (formatExternDecl mod.opts.target.hw hidden mGrp decl))
+          modifySTRef (buffers mod).externSeenRef (smInsert decl.name (hidden, decl))
 
 public export
 declareExtern : ModCtx s -> ExternDecl -> ST s ()
@@ -1255,39 +1295,42 @@ attachFnDebug mod dispName linkName mLoc = case mod.debugCtx of
     pure (" !dbg !" ++ show spId, Just locId)
 
 export
-beginBlocks : ModCtx s -> ST s (EmitCtx s)
-beginBlocks mod = MkEmitCtx mod <$> newSTFnBuf
+beginBlocks : (mod : ModCtx s) -> ST s (Subset (EmitCtx s) (\ctx => ctx.mod = mod))
+beginBlocks mod = (\fb => Element (MkEmitCtx mod fb) Refl) <$> newSTFnBuf
 
 export
 finishBlocks : EmitCtx s -> Maybe Nat -> ST s (List String)
 finishBlocks ctx = renderFnBufST ctx.fb (buffers ctx.mod).errRef
 
 export
-withHelperFnBuf : ModCtx s -> (FnLinkage -> String) -> Maybe Nat -> (EmitCtx s -> ST s ()) -> ST s ()
-withHelperFnBuf mod@(MkModCtx _ _ _ _ _ _ link _) mkHeader loc body = do
-  ctx <- beginBlocks mod
-  body ctx
+withHelperFnBuf : (mod : ModCtx s) -> (FnLinkage -> String) -> Maybe Nat ->
+                  ((ctx : EmitCtx s) -> (0 _ : ctx.mod = mod) -> ST s ()) -> ST s ()
+withHelperFnBuf mod@(MkModCtx _ _ _ _ _ link _) mkHeader loc body = do
+  Element ctx same <- beginBlocks mod
+  body ctx same
   ignore (pushSTVec (buffers mod).helperFns ("\n" :: mkHeader link :: !(finishBlocks ctx loc)))
 
--- The shard supplies the graph. Only the ABI comes from the global index.
+-- The shard supplies only FnId views; both body and ABI come from the sealed module index.
 export
 forAssigned : ModCtx s -> (FnCtx s -> ST s ()) -> ST s ()
-forAssigned mod visit = go mod.shard.fnEntries (\p => p)
+forAssigned mod visit = go mod.shard.fnIds (\p => p)
   where
-    emit : (fg : FnGraph) -> (0 assigned : Elem fg mod.shard.fnEntries) -> ST s ()
-    emit fg assigned with (factAt mod.fnSigs fg.fnId) proof selected
-      _ | Nothing = recordError mod (ErrMissingFunction fg.fnId)
-      _ | Just sig = do
-        fb <- newSTFnBuf
-        resetFnScratch mod.scratch
-        visit (MkFnCtx (MkEmitCtx mod fb) fg sig (regionCapacity fg) assigned selected)
-        resetFnScratch mod.scratch
+    emit : (fid : FnId) -> (0 assigned : Elem fid mod.shard.fnIds) -> ST s ()
+    emit fid assigned with (factAt mod.fnSigs fid) proof selected
+      _ | Nothing = recordError mod (ErrMissingFunction fid)
+      _ | Just sig with (decEq sig.graph.fnId fid)
+        _ | No _ = recordError mod (ErrMissingFunction fid)
+        _ | Yes exactId = do
+          fb <- newSTFnBuf
+          resetFnScratch mod.scratch
+          visit (MkFnCtx (MkEmitCtx mod fb) fid sig (regionCapacity sig.graph) assigned selected exactId)
+          resetFnScratch mod.scratch
 
-    go : (todo : List FnGraph) ->
-         (0 owns : {0 fg : FnGraph} -> Elem fg todo -> Elem fg mod.shard.fnEntries) -> ST s ()
+    go : (todo : List FnId) ->
+         (0 owns : {0 fid : FnId} -> Elem fid todo -> Elem fid mod.shard.fnIds) -> ST s ()
     go [] _ = pure ()
-    go (fg :: rest) owns = unlessST !(hasError mod) $ do
-      emit fg (owns Here)
+    go (fid :: rest) owns = unlessST !(hasError mod) $ do
+      emit fid (owns Here)
       go rest (\p => owns (There p))
 
 public export

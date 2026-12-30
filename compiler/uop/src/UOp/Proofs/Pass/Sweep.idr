@@ -4,15 +4,19 @@
 module UOp.Proofs.Pass.Sweep
 
 import Control.WellFounded
+
 import Data.List
 import Data.Nat
 import Data.Vect
 import UOp.Arena
 import UOp.Bits
-import UOp.Eval
+import public UOp.Eval
 import UOp.Op
+import UOp.Proofs.Eval
+import UOp.Pass.Rewrite.Pure
 import UOp.Typed
 import UOp.Types
+import UOp.Value
 
 %hide Data.Vect.length
 %hide UOp.Arena.before
@@ -456,3 +460,77 @@ failing "Mismatch between"
     let (_, hS) = Sweep.nestedStaticOuter
     in dropVal VDUniqueDeep (TSum 0 ** VCell (At 2)) hS = Right hS
   negStaticDropUniqueOk = Refl
+
+-- ---------------------------------------------------------------------------
+-- Modular `x + 0 = x` soundness against independent `UOp.Bits.bitAdd` &
+-- `UOp.Value.alu2` (explicit primitive assumptions, zero postulates).
+-- ---------------------------------------------------------------------------
+
+public export
+record ModIntArith where
+  constructor MkModIntArith
+  0 addZeroRight : (n : Integer) -> n + 0 = n
+  0 addZeroLeft  : (n : Integer) -> 0 + n = n
+  0 maskIdem     : (w : Width) -> (n : Integer) -> maskBits w (maskBits w n) = maskBits w n
+
+public export
+0 NormalizedWord : (w : Width) -> BitsWord w -> Type
+NormalizedWord w x = maskBits w (rawBits x) = rawBits x
+
+export
+0 normalizedBitsWord : (0 arith : ModIntArith) -> (w : Width) -> (n : Integer) ->
+                       NormalizedWord w (bitsWord w n)
+normalizedBitsWord arith w n =
+  trans (cong (maskBits w) (rawBitsWord w n)) (trans (arith.maskIdem w n) (sym (rawBitsWord w n)))
+
+export
+0 normalizedZeroWord : (w : Width) -> NormalizedWord w (UOp.Bits.zeroWord {w})
+normalizedZeroWord w =
+  trans (cong (maskBits w) (rawZeroWord w)) (trans (maskZero w) (sym (rawZeroWord w)))
+
+0 addIdentity : (0 arith : ModIntArith) -> (w : Width) -> (s : Signedness) ->
+                (x : BitsWord w) -> (raw : Integer) ->
+                (0 normX : NormalizedWord w x) -> (0 zEq : maskBits w raw = 0) ->
+                (alu2 (ABTInt AluAdd) (VBits w s x) (word w s raw) = Exact (VBits w s x),
+                 alu2 (ABTInt AluAdd) (word w s raw) (VBits w s x) = Exact (VBits w s x))
+addIdentity arith w s x raw normX zEq =
+  let 0 finish = trans (arith.maskIdem w (rawBits x)) normX
+  in intAddZeroAluSound w s raw zEq x
+       (trans (cong (maskBits w) (arith.addZeroRight (maskBits w (rawBits x)))) finish)
+       (trans (cong (maskBits w) (arith.addZeroLeft (maskBits w (rawBits x)))) finish) normX
+
+export
+0 aluAddZeroRight : (0 arith : ModIntArith) -> (w : Width) -> (s : Signedness) ->
+                    (x : BitsWord w) -> (raw : Integer) ->
+                    (0 normX : NormalizedWord w x) -> (0 zEq : maskBits w raw = 0) ->
+                    alu2 (ABTInt AluAdd) (VBits w s x) (VBits w s (bitsWord w raw))
+                      = Exact (VBits w s x)
+aluAddZeroRight arith w s x raw normX zEq =
+  fst (addIdentity arith w s x raw normX zEq)
+
+export
+0 aluAddZeroLeft : (0 arith : ModIntArith) -> (w : Width) -> (s : Signedness) ->
+                   (raw : Integer) -> (y : BitsWord w) ->
+                   (0 zEq : maskBits w raw = 0) -> (0 normY : NormalizedWord w y) ->
+                   alu2 (ABTInt AluAdd) (VBits w s (bitsWord w raw)) (VBits w s y)
+                     = Exact (VBits w s y)
+aluAddZeroLeft arith w s raw y zEq normY =
+  snd (addIdentity arith w s y raw normY zEq)
+
+export
+0 aluAddZeroGround64 :
+  alu2 (ABTInt AluAdd) (word W64 Signed 42) (word W64 Signed 0)
+    = Exact (word W64 Signed 42)
+aluAddZeroGround64 = cong (Exact . word W64 Signed)
+  (cong2 (bitAdd W64) (rawBitsWord W64 42) (rawBitsWord W64 0))
+
+export
+0 aluAddZeroWrapGround8 :
+  alu2 (ABTInt AluAdd) (word W8 Unsigned 7) (word W8 Unsigned 256)
+    = Exact (word W8 Unsigned 7)
+aluAddZeroWrapGround8 = cong (Exact . word W8 Unsigned)
+  (cong2 (bitAdd W8) (rawBitsWord W8 7) (rawBitsWord W8 256))
+
+failing "Mismatch between"
+  0 negAddOneNotZero : (w : Width) -> maskBits w 1 = 0
+  negAddOneNotZero W64 = Refl

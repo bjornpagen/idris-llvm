@@ -108,6 +108,27 @@ checkTtcTree label path = do
   pure $ if ttcRc == 0 && not (null (trim ttcOut)) then []
          else ["missing non-empty .ttc files (" ++ label ++ "): " ++ path]
 
+-- Compare the sorted relative .ttc paths inside `ttcDir` (stripping the single
+-- leading `<ttcVersion>/` segment, matching `tools/self.sh`'s `cut -d/ -f3-`)
+-- against a frozen expected manifest so identical omissions in both stage2 and
+-- stage3 still fail.
+checkInterfaces : String -> String -> IO (List String)
+checkInterfaces expectedFile ttcDir = do
+  Right rawExpected <- readFile expectedFile | Left err => pure [expectedFile ++ ": " ++ show err]
+  let base = case reverse (dropWhile (== '/') (reverse (unpack ttcDir))) of
+               [] => "/"
+               cs => pack cs
+  True <- findSelf ["-type", "d"] base | False => pure ["expected directory: " ++ base]
+  (out, 0) <- System.run (escapeCmd ["find", base, "-type", "f", "-name", "*.ttc", "-size", "+0c"])
+    | _ => pure [base ++ ": failed enumerating .ttc files"]
+  let expected = sort (filter (not . null) (lines rawExpected))
+      actual = sort (map (relative base) (filter (not . null) (lines out)))
+  pure $ if expected == actual then [] else [base ++ ": interface manifest mismatch"]
+  where
+    relative : String -> String -> String
+    relative base path =
+      pack (drop 1 (dropWhile (/= '/') (dropWhile (== '/') (drop (length base) (unpack path)))))
+
 checkNoLinksOrEmpty : String -> IO (List String)
 checkNoLinksOrEmpty path = do
   (out, rc) <- System.run (escapeCmd
@@ -200,13 +221,36 @@ reportFaults _ faults = do
   for_ faults (\f => ignore (fPutStrLn stderr ("parity fault: " ++ f)))
   pure False
 
+parentOf : String -> String
+parentOf path = case break (== '/') (dropWhile (== '/') (reverse (unpack path))) of
+  (_, '/' :: revDir) => let d = pack (reverse revDir) in if d == "" then "/" else d
+  _ => "."
+
+checkRunInterfaces : String -> IO (List String)
+checkRunInterfaces runDir = do
+  Right rawPlan <- readFile (runDir ++ "/packages.plan")
+    | Left err => pure [runDir ++ "/packages.plan: " ++ show err]
+  let pkgs = filter (not . null) (lines rawPlan)
+  if null pkgs
+    then pure [runDir ++ "/packages.plan: empty package plan"]
+    else concat <$> for ["stage2", "stage3"] (\stage => do
+      let base = runDir ++ "/" ++ stage
+      front <- checkInterfaces (runDir ++ "/idris-llvm-front.interfaces") (base ++ "/idris-llvm.idris-build/ttc")
+      pkgFaults <- concat <$> for pkgs (\pkg => do
+        (out, rc) <- System.run (escapeCmd ["find", base ++ "/prefix", "-name", pkg ++ ".ipkg", "-type", "f"])
+        case (rc, filter (not . null) (lines out)) of
+          (0, [meta]) => checkInterfaces (runDir ++ "/" ++ pkg ++ ".interfaces") (parentOf meta)
+          _ => pure ["missing installed manifest for " ++ pkg ++ " (" ++ stage ++ ")"])
+      pure (front ++ pkgFaults))
+
 checkRun : NativeFormat -> String -> IO Bool
 checkRun fmt runDir = do
-  faults <- checkStages fmt (stageInRun runDir "stage2") (stageInRun runDir "stage3")
+  stageFaults <- checkStages fmt (stageInRun runDir "stage2") (stageInRun runDir "stage3")
+  ifaceFaults <- checkRunInterfaces runDir
+  mFailed <- earliestFailure (runDir ++ "/phases.tsv")
+  let phaseFaults = maybe [] (\f => ["failed phase in phases.tsv: " ++ f]) mFailed
+      faults = stageFaults ++ ifaceFaults ++ phaseFaults
   ok <- reportFaults ("parity-check: stage2 == stage3 (" ++ runDir ++ ")") faults
-  unless ok $
-    whenJust !(earliestFailure (runDir ++ "/phases.tsv")) $ \first =>
-      ignore (fPutStrLn stderr ("earliest failed phase: " ++ first))
   pure ok
 
 fillBytes : Buffer -> Int -> List Bits8 -> IO ()
@@ -293,20 +337,35 @@ selfTest = do
   _ <- writeFile (dir ++ "/phases.tsv")
          "stage\tstep\tprogram\toutcome\tstatus\nstage1\tbase\tx\texited\t0\nstage2\tcompile\tx\texited\t3\n"
   r15 <- ok "earliest-failure" . (== Just "stage2/compile (exited exit 3)") =<< earliestFailure (dir ++ "/phases.tsv")
+  _ <- System.run (escapeCmd ["ln", "-sf", s2.compiler, dir ++ "/stage2/sym"])
+  r16 <- rejects "symlink-rejected" (checkNative fmt "sym" (dir ++ "/stage2/sym"))
+  _ <- System.run (escapeCmd ["ln", s2.compiler, dir ++ "/stage2/hard"])
+  r17 <- rejects "hardlink-rejected" (checkNative fmt "hard" (dir ++ "/stage2/hard"))
+  _ <- System.run (escapeCmd ["sh", "-c", "rm -f \"$1/stage3/shared.ttc\" && ln \"$1/stage2/prefix/Pkg.ttc\" \"$1/stage3/prefix/shared.ttc\"", "_", dir])
+  r18 <- rejects "shared-inode-rejected" (checkDisjointInodes s2.prefixDir s3.prefixDir)
+  -- Same omission from both stage2 and stage3 must fail against the frozen manifest.
+  _ <- writeFile (dir ++ "/expected.interfaces") "Keep.ttc\nOmitted.ttc\n"
+  _ <- System.run (escapeCmd ["mkdir", "-p", dir ++ "/if-s2/ver", dir ++ "/if-s3/ver"])
+  _ <- writeFile (dir ++ "/if-s2/ver/Keep.ttc") "ok"
+  _ <- writeFile (dir ++ "/if-s3/ver/Keep.ttc") "ok"
+  r19a <- rejects "same-omission-s2-rejected" (checkInterfaces (dir ++ "/expected.interfaces") (dir ++ "/if-s2"))
+  r19b <- rejects "same-omission-s3-rejected" (checkInterfaces (dir ++ "/expected.interfaces") (dir ++ "/if-s3"))
   _ <- System.run (escapeCmd ["rm", "-rf", dir])
-  let results = [r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15]
+  let results = [r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, r16, r17, r18, r19a && r19b]
       passed = all id results
   when passed (putStrLn ("parity-check --self-test: " ++ show (length results) ++ "/" ++ show (length results) ++ " passed"))
   pure passed
 
 usage : IO Bool
 usage = reportFaults "" ["usage: parity-check [--platform apple|linux_x64|linux_arm4|linux_arm16] " ++
-  "(RUN_DIR | --classify-native PATH | --compare-artifacts S2_BIN S3_BIN S2_UIRM S3_UIRM S2_BUILD S3_BUILD S2_PFX S3_PFX) " ++
+  "(RUN_DIR | --classify-native PATH | --check-interfaces EXPECTED_FILE TTC_DIR | --compare-artifacts S2_BIN S3_BIN S2_UIRM S3_UIRM S2_BUILD S3_BUILD S2_PFX S3_PFX) " ++
   "| --self-test"]
 
 dispatch : NativeFormat -> List String -> IO Bool
 dispatch fmt ["--classify-native", path] =
   reportFaults ("parity-check: " ++ formatName fmt ++ " executable (" ++ path ++ ")") =<< checkNative fmt "payload" path
+dispatch _ ["--check-interfaces", expectedFile, ttcDir] =
+  reportFaults ("parity-check: interfaces match (" ++ expectedFile ++ ")") =<< checkInterfaces expectedFile ttcDir
 dispatch fmt ["--compare-artifacts", s2Bin, s3Bin, s2Uirm, s3Uirm, s2Build, s3Build, s2Pfx, s3Pfx] =
   reportFaults "parity-check: stage2 == stage3 (artifacts)" =<<
     checkStages fmt (MkStageArtifacts s2Bin s2Uirm s2Build s2Pfx) (MkStageArtifacts s3Bin s3Uirm s3Build s3Pfx)

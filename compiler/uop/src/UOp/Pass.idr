@@ -8,6 +8,7 @@ import public Front
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
+import public UOp.Pass.DirectResult
 import public UOp.Pass.Layout
 import UOp.Pass.OptNotes
 import public UOp.Pass.Sweep
@@ -19,11 +20,11 @@ import public UOp.TargetProofs
 -- projection of the answer. Only a Revision can install a changed program.
 public export
 data Change : {0 chip : HwTarget} -> {0 imports : RustRegistry} ->
-              (0 source : Subject chip imports) ->
+              (0 source : PassInput chip imports) ->
               (0 pl0, pl1 : Maybe LayoutTable) ->
               (0 p, q : Phase) ->
               (0 before : UIRModule) -> (0 graph : a -> UIRModule) -> Type where
-  Revised : {0 source : Subject chip imports} -> (answer : a) ->
+  Revised : {0 source : PassInput chip imports} -> (answer : a) ->
             (0 meaning : Revision source pl0 pl1 p q before (graph answer)) ->
             Change source pl0 pl1 p q before graph
 
@@ -110,48 +111,38 @@ namespace Pipeline
   settings (AtMemory cfg protect lay _ _) = Val (cfg, protect, lay)
   settings (AtTail cfg lay _ _) = Val (cfg, lay)
 
-  public export
-  record ErasedLink (0 p : Type) where
-    constructor KeepLink
-    0 evidence : p
-
-  public export
-  0 StageLink : (at : Boundary) -> (0 p : Type) -> Type
-  StageLink MemoryAt p = ErasedLink p
-  StageLink _ p = p
-
   export
   data Start : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
-               (0 src : Subject hw imports) ->
+               (0 src : PassInput hw imports) ->
                (0 at : Boundary) -> (0 context : StageCtx at) ->
                (0 subject : StageSubject at imports) -> Type where
     Begin : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
-            {0 src : Subject hw imports} ->
+            {0 src : PassInput hw imports} ->
             {0 at : Boundary} -> {0 context : StageCtx at} ->
             (spec : StageSpec hw imports at context) ->
             (x : StageSubject at imports) ->
             (0 prev : Revision src Nothing (stageLayout at context) PhPreDefunc (stagePhase at) src.input.mod (stageGraph at x)) ->
-            (linked : StageLink at (LinkedProof (stagePhase at) imports (stageGraph at x))) ->
+            (linked : LinkedProof (stagePhase at) imports (stageGraph at x)) ->
             Start src at context x
 
   public export
   data RoutedPolicy : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
-                      (0 src : Subject hw imports) -> (0 d : Demands) -> (0 protect : FnId -> Bool) -> Type where
-    RoutedBy : {0 src : Subject hw imports} -> {0 calls : PromotedCalls imports} -> {0 d : Demands} ->
+                      (0 src : PassInput hw imports) -> (0 d : Demands) -> (0 protect : FnId -> Bool) -> Type where
+    RoutedBy : {0 src : PassInput hw imports} -> {0 calls : PromotedCalls imports} -> {0 d : Demands} ->
                (0 returns : DirectReturns src calls d) -> RoutedPolicy src d (isDirectTransfer returns)
 
   public export
   data AfterReuse : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
-           (0 src : Subject hw imports) -> (0 table : LayoutTable) -> (0 output : UIRModule) ->
+           (0 src : PassInput hw imports) -> (0 table : LayoutTable) -> (0 output : UIRModule) ->
            (0 path : Revision src Nothing (Just table) PhPreDefunc PhPostMemory src.input.mod output) -> Type where
-    ReuseEnd : {0 src : Subject hw imports} -> {0 m,n : UIRModule} -> {0 t : LayoutTable} ->
+    ReuseEnd : {0 src : PassInput hw imports} -> {0 m, n : UIRModule} -> {0 t : LayoutTable} ->
        (0 pre : Revision src Nothing (Just t) PhPreDefunc PhPostMemory src.input.mod m) ->
-       (0 step : StageEvidence src (Just t) (Just t) PhPostMemory PhPostMemory m n) ->
-       AfterReuse src t n (compose pre (recordStep step))
+       (0 step : Revision src (Just t) (Just t) PhPostMemory PhPostMemory m n) ->
+       AfterReuse src t n (compose pre step)
 
   public export
   0 PermitEntry : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
-                    (0 src : Subject hw imports) -> (at : Boundary) -> (c : StageCtx at) ->
+                    (0 src : PassInput hw imports) -> (at : Boundary) -> (c : StageCtx at) ->
                     (x : StageSubject at imports) ->
                     (0 prev : Revision src Nothing (stageLayout at c) PhPreDefunc (stagePhase at) src.input.mod (stageGraph at x)) -> Type
   PermitEntry src MemoryAt (_, p, _) d _ = RoutedPolicy src d p
@@ -161,24 +152,24 @@ namespace Pipeline
   ||| Sole sealed stage-entry issuer (keeps `Begin` strictly private).
   export
   enterStage : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
-               {0 src : Subject hw imports} ->
+               {0 src : PassInput hw imports} ->
                {0 at : Boundary} -> {0 ctx : StageCtx at} ->
                (spec : StageSpec hw imports at ctx) ->
                (x : StageSubject at imports) ->
                (0 prev : Revision src Nothing (stageLayout at ctx) PhPreDefunc (stagePhase at) src.input.mod (stageGraph at x)) ->
-               (linked : StageLink at (LinkedProof (stagePhase at) imports (stageGraph at x))) ->
+               (linked : LinkedProof (stagePhase at) imports (stageGraph at x)) ->
                {auto 0 licence : PermitEntry src at ctx x prev} ->
                Start src at ctx x
   enterStage spec x prev linked = Begin spec x prev linked
 
   export
-  takeInput : {0 src : Subject hw imports} -> {0 at : Boundary} ->
+  takeInput : {0 src : PassInput hw imports} -> {0 at : Boundary} ->
               {0 context : StageCtx at} -> {0 subject : StageSubject at imports} ->
               (0 result : StageSubject at imports -> Type) ->
               (1 job : Start src at context subject) ->
               ((spec : StageSpec hw imports at context) ->
                (x : StageSubject at imports) ->
                (0 prev : Revision src Nothing (stageLayout at context) PhPreDefunc (stagePhase at) src.input.mod (stageGraph at x)) ->
-               StageLink at (LinkedProof (stagePhase at) imports (stageGraph at x)) -> result x) ->
+               LinkedProof (stagePhase at) imports (stageGraph at x) -> result x) ->
               result subject
   takeInput _ (Begin spec x prev linked) use = use spec x prev linked

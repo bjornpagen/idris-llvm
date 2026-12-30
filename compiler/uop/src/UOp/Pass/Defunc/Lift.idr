@@ -101,8 +101,8 @@ extractBodyST st site ty rMap nMap = do
 -- Nested sites share removal marks. Finish all extractions in depth order
 -- before compacting any owner. Delays already installed their payloads.
 liftGroup : CloseStage -> (p : (UIRModule, List (ResolvedFamily, LambdaSite))) ->
-            ST s (Either VerifyError (fs : List FnGraph ** (BodyDiff (fst p).fns fs, List FnGraph)))
-liftGroup _ (m, []) = pure (Right (m.fns ** (sameLenDiff (unchangedEdits m.fns), [])))
+            ST s (Either VerifyError (fs : List FnGraph ** (DeltaRow (fst p).fns fs, List FnGraph)))
+liftGroup _ (m, []) = pure (Right (m.fns ** (identityDelta m.fns, [])))
 liftGroup stage (m, sites) = do
   owners <- newSTBitSet m.nextFn
   forEachST sites (\(_, site) => setBitST owners site.source)
@@ -126,23 +126,23 @@ liftGroup stage (m, sites) = do
             insertST st.nodeTbl site.lamNodeId (retargetLambdaToClosureCtor fam.sumId site.ctorId empty lam)
             whenST empty (setBitST st.zeroCap site.lamNodeId)
             pure (Right body)
-      compactAll : (fns : List FnGraph) -> ST s (Either VerifyError (fs : List FnGraph ** BodyDiff fns fs))
-      compactAll [] = pure (Right ([] ** DiffNil))
+      compactAll : (fns : List FnGraph) -> ST s (Either VerifyError (fs : List FnGraph ** DeltaRow fns fs))
+      compactAll [] = pure (Right ([] ** DeltaNil))
       compactAll (fg :: rest) = case !(lookupST sources fg.fnId) of
         Nothing => do
-          Right (fs ** diff) <- compactAll rest | Left err => pure (Left err)
-          pure (Right (fg :: fs ** DiffKeep diff))
+          Right (fs ** delta) <- compactAll rest | Left err => pure (Left err)
+          pure (Right (fg :: fs ** DeltaKeep delta))
         Just st => do
           Right kept <- mapCheckedST (orMissing ErrMissingNode (lookupST st.nodeTbl) . (.nodeId)) fg.nodes
             | Left err => pure (Left (ErrInFunction fg.fnName err))
           Right g <- compactFnGraphCheckedST (withGraphNodes kept fg) st.rmNodes st.rmRgns (testBitST st.zeroCap)
             | Left err => pure (Left err)
-          Right (fs ** diff) <- compactAll rest | Left err => pure (Left err)
-          pure (Right (g :: fs ** DiffReplace diff))
+          Right (fs ** delta) <- compactAll rest | Left err => pure (Left err)
+          pure (Right (g :: fs ** DeltaReplace delta))
   Right lifted <- mapCheckedST extract (sortBy (\a, b => compareSites (snd a) (snd b)) sites)
     | Left err => pure (Left err)
-  Right (fs ** diff) <- compactAll m.fns | Left err => pure (Left err)
-  pure (Right (fs ** (diff, lifted)))
+  Right (fs ** delta) <- compactAll m.fns | Left err => pure (Left err)
+  pure (Right (fs ** (delta, lifted)))
 
 export
 liftClosures : (UIRModule, List (ResolvedFamily, LambdaSite)) ->
@@ -151,7 +151,7 @@ liftClosures x = map (map (\(fs ** (_, lifted)) => (fs, lifted))) (liftGroup Fun
 
 export
 liftDelays : (p : (UIRModule, List (ResolvedFamily, LambdaSite))) ->
-             ST s (Either VerifyError (fs : List FnGraph ** (BodyDiff (fst p).fns fs, List FnGraph)))
+             ST s (Either VerifyError (fs : List FnGraph ** (DeltaRow (fst p).fns fs, List FnGraph)))
 liftDelays = liftGroup Suspensions
 
 dispatcherST : DispatchKind stage -> ResolvedFamily -> ST s FnGraph

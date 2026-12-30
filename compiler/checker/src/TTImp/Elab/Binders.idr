@@ -155,11 +155,11 @@ parameters {vars : Scope}
                                 InLHS _ => inLHS
                                 _ => inTerm
            solveConstraints solvemode Normal
-           expty <- getTerm expty_in
-           exptynf <- case expty of
-                           Bind _ _ (Pi {}) _ => pure expty
+           exptynf <- case expty_in of
+                           GlueTerm _ t@(Bind _ _ (Pi {}) _) => pure t
+                           GlueResult _ _ t@(Bind _ _ (Pi {}) _) => pure t
                            _ => do d <- get Ctxt
-                                   quoteType d env !(nf d env expty)
+                                   quoteType d env !(getNF expty_in)
            case exptynf of
                 Bind bfc bn (Pi fc' rigp _ pty) psc =>
                    do uni <- uniVar
@@ -213,7 +213,10 @@ parameters {vars : Scope}
   checkLet rigc_in elabinfo nest env fc lhsFC rigl n nTy nVal scope expty
       = do let rigc = checkRig rigc_in
            uni <- uniVar
-           (tyv, _) <- check erased elabinfo nest env nTy (Just (gType fc uni))
+           let ann = case (nTy, nVal) of
+                 (Implicit {}, IDelay dfc _) => IDelayed dfc LLazy nTy
+                 _ => nTy
+           (tyv, _) <- check erased elabinfo nest env ann (Just (gType fc uni))
            let valRig = rigl |*| rigc
            let valExp = Just (gnf env tyv)
            -- Try checking at the given multiplicity; if that doesn't work,
@@ -227,17 +230,25 @@ parameters {vars : Scope}
                          check valRig ({ preciseInf := True } elabinfo) nest env nVal valExp
            -- `same`: the value itself failed, and would be checked as it was.
            -- Done again at each of n nested `let`s, that is 2^n checks.
-           let again : (same : Bool) -> Error -> Core (Term vars, RigCount)
+           let again : (same : Bool) -> Error -> Core ((Term vars, Glued vars), RigCount)
                again same err
                    = if misusesLinear err
-                        then (, linear) . fst <$> runDelays {keep = pure . needsType} isCaseBlock
+                        then (, linear) <$> runDelays {keep = pure . needsType} isCaseBlock
                                                     (check linear elabinfo nest env nVal valExp)
                         else if same then throw err
-                        else (, valRig) . fst <$> check valRig elabinfo nest env nVal valExp
-           (valv, rigb) <- case valRes of
-                                Right (Right (v, _)) => pure (v, valRig)
+                        else (, valRig) <$> check valRig elabinfo nest env nVal valExp
+           ((valv, inferred), rigb) <- case valRes of
+                                Right (Right v) => pure (v, valRig)
                                 Right (Left err) => again (preciseInf elabinfo) err
                                 Left err => again False err
+           -- Checking a delayed value against a fresh type postpones the
+           -- choice to insert a force. An inferred let keeps the delay
+           -- so each use can decide whether to force it.
+           case ann of
+             Implicit {} => case !(getNF inferred) of
+               NDelayed {} => ignore $ convert fc elabinfo env inferred (gnf env tyv)
+               _ => pure ()
+             _ => pure ()
            (env', nest') <- extendScope ScopeLam fc rigb Explicit n nest env tyv
            -- The expected type belongs to the outer scope. Each let adds only a shift.
            expScope <- traverseOpt (\case

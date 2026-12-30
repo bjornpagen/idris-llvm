@@ -223,7 +223,7 @@ shared m = do
   src <- fixture (LibraryImage []) m.entryName m
   body <- probeSimplify targetAppleM6 m
   valid <- assertOk "simplified" (checkLinked PhPostArrays noImports body.simplified)
-  Pass.Revised done _ <- assertOk "memoized" (memoizePureCafs src body valid)
+  Pass.Revised done _ <- assertOk "memoized" (memoizePureCafs src body.simplified valid)
   first <- entryGraph done.memoized
   Right (done.memoized, first, done.cafCount)
 
@@ -483,8 +483,6 @@ mkTwoCallRetireMod =
         [ fnRoot twoInts [2, 3] 5 ]
   in moduleOf caller.fnId [] [] [helper, caller]
 
--- From here on a literal is a count.
-%hide UOp.Id.Numbered.fromInteger
 
 -- Follow the wrapper's call. The worker's generated name is immaterial.
 writer : UIRModule -> (StrWriterStats -> Nat) -> Nat -> List Val -> String -> Tested String
@@ -497,7 +495,7 @@ writer m lowered puts args expected = do
   value <- eval out wrapper args emptyHeap
   finished <- assertOk ("full pipeline @" ++ m.entryName) (observe OptNotesOff source (\_, r => pipelineStats r))
   assertEq ("String writer @" ++ m.entryName ++ " appends pieces and freezes the builder")
-    (1, 0, True, 0, True, (_ ** VStr (unpack expected)), 1)
+    (the Nat 1, the Nat 0, True, the Nat 0, True, (_ ** VStr (unpack expected)), the Nat 1)
     (lowered stats, calls SymStrConcat worker, calls SymStrPutS worker >= puts,
      calls SymStrConcat wrapper, calls SymStrFreeze wrapper >= 1, value,
      lowered finished.strWriterStats)
@@ -541,7 +539,7 @@ threadJoin = do
   some <- eval m5 f5 [(_ ** VBool True), signed 5] emptyHeap
   none <- eval m5 f5 [(_ ** VBool False), signed 5] emptyHeap
   assertEq "Known constructors thread both join edges without a box"
-    (True, False, 0, 0, signed 15, signed 0)
+    (True, False, the Nat 0, the Nat 0, signed 15, signed 0)
     (st5.joinsSimplified > 0, any (\r => r.kind == RgnJoin) f5.regions,
      countOp OpCon f5, countOp OpField f5, some, none)
 
@@ -650,12 +648,90 @@ twoCallRetire = do
   assertEq "Two calls to private clean helper both inline and retire helper"
     (0, 1, signed 42) (countOp OpCall root, length m.fns, val)
 
+-- f₀(x) = x² + x. Each next level sums the previous one at x−1, x, x+1.
+-- No edge selects a known arm or exposes a recursive specialization.
+sharedCalls : Tested String
+sharedCalls = do
+  let args = [MkBlockArg 0 i64Ty Borrow]
+      leaf = MkFnGraph 0 "leaf" i64Ty 0
+        [ bindNode 1 i64Ty 0 [0,0] (InstAlu AluMul)
+        , bindNode 2 i64Ty 0 [1,0] (InstAlu AluAdd), retN 3 0 2 ] [fnRoot args [] 3]
+      layer : FnId -> String -> FnId -> FnGraph
+      layer fn name prev = MkFnGraph fn name i64Ty 0
+        [ cI64 1 0 1, bindNode 2 i64Ty 0 [0,1] (InstAlu AluSub)
+        , bindNode 3 i64Ty 0 [0,1] (InstAlu AluAdd)
+        , bindNode 4 i64Ty 0 [2] (InstCall prev), bindNode 5 i64Ty 0 [0] (InstCall prev)
+        , bindNode 6 i64Ty 0 [3] (InstCall prev)
+        , bindNode 7 i64Ty 0 [4,5] (InstAlu AluAdd)
+        , bindNode 8 i64Ty 0 [7,6] (InstAlu AluAdd), retN 9 0 8 ] [fnRoot args [4,5,6] 9]
+      fs = [leaf, layer 1 "a" 0, layer 2 "b" 1, layer 3 "c" 2, layer 4 "d" 3]
+      edges : List FnGraph -> Nat
+      edges = sum . map (countOp OpCall)
+  (m, root, _) <- inlined (moduleOf 4 [] [] fs)
+  val <- eval m root [signed 1] emptyHeap
+  assertEq "Inlining a shared call DAG preserves the answer without multiplying edges"
+    (True, signed 378) (edges m.fns <= edges fs, val)
+
+refuseUniqueAccStr : Tested String
+refuseUniqueAccStr = do
+  let args = [MkBlockArg 0 i64Ty Borrow, MkBlockArg 1 TStr Borrow, MkBlockArg 2 TStr Unique]
+      rep = MkFnGraph 0 "rep_unique_acc" TStr 0
+        (swRecHead 3 0 (retN 6 1 2) 8 ++
+         [ catStr 7 2 [2, 1], (mkTermNode 10 2 [9, 1, 7] (InstTailCall 0)).node ])
+        [ fnRoot args [] 5, swArm 1 0 [] 6, swArm 2 0 [7] 10 ]
+      input = moduleOf rep.fnId [] [] [rep]
+      done = lowerStringWriters input
+  _ <- assertOk "unique acc string writers" (checkLinked PhPostArrays noImports done.written)
+  f <- entryGraph done.written
+  actual <- eval done.written f [signed 3, (_ ** VStr ['a']), (_ ** VStr ['!'])] emptyHeap
+  assertEq "StrWriter refuses Unique accumulator parameter"
+    (0, (_ ** VStr (unpack "!aaa"))) (done.writerStats.tailAccLowered, actual)
+
+refuseUnaryTextLeaf : Tested String
+refuseUnaryTextLeaf = do
+  let unaryLeaf = MkFnGraph 1 "unary_cat" TStr 0 [catStr 2 0 [0], retN 3 0 2]
+        [fnRoot [MkBlockArg 0 TStr Borrow] [2] 3]
+      args = [MkBlockArg 0 i64Ty Borrow, MkBlockArg 1 TStr Borrow, MkBlockArg 2 TStr Owned]
+      rep = MkFnGraph 0 "rep_unary_leaf" TStr 0
+        (swRecHead 3 0 (retN 6 1 2) 8 ++
+         [ bindNode 7 TStr 2 [2] (InstCall 1)
+         , (mkTermNode 10 2 [9, 1, 7] (InstTailCall 0)).node ])
+        [ fnRoot args [] 5, swArm 1 0 [] 6, swArm 2 0 [7] 10 ]
+      input = moduleOf rep.fnId [] [] [rep, unaryLeaf]
+      done = lowerStringWriters input
+  _ <- assertOk "unary text leaf string writers" (checkLinked PhPostArrays noImports done.written)
+  f <- entryGraph done.written
+  actual <- eval done.written f [signed 3, (_ ** VStr ['a']), (_ ** VStr ['!'])] emptyHeap
+  assertEq "StrWriter refuses 1-arg SymStrConcat textLeaf"
+    (0, (_ ** VStr (unpack "!"))) (done.writerStats.tailAccLowered, actual)
+
+refuseInlineFloatingCrash : OwnershipMode -> Tested String
+refuseInlineFloatingCrash mode = do
+  let dropArg = MkFnGraph 0 "drop_arg" i64Ty 0
+        [ cI64 1 0 42, retN 2 0 1 ]
+        [ fnRoot [MkBlockArg 0 i64Ty mode] [] 2 ]
+      entry = MkFnGraph 1 "entry" i64Ty 0
+        [ cI64 1 0 10
+        , cI64 2 0 1
+        , bindNode 3 i64Ty 0 [0] (InstGuard GuardNonZero CrashDivisionByZero (MkLoc "" 0 0))
+        , bindNode 4 i64Ty 0 [1, 3] (InstAlu AluEuclidDiv)
+        , bindNode 5 i64Ty 0 [2, 4] (InstAlu AluAdd)
+        , bindNode 6 i64Ty 0 [5] (InstCall 0)
+        , retN 7 0 6 ]
+        [ fnRoot [MkBlockArg 0 i64Ty Borrow] [3, 6] 7 ]
+  (m, root, stats) <- inlined (moduleOf entry.fnId [] [] [dropArg, entry])
+  let OutCrashed CrashDivisionByZero _ _ = runFn 128 m.fns root [signed 0] emptyHeap
+    | _ => Left (Broken "inlining unused arg must preserve 2-step floating division-by-zero crash")
+  assertEq ("Inliner refuses dropping 2-step floating crash recipe (" ++ show mode ++ ")")
+    (0, 1) (stats.callsInlined, countOp OpCall root)
+
 export
 inlineAndWriterChecks : List (Lazy (Tested String))
 inlineAndWriterChecks =
   [ Delay guardedDivision, Delay sharedCycle, Delay etaPair, Delay productJoin
   , Delay conditionalTag, Delay threadJoin, Delay specializedClosure, Delay localMemo, Delay repeatedCaf
-  , Delay twoCallRetire
+  , Delay twoCallRetire, Delay sharedCalls, Delay refuseUniqueAccStr, Delay refuseUnaryTextLeaf
+  , Delay (refuseInlineFloatingCrash Owned), Delay (refuseInlineFloatingCrash Borrow)
   , Delay (writer mkTailAccStrMod tailAccLowered 1 [signed 4, (_ ** VStr ['a', 'b']), (_ ** VStr ['!'])] "!abababab")
   , Delay (writer (joinedText OrderedPieces) tailAccLowered 1 [signed 3, (_ ** VBool True), (_ ** VStr ['!'])] "!xxx")
   , Delay (refusePiece (joinedText ReversedPieces) [signed 3, (_ ** VBool False), (_ ** VStr ['!'])] "yyy!")

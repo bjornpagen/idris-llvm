@@ -341,6 +341,54 @@ putText {b} val
          putCompactInt req
          when (req > 0) $ writeFixed b req (\buf, loc => setString buf loc val)
 
+-- Total RFC 3629 UTF-8 validator over unpadded `[pos, end)` slices with an
+-- 8-byte ASCII SWAR fast-path and binary-doubled fuel (zero `Nat` per byte,
+-- covers > 2 GiB in `Int` offsets, fails closed on exhaustion).
+validUtf8Slice : Buffer -> (pos, end : Int) -> IO Bool
+validUtf8Slice buf start end = ramp 28 3 start
+  where
+    cont : Bits8 -> Bool
+    cont b = prim__and_Bits8 b 0xC0 == 0x80
+
+    step : Int -> IO Int
+    step p = getBits8 buf p >>= \b0 =>
+      if b0 < 0x80 then pure (p + 1)
+      else if b0 >= 0xC2 && b0 <= 0xDF && p + 2 <= end then
+        getBits8 buf (p + 1) >>= \b1 => pure (if cont b1 then p + 2 else -1)
+      else if b0 >= 0xE0 && b0 <= 0xEF && p + 3 <= end then do
+        b1 <- getBits8 buf (p + 1)
+        b2 <- getBits8 buf (p + 2)
+        let ok1 = (b0 == 0xE0 && b1 >= 0xA0 && b1 <= 0xBF) ||
+                  (b0 == 0xED && b1 >= 0x80 && b1 <= 0x9F) ||
+                  (b0 /= 0xE0 && b0 /= 0xED && cont b1)
+        pure (if ok1 && cont b2 then p + 3 else -1)
+      else if b0 >= 0xF0 && b0 <= 0xF4 && p + 4 <= end then do
+        b1 <- getBits8 buf (p + 1)
+        b2 <- getBits8 buf (p + 2)
+        b3 <- getBits8 buf (p + 3)
+        let ok1 = (b0 == 0xF0 && b1 >= 0x90 && b1 <= 0xBF) ||
+                  (b0 == 0xF4 && b1 >= 0x80 && b1 <= 0x8F) ||
+                  (b0 /= 0xF0 && b0 /= 0xF4 && cont b1)
+        pure (if ok1 && cont b2 && cont b3 then p + 4 else -1)
+      else pure (-1)
+
+    go : Nat -> Int -> IO Int
+    go Z p =
+      if p >= end then pure p
+      else if p + 8 <= end then
+        getBits64 buf p >>= \w =>
+          if prim__and_Bits64 w 0x8080808080808080 == 0 then pure (p + 8) else step p
+      else step p
+    go (S k) p = do
+      p1 <- go k p
+      if p1 < 0 || p1 >= end then pure p1 else go k p1
+
+    ramp : Nat -> Nat -> Int -> IO Bool
+    ramp Z _ p = pure (p >= end)
+    ramp (S steps) exp p = do
+      p1 <- go exp p
+      if p1 < 0 then pure False else if p1 >= end then pure True else ramp steps (S exp) p1
+
 export
 getText : {auto b : BinCursor} -> Core String
 getText {b}
@@ -348,8 +396,10 @@ getText {b}
          fits "String" len
          if len == 0
             then pure ""
-            else do Just val <- readFixed b len (\buf, loc => getString buf loc len)
-                      | Nothing => corrupt "String"
+            else do Just (Just val) <- readFixed b len (\buf, loc => do
+                                         ok <- validUtf8Slice buf loc (loc + len)
+                                         if ok then Just <$> getString buf loc len else pure Nothing)
+                      | _ => corrupt "String"
                     pure val
 
 export

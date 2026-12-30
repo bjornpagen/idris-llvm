@@ -144,12 +144,13 @@ route linked cases a = do
 
 record Coverage where
   constructor Covered
-  checked : SS.SortedSet UOpId
-  rights  : FrameRights
-  passed  : Handoff
+  checked   : SS.SortedSet UOpId
+  rights    : FrameRights
+  inherited : Maybe Origins
+  passed    : Handoff
 
 emptyCov : Coverage
-emptyCov = Covered SS.empty noFrameRights localOnly
+emptyCov = Covered SS.empty noFrameRights Nothing localOnly
 
 Claims : Type
 Claims = SM.SortedMap FnId Coverage
@@ -165,6 +166,26 @@ putUnique = putBy (==)
 putAllUnique : (Ord k, Eq v) => (k -> OwnershipError) -> List (k, v) -> SM.SortedMap k v -> Check (SM.SortedMap k v)
 putAllUnique err [] m = Right m
 putAllUnique err ((k, v) :: rest) m = putUnique err k v m >>= putAllUnique err rest
+
+-- Consume the derived obligations exactly once. A repeated site cannot
+-- stand in for a missing site with the same grant.
+matchSites : Eq a => (UOpId -> OwnershipError) -> List (UOpId, a) -> List (UOpId, a) ->
+             Check (SM.SortedMap UOpId a)
+matchSites err expected actual = do
+  table <- foldlM add SM.empty expected
+  rest <- foldlM takeSite table actual
+  case SM.toList rest of
+    [] => Right table
+    (u, _) :: _ => Left (err u)
+  where
+    add : SM.SortedMap UOpId a -> (UOpId, a) -> Check (SM.SortedMap UOpId a)
+    add table (u, value) = case SM.lookup u table of
+      Just _ => Left (err u)
+      Nothing => Right (SM.insert u value table)
+
+    takeSite : SM.SortedMap UOpId a -> (UOpId, a) -> Check (SM.SortedMap UOpId a)
+    takeSite table (u, value) =
+      if SM.lookup u table == Just value then Right (SM.delete u table) else Left (err u)
 
 setAgree : Eq a => UOpId -> Maybe a -> a -> Check (Maybe a)
 setAgree _ Nothing v = Right (Just v)
@@ -224,46 +245,94 @@ setDest site res ex ret wrap c = do
   w' <- maybe (Right c.passed.wrapper) (setAgree site c.passed.wrapper) wrap
   Right ({passed.resume := r', passed.exits := e', passed.expectedRet := t', passed.wrapper := w'} c)
 
-usesOrigin : FnGraph -> Bool
-usesOrigin g = any (\n => case n.instr of
-  InstReset (TakeFields _ _) => True
-  InstReuse _ _ plan => reuseMask plan /= 0
-  _ => False) g.nodes
+export
+mergeOrigins : UOpId -> Maybe Origins -> Origins -> Either OwnershipError Origins
+mergeOrigins _ Nothing next = Right next
+mergeOrigins site (Just prev) next =
+  if sameOrigins prev next then Right prev
+  else Left (ErrUnverifiedCredit site CFBrokenFrameDestination)
 
-inherit : {0 table : LayoutTable} -> LayoutTable -> CheckedBody ph ds -> Activation table ->
-          Route -> Coverage -> Check Coverage
-inherit layouts cb a r c = case bodyNode cb a.callId of
-  Nothing => Right c
-  Just site => do
-    let row = zip a.fields r.params
-        names = SM.fromList (zip (map (.source) a.fields) r.params)
-        depth = bodyRegionCount cb
-        bad = \k => ErrUnverifiedCredit k CFBrokenFrameDestination
-    fields <- putAllUnique bad (mapMaybe (project names) row) c.rights.origins.fields
-    tags   <- foldlM (\m, (k, t) => putBy sameTag bad k t m) c.rights.origins.tags (mapMaybe (tag depth site.home) row)
-    saved  <- putAllUnique bad (mapMaybe origin row) c.rights.origins.saved
-    Right ({rights.origins := FromCall tags fields saved} c)
+-- Single-pass frame rebinding: verifies every claimed SlotOrigin against the
+-- original CheckedBody (failing closed on missing callId or forged claims)
+-- and resolves Via loan dependencies from the same name map.
+rebindActivation : {0 table : LayoutTable} -> LayoutTable -> CheckedBody ph ds ->
+                   Activation table -> List UOpId ->
+                   Check (List (UOpId, (UOpId, List UOpId)), Origins)
+rebindActivation layouts origCb a params = do
+  Just site <- pure (bodyNode origCb a.callId)
+    | Nothing => Left (ErrUnverifiedCredit a.site CFMissingSuspensionSource)
+  let depth = bodyRegionCount origCb
+      bad = \k => ErrUnverifiedCredit k CFBrokenFrameDestination
+      names = SM.fromList (zip (map (.source) a.fields) params)
+  (revVia, tags, fields, tagOf, saved) <-
+    foldlM (rebindOne site.home depth bad names)
+           ([], SM.empty, SM.empty, SM.empty, SM.empty) (zip a.fields params)
+  Right (reverse revVia, FromCall tags fields tagOf saved)
   where
-    origin : (Spill table, UOpId) -> Maybe (UOpId, UOpNode)
-    origin (f, u) = do n <- bodyNode cb f.source; guard (n.op == OpReset || n.op == OpField); pure (u, n)
+    tagKind : TagOrigin -> (Nat, Nat, Bool)
+    tagKind (KnownProducer k) = (k.sumId, k.ctorId, True)
+    tagKind (KnownArm k) = (k.sumId, k.ctorId, False)
 
-    project : SM.SortedMap UOpId UOpId -> (Spill table, UOpId) -> Maybe (UOpId, SlotKey)
-    project names (f, u) = do
-      n <- bodyNode cb f.source
-      (x, rest) <- projection (Result n)
-      owner <- SM.lookup x names
-      pure (u, owner, rest)
-
-    sameTag : KnownTag -> KnownTag -> Bool
-    sameTag x y = x.sumId == y.sumId && x.ctorId == y.ctorId
-
-    tag : Nat -> RegionId -> (Spill table, UOpId) -> Maybe (UOpId, KnownTag)
-    tag depth region (f, u) = do
-      TSum sid <- pure f.ty | _ => Nothing
-      si <- findSum sid layouts
-      cid <- runST (\s => knownCtorIdST {s} si (pure . bodyNode cb) (pure . bodyRegion cb) depth region f.source)
-      known <- mkKnownTag layouts sid cid
-      pure (u, known)
+    rebindOne : RegionId -> Nat -> (UOpId -> OwnershipError) -> SM.SortedMap UOpId UOpId ->
+                ( List (UOpId, (UOpId, List UOpId))
+                , SM.SortedMap UOpId TagOrigin
+                , SM.SortedMap UOpId SlotKey
+                , SM.SortedMap UOpId UOpId
+                , SM.SortedMap UOpId UOpNode ) ->
+                (Spill table, UOpId) ->
+                Check ( List (UOpId, (UOpId, List UOpId))
+                      , SM.SortedMap UOpId TagOrigin
+                      , SM.SortedMap UOpId SlotKey
+                      , SM.SortedMap UOpId UOpId
+                      , SM.SortedMap UOpId UOpNode )
+    rebindOne region depth bad names (revVia, tags, fields, tagOf, saved) (f, u) = do
+      revVia' <- case f.role of
+        Via x xs => case (SM.lookup x names, traverse (`SM.lookup` names) xs) of
+          (Just x', Just xs') => Right ((u, (x', xs')) :: revVia)
+          _ => Left (ErrUnverifiedCredit f.source CFMissingSuspensionSource)
+        _ => Right revVia
+      tags' <- case f.origin.tag of
+        Nothing => Right tags
+        Just claimed => do
+          let (expSum, expCtor, wantProd) = tagKind claimed
+          TSum sid <- pure f.ty | _ => Left (bad f.source)
+          True <- pure (sid == expSum) | False => Left (bad f.source)
+          Just si <- pure (findSum sid layouts) | Nothing => Left (bad f.source)
+          Just cid <- pure (runST (\s => knownCtorIdST {s} si (pure . bodyNode origCb) (pure . bodyRegion origCb) depth region f.source))
+            | Nothing => Left (bad f.source)
+          True <- pure (cid == expCtor) | False => Left (bad f.source)
+          Just known <- pure (mkKnownTag layouts sid cid) | Nothing => Left (bad f.source)
+          let isProd = case bodyNode origCb f.source of
+                Just n => n.op == OpCon || n.op == OpReuse
+                Nothing => False
+          True <- pure (isProd == wantProd) | False => Left (bad f.source)
+          let verified = if isProd then KnownProducer known else KnownArm known
+          putBy sameTagOrigin bad u verified tags
+      fields' <- case f.origin.projected of
+        Nothing => Right fields
+        Just key@(cell, rest) => do
+          True <- pure ((bodyNode origCb f.source >>= projection . Result) == Just key)
+            | False => Left (bad f.source)
+          case SM.lookup cell names of
+            Just owner => putUnique bad u (owner, rest) fields
+            Nothing => Right fields
+      tagOf' <- case f.origin.tagOf of
+        Nothing => Right tagOf
+        Just subj => do
+          Just nd <- pure (bodyNode origCb f.source) | Nothing => Left (bad f.source)
+          (_, [x], InstTag) <- pure (viewNode nd) | _ => Left (bad f.source)
+          True <- pure (x == subj) | False => Left (bad f.source)
+          case SM.lookup subj names of
+            Just subj' => putUnique bad u subj' tagOf
+            Nothing => Right tagOf
+      saved' <- case f.origin.savedNode of
+        Nothing => Right saved
+        Just nd => do
+          Just actual <- pure (bodyNode origCb f.source) | Nothing => Left (bad f.source)
+          True <- pure (actual == nd && (actual.op == OpReset || actual.op == OpField))
+            | False => Left (bad f.source)
+          putUnique bad u actual saved
+      Right (revVia', tags', fields', tagOf', saved')
 
 destinations : {0 table : LayoutTable} -> Ty -> SM.SortedMap FnId (FnId, FnId) ->
                Activation table -> Route -> Claims -> Check Claims
@@ -302,7 +371,10 @@ auditFrames layouts counted prior m linked loans = do
   let rows = activations loans
       suspends = \a => case a.continuation of Sentinel _ => False; _ => True
       suspended = SS.fromList (map (.original) (filter suspends rows))
-      sources = SM.fromList [ (g.fnId, p) | p@(g ** _) <- countedRows counted, SS.contains g.fnId suspended ]
+      (sources, origSigsUnchanged) = foldCounted counted (SM.empty, True) $ \(saved, same), g, paid =>
+        ( if SS.contains g.fnId suspended then SM.insert g.fnId (g ** paid) saved else saved
+        , same && sameSig (lookupCallee g.fnId (linkedSignatures prior))
+                          (lookupCallee g.fnId (linkedSignatures linked)) )
       dispCases = SM.fromList (mapMaybe (\fn => do
         cb <- linkedBody linked fn
         rn <- bodyRegion cb (checkedGraph cb).root
@@ -314,14 +386,27 @@ auditFrames layouts counted prior m linked loans = do
         _ <- workerPair (checkedGraph cb)
         pure (a.site, a.original, worker, a.dispatch)) rows
   tgtMap <- foldlM (\mp, (site, orig, pair) => putUnique (\_ => ErrUnverifiedCredit site CFBrokenFrameDestination) orig pair mp) SM.empty targets
-  claims <- foldlM (recordSite sources tgtMap dispCases) SM.empty rows
-  firstResult (\f => mapFst (ErrOwnershipInFunction f.graph.fnName) (audit claims (linkedSignatures linked) f))
+  claimsAndMaps <- foldlM (recordSite sources tgtMap dispCases) (SM.empty, SM.empty, SM.empty) rows
+  let (claims, expPinsMap, expViaMap) = claimsAndMaps
+  firstResult (\f => mapFst (ErrOwnershipInFunction f.graph.fnName)
+                            (audit origSigsUnchanged claims expPinsMap expViaMap (linkedSignatures linked) f))
               (fragments loans)
   where
+    sameSig : Maybe FnSig -> Maybe FnSig -> Bool
+    sameSig (Just a) (Just b) = a.fnId == b.fnId && a.params == b.params && a.retTy == b.retTy
+    sameSig Nothing Nothing   = True
+    sameSig _ _               = False
+
+    PinMap : Type
+    PinMap = SM.SortedMap FnId (List (UOpId, List UOpId))
+
+    ViaMap : Type
+    ViaMap = SM.SortedMap FnId (List (UOpId, (UOpId, List UOpId)))
+
     recordSite : SM.SortedMap FnId (g : FnGraph ** CallCredits layouts sigs g) ->
                  SM.SortedMap FnId (FnId, FnId) -> SM.SortedMap FnId (SM.SortedMap Integer RegionId) ->
-                 Claims -> Activation layouts -> Check Claims
-    recordSite sources tgtMap dispCases all a = do
+                 (Claims, PinMap, ViaMap) -> Activation layouts -> Check (Claims, PinMap, ViaMap)
+    recordSite sources tgtMap dispCases (all, expPins, expVia) a = do
       let named = maybe id (\cb => ErrOwnershipInFunction (checkedGraph cb).fnName) (linkedBody linked a.caller)
       Just r <- pure (route linked dispCases a)
         | Nothing => Left (named (ErrUnverifiedCredit a.site CFInvalidFrameRoute))
@@ -331,30 +416,49 @@ auditFrames layouts counted prior m linked loans = do
       start <- mapFst named (destinations source.retTy tgtMap a r
                  (claimPure a.dispatch (markSeen r.leave) (claimPure a.caller (markSeen r.enter) all)))
       case a.continuation of
-        Sentinel _ =>
-          claim a.dispatch (send r.exitId a.actuals counts) start >>= claim a.caller (receive a.loads counts)
+        Sentinel _ => do
+          next <- claim a.dispatch (send r.exitId a.actuals counts) start >>= claim a.caller (receive a.loads counts)
+          Right (next, expPins, expVia)
         action => do
+          let expPins' = SM.insertWith (++) a.caller [(a.site, a.actuals)] expPins
           restored <- claim a.caller (send a.site a.actuals counts) start >>= claim a.dispatch (receive a.loads counts)
           case action of
-            Continue target =>
+            Continue target => do
               let Element extra _ = dispatchCredits counts
-                  needOrig = maybe False (usesOrigin . checkedGraph) (linkedBody linked target)
-              in claim a.dispatch (send r.exitId a.loads extra) restored >>=
-                 claim target (\c => receive r.params counts c >>= \c1 =>
-                   case (needOrig, linkedBody prior a.original) of
-                     (True, Just origCb) => inherit layouts origCb a r c1
-                     _ => Right c1)
-            _ => Right restored
+                  -- The dispatcher records loans by prepending each borrowed load.
+                  borrowed = foldl (\pins, (slot, u) =>
+                               if slotMode slot.role == Borrow then u :: pins else pins) [] (zip a.fields a.loads)
+                  pins = if null borrowed then expPins'
+                         else SM.insertWith (++) a.dispatch [(r.exitId, borrowed)] expPins'
+              Just origCb <- pure (linkedBody prior a.original)
+                | Nothing => Left (named (ErrUnverifiedCredit a.site CFMissingSuspensionSource))
+              (viaEntries, orig) <- mapFst named (rebindActivation layouts origCb a r.params)
+              let expVia' = SM.insertWith (++) target viaEntries expVia
+              next <- claim a.dispatch (send r.exitId a.loads extra) restored >>=
+                      claim target (\c => do
+                        c1 <- receive r.params counts c
+                        merged <- mergeOrigins a.site c1.inherited orig
+                        Right ({ rights.origins := merged, inherited := Just merged } c1))
+              Right (next, pins, expVia')
+            _ => Right (restored, expPins', expVia)
 
-    audit : Claims -> Callees -> Fragment layouts -> Check ()
-    audit claims sigs (Built g pins via) = do
+    audit : Bool -> Claims -> PinMap -> ViaMap -> Callees -> Fragment layouts -> Check ()
+    audit origSigsUnchanged claims expPinsMap expViaMap sigs (Built g pins via) = do
       let c = fromMaybe emptyCov (SM.lookup g.fnId claims)
       Nothing <- pure (find (\n => n.op == OpFrameOp && not (SS.contains n.nodeId c.checked)) g.nodes)
         | Just n => Left (ErrUnverifiedCredit n.nodeId CFUnmatchedFrameOp)
-      let facts = pendingChecks g
-      ok <- relocated layouts m.roots sigs c.passed g facts
-      pinMap <- foldlM (\mp, (u, roots) => putUnique (`ErrUnverifiedCredit` CFUnmatchedFrameOp) u roots mp) SM.empty pins
-      verifyRestored ({ grants := pinMap, via := via } c.rights) layouts sigs g facts ok
+      let expPins = fromMaybe [] (SM.lookup g.fnId expPinsMap)
+          expVia  = fromMaybe [] (SM.lookup g.fnId expViaMap)
+      if origSigsUnchanged && isNothing (SM.lookup g.fnId claims) &&
+         null pins && null via && null expPins && null expVia &&
+         map checkedGraph (linkedBody prior g.fnId) == Just g
+        then Right ()
+        else do
+          let facts = pendingChecks g
+          ok <- relocated layouts m.roots sigs c.passed g facts
+          pinMap <- matchSites (`ErrUnverifiedCredit` CFUnmatchedFrameOp) expPins pins
+          _ <- matchSites (`ErrUnverifiedCredit` CFMissingSuspensionSource) expVia via
+          verifyRestored ({ grants := pinMap, via := via } c.rights) layouts sigs g facts ok
 
 export
 data FrameReceipt : {0 table : LayoutTable} -> {0 sigs : Callees} -> {0 original : UIRModule} ->

@@ -261,30 +261,17 @@ agreement x (y :: xs) = case agreement y xs of
     No _ => Separate
     Yes eq => mergeRep x rep eq same
 
--- One call cannot promise sole ownership of an environment introduced
--- later by defunctionalization. Captured values keep their own obligations.
+-- Only sums expose constructor cells for reuse. A linear string or
+-- closure still transfers one owner. Captures retain their own obligations.
 total
 sourceCell : Ty -> Bool
-sourceCell (TClosure _) = False
-sourceCell t = isManagedTy t
+sourceCell (TSum _) = True
+sourceCell _ = False
 
 total
 parameter : RigCount -> Representation -> (Ty, OwnershipMode)
 parameter q (Whole t) = (t, if sourceCell t && isLinear q then Unique else Owned)
 parameter _ (Carried t) = (t, Owned)
-
-total
-0 uniqueSource : (q : RigCount) -> (rep : Representation) ->
-                 snd (parameter q rep) = Unique ->
-                 (rep = Whole (physical rep), sourceCell (physical rep) && isLinear q = True)
-uniqueSource _ (Carried _) Refl impossible
-uniqueSource q (Whole t) eq with (sourceCell t && isLinear q) proof check
-  _ | True = (Refl, Refl)
-  _ | False = case eq of Refl impossible
-
-total
-0 callMode : (q : RigCount) -> (k : Nat) -> parameter q (Whole (TClosure k)) = (TClosure k, Owned)
-callMode _ _ = Refl
 
 lookupPmDef : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
               Name -> Core (Maybe (GlobalDef, (pmArgs : Scope ** Body pmArgs)))
@@ -824,6 +811,49 @@ transportFields fc sumTyTm ct = do
 
 -- A fresh sum ties the knot for any transparent heads above it. Keep
 -- tracking the sum arguments across that boundary to detect growth.
+-- Compare the same binder on both sides of a recursive field before
+-- substituting the requested instance. Only a constructor path proves
+-- strict growth. A type family can discard any of its arguments.
+recursiveField : Name -> NatSet -> ClosedTerm -> Maybe FrontErr
+recursiveField family used ty = fst (walk 0 [] ty)
+  where
+    arrayIndex : Nat -> Nat -> Term vs -> Bool
+    arrayIndex slot d (Bind _ _ (Pi _ rig _ dom) sc) =
+      let rest = arrayIndex slot (S d) sc in
+      case getFnArgs dom of
+        (Ref _ (TyCon _) f, Local _ _ k _ :: _) =>
+          (not (isErased rig) && isArrayCoreTyCon f && binderPos d k == Just slot) || rest
+        _ => rest
+    arrayIndex _ _ _ = False
+
+    carries : Nat -> Term vs -> Bool
+    carries k t = case getFnArgs t of
+      (Local _ _ i _, []) => k == i
+      (Ref _ (TyCon _) _, args) => any (carries k) args
+      (Ref _ (DataCon _ _) n, [_, xs, _]) => classifyDataCon n == Just DCSnoc && carries k xs
+      (Ref _ (DataCon _ _) n, [xs, _]) => classifyDataCon n == Just DCSnoc && carries k xs
+      _ => False
+
+    growing : {0 vs : Scope} -> SubstEnv vs [] -> Nat -> (Nat, Maybe Nat, Term vs) -> Maybe FrontErr
+    growing env d (i, Just slot, x@(App {})) = do
+      guard (slot < d && carries (minus d (S slot)) x)
+      guard (NatSet.elem i used || arrayIndex slot 0 ty)
+      let reason = case getFn x of
+            Ref _ (DataCon _ _) _ => " has a shape whose rank no analysis fixes: "
+            _ => " grows parameter to "
+      Just (refuse RefPolymorphism (getLoc x) ("recursive layout of " ++ show family ++ reason ++ show (instantiateAll env x))
+              "keep recursive data type parameters regular instead of growing them")
+    growing _ _ _ = Nothing
+
+    walk : {0 vs : Scope} -> Nat -> SubstEnv vs [] -> Term vs -> (Maybe FrontErr, List (Maybe Nat))
+    walk d env (Bind _ n (Pi _ rig _ dom) sc) =
+      let rest@(err, slots) = walk (S d) (Ref EmptyFC Bound n :: env) sc in
+      if isErased rig || isJust err then rest else case getFnArgs dom of
+        (Ref _ (TyCon _) f, args) => if f /= family then rest else
+          (head' (mapMaybe (growing env d) (zip3 [0 .. length args] slots args)), slots)
+        _ => rest
+    walk d _ ret = (Nothing, map (\case Local _ _ k _ => binderPos d k; _ => Nothing) (getArgs ret))
+
 data Expansion = ReserveSum | OpenHead
 
 withinLayout : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
@@ -922,10 +952,10 @@ mutual
           Right rep => map (physical rep ::) <$> force rest
 
   -- Lower all constructors in declaration order (may register nested sums into `st.sumReg`).
-  lowerCtorSpecs : FC -> NatSet -> List ClosedTerm -> (dcons : List Name) ->
+  lowerCtorSpecs : FC -> Name -> NatSet -> List ClosedTerm -> (dcons : List Name) ->
                    LowerM (All (\_ => (Nat, Maybe (List Bool, List Ty))) dcons)
-  lowerCtorSpecs _ _ _ [] = ok []
-  lowerCtorSpecs fc paramPos tyArgs (cn :: cns) = do
+  lowerCtorSpecs _ _ _ _ [] = ok []
+  lowerCtorSpecs fc parent paramPos tyArgs (cn :: cns) = do
     Just (DeclaredCtor fullC _ car _ cTy _) <- constructorDecl cn
       | Nothing => failE (refuse RefUnsupported fc ("missing data constructor " ++ show cn) "ensure all imported data constructors are available")
     mFields <- case !(bindersAt (LayoutIndex fc paramPos) cTy tyArgs) of
@@ -933,11 +963,13 @@ mutual
       Just bMap =>
         if any (uncurry rigidConflict) (instCtorEqWitnesses bMap cTy)
           then ok (car, Nothing)
-          else let mask = ctorErasedMask cTy in
-               if length mask /= car
-                 then failE (refuse RefType fc ("constructor arity mismatch for " ++ show fullC) "report internal sum layout mismatch")
-                 else map (\fts => (car, Just (mask, fts))) <$> lowerCtorFields fc fullC bMap cTy
-    bindL (pure mFields) $ \mf => bindL (lowerCtorSpecs fc paramPos tyArgs cns) $ \rest =>
+          else case recursiveField parent paramPos cTy of
+            Just err => failE err
+            Nothing => let mask = ctorErasedMask cTy in
+                       if length mask /= car
+                         then failE (refuse RefType fc ("constructor arity mismatch for " ++ show fullC) "report internal sum layout mismatch")
+                         else map (\fts => (car, Just (mask, fts))) <$> lowerCtorFields fc fullC bMap cTy
+    bindL (pure mFields) $ \mf => bindL (lowerCtorSpecs fc parent paramPos tyArgs cns) $ \rest =>
       ok (mf :: rest)
 
   public export
@@ -953,9 +985,6 @@ mutual
         if fl.external then
           failE (refuse RefRawPointer fc ("external opaque type " ++ show declName ++ " is not supported")
                    "replace external host pointers with algebraic data types")
-        else if not (distinctNames dcons) then
-          failE (refuse RefType fc ("duplicate constructors in " ++ show declName)
-                   "ensure data constructor names are distinct")
         else do
           relPos <- extractHoInstClosed declName rawArgs >>= relevantParamPos declName
           rawKeyArgs <- maskPosList (\i => NatSet.elem i relPos) (maskIndicesClosed True) 0 rawArgs
@@ -965,15 +994,15 @@ mutual
                      "supply all declared type arguments")
            else
             case reserveNominalSum st0.sumReg tdecl keyArgs of
-              Nothing => failE (refuse RefType fc ("invalid nominal sum declaration " ++ show declName)
-                                  "report internal sum layout mismatch")
+              Nothing => failE (refuse RefType fc ("duplicate constructors in " ++ show declName)
+                                  "ensure data constructor names are distinct")
               Just (Left existing) => ok existing
               Just (Right (sid, reg1)) => withinLayout ReserveSum fc declName (map termKey keyArgs) $ do
                 st1 <- get LSt
                 let userHook = isLNatTyCon declName && isUserFC st1.userMods tdef.location
                 when st1.traceLower $ coreLift (ignore $ fPutStrLn stderr ("[sum#" ++ show sid ++ "] " ++ show declName))
                 update LSt { sumReg := reg1 }
-                bindL (lowerCtorSpecs fc relPos keyArgs dcons) $ \specs => do
+                bindL (lowerCtorSpecs fc declName relPos keyArgs dcons) $ \specs => do
                   st2 <- get LSt
                   case finalizeNominalSum st2.sumReg sid tdecl keyArgs dcons specs of
                     Nothing => failE (refuse RefType fc ("nominal sum reservation expired for " ++ show declName)

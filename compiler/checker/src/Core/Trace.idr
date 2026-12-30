@@ -8,41 +8,6 @@ import System.Clock
 
 %default total
 
-||| Lock-free lane-partitioned span identifier `(laneId, seq)`.
-public export
-data SpanId = MkSpanId Bits32 Bits32
-
-public export
-Eq SpanId where
-  MkSpanId l1 s1 == MkSpanId l2 s2 = l1 == l2 && s1 == s2
-
-public export
-Show SpanId where
-  show (MkSpanId l s) = show l ++ ":" ++ show s
-
-||| Causal flow relationship linking two spans across processes or lanes.
-public export
-data CausalEdge = EdgeSpawn SpanId SpanId | EdgeDataFlow SpanId SpanId | EdgeWait SpanId SpanId
-
-||| Honest allocation snapshot separating chunk commits (below `Local.bins`)
-||| from cached free-list bytes and checked-runtime live cell counts.
-public export
-record AllocSnapshot where
-  constructor MkAllocSnapshot
-  committedChunkBytes     : Nat
-  peakCommittedChunkBytes : Nat
-  cachedBinBytes          : Nat
-  checkedCellsHeld        : Nat
-  rssPeakKiB              : Nat
-
-||| Wall vs CPU time breakdown from `wait4` `rusage`.
-public export
-record TimeSplit where
-  constructor MkTimeSplit
-  wallUs : Integer
-  userUs : Integer
-  sysUs  : Integer
-
 public export
 record TraceSpan where
   constructor MkTraceSpan
@@ -52,15 +17,6 @@ record TraceSpan where
   startUs : Integer
   durUs   : Integer
   detail  : List (String, String)
-
-||| Per-lane lock-free recorder storing spans and causal edges locally.
-public export
-record LaneRecorder where
-  constructor MkLaneRecorder
-  laneId   : Bits32
-  nextSeq  : IORef Bits32
-  spans    : IORef (List TraceSpan)
-  edges    : IORef (List CausalEdge)
 
 ||| Where a snapshot cache hit came from.
 public export
@@ -76,45 +32,25 @@ public export
 data ReuseDenial
   = DeniedRootGoals
   | DeniedRootDecls
-  | DeniedReadsNeeded
   | DeniedWarningsNeeded ReuseHitSource
-  | DeniedOverlaySkipsDisk
   | DeniedNoArtifact
   | DeniedCorruptOrVersion ReuseHitSource
   | DeniedKeyMismatch ReuseHitSource
-  | DeniedContradictoryDeps ReuseHitSource
-  | DeniedInputsChanged
-  | DeniedPolicyMismatch
 
 export
 Show ReuseDenial where
-  show DeniedRootGoals               = "root_goals"
-  show DeniedRootDecls               = "root_decls"
-  show DeniedReadsNeeded             = "reads_needed"
-  show (DeniedWarningsNeeded src)    = "warnings_needed_" ++ show src
-  show DeniedOverlaySkipsDisk        = "overlay_skips_disk"
-  show DeniedNoArtifact              = "no_artifact"
-  show (DeniedCorruptOrVersion src)  = "corrupt_or_version_" ++ show src
-  show (DeniedKeyMismatch src)       = "key_mismatch_" ++ show src
-  show (DeniedContradictoryDeps src) = "contradictory_deps_" ++ show src
-  show DeniedInputsChanged           = "inputs_changed"
-  show DeniedPolicyMismatch          = "policy_mismatch"
+  show DeniedRootGoals              = "root_goals"
+  show DeniedRootDecls              = "root_decls"
+  show (DeniedWarningsNeeded src)   = "warnings_needed_" ++ show src
+  show DeniedNoArtifact             = "no_artifact"
+  show (DeniedCorruptOrVersion src) = "corrupt_or_version_" ++ show src
+  show (DeniedKeyMismatch src)      = "key_mismatch_" ++ show src
 
 ||| Explicit cache reuse outcome carrying either the hit source or denial reason.
 public export
 data ReuseOutcome : Type -> Type where
   Reused        : ReuseHitSource -> a -> ReuseOutcome a
   MustElaborate : ReuseDenial -> ReuseOutcome a
-
-||| One topological ready wave over planned local modules.
-public export
-record ReadyWave where
-  constructor MkReadyWave
-  waveIndex        : Nat
-  readyWidth       : Nat
-  elaboratedInWave : Nat
-  reusedMemInWave  : Nat
-  reusedDiskInWave : Nat
 
 ||| Monotonic counts from the checker, shared across module resets.
 public export

@@ -103,7 +103,7 @@ checkDelay rig elabinfo nest env fc tm mexpected
             (\dl, delayed, exp => checkDelayDelayed {dl} rig elabinfo nest env fc tm exp)
   where
     delayError : Error -> Bool
-    delayError (GenericMsg {}) = True
+    delayError (GenericMsg loc "Can't infer delay type") = loc == fc
     delayError _ = False
 
 export
@@ -120,8 +120,13 @@ checkForce : {vars : _} ->
              Core (Term vars, Glued vars)
 checkForce rig elabinfo nest env fc tm exp
     = do expf <- traverseOpt (\gty => glueBack env . NDelayed fc LUnknown <$> getNF gty) exp
-         (tm', gty) <- check rig elabinfo nest env tm expf
-         case !(getNF gty) of
-              NDelayed _ r expnf =>
-                 pure (TForce fc r tm', glueBack env expnf)
+         let expected = case tm of
+               IVar {} => Nothing
+               _ => expf
+         (tm', gty) <- check rig elabinfo nest env tm expected
+         case (tm', !(getNF gty)) of
+              (TDelay _ (MkDelaying LUnknown ByElaborator) _ _, _) =>
+                 throw (GenericMsg fc "Forcing a non-delayed type")
+              (_, NDelayed _ r expnf) =>
+                 checkExp rig elabinfo env fc (TForce fc r tm') (glueBack env expnf) exp
               _ => throw (GenericMsg fc "Forcing a non-delayed type")

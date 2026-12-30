@@ -7,6 +7,7 @@ import Core.Case.CaseTree
 import Core.Coverage
 import Core.Env
 import Core.LinearCheck
+import Core.Normalise
 import Core.Termination
 import Core.Termination.CallGraph
 import Core.Value
@@ -24,6 +25,7 @@ import TTImp.Elab.Delayed
 import TTImp.Elab.Utils
 import TTImp.Impossible
 import TTImp.TTImp
+import TTImp.Utils
 import TTImp.ProcessType
 import TTImp.Unelab
 import TTImp.WithClause
@@ -59,11 +61,11 @@ impossibleErrOK defs _ = pure False
 -- The 'Thin' proof contains a proof that refers to the *inner* environment,
 -- so all the outer things are marked as 'Drop'
 extendEnv : {vars : _} ->
-            Env Term vars -> Thin inner vars ->
+            Env Term vars -> Thin orig vars ->
             NestedNames vars ->
             Term vars -> Term vars ->
             Core (vars' **
-                    (Thin inner vars',
+                    (Thin orig vars',
                      Env Term vars', NestedNames vars',
                      Term vars', Term vars'))
 -- A variable is its position in the scope, and its name only a label: the
@@ -76,10 +78,10 @@ extendEnv : {vars : _} ->
 extendEnv env p nest tm ty = go env p nest tm Pre ty
   where
     go : {vars : _} ->
-         Env Term vars -> Thin inner vars -> NestedNames vars -> Term vars ->
+         Env Term vars -> Thin orig vars -> NestedNames vars -> Term vars ->
          {0 tyvars : Scope} -> (0 _ : CompatibleVars tyvars vars) -> Term tyvars ->
          Core (vars' **
-                 (Thin inner vars',
+                 (Thin orig vars',
                   Env Term vars', NestedNames vars',
                   Term vars', Term vars'))
     go env p nest (Bind _ n b@(PVar {}) sc) prf (Bind _ _ (PVTy {}) tysc)
@@ -89,15 +91,31 @@ extendEnv env p nest tm ty = go env p nest tm Pre ty
         = go (Let fc c !(undotted tmval) !(undotted tmty) :: env) (Drop p) (weaken (dropName n nest)) sc (Ext prf) tysc
     go env p nest tm prf ty = pure (_ ** (p, env, nest, tm, !(undotted (compatTerm prf ty))))
 
+isPatternBinder : Binder a -> Bool
+isPatternBinder (PVar {}) = True
+isPatternBinder (PVTy {}) = True
+isPatternBinder (PLet {}) = True
+isPatternBinder _ = False
+
 -- Visit arguments in order, accumulating uses in reverse. Only binders
--- introduced here count, even when a pattern shadows an outer name.
+-- introduced here count, keyed by binder depth so shadowing never collides.
 findLinear : {vars : _} ->
              {auto c : Ref Ctxt Defs} ->
-             Bool -> Nat -> RigCount -> Term vars -> List (Name, RigCount) ->
-             Core (List (Name, RigCount))
-findLinear top bound rig (Bind _ _ _ sc) acc = findLinear top (S bound) rig sc acc
-findLinear top bound rig (As _ _ _ p) acc = findLinear top bound rig p acc
-findLinear top bound rig tm acc
+             Bool -> Nat -> Nat -> RigCount -> Term vars -> List (Nat, Name, RigCount) ->
+             Core (List (Nat, Name, RigCount))
+findLinear True patBinds 0 rig (Bind _ _ b sc) acc
+    = if isPatternBinder b
+         then findLinear True (S patBinds) 0 rig sc acc
+         else findLinear False patBinds 1 rig sc acc
+findLinear _ patBinds inner rig (Bind _ _ _ sc) acc
+    = findLinear False patBinds (S inner) rig sc acc
+findLinear top patBinds inner rig (As _ u a p) acc
+    = if isLinear rig
+         then case u of
+                   UseLeft => findLinear top patBinds inner rig p acc
+                   UseRight => findLinear top patBinds inner rig a acc
+         else findLinear top patBinds inner rig p !(findLinear top patBinds inner rig a acc)
+findLinear top patBinds inner rig tm acc
     = case getFnArgs tm of
            (Ref _ nt n, args@(_ :: _))
               => do defs <- get Ctxt
@@ -111,58 +129,59 @@ findLinear top bound rig tm acc
       accessible _ r = r
 
       findLinArg : {vars : _} ->
-                   RigCount -> ClosedNF -> List (Term vars) -> List (Name, RigCount) ->
-                   Core (List (Name, RigCount))
+                   RigCount -> ClosedNF -> List (Term vars) -> List (Nat, Name, RigCount) ->
+                   Core (List (Nat, Name, RigCount))
       findLinArg rig ty@(NBind _ _ (Pi _ c _ _) _) (As _ u a p :: as) acc
-          = if isLinear c
+          = if isLinear (rigMult c rig)
                then case u of
                          UseLeft => findLinArg rig ty (p :: as) acc
                          UseRight => findLinArg rig ty (a :: as) acc
                else findLinArg rig ty (p :: as) !(findLinArg rig ty [a] acc)
       findLinArg rig (NBind fc x (Pi _ c _ _) sc) (a :: as) acc
           = do acc' <- case a of
-                    Local _ _ idx prf => pure (if idx < bound then (nameAt prf, rigMult c rig) :: acc else acc)
-                    _ => findLinear False bound (c |*| rig) a acc
+                    Local _ _ idx prf =>
+                      pure (if idx >= inner && idx < inner + patBinds
+                               then (minus (inner + patBinds) (S idx), nameAt prf, rigMult c rig) :: acc
+                               else acc)
+                    _ => findLinear False patBinds inner (c |*| rig) a acc
                let _ :: _ = as | [] => pure acc'
                defs <- get Ctxt
                let loc = case a of Local at _ _ _ => at; _ => fc
                sc' <- applyScope defs sc (toClosure defaultOpts Env.empty (Ref loc Bound x))
                findLinArg rig sc' as acc'
       findLinArg rig ty (a :: as) acc
-          = findLinArg rig ty as !(findLinear False bound rig a acc)
+          = findLinArg rig ty as !(findLinear False patBinds inner rig a acc)
       findLinArg _ _ [] acc = pure acc
 
 total
-setLinear : NameMap RigCount -> Term vars -> Term vars
-setLinear vs tm@(Bind fc x b sc)
-    = if isPatternBinder b
-         then let b' = maybe b (setMultiplicity b) (lookup x vs)
-               in Bind fc x b' (setLinear vs sc)
-         else tm
+setLinear : IntMap RigCount -> Term vars -> Term vars
+setLinear vs = go 0
   where
-    isPatternBinder : Binder a -> Bool
-    isPatternBinder (PVar {}) = True
-    isPatternBinder (PVTy {}) = True
-    isPatternBinder (PLet {}) = True
-    isPatternBinder _ = False
-setLinear vs tm = tm
+    go : {0 ws : Scope} -> Nat -> Term ws -> Term ws
+    go depth tm@(Bind fc x b sc)
+        = if isPatternBinder b
+             then let b' = maybe b (setMultiplicity b) (IntMap.lookup (cast depth) vs)
+                   in Bind fc x b' (go (S depth) sc)
+             else tm
+    go _ tm = tm
 
 -- A linear use conflicts with any other live use. Walking backwards
 -- makes the last conflict seen the first offending name in the pattern,
 -- even when its first occurrence was erased. Keep the other conflicts
 -- until their earlier occurrences have been seen too.
-combineLinear : FC -> List (Name, RigCount) -> Core (NameMap RigCount)
-combineLinear loc = go empty empty Nothing
+combineLinear : FC -> List (Nat, Name, RigCount) -> Core (IntMap RigCount)
+combineLinear loc = go IntMap.empty IntMap.empty Nothing
   where
-    go : NameMap RigCount -> NameMap () -> Maybe Name ->
-         List (Name, RigCount) -> Core (NameMap RigCount)
+    go : IntMap RigCount -> IntMap () -> Maybe Name ->
+         List (Nat, Name, RigCount) -> Core (IntMap RigCount)
     go uses _ Nothing [] = pure uses
     go _ _ (Just n) [] = throw (LinearUsed loc 2 n)
-    go uses conflicts first ((n, c) :: cs)
-        = let used = fromMaybe erased (lookup n uses) in
-          if isLinear (min c used) || isJust (lookup n conflicts)
-             then go uses (insert n () conflicts) (Just n) cs
-             else go (insert n (c |+| used) uses) conflicts first cs
+    go uses conflicts first ((d, n, c) :: cs)
+        = let k : Int = cast d
+              used = fromMaybe erased (IntMap.lookup k uses) in
+          if isLinear (min c used) || isJust (IntMap.lookup k conflicts)
+             then go uses (IntMap.insert k () conflicts) (Just n) cs
+             else go (IntMap.insert k (c |+| used) uses) conflicts first cs
 
 export -- also used by Transforms
 checkLHS : {vars : _} ->
@@ -211,7 +230,7 @@ checkLHS {vars} trans mult n opts nest env fc lhs_in
          logTerm "declare.def.lhs" 5 "Checked LHS term" lhstm
          lhsty <- fillHoles !(get Ctxt) env !(getTerm lhstyg)
          closeDots outer
-         linvars_in <- findLinear True 0 linear lhstm []
+         linvars_in <- findLinear True 0 0 linear lhstm []
          log "declare.def.lhs" 5 $ "Linearity of names in " ++ show n ++ ": " ++
                  show (reverse linvars_in)
 
@@ -336,7 +355,7 @@ saysNoMore fc n mult said alone
     put : Name -> ClosedTerm -> Pat -> Core (List Pat)
     put v found p
         = snd <$> tested (CompileTime erased Evaluating) (Resolved n) noneUnified
-                    !(patsOf (Resolved n) (substNames (insert v (mkTerm [] p) empty) found))
+                    !(patsOf (Resolved n) (Core.TT.substNames (insert v (mkTerm [] p) empty) found))
 
     -- What is found, with one constructor beyond it that has to stand where
     -- it does. Filling one place may force another: `Refl`, its sides. So the
@@ -394,10 +413,10 @@ checkClauseLHS mult n opts nest env fc lhs_in
     namesNoPattern : (before : Int) -> Int -> Core ()
     namesNoPattern before i
         = do defs <- get Ctxt
-             Just (PMDef _ [] body) <- lookupDefExact (Resolved i) (gamma defs)
-                  | _ => pure ()
-             STerm _ soln <- treeOf body
-                  | _ => pure ()
+             Just gdef <- lookupCtxtExact (Resolved i) (gamma defs)
+                  | Nothing => pure ()
+             Just soln <- metaSolution (definition gdef)
+                  | Nothing => pure ()
              soln <- normaliseOpts ({ asPatterns := RemovesAs } withHoles) defs Env.empty soln
              when !(Core.Core.anyM (isPattern before) (foldMetas (\_, j, js => j :: js) [] soln)) $
                 throw (BadDotPattern fc Env.empty NotConstructor soln soln)
@@ -498,14 +517,14 @@ checkClause {vars} mult vis totreq n opts nest env
 
          -- Abstracting over 'wval' in the scope of bNotReq in order
          -- to get the 'magic with' behaviour
-         (wargs ** (scenv, var, binder)) <- bindWithArgs rig wvalTy ((,wval) <$> mprf) wvalEnv
+         (wargs ** (scenv, var, witness, binder)) <- bindWithArgs rig wvalTy ((,wval) <$> mprf) wvalEnv
 
          let bnr = bindNotReq vfc 0 env' withSub [] reqty
          let notreqns = fst bnr
          let notreqty = snd bnr
 
          let scope = if Syntactic `elem` flags then ReturnsReducing else ReturnsEvery
-         wtyScope <- replaceWith scope defs scenv !(nfWith scope defs scenv (weakenNs (mkSizeOf wargs) wval))
+         wtyScope <- replaceWith scope witness defs scenv !(nfWith scope defs scenv (weakenNs (mkSizeOf wargs) wval))
                             var
                             !(nfWith scope defs scenv
                                  (weakenNs (mkSizeOf wargs) notreqty))
@@ -577,6 +596,7 @@ checkClause {vars} mult vis totreq n opts nest env
        Core (ext : Scope
          ** ( Env Term (ext ++ xs)
             , Term (ext ++ xs)
+            , Maybe (Var (ext ++ xs))
             , (Term (ext ++ xs) -> Term xs)
             ))
     bindWithArgs {xs} rig wvalTy Nothing wvalEnv =
@@ -594,7 +614,7 @@ checkClause {vars} mult vis totreq n opts nest env
           binder : Term (wargs ++ xs) -> Term xs
                  := Bind vfc wargn (Pi vfc rig Explicit wvalTy)
 
-      in pure (wargs ** (scenv, var, binder))
+      in pure (wargs ** (scenv, var, Nothing, binder))
 
     bindWithArgs {xs} rig wvalTy (Just ((rigPrf, name), wval)) wvalEnv = do
       defs <- get Ctxt
@@ -632,7 +652,7 @@ checkClause {vars} mult vis totreq n opts nest env
                  := \ t => Bind vfc wargn (Pi vfc rig Explicit wvalTy)
                          $ Bind vfc name  (Pi vfc rigPrf Implicit eqTy) t
 
-      pure (wargs ** (scenv, var, binder))
+      pure (wargs ** (scenv, var, Just (MkVar First), binder))
 
     -- Rewrite the clauses in the block to use an updated LHS.
     -- 'drop' is the number of additional with arguments we expect

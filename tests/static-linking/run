@@ -13,7 +13,7 @@
 # so a new one is checked without naming it here; a program linked with the
 # runtime stands for the programs.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
-build=$IDRIS_LLVM_HOSTED
+build=${IDRIS_LLVM_HOSTED%/}
 program=$work/start
 build_program "$root/tests/runtime-start/start.c" "$program" || exit "$?"
 
@@ -59,12 +59,15 @@ fi
 
 # The build's executables: each regular executable file outside the
 # compiler's Chez application whose object format llvm-objdump names.
-find "$build/" -name '*_app' -prune -o -type f -perm -u+x -print | LC_ALL=C sort |
+find "$build" -name '*_app' -prune -o -type f -perm -u+x -print | LC_ALL=C sort |
   while IFS= read -r file; do
     "$llvm_bin/llvm-objdump" --file-headers "$file" 2> /dev/null | grep -q 'file format ' &&
       printf '%s\n' "$file"
   done > "$work/executables"
-grep -q '/idris_rt_link_check$' "$work/executables" || say "the build's executables: the runtime's link check is not among them"
+for mode in release checked; do
+  grep -Fxq "$build/runtime/idris_rt_link_check_$mode" "$work/executables" ||
+    { say "the build's executables lack the $mode runtime link check"; exit 1; }
+done
 printf '%s\n' "$program" >> "$work/executables"
 while IFS= read -r file; do
   shared "$file" > "$work/shared"

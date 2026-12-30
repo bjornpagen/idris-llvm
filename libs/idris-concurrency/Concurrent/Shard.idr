@@ -3,6 +3,7 @@
 module Concurrent.Shard
 
 import Data.Fin
+import Data.Buffer
 import public Concurrent.Gate
 
 %default total
@@ -134,8 +135,31 @@ data Transfer : (0 input, reply : Type) -> Type where
 ||| Dispatch consumes the closed, drained gate of the same physical root.
 export
 data Addressed : (0 root : Type) -> (0 w : Nat) -> (0 reply : Type) -> Type where
-  Dispatch : (1 gate : Gate root Closed next []) -> Fin w ->
-             Transfer a b -> (a -> b) -> a -> Addressed root w b
+  Dispatch : (1 gate : Gate root Closed next []) ->
+             (Int -> IO (Either PhysicalRefusal b)) -> Addressed root w b
+
+%foreign "idris-llvm:idris_physical_link"
+         "scheme,chez:(lambda () 0)"
+prim__physicalLink : PrimIO Int
+
+%foreign "idris-llvm:idris_physical_input"
+         "scheme,chez:(lambda (x) x)"
+prim__physicalInput : Bits64 -> PrimIO Bits64
+
+%foreign "idris-llvm:idris_physical_reply"
+         "scheme,chez:(lambda (w h x y out) 6)"
+prim__physicalReply : Int -> Int -> Bits64 -> Bits64 -> Buffer -> PrimIO Int
+
+send : Transfer a b -> Fin w -> (a -> b) -> a -> Int -> IO (Either PhysicalRefusal b)
+send OnPacked _ _ _ _ = pure (Left MissingCompilerLink)
+send OnWord i kernel input width = do
+  Just buf <- newBuffer 8 | Nothing => pure (Left InvalidContract)
+  let home : Int = cast (finToNat i)
+  x <- primIO (prim__physicalInput input)
+  status <- primIO (prim__physicalReply width home x (kernel x) buf)
+  case statusToRefusal (cast status) of
+    Just bad => pure (Left bad)
+    Nothing => Right <$> getBits64 buf 0
 
 ||| Rank-scoped physical root requiring exact nonzero width (`S extra`).
 ||| Stops at a refusal with zero kernel work when the typed compiler link is absent.
@@ -145,14 +169,20 @@ withPhysicalDomain :
   (use : (0 root : Type) -> PhysicalDomain root (S extra) ->
          (1 gate : Gate root Open Z []) -> Addressed root (S extra) a) ->
   IO (Either PhysicalRefusal a)
-withPhysicalDomain _ _ = pure (Left MissingCompilerLink)
+withPhysicalDomain extra use = do
+  1 <- primIO prim__physicalLink | _ => pure (Left MissingCompilerLink)
+  let w = S extra
+  if w > 4294967295 then pure (Left WidthRefused) else
+    withGate $ \root, gate =>
+      let Dispatch closed run = use root (Admitted extra) gate
+      in settle closed (run (cast w))
 
 ||| Same-domain physical home dispatch; cross-domain homes are rejected by `root`.
 export
 atPhysicalHome : PhysicalDomain root w -> PhysicalHome root w home ->
                  (1 gate : Gate root Closed next []) ->
                  Transfer a b -> (a -> b) -> a -> Addressed root w b
-atPhysicalHome _ (AtHome i) gate channel kernel input = Dispatch gate i channel kernel input
+atPhysicalHome _ (AtHome i) gate channel kernel input = Dispatch gate (send channel i kernel input)
 
 ||| Same-domain physical home dispatch carrying an explicitly pure `Sendable` capture.
 export
@@ -160,4 +190,5 @@ atPhysicalHomeWith : Sendable cap -> cap ->
                      PhysicalDomain root w -> PhysicalHome root w home ->
                      (1 gate : Gate root Closed next []) ->
                      Transfer a b -> (cap -> a -> b) -> a -> Addressed root w b
-atPhysicalHomeWith _ cap _ (AtHome i) gate channel kernel input = Dispatch gate i channel (kernel cap) input
+atPhysicalHomeWith _ cap dom home gate channel kernel input =
+  atPhysicalHome dom home gate channel (kernel cap) input

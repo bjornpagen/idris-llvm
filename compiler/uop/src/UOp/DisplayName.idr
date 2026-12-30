@@ -3,88 +3,61 @@
 ||| Source-facing names shared by diagnostics and native stack traces.
 module UOp.DisplayName
 
-import Data.SnocList
 import Data.String
-import Linear.String.Iterator as StrIter
+import UOp.Bits
 import UOp.HashName
 
-%hide StrIter.unpack
-%hide StrIter.foldl
 %default total
 
-isAsciiDigitC : Char -> Bool
-isAsciiDigitC c = c >= '0' && c <= '9'
+hex : Char -> Maybe Int
+hex c = if c >= '0' && c <= '9' then Just (ord c - ord '0')
+   else if c >= 'a' && c <= 'f' then Just (ord c - ord 'a' + 10)
+   else Nothing
 
-isAsciiUpperC : Char -> Bool
-isAsciiUpperC c = c >= 'A' && c <= 'Z'
+octets : List Char -> Maybe (List Int)
+octets [] = Just []
+octets (x :: y :: rest) = do
+  b <- hex x
+  c <- hex y
+  ((16 * b + c) ::) <$> octets rest
+octets _ = Nothing
 
-matchLiteralAt : String -> Nat -> String -> Nat -> Nat -> Bool
-matchLiteralAt _ _ _ _ Z = True
-matchLiteralAt hay hi pat pi (S rem) =
-  StrIter.strCharAt hay (cast hi) == StrIter.strCharAt pat (cast pi)
-  && matchLiteralAt hay (S hi) pat (S pi) rem
+-- One escape encodes exactly one scalar. A malformed byte sequence
+-- must never be rendered as another worker's name or a control byte.
+scalar : List Int -> Maybe Char
+scalar (b :: bs) = do
+  (lo, first) <- the (Maybe (Int, Int)) $ case bs of
+    [] => if b >= 32 && b <= 126 then Just (0, b) else Nothing
+    [_] => if b >= 0xc2 && b <= 0xdf then Just (128, b - 0xc0) else Nothing
+    [_, _] => if b >= 0xe0 && b <= 0xef then Just (2048, b - 0xe0) else Nothing
+    [_, _, _] => if b >= 0xf0 && b <= 0xf4 then Just (65536, b - 0xf0) else Nothing
+    _ => Nothing
+  let n = foldl (\acc, v => acc * 64 + (v - 128)) first bs
+  if all (\v => v >= 128 && v < 192) bs && n >= lo && isUnicodeScalar (cast n)
+    then Just (chr n) else Nothing
+scalar [] = Nothing
 
--- Trim trailing `__f<digits>` from the half-open slice `[lo, hi)`.
-stripLastFnSuffixEnd : String -> Nat -> Nat -> Nat
-stripLastFnSuffixEnd s lo hi = scanDigits (minus hi lo) hi False
-  where
-    scanDigits : Nat -> Nat -> Bool -> Nat
-    scanDigits Z _ _ = hi
-    scanDigits (S k) pos seen =
-      let prev = minus pos 1
-      in if isAsciiDigitC (StrIter.strCharAt s (cast prev))
-           then scanDigits k prev True
-           else if seen && pos >= lo + 3
-                   && StrIter.strCharAt s (cast (minus pos 1)) == 'f'
-                   && StrIter.strCharAt s (cast (minus pos 2)) == '_'
-                   && StrIter.strCharAt s (cast (minus pos 3)) == '_'
-                  then minus pos 3
-                  else hi
-
-findUnderscore : String -> Nat -> Nat -> Maybe Nat
-findUnderscore s i hi = go (minus hi i) i
-  where
-    go : Nat -> Nat -> Maybe Nat
-    go Z _ = Nothing
-    go (S k) j = if StrIter.strCharAt s (cast j) == '_' then Just j else go k (S j)
-
-collectModPrefixes : String -> Nat -> Nat -> SnocList String -> (SnocList String, Nat)
-collectModPrefixes s lo hi acc = go (minus hi lo) lo acc
-  where
-    go : Nat -> Nat -> SnocList String -> (SnocList String, Nat)
-    go Z i out = (out, i)
-    go (S k) i out =
-      if i >= hi || not (isAsciiUpperC (StrIter.strCharAt s (cast i)))
-        then (out, i)
-        else case findUnderscore s (S i) hi of
-          Nothing => (out, i)
-          Just u  => go k (S u) (out :< substr i (minus u i) s :< ".")
-
-collectBlockPrefixes : String -> Nat -> Nat -> SnocList String -> (SnocList String, Nat)
-collectBlockPrefixes s lo hi acc = go (minus hi lo) lo acc
-  where
-    go : Nat -> Nat -> SnocList String -> (SnocList String, Nat)
-    go Z i out = (out, i)
-    go (S k) i out =
-      if i + 14 <= hi && matchLiteralAt s i "case_block_in_" 0 14
-        then go k (i + 14) (out :< "case block in ")
-      else if i + 14 <= hi && matchLiteralAt s i "with_block_in_" 0 14
-        then go k (i + 14) (out :< "with block in ")
-      else (out, i)
+-- The worker encoder doubles literal underscores and wraps each escaped
+-- UTF-8 scalar in _x…_. Interpret separators only after the suffix is gone.
+decode : List Char -> Maybe (List Char)
+decode [] = Just []
+decode ('_' :: '_' :: xs) = ('_' ::) <$> decode xs
+decode ('_' :: 'x' :: a :: b :: '_' :: xs) = [| (octets [a,b] >>= scalar) :: decode xs |]
+decode ('_' :: 'x' :: a :: b :: c :: d :: '_' :: xs) = [| (octets [a,b,c,d] >>= scalar) :: decode xs |]
+decode ('_' :: 'x' :: a :: b :: c :: d :: e :: f :: '_' :: xs) = [| (octets [a,b,c,d,e,f] >>= scalar) :: decode xs |]
+decode ('_' :: 'x' :: a :: b :: c :: d :: e :: f :: g :: h :: '_' :: xs) = [| (octets [a,b,c,d,e,f,g,h] >>= scalar) :: decode xs |]
+decode ('_' :: _) = Nothing
+decode (x :: xs) = (x ::) <$> decode xs
 
 public export
 displayFnName : String -> String
-displayFnName fnName =
-  let n = length fnName
-  in if n >= 4 && matchLiteralAt fnName 0 "idr_" 0 4
-       then let hi1 = stripLastFnSuffixEnd fnName 4 n
-                (modAcc, lo2) = collectModPrefixes fnName 4 hi1 [<]
-                (allAcc, lo3) = collectBlockPrefixes fnName lo2 hi1 modAcc
-                tail = substr lo3 (minus hi1 lo3) fnName
-            in case allAcc of
-                 [<] => tail
-                 _   => fastConcat ((allAcc :< tail) <>> [])
-       else fnName
+displayFnName name =
+  if fastHasPrefix "idr_" name then
+    case span isDigit (reverse (unpack name)) of
+      (_ :: _, 'f' :: '_' :: '_' :: rest) =>
+        maybe name pack (decode (drop 4 (reverse rest)))
+      _ => name
+  else name
 
 public export
 suspensionPrefix : String
@@ -94,6 +67,6 @@ suspensionPrefix = "__idris_suspend_"
 public export
 ownershipSubject : String -> String
 ownershipSubject fn =
-  if fastHasPrefix suspensionPrefix fn
+  if fastHasPrefix suspensionPrefix fn || fastHasPrefix "__idris_resume_" fn || fastHasPrefix "__idris_force_" fn
     then "a value captured into a suspension (" ++ fn ++ ")"
     else displayFnName fn

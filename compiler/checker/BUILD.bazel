@@ -1,14 +1,22 @@
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-load("//bazel:idris.bzl", "idris_library")
+load("//bazel:idris.bzl", "checker_ttc_version", "idris_library")
 
 package(default_visibility = ["//visibility:public"])
 
-genrule(
+checker_ttc_version(
     name = "active_ttc_version",
-    srcs = ["idris-llvm-checker.ipkg"] + glob(["src/**/*.idr"]),
-    outs = ["active_ttc_version.txt"],
-    cmd = "h=$$(command -v sha256sum >/dev/null 2>&1 && echo sha256sum || echo 'shasum -a 256'); d=$$(LC_ALL=C $$h $(SRCS) | LC_ALL=C sort | $$h | awk '{print substr($$1,1,15)}'); printf '0x%s\\n' \"$$d\" > $@",
+    ipkg = "idris-llvm-checker.ipkg",
+    srcs = glob(["src/**/*.idr"]),
+    deps = [
+        "//bazel/stdlib:base",
+        "//third_party:typecomb",
+        "//libs/idris-linear:idris_linear",
+        "//libs/idris-array:idris_array",
+        "//libs/idris-contrib:idris_contrib",
+        "//libs/idris-hash:idris_hash",
+    ],
+    self_plan_tool = "//tools/idris:self_plan_tool",
 )
 
 idris_library(
@@ -23,6 +31,7 @@ idris_library(
         "//third_party:typecomb",
         "//libs/idris-linear:idris_linear",
         "//libs/idris-array:idris_array",
+        "//libs/idris-contrib:idris_contrib",
         "//libs/idris-hash:idris_hash",
     ],
     compiler_mode = "seed",

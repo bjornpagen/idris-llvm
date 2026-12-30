@@ -3,6 +3,7 @@
 module TTImp.Impossible
 
 import Core.Env
+import Core.Normalise
 import Core.Value
 
 import TTImp.TTImp
@@ -22,24 +23,20 @@ import Idris.Syntax
 
 match : {auto c : Ref Ctxt Defs} ->
         ClosedNF -> (Name, Int, GlobalDef) -> Core Bool
-match nty (n, i, gdef)
+match (NApp {}) _ = pure True
+match (NErased {}) _ = pure True
+match nty (_, _, gdef)
     = do defs <- get Ctxt
-         rtynf <- nf defs Env.empty gdef.type
-         sameRet nty rtynf
+         (_, ret) <- signature defs Env.empty !(nf defs Env.empty gdef.type)
+         pure (sameRet nty ret)
   where
-    sameRet : ClosedNF -> ClosedNF -> Core Bool
-    sameRet _ (NApp {}) = pure True
-    sameRet _ (NErased {}) = pure True
-    sameRet (NApp {}) _ = pure True
-    sameRet (NErased {}) _ = pure True
-    sameRet (NTCon _ n _ _) (NTCon _ n' _ _) = pure (n == n')
-    sameRet (NPrimVal _ c) (NPrimVal _ c') = pure (c == c')
-    sameRet (NType {}) (NType {}) = pure True
-    sameRet nf (NBind fc _ (Pi {}) sc)
-        = do defs <- get Ctxt
-             sc' <- applyScope defs sc (toClosure defaultOpts Env.empty (Erased fc Placeholder))
-             sameRet nf sc'
-    sameRet _ _ = pure False
+    sameRet : ClosedNF -> ClosedNF -> Bool
+    sameRet _ (NApp {}) = True
+    sameRet _ (NErased {}) = True
+    sameRet (NTCon _ n _ _) (NTCon _ n' _ _) = n == n'
+    sameRet (NPrimVal _ c) (NPrimVal _ c') = c == c'
+    sameRet (NType {}) (NType {}) = True
+    sameRet _ _ = False
 
 dropNoMatch : {auto c : Ref Ctxt Defs} ->
               Maybe ClosedNF -> List (Name, Int, GlobalDef) ->

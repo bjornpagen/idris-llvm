@@ -847,8 +847,8 @@ PendingJoin binding = (RegionNode, SM.SortedMap UOpId binding)
 
 -- gpuSpine checked the declaring parent. A region's joins form the top
 -- segment of the stack, above the still-visible joins of its ancestors.
-export localJoin : RegionId -> List (PendingJoin binding) ->
-                   Maybe (RegionId, SM.SortedMap UOpId binding, List (PendingJoin binding))
+localJoin : RegionId -> List (PendingJoin binding) ->
+            Maybe (RegionId, SM.SortedMap UOpId binding, List (PendingJoin binding))
 localJoin owner ((r, scope) :: rest) = guard (r.parent == Just owner) $> (r.rgnId, scope, rest)
 localJoin _ [] = Nothing
 
@@ -1242,9 +1242,9 @@ matchGlobalRowRange fg ig root sid = do
   ext <- resolveGridExtent fg.nodes ig fg.root rows
   pure (work, row, rows, ext)
 
-matchMetalGroup : (p : GpuProfileId) -> {auto 0 isMetal : gpuBackend p = BackendMetal} ->
-                  FnGraph -> IndexedGraph -> Nat -> Either PlanFailure (LaunchMapping p)
-matchMetalGroup p {isMetal} fg ig bx = maybe (refuse GroupForm) Right $ do
+matchMetalGroup : {0 tier : MetalTier} -> FnGraph -> IndexedGraph -> Nat ->
+                  Either PlanFailure (LaunchMapping (ProfMetal tier))
+matchMetalGroup fg ig bx = maybe (refuse GroupForm) Right $ do
   guard (bx > 0 && natMod bx 32 == 0 && rowPartialCount bx <= 32)
   root <- findRgnM ig fg.root
   guard (fg.retTy == TUnit && root.kind == RgnFnBody && isNothing root.parent && unitReturn (findNodeM ig) root)
@@ -1252,8 +1252,8 @@ matchMetalGroup p {isMetal} fg ig bx = maybe (refuse GroupForm) Right $ do
     [sid] => do
       (work, row, rows, ext) <- matchGlobalRowRange fg ig root sid
       plan <- chain root work (Just row)
-      pure (MapGroupPerRow {isMetal} ext bx row rows plan)
-    _ => MapSingleGroup {isMetal} bx <$> chain root root Nothing
+      pure (MapGroupPerRow ext bx row rows plan)
+    _ => MapSingleGroup bx <$> chain root root Nothing
   where
     chain : RegionNode -> RegionNode -> Maybe UOpId -> Maybe RowFoldPlan
     chain root work row = do
@@ -1557,7 +1557,7 @@ realize p req kernel = do
           let axis = \site,extent => MkElementAxis site (ruleForExtent SkipAxis extent elementWidth) elementWidth
           in Right (MapElement2D (axis row b.rows) (axis col b.cols), [])
     ReqWarpReduce => reduceAt ig dests !(matchWarpLaunch p fg ig width)
-    ReqGroupReduce {isMetal} => reduceAt ig dests !(matchMetalGroup p {isMetal} fg ig width)
+    ReqGroupReduce => reduceAt ig dests !(matchMetalGroup fg ig width)
     ReqMatrixFixed sched => do
       mapping <- scheduleMma p ig kernel sched
       Right (mapping, [])

@@ -10,7 +10,6 @@ import UOp.Emit.LLVM.PieceLayout
 import Data.Buffer
 import Data.DPair
 import Data.List.Elem
-import Data.Maybe
 import Data.String
 import Linear.ST
 import System.File
@@ -23,7 +22,6 @@ import UOp.Emit.LLVM.Types
 import UOp.Emit.LLVM.Constants
 import UOp.Emit.LLVM.Drop
 import UOp.Emit.LLVM.Control
-import UOp.Emit.LLVM.Release
 import UOp.Emit.LLVM.Shard
 import UOp.ExtSym
 import UOp.Op
@@ -36,14 +34,14 @@ import UOp.Wire
 %hide Prelude.(>>)
 %default total
 
-emitRuntimeEntry : ModCtx s -> FnEmitSig -> ST s (List String)
+emitRuntimeEntry : (mod : ModCtx s) -> FnEmitSig mod.uir -> ST s (List String)
 emitRuntimeEntry mod entry = do
-  bodySym <- emitHelperFn mod bodyName lVoid "" [] CCC OptHot False (\ctx, _ => do
-    cr <- emitWorker ctx entry []
+  bodySym <- emitHelperFn mod bodyName lVoid "" [] CCC OptHot False (\ctx, same, _ => do
+    cr <- emitWorker ctx (replace {p = \m => FnEmitSig m.uir} (sym same) entry) []
     whenST (isTrackedLayoutTy entry.graph.retTy mod.layouts) (emitDropOfTy ctx cr entry.graph.retTy DropFull)
     emitRetVoid ctx)
   (rtTy, rtExtra) <- ifST mod.opts.checkedRuntime
-    (do relSym <- emitHelperFn mod "__idris_release_cells" lVoid "" [] CCC OptColdSize False (\ctx, _ => do
+    (do relSym <- emitHelperFn mod "__idris_release_cells" lVoid "" [] CCC OptColdSize False (\ctx, _, _ => do
           -- Each CAF owns its current payload, never its static header.
           (_, roots) <- readSTRef mod.cafGlobals
           emitReleaseCafRoots ctx roots
@@ -53,11 +51,11 @@ emitRuntimeEntry mod entry = do
   addGlobal mod ("@__idris_program = private constant { ptr, i64" ++ rtTy
                  ++ " } { ptr " ++ helperRef bodySym ++ ", i64 0" ++ rtExtra ++ " }, align 8")
   -- External `main(i32 %argc, ptr %argv)` calling `idris_rt_start[_checked]`
-  define <- defineFn mod OptHot False []
+  define <- defineFn mod "main" OptHot False []
   (dbgHdr, dbgLoc) <- attachFnDebug mod "main" "main" Nothing
   let hdr = "\n" ++ define (formatFnHeader mod.opts.target.hw LinkExported CCC (plainAbi lI32) "@main"
                                            [(plainAbi lI32, "%argc"), (plainAbi lPtr, "%argv")]) dbgHdr
-  ctx <- beginBlocks mod
+  Element ctx _ <- beginBlocks mod
   startSym <- declRtSym ctx.mod (RtStart ctx.mod.opts.checkedRuntime)
   _ <- emitRuntime ctx startSym
          [mkConst lPtr "@__idris_program", mkReg lI32 "%argc", mkReg lPtr "%argv"]
@@ -85,11 +83,12 @@ drainModule mod bodies entry = do
         _ => mod.opts.programName ++ ".cgu" ++ show mod.shard.shardIdx
   pure (formatModuleHeader mod.opts.target.targetId srcName :: sections)
 
-render : (kind : ImageKind) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
-         (work : Distribution opts image) -> PlanIndex work -> (shard : CguShard) ->
+render : (opts : LlvmEmitOptions) -> (image : Image src opts) ->
+         (work : Distribution opts image) -> PlanIndex work ->
+         (shard : CguShard (emissionModule image.result) (emissionLayouts image.result)) ->
          (0 assigned : Elem shard (codeUnits (partitionPlan work))) -> ST s (Either CompileError (List String))
-render kind opts image work idx shard assigned = do
-  Right (ctx, action) <- openShard kind opts image work idx shard assigned | Left e => pure (Left e)
+render opts image work idx shard assigned = do
+  Right (ctx ** action) <- openShard opts image work idx shard assigned | Left e => pure (Left e)
   emitSumReleases ctx
   forEachST shard.externCallees (emitCrossCguFnDecl ctx)
   bodies <- emitAssignedFunctions ctx
@@ -101,7 +100,7 @@ render kind opts image work idx shard assigned = do
   Right <$> drainModule ctx bodies entry
 
 export
-unitPath : String -> CguShard -> String -> String
+unitPath : String -> CguShard m lays -> String -> String
 unitPath dir sh suffix = dir ++ "/module.cgu" ++ show sh.shardIdx ++ suffix
 
 -- Stream IR chunks directly to disk and verify final byte count via fstat
@@ -126,31 +125,32 @@ putIr path ir = Evidence (WrittenIr path ir) $ onFile (WriteScratch path) $ do
 
 -- Each occurrence carries its exact rendering and matching write receipt.
 export
-stageLlvm : (kind : ImageKind) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
+stageLlvm : (opts : LlvmEmitOptions) -> (image : Image src opts) ->
             (work : Distribution opts image) -> (dir : String) ->
             Exists (\done : Type => Build (Proven done))
-stageLlvm kind opts image work dir =
+stageLlvm opts image work dir =
   case buildPlanIndex opts image work of
     Left err => Evidence Void (throwE (BrokenGraph (ErrAdmitVerify err)))
     Right idx => Evidence (Complete idx) (go idx (codeUnits (partitionPlan work)) (\_, p => p) id)
   where
-    Members : List CguShard -> Type
-    Members xs = (sh : CguShard) -> Elem sh xs -> Elem sh (codeUnits (partitionPlan work))
-    data Written : PlanIndex work -> String -> (xs : List CguShard) -> Members xs -> Type where [noHints]
+    Members : List (CguShard (emissionModule image.result) (emissionLayouts image.result)) -> Type
+    Members xs = (sh : CguShard (emissionModule image.result) (emissionLayouts image.result)) -> Elem sh xs -> Elem sh (codeUnits (partitionPlan work))
+    data Written : PlanIndex work -> String -> (xs : List (CguShard (emissionModule image.result) (emissionLayouts image.result))) -> Members xs -> Type where [noHints]
       Done : Written idx dir [] assigned
       Flushed : (0 assigned : Members (sh :: tail)) -> (0 ir : List String) ->
-                (0 exact : runST (\s => render {s} kind opts image work idx sh (assigned sh Here)) = Right ir) ->
+                (0 exact : runST (\s => render {s} opts image work idx sh (assigned sh Here)) = Right ir) ->
                 (0 stored : (putIr (unitPath dir sh ".ll") ir).fst) ->
                 Written idx dir tail (\x, p => assigned x (There p)) -> Written idx dir (sh :: tail) assigned
 
     Complete : PlanIndex work -> Type
     Complete idx = Written idx dir (codeUnits (partitionPlan work)) (\_, p => p)
 
-    go : (idx : PlanIndex work) -> (rest : List CguShard) -> (0 assigned : Members rest) ->
+    go : (idx : PlanIndex work) -> (rest : List (CguShard (emissionModule image.result) (emissionLayouts image.result))) ->
+         (0 assigned : Members rest) ->
          (0 close : Written idx dir rest assigned -> Complete idx) ->
          Build (Proven (Complete idx))
     go _ [] _ close = pure (Because (close Done))
-    go idx (sh :: rest) assigned close with (runST (\s => render {s} kind opts image work idx sh (assigned sh Here))) proof exact
+    go idx (sh :: rest) assigned close with (runST (\s => render {s} opts image work idx sh (assigned sh Here))) proof exact
       _ | Left err = throwE err
       _ | Right ir = do
         Because stored <- (putIr (unitPath dir sh ".ll") ir).snd

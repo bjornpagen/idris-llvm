@@ -55,6 +55,7 @@ record FnIndexST (0 s : Type) where
   nodeCap            : Bound Definitions
   rgnCap             : Bound Regions
   rgnCount           : Nat
+  loansPromoted      : STRef s Bool
 
 public export
 childBodyOf : UOpNode -> Maybe RegionId
@@ -111,6 +112,7 @@ secureLoansST layouts idx fg = whenST (any hasLoan fg.regions) $ do
       Just VOBorrowed <- lookupST idx.baseOwnKind a.argId | _ => pure a
       True <- isMoving a.argId | False => pure a
       insertST idx.baseOwnKind a.argId VOOwned
+      writeSTRef idx.loansPromoted True
       let owner = { argMode := Owned } a
       insertST idx.defs a.argId (Argument r owner)
       pure owner
@@ -152,7 +154,8 @@ buildFnIndexST layouts fg = do
   forEachST (reverse fg.regions) (\rn =>
     unlessST (isIsolatedKind rn.kind) $
       whenJustST rn.parent (\p => modifyST sCh p (\cur => Just (rn.rgnId :: fromMaybe [] cur))))
-  let index = MkFnIndexST defs rTbl byRgn sCh trkNI ok0 vc0 pr0 nCap rCap rCnt
+  promotedRef <- newSTRef False
+  let index = MkFnIndexST defs rTbl byRgn sCh trkNI ok0 vc0 pr0 nCap rCap rCnt promotedRef
   secureLoansST layouts index fg
   pure index
 

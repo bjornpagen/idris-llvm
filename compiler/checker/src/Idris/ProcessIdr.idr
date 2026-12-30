@@ -97,6 +97,19 @@ finishHoles
              ignore $ addDef (Resolved i) ({ type := ty } def)
          setNS ns
 
+-- Unrecognised failures are reported normally but cannot license cache reuse.
+rejectInterface : Ref Files ModuleFiles -> ModuleIdent -> Error -> Core a
+rejectInterface files ident err = do
+  let reason = case err of
+        ModuleNotFound fc m => Just (MissingInterface fc m)
+        GenericMsg fc msg => Just (InterfaceConflict fc msg)
+        FileErr path e => Just (InterfaceFile path e)
+        TTCError e => Just (InterfaceTTC e)
+        InternalError msg => Just (InterfaceInternal msg)
+        _ => Nothing
+  sawInput files (RejectedPackage ident reason)
+  throw err
+
 -- Pending local modules, active ancestors, and modules shadowed or tombstoned
 -- by a source snapshot cannot be satisfied by a same-named installed module.
 -- Only a fully checked closure gets a digest.
@@ -105,32 +118,43 @@ installedKey : {auto c : Ref Ctxt Defs} ->
                (shadowCheck : ModuleIdent -> Core (Maybe String)) ->
                FC -> ModuleIdent -> Core Digest
 installedKey shadowCheck loc ident = do
-  Nothing <- shadowCheck ident
-    | Just why => throw (GenericMsg loc ("stale interface " ++ show ident ++ ": " ++ why))
   defs <- get Ctxt
   m <- moduleNumber defs.files ident
   let settle = \key => update Files @{defs.files} { settled $= insert m.number key }
   known <- get Files @{defs.files}
   case lookup m.number known.settled of
-    Just (Just d) => pure d
-    Just Nothing => throw (GenericMsg loc ("unresolved or cyclic interface " ++ show ident))
-    Nothing => do
-      (checked, file) <- catch (do
-          checked <- installedFile loc ident m
-          file <- openTTC defs.gamma.idents checked.file
-          pure (checked, file))
-        (\err => sawInput defs.files (RejectedPackage ident err) *> throw err)
-      sawInput defs.files (SawPackage ident checked.foundIn (ttcHead file).headKey)
-      update Files @{defs.files} { found $= insert m.number checked, images $= insert m.number file }
-      settle Nothing
-      for_ (ttcHead file).headDepDigests $ \(child, expected) => do
-        actual <- installedKey shadowCheck loc child
-        unless (actual == expected) $
-          throw (GenericMsg loc ("stale interface " ++ show ident ++ ": dependency " ++
-                                 show child ++ " changed; rebuild dependent package"))
-      let digest = (ttcHead file).headKey
-      settle (Just digest)
-      pure digest
+    Just (Just d) =>
+      case map checkedOrigin (lookup m.number known.found) of
+        Just InBuild => rejectInterface defs.files ident
+          (GenericMsg loc ("stale interface " ++ show ident ++ ": shadowed by local module"))
+        _ => pure d
+    _ => do
+      Nothing <- shadowCheck ident
+        | Just why => rejectInterface defs.files ident (GenericMsg loc ("stale interface " ++ show ident ++ ": " ++ why))
+      case lookup m.number known.settled of
+        Just Nothing => rejectInterface defs.files ident (GenericMsg loc ("unresolved or cyclic interface " ++ show ident))
+        _ => do
+          (checked, file) <- catch (do
+              (src, origin) <- installedFile loc ident
+              file <- openTTC defs.gamma.idents src
+              checked <- recordCheckedFile defs.files m src origin file
+              pure (checked, file))
+            (rejectInterface defs.files ident)
+          settle Nothing
+          catch (for_ (ttcHead file).headDepDigests $ \(child, expected) => do
+                   actual <- installedKey shadowCheck loc child
+                   unless (actual == expected) $
+                     throw (GenericMsg loc ("stale interface " ++ show ident ++ ": dependency " ++
+                                            show child ++ " changed; rebuild dependent package")))
+                (\err => do
+                   update Files @{defs.files} { settled $= IntMap.delete m.number
+                                              , found $= IntMap.delete m.number
+                                              , images $= IntMap.delete m.number }
+                   rejectInterface defs.files ident err)
+          let digest = (ttcHead file).headKey
+          settle (Just digest)
+          sawInput defs.files (SawPackage ident (checkedOrigin checked) digest)
+          pure digest
 
 -- A module that a module this load reads imports, and that the load does not
 -- read: the import is private and the load not a full one, so its names stay
@@ -200,7 +224,7 @@ readModule full loc vis imp as
              | True => when vis (update Ctxt { gamma->visibleNS $= SortedMap.insert (miAsNamespace imp) () })
          checked <- settledFile defs.files loc imp
          (_, syn, more) <- readTTCAs False {extra = SyntaxInfo} loc imp vis as checked
-         extendSyn syn
+         whenJust syn extendSyn
 
          defs <- get Ctxt
          modNS <- getNS
@@ -230,25 +254,23 @@ export
 readAsMain : {auto c : Ref Ctxt Defs} ->
              {auto u : Ref UST UState} ->
              {auto s : Ref Syn SyntaxInfo} ->
-             (mainIdent : ModuleIdent) -> TTCSource ->
+             CheckedFile ->
              Core (Loaded, NameMap (arity : Nat ** PrimFn arity))
-readAsMain mainIdent source
+readAsMain checked
     = do prims <- traceCore "checker.primitives" "checker" [] $
                     resetContext {a = NameMap (arity : Nat ** PrimFn arity)}
                       (\acc, n, ar, op => NameMap.insert n (ar ** op) acc) NameMap.empty
-         defs0 <- get Ctxt
-         number <- moduleNumber defs0.files mainIdent
+         let mainIdent = (checkedNumber checked).moduleName
          (loading, syn, more) <- readTTCAs {extra = SyntaxInfo} True EmptyFC
                                   mainIdent True (miAsNamespace mainIdent)
-                                  (MkCheckedFile source InBuild number)
+                                  checked
 
          replNS <- getNS
          replNestedNS <- nestedNS <$> get Ctxt
-         extendSyn syn
+         whenJust syn extendSyn
 
          -- Read the main file's top level imported modules, so we have access
          -- to their names (and any of their public imports)
-         ustm <- get UST
          traverse_ (\ mimp =>
                        do readModule True emptyFC True (path mimp) (nameAs mimp)
                           update Ctxt { imported $= (({ reexport := True } mimp) ::) }) more
@@ -273,10 +295,8 @@ readAsMain mainIdent source
          when (not (null allMods)) $
               holdProgram EmptyFC allMods
 
-         -- We're in the namespace from the first TTC, so use the next name
-         -- from that for the fresh metavariable name generation
-         update UST { nextName := nextName ustm }
-
+         -- `readTTCAs` advances `UST.nextName` monotonically with `max`, so no
+         -- fresh metavariable name can collide with main or any loaded import.
          setNS replNS
          update Ctxt { ownNS := miAsNamespace mainIdent }
          setNestedNS replNestedNS

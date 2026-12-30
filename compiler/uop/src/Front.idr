@@ -41,10 +41,19 @@ import Concurrent.Process
 
 %default total
 
--- Project both the graph and the occurrence stream from one assembly.
-export covering
+-- Compute the premise-attribution plan once per module and reuse both the plan
+-- and its applied graphs across cycle checking and `CarriedUses` transport.
+export
+assembledPlan : List BuiltBody -> List (FnGraph, Maybe (UOpNode -> UOpNode))
+assembledPlan bodies = attributePlan (concatMap bodySites bodies) (map bodyGraph bodies)
+
+public export
+applyPlan : List (FnGraph, Maybe (UOpNode -> UOpNode)) -> List FnGraph
+applyPlan = map (\(f, mAdj) => maybe f (\adj => { nodes $= map adj } f) mAdj)
+
+public export
 assembled : List BuiltBody -> List FnGraph
-assembled bodies = attribute (concatMap bodySites bodies) (map bodyGraph bodies)
+assembled bodies = applyPlan (assembledPlan bodies)
 
 ||| Per-body authorization witness linking each lowered `BuiltBody` to its
 ||| attributed, relocated `FnGraph` and exact transported `CarrierOutcome`s.
@@ -57,33 +66,41 @@ data AllCarried : List BuiltBody -> List FnGraph -> List CarrierOutcome -> Type 
                    AllCarried (b :: bs) (fg :: fgs) (u1 ++ us)
 
 ||| Mandatory production transport across premise annotation and function-ID
-||| numbering. Reuses `Front.Lower.Premise.attributePlan` directly (zero
-||| second side table, zero uncertified `placements` loop).
-export
+||| numbering. Reuses the single `assembledPlan` result and the already-built
+||| `rawFns` graphs (zero second `attributePlan` call, zero throwaway graph
+||| allocation).
 transportAdmitted : (place : FnId -> Either WireError FnId) ->
                     (bodies : List BuiltBody) ->
+                    (plan : List (FnGraph, Maybe (UOpNode -> UOpNode))) ->
+                    (rawFns : List FnGraph) ->
                     (numberedFns : List FnGraph) ->
                     Either TransportError (uses : List CarrierOutcome ** AllCarried bodies numberedFns uses)
-transportAdmitted place bodies numberedFns =
-  let plan = attributePlan (concatMap bodySites bodies) (map bodyGraph bodies)
-  in go SS.empty bodies plan numberedFns
+transportAdmitted place bodies plan rawFns numberedFns =
+  go SS.empty bodies plan rawFns numberedFns
   where
-    go : SS.SortedSet FnId -> (bs : List BuiltBody) -> List (FnGraph, Maybe (UOpNode -> UOpNode)) ->
-         (fgs : List FnGraph) -> Either TransportError (uses : List CarrierOutcome ** AllCarried bs fgs uses)
-    go _ [] _ [] = Right ([] ** AllCarriedNil)
-    go seen (b :: bs) ((_, mAdj) :: ps) (fg :: fgs) =
+    go : SS.SortedSet FnId -> (bs : List BuiltBody) ->
+         List (FnGraph, Maybe (UOpNode -> UOpNode)) ->
+         (raws : List FnGraph) ->
+         (fgs : List FnGraph) ->
+         Either TransportError (uses : List CarrierOutcome ** AllCarried bs fgs uses)
+    go _ [] _ _ [] = Right ([] ** AllCarriedNil)
+    go seen (b :: bs) ((_, mAdj) :: ps) (rawFg :: raws) (fg :: fgs) =
       if SS.contains fg.fnId seen
         then Left (ErrWrongFn (bodyGraph b).fnId fg.fnId)
-        else do
-          edit1 <- case mAdj of
-                     Nothing  => Right (keepBodyEdit (bodyGraph b) (bodyUses b))
-                     Just adj => annotateBodyEdit (bodyGraph b) adj (bodyUses b)
-          (u2 ** step2) <- relocateBodyEdit place edit1.editedGraph fg edit1.editedOutcomes
-          (rest ** restCarried) <- go (SS.insert fg.fnId seen) bs ps fgs
-          Right (u2 ++ rest ** AllCarriedCons (chainCarried edit1.carried step2) restCarried)
-    go _ (b :: _) _ [] = Left (ErrWrongFn (bodyGraph b).fnId (bodyGraph b).fnId)
-    go _ [] _ (fg :: _) = Left (ErrWrongFn fg.fnId fg.fnId)
-    go _ (b :: _) [] (fg :: _) = Left (ErrWrongFn (bodyGraph b).fnId fg.fnId)
+        else case mAdj of
+          Nothing => do
+            (u2 ** step) <- relocateBodyEdit place (bodyGraph b) fg (bodyUses b)
+            (rest ** restCarried) <- go (SS.insert fg.fnId seen) bs ps raws fgs
+            Right (u2 ++ rest ** AllCarriedCons step restCarried)
+          Just _ => do
+            (u1 ** step1) <- authorizeAnnotatedEdit (bodyGraph b) rawFg (bodyUses b)
+            (u2 ** step2) <- relocateBodyEdit place rawFg fg u1
+            (rest ** restCarried) <- go (SS.insert fg.fnId seen) bs ps raws fgs
+            Right (u2 ++ rest ** AllCarriedCons (chainCarried step1 step2) restCarried)
+    go _ (b :: _) _ _ [] = Left (ErrWrongFn (bodyGraph b).fnId (bodyGraph b).fnId)
+    go _ [] _ _ (fg :: _) = Left (ErrWrongFn fg.fnId fg.fnId)
+    go _ (b :: _) [] _ (fg :: _) = Left (ErrWrongFn (bodyGraph b).fnId fg.fnId)
+    go _ (b :: _) (_ :: _) [] (fg :: _) = Left (ErrWrongFn (bodyGraph b).fnId fg.fnId)
 
 ||| Authentic source occurrence that requested a constructed kernel.
 public export
@@ -169,6 +186,16 @@ kernelOrderMatchesSpec (ConstructWeightedRows _ _ _) (Grid _ ReqElement g) = g =
 kernelOrderMatchesSpec (ConstructWeightedRows _ _ _) (Grid _ ReqWarpReduce g) = g == fpContractStrict
 kernelOrderMatchesSpec (ConstructWeightedRows _ _ _) (Grid _ ReqGroupReduce g) = g == fpContractStrict
 kernelOrderMatchesSpec _ _ = False
+
+-- A matrix policy licenses only the two operations intrinsic to MMA.
+-- Auxiliary graphs stay strictly ordered and never receive a matrix request.
+policyGrant : PlanRequest p -> FpContract
+policyGrant (ReqMatrixFixed _) = MkFpContract True True False False False
+policyGrant _ = fpContractStrict
+
+auxiliary : PlanRequest p -> PlanRequest p
+auxiliary (ReqMatrixFixed _) = ReqElement
+auxiliary req = req
 
 ||| Exact singleton occurrence site derived strictly from the checked
 ||| declaration. Callers cannot supply an arbitrary ordinal or location.
@@ -424,6 +451,106 @@ Monad Res where
     Right x <- mx | Left e => pure (Left e)
     runRes (k x))
 
+-- Client policies use only Prelude and Array.Gpu. The full kernel
+-- declaration decoder consumes the same authenticated plan constructors.
+data GpuEnv : (0 world : CheckedWorld) -> Type where
+  MkGpuEnv : (tyBool, tyNat, tyGpu, tyPlan : Name) ->
+             (cFalse, cTrue, cZ, cS : AuthCon) ->
+             (ClosedTerm -> Maybe GpuProfileId) ->
+             ((p : GpuProfileId) -> ClosedTerm -> Maybe (PlanRequest p)) ->
+             GpuEnv world
+
+resolveGpuEnv : (world : CheckedWorld) -> String -> Res (GpuEnv world)
+resolveGpuEnv world path = do
+  let pkg = \owner, parts => MkRes (installed world path owner parts)
+      tc  = \ma, nm => MkRes (requireTyCon world ma nm path)
+      con = \ma, nm, ps, r => MkRes (requireConSig world ma nm ps r path)
+      en : {0 a : Type} -> ModAuth -> Name -> List (String, a) -> Res (ClosedTerm -> Maybe a)
+      en ma r xs = matchAuthEnum <$> MkRes (resolveEnum world ma r path xs)
+      t   = ArgTyCon
+  pb <- pkg "prelude" ["Prelude", "Basics"]
+  pt <- pkg "prelude" ["Prelude", "Types"]
+  gp <- pkg "idris-array" ["Array", "Gpu"]
+  tyBool   <- tc pb "Bool"
+  tyNat    <- tc pt "Nat"
+  tyApple  <- tc gp "AppleFamily"
+  tyBW     <- tc gp "BlackwellArch"
+  tyMetal  <- tc gp "MetalTier"
+  tyPtx    <- tc gp "PtxTier"
+  tyGpu    <- tc gp "GpuProfileId"
+  tyTile   <- tc gp "ContractionTileKind"
+  tySched  <- tc gp "ContractionSchedule"
+  tyPlan   <- tc gp "PlanRequest"
+  cFalse   <- con pb "False" [] tyBool
+  cTrue    <- con pb "True" [] tyBool
+  cZ       <- con pt "Z" [] tyNat
+  cS       <- con pt "S" [epExp (t tyNat)] tyNat
+  dApple         <- en gp tyApple [("Apple10", Apple10), ("Apple11", Apple11)]
+  dBW            <- en gp tyBW [("Sm100a", Sm100a), ("Sm103a", Sm103a)]
+  cMetalM2       <- con gp "MetalM2" [] tyMetal
+  cMetalFam      <- con gp "MetalFamily" [epExp (t tyApple)] tyMetal
+  cPtxSm86       <- con gp "PtxSm86" [] tyPtx
+  cPtxBW         <- con gp "PtxBlackwell" [epExp (t tyBW)] tyPtx
+  cProfMetal     <- con gp "ProfMetal" [epExp (t tyMetal)] tyGpu
+  cProfPtx       <- con gp "ProfPtx" [epExp (t tyPtx)] tyGpu
+  dTile          <- en gp tyTile
+    [ ("TileScalarExact", TileScalarExact), ("TileSimdgroupMma", TileSimdgroupMma)
+    , ("TileMetal4Coop", TileMetal4Coop), ("TileAmpereMma", TileAmpereMma)
+    , ("TileBlackwellTcgen05", TileBlackwellTcgen05), ("TileCpuRegBlock", TileCpuRegBlock) ]
+  cMkSched       <- con gp "MkContractionSchedule"
+    [ epNamed "tileM" (t tyNat), epNamed "tileN" (t tyNat), epNamed "tileK" (t tyNat)
+    , epNamed "sgM" (t tyNat), epNamed "sgN" (t tyNat), epNamed "threadsX" (t tyNat), epNamed "threadsY" (t tyNat)
+    , epNamed "stageLhsSmem" (t tyBool), epNamed "stageRhsSmem" (t tyBool)
+    , epNamed "smemPadElems" (t tyNat), epNamed "pipelineStages" (t tyNat)
+    , epNamed "useXorSwizzle" (t tyBool), epNamed "dynamicSharedOptIn" (t tyBool)
+    , epNamed "tmemCols" (t tyNat), epNamed "clusterBlocks" (t tyNat), epNamed "splitK" (t tyNat)
+    , epNamed "tileKind" (t tyTile), epNamed "sharedBytes" (t tyNat) ] tySched
+  cReqElem       <- con gp "ReqElement" [epImp (t tyGpu)] tyPlan
+  cReqWarp       <- con gp "ReqWarpReduce" [epImp (t tyGpu)] tyPlan
+  cReqGroup      <- con gp "ReqGroupReduce" [epImp (t tyMetal)] tyPlan
+  cReqFixed      <- con gp "ReqMatrixFixed" [epImp (t tyGpu), epExp (t tySched)] tyPlan
+  let nat : ClosedTerm -> Maybe Nat
+      nat = decodeNatTerm cZ cS
+      bl : ClosedTerm -> Maybe Bool
+      bl = matchAuthEnum [(cFalse, False), (cTrue, True)]
+      dMetal : ClosedTerm -> Maybe MetalTier
+      dMetal = pickCon [(cMetalM2, \case [] => Just MetalM2; _ => Nothing),
+                        (cMetalFam, \case [f] => MetalFamily <$> dApple f; _ => Nothing)]
+      dPtx : ClosedTerm -> Maybe PtxTier
+      dPtx = pickCon [(cPtxSm86, \case [] => Just PtxSm86; _ => Nothing),
+                        (cPtxBW, \case [a] => PtxBlackwell <$> dBW a; _ => Nothing)]
+      dGpu : ClosedTerm -> Maybe GpuProfileId
+      dGpu = pickCon [(cProfMetal, \case [m] => ProfMetal <$> dMetal m; _ => Nothing),
+                        (cProfPtx, \case [p'] => ProfPtx <$> dPtx p'; _ => Nothing)]
+      dSched : ClosedTerm -> Maybe ContractionSchedule
+      dSched = \tm => do
+        [tm', tn', tk', sgm, sgn, tx, ty, sl, sr, pad, stg, swz, dyn, tmem, clu, spk, kind, sh] <- matchAuthCon cMkSched tm | _ => Nothing
+        tk <- dTile kind
+        [| MkContractionSchedule (nat tm') (nat tn') (nat tk') (nat sgm) (nat sgn) (nat tx) (nat ty)
+             (bl sl) (bl sr) (nat pad) (nat stg) (bl swz) (bl dyn) (nat tmem) (nat clu) (nat spk) (pure tk) (nat sh) |]
+      dGroup : (p : GpuProfileId) -> List ClosedTerm -> Maybe (PlanRequest p)
+      dGroup (ProfMetal tier) [tierTm] = case stripWrap tierTm of
+        Erased _ _ => Just ReqGroupReduce
+        _ => if dMetal tierTm == Just tier then Just ReqGroupReduce else Nothing
+      dGroup _ _ = Nothing
+      dPlan : (p : GpuProfileId) -> ClosedTerm -> Maybe (PlanRequest p)
+      dPlan p =
+        let profOk : ClosedTerm -> Maybe ()
+            profOk pTm = case stripWrap pTm of Erased _ _ => Just (); _ => if dGpu pTm == Just p then Just () else Nothing
+        in pickCon [(cReqElem, \case [pTm] => profOk pTm >> Just ReqElement; _ => Nothing),
+                    (cReqWarp, \case [pTm] => profOk pTm >> Just ReqWarpReduce; _ => Nothing),
+                    (cReqGroup, dGroup p),
+                    (cReqFixed, \case [pTm, sch] => profOk pTm >> (ReqMatrixFixed <$> dSched sch); _ => Nothing)]
+  pure (MkGpuEnv tyBool tyNat tyGpu tyPlan cFalse cTrue cZ cS dGpu dPlan)
+
+profileRequest : GpuEnv world -> (p : GpuProfileId) -> ClosedTerm -> ClosedTerm -> Maybe (PlanRequest p)
+profileRequest (MkGpuEnv _ _ _ tyPlan _ _ _ _ dGpu dPlan) p ty rhs =
+  case unwindApp (stripWrap ty) of
+    (Ref _ (TyCon 1) nm, [profile]) => do
+      guard (nm == tyPlan && dGpu profile == Just p)
+      dPlan p rhs
+    _ => Nothing
+
 ||| Closed installed-package producer resolver checked once per `CheckedWorld`.
 ||| Rejects non-`InPackage` modules, unauthorized packages, root impersonation,
 ||| wrong `TyCon` heads, and same-name/same-tag/same-arity constructors whose
@@ -438,17 +565,13 @@ resolveKernelEnv world path = runRes $ do
       en : {0 a : Type} -> ModAuth -> Name -> List (String, a) -> Res (ClosedTerm -> Maybe a)
       en ma r xs = matchAuthEnum <$> MkRes (resolveEnum world ma r path xs)
       t   = ArgTyCon
+  MkGpuEnv tyBool tyNat tyGpu tyPlan cFalse cTrue cZ cS dGpu dPlan <- resolveGpuEnv world path
   bi <- pkg "prelude" ["Builtin"]
-  pb <- pkg "prelude" ["Prelude", "Basics"]
-  pt <- pkg "prelude" ["Prelude", "Types"]
   op <- pkg "idris-llvm-foundation" ["UOp", "Op"]
   ap <- pkg "idris-llvm-pipeline" ["UOp", "Schedule", "Apply"]
   tp <- pkg "idris-llvm-foundation" ["UOp", "Target"]
-  gp <- pkg "idris-array" ["Array", "Gpu"]
   sp <- pkg "idris-llvm-pipeline" ["UOp", "Schedule", "Spec"]
   tyPair   <- tc bi "Pair"
-  tyBool   <- tc pb "Bool"
-  tyNat    <- tc pt "Nat"
   tyFp     <- tc op "FpContract"
   tyRowExt <- tc ap "RowExtent"
   tyPrec   <- tc ap "DensePrec"
@@ -459,22 +582,10 @@ resolveKernelEnv world path = runRes $ do
   tyIos    <- tc tp "IosTier"
   tyArm    <- tc tp "Arm64LinuxTier"
   tyX86    <- tc tp "X86Tier"
-  tyApple  <- tc gp "AppleFamily"
-  tyBW     <- tc gp "BlackwellArch"
-  tyMetal  <- tc gp "MetalTier"
-  tyPtx    <- tc gp "PtxTier"
-  tyGpu    <- tc gp "GpuProfileId"
   tyCpu    <- tc sp "CpuProfileId"
   tyCpuReq <- tc sp "CpuRequest"
-  tyTile   <- tc sp "ContractionTileKind"
-  tySched  <- tc sp "ContractionSchedule"
-  tyPlan   <- tc sp "PlanRequest"
   tyKO     <- tc sp "KernelOrder"
   cMkPair  <- con bi "MkPair" [epImp ArgAnyErased, epImp ArgAnyErased, epExp ArgAnyErased, epExp ArgAnyErased] tyPair
-  cFalse   <- con pb "False" [] tyBool
-  cTrue    <- con pb "True" [] tyBool
-  cZ       <- con pt "Z" [] tyNat
-  cS       <- con pt "S" [epExp (t tyNat)] tyNat
   cMkFp    <- con op "MkFpContract"
     [ epNamed "allowFma" (t tyBool), epNamed "allowReassoc" (t tyBool)
     , epNamed "allowScaleFactor" (t tyBool), epNamed "allowApproxMath" (t tyBool)
@@ -508,14 +619,6 @@ resolveKernelEnv world path = runRes $ do
   dIos           <- en tp tyIos [("IosIPad", IosIPad), ("IosIPhone18Pro", IosIPhone18Pro)]
   dArm           <- en tp tyArm [("Arm64Linux4K", Arm64Linux4K), ("Arm64Linux16K", Arm64Linux16K)]
   dX86           <- en tp tyX86 [("Zen3", Zen3), ("Zen4", Zen4), ("Zen5", Zen5)]
-  dApple         <- en gp tyApple [("Apple10", Apple10), ("Apple11", Apple11)]
-  dBW            <- en gp tyBW [("Sm100a", Sm100a), ("Sm103a", Sm103a)]
-  cMetalM2       <- con gp "MetalM2" [] tyMetal
-  cMetalFam      <- con gp "MetalFamily" [epExp (t tyApple)] tyMetal
-  cPtxSm86       <- con gp "PtxSm86" [] tyPtx
-  cPtxBW         <- con gp "PtxBlackwell" [epExp (t tyBW)] tyPtx
-  cProfMetal     <- con gp "ProfMetal" [epExp (t tyMetal)] tyGpu
-  cProfPtx       <- con gp "ProfPtx" [epExp (t tyPtx)] tyGpu
   cCpuMac        <- con sp "CpuMac" [epExp (t tyMac)] tyCpu
   cCpuIos        <- con sp "CpuIos" [epExp (t tyIos)] tyCpu
   cCpuArm64      <- con sp "CpuArm64" [epExp (t tyArm)] tyCpu
@@ -524,26 +627,8 @@ resolveKernelEnv world path = runRes $ do
   cCPUMatrix     <- con sp "CPUMatrix" [epExp (t tyNat), epExp (t tyNat)] tyCpuReq
   cRows          <- con sp "Rows" [epExp (t tyCpu), epExp (t tyCpuReq)] tyKO
   cGrid          <- con sp "Grid" [epExp (t tyGpu), epExp (ArgTyAppAtVar tyPlan 0), epExp (t tyFp)] tyKO
-  dTile          <- en sp tyTile
-    [ ("TileScalarExact", TileScalarExact), ("TileSimdgroupMma", TileSimdgroupMma)
-    , ("TileMetal4Coop", TileMetal4Coop), ("TileAmpereMma", TileAmpereMma)
-    , ("TileBlackwellTcgen05", TileBlackwellTcgen05), ("TileCpuRegBlock", TileCpuRegBlock) ]
-  cMkSched       <- con sp "MkContractionSchedule"
-    [ epNamed "tileM" (t tyNat), epNamed "tileN" (t tyNat), epNamed "tileK" (t tyNat)
-    , epNamed "sgM" (t tyNat), epNamed "sgN" (t tyNat), epNamed "threadsX" (t tyNat), epNamed "threadsY" (t tyNat)
-    , epNamed "stageLhsSmem" (t tyBool), epNamed "stageRhsSmem" (t tyBool)
-    , epNamed "smemPadElems" (t tyNat), epNamed "pipelineStages" (t tyNat)
-    , epNamed "useXorSwizzle" (t tyBool), epNamed "dynamicSharedOptIn" (t tyBool)
-    , epNamed "tmemCols" (t tyNat), epNamed "clusterBlocks" (t tyNat), epNamed "splitK" (t tyNat)
-    , epNamed "tileKind" (t tyTile), epNamed "sharedBytes" (t tyNat) ] tySched
-  cReqElem       <- con sp "ReqElement" [epImp (t tyGpu)] tyPlan
-  cReqWarp       <- con sp "ReqWarpReduce" [epImp (t tyGpu)] tyPlan
-  cReqGroup      <- con sp "ReqGroupReduce" [epImp (t tyGpu), epImp ArgAnyErased] tyPlan
-  cReqFixed      <- con sp "ReqMatrixFixed" [epImp (t tyGpu), epExp (t tySched)] tyPlan
   let nat : ClosedTerm -> Maybe Nat
       nat = decodeNatTerm cZ cS
-      bl : ClosedTerm -> Maybe Bool
-      bl = matchAuthEnum [(cFalse, False), (cTrue, True)]
       fp : ClosedTerm -> Maybe FpContract
       fp = \tm => case stripWrap tm of
               Ref _ Func nm => if strictFp == Just nm then Just fpContractStrict else Nothing
@@ -588,33 +673,6 @@ resolveKernelEnv world path = runRes $ do
       dCpuReq : ClosedTerm -> Maybe CpuRequest
       dCpuReq = pickCon [(cCPUArray, \case [] => Just CPUArray; _ => Nothing),
                          (cCPUMatrix, \case [m, n] => [| CPUMatrix (nat m) (nat n) |]; _ => Nothing)]
-      dMetal : ClosedTerm -> Maybe MetalTier
-      dMetal = pickCon [(cMetalM2, \case [] => Just MetalM2; _ => Nothing),
-                        (cMetalFam, \case [f] => MetalFamily <$> dApple f; _ => Nothing)]
-      dPtx : ClosedTerm -> Maybe PtxTier
-      dPtx = pickCon [(cPtxSm86, \case [] => Just PtxSm86; _ => Nothing),
-                        (cPtxBW, \case [a] => PtxBlackwell <$> dBW a; _ => Nothing)]
-      dGpu : ClosedTerm -> Maybe GpuProfileId
-      dGpu = pickCon [(cProfMetal, \case [m] => ProfMetal <$> dMetal m; _ => Nothing),
-                        (cProfPtx, \case [p'] => ProfPtx <$> dPtx p'; _ => Nothing)]
-      dSched : ClosedTerm -> Maybe ContractionSchedule
-      dSched = \tm => do
-        [tm', tn', tk', sgm, sgn, tx, ty, sl, sr, pad, stg, swz, dyn, tmem, clu, spk, kind, sh] <- matchAuthCon cMkSched tm | _ => Nothing
-        tk <- dTile kind
-        [| MkContractionSchedule (nat tm') (nat tn') (nat tk') (nat sgm) (nat sgn) (nat tx) (nat ty)
-             (bl sl) (bl sr) (nat pad) (nat stg) (bl swz) (bl dyn) (nat tmem) (nat clu) (nat spk) (pure tk) (nat sh) |]
-      dPlan : (p : GpuProfileId) -> ClosedTerm -> Maybe (PlanRequest p)
-      dPlan p =
-        let profOk : ClosedTerm -> Maybe ()
-            profOk pTm = case stripWrap pTm of Erased _ _ => Just (); _ => if dGpu pTm == Just p then Just () else Nothing
-        in pickCon [(cReqElem, \case [pTm] => profOk pTm >> Just ReqElement; _ => Nothing),
-                    (cReqWarp, \case [pTm] => profOk pTm >> Just ReqWarpReduce; _ => Nothing),
-                    (cReqGroup, \case
-                      [pTm, _] => profOk pTm >> (case decEq (gpuBackend p) BackendMetal of
-                        Yes isMetal => Just (ReqGroupReduce {isMetal})
-                        No _ => Nothing)
-                      _ => Nothing),
-                    (cReqFixed, \case [pTm, sch] => profOk pTm >> (ReqMatrixFixed <$> dSched sch); _ => Nothing)]
       dKO : ClosedTerm -> Maybe KernelOrder
       dKO = pickCon [(cRows, \case [c, r] => [| Rows (dCpu c) (dCpuReq r) |]; _ => Nothing),
                      (cGrid, \case
@@ -791,11 +849,10 @@ planReqCode (ReqMatrixFixed _) = 3
 decEqPlanRequest : {0 p : GpuProfileId} -> (a, b : PlanRequest p) -> Dec (a = b)
 decEqPlanRequest = decEqByCode planReqCode same
   where
-    same : (x, y : PlanRequest p) -> planReqCode x = planReqCode y -> Dec (x = y)
+    same : {0 q : GpuProfileId} -> (x, y : PlanRequest q) -> planReqCode x = planReqCode y -> Dec (x = y)
     same ReqElement    ReqElement    Refl = Yes Refl
     same ReqWarpReduce ReqWarpReduce Refl = Yes Refl
-    same (ReqGroupReduce {isMetal = m1}) (ReqGroupReduce {isMetal = m2}) Refl =
-      Yes (rewrite eqUnique m1 m2 in Refl)
+    same ReqGroupReduce ReqGroupReduce Refl = Yes Refl
     same (ReqMatrixFixed s1) (ReqMatrixFixed s2) Refl =
       dec1 {f = ReqMatrixFixed} (\case Refl => Refl) (decEqContractionSchedule s1 s2)
 
@@ -809,6 +866,31 @@ decEqKernelOrder (Grid p1 r1 f1) (Grid p2 r2 f2) = case decEq p1 p2 of
 decEqKernelOrder (Rows _ _) (Grid _ _ _) = No (\case Refl impossible)
 decEqKernelOrder (Grid _ _ _) (Rows _ _) = No (\case Refl impossible)
 
+-- Both a single kernel and a multi-kernel schedule must be the actual
+-- nullary root declaration, with one authenticated term occurrence.
+data RootLeaf : (0 world : CheckedWorld) -> (0 gd : GlobalDef) ->
+                (0 owner : Declaration world gd) -> ClosedTerm -> Type where
+  ReadLeaf : {0 meta : PMDefInfo} -> {0 source : Body Scope.empty} ->
+             {0 rawTree : CaseTree Scope.empty} -> {0 clIdx : Int} ->
+             (0 pm : gd.definition = PMDef meta Scope.empty source) ->
+             (0 raw : TreeOf source rawTree) ->
+             (0 leafEq : rawTree = STerm clIdx rhs) ->
+             (0 occ : DeclOccurrence world gd Scope.empty rhs) ->
+             RootLeaf world gd owner rhs
+
+data PolicyProof : (0 world : CheckedWorld) -> (0 gd : GlobalDef) ->
+                   (0 owner : Declaration world gd) -> (p : GpuProfileId) -> PlanRequest p -> Type where
+  DecodedPolicy : (0 env : GpuEnv world) -> (0 leaf : RootLeaf world gd owner rhs) ->
+                  (0 decoded : profileRequest env p gd.type rhs = Just req) ->
+                  PolicyProof world gd owner p req
+
+export
+data GpuPolicy : (0 world : CheckedWorld) -> GpuProfileId -> Type where
+  Policy : {0 gd : GlobalDef} -> (owner : Declaration world gd) ->
+           (0 localRoot : (producerModule owner == worldRoot world) = True) ->
+           (req : PlanRequest p) -> (0 declared : PolicyProof world gd owner p req) ->
+           GpuPolicy world p
+
 ||| Sealed proof connecting a checked declaration, authenticated producer
 ||| table, declaration type, exact `DeclOccurrence`, and singleton site to a
 ||| concrete `KernelConstruction` and `KernelOrder`. Private constructor only.
@@ -820,24 +902,21 @@ data KernelProvenance : (0 world : CheckedWorld) -> (0 gd : GlobalDef) ->
                     {0 gd : GlobalDef} ->
                     {0 owner : Declaration world gd} -> {0 site : KernelSite} ->
                     {0 spec : KernelConstruction} -> {0 ord : KernelOrder} ->
-                    {0 meta : PMDefInfo} -> {0 source : Body Scope.empty} ->
-                    {0 rawTree : CaseTree Scope.empty} ->
-                    {0 clIdx : Int} -> {0 rhs : ClosedTerm} ->
                     (0 env : KernelEnv world) ->
-                    (0 pm : gd.definition = PMDef meta Scope.empty source) ->
-                    (0 raw : TreeOf source rawTree) ->
-                    (0 leafEq : rawTree = STerm clIdx rhs) ->
-                    (0 occ : DeclOccurrence world gd Scope.empty rhs) ->
+                    (0 leaf : RootLeaf world gd owner rhs) ->
                     (0 typeOk : checkKernelDeclType env gd.type = True) ->
                     (0 extracted : extractKernelTerm env rhs = Just (spec, ord)) ->
                     (0 exactSite : site = kernelSiteOf owner) ->
                     KernelProvenance world gd owner site spec ord
 
-||| Sealed origin witness required by `admitKernel`.
+||| Sealed origin witness required by `admitKernel`. Covers both closed
+||| declaration-derived kernels (`OriginIssued`) and DAG kernels admitted from
+||| a checked producer declaration (`OriginDagConstructed`, `OriginDagIncoming`)
+||| under the single `Admission.KernelIssued` protocol.
 export
 data KernelOrigin : (0 world : CheckedWorld) -> (0 gd : GlobalDef) ->
                     (0 owner : Declaration world gd) -> KernelSite ->
-                    (spec : KernelConstruction) -> (ord : KernelOrder) -> Type where
+                    (input : KernelSource) -> (ord : KernelOrder) -> Type where
   OriginIssued : {0 world : CheckedWorld} -> {0 gd : GlobalDef} ->
                  {0 owner : Declaration world gd} -> {0 site : KernelSite} ->
                  {0 spec : KernelConstruction} -> {0 ord : KernelOrder} ->
@@ -846,7 +925,21 @@ data KernelOrigin : (0 world : CheckedWorld) -> (0 gd : GlobalDef) ->
                  (0 orderOk : kernelOrderMatchesSpec spec ord = True) ->
                  (0 siteProducer : site.producer = (show (producerModule owner), toWordsLE (producerKey owner))) ->
                  (0 derived : KernelProvenance world gd owner site spec ord) ->
-                 KernelOrigin world gd owner site spec ord
+                 KernelOrigin world gd owner site (constructKernel spec) ord
+  OriginDagConstructed : {0 world : CheckedWorld} -> {0 gd : GlobalDef} ->
+                         {0 owner : Declaration world gd} -> {0 spec : KernelConstruction} ->
+                         {0 p : GpuProfileId} -> {0 req : PlanRequest p} ->
+                         (0 declared : PolicyProof world gd owner p req) ->
+                         (0 ck : ConstructedKernel spec) ->
+                         (0 orderOk : kernelOrderMatchesSpec spec (Grid p req (policyGrant req)) = True) ->
+                         KernelOrigin world gd owner (kernelSiteOf owner)
+                           (constructKernel spec) (Grid p req (policyGrant req))
+  OriginDagIncoming : {0 world : CheckedWorld} -> {0 gd : GlobalDef} ->
+                      {0 owner : Declaration world gd} -> {0 g : FnGraph} ->
+                      {0 p : GpuProfileId} -> {0 req : PlanRequest p} ->
+                      (0 declared : PolicyProof world gd owner p req) ->
+                      KernelOrigin world gd owner (kernelSiteOf owner)
+                        (generalKernel g) (Grid p (auxiliary req) UOp.Op.fpContractStrict)
 
 export
 data ImageLibrary : ImageKind -> Type where
@@ -866,11 +959,6 @@ libraryOps (WithLibrary c) = contractOps c
 export
 libraryDefs : ImageLibrary (LibraryImage contract) -> List WireDef
 libraryDefs (WithLibrary c) = contractDefs c
-
-export
-0 libraryReleased : (lib : ImageLibrary (LibraryImage contract)) ->
-                    decodeRelease contract = Right (libraryOps lib, libraryDefs lib)
-libraryReleased (WithLibrary c) = contractReleased c
 
 checkOk : (r : Either e a) -> (e -> FrontErr) -> Either FrontErr (Subset a (\v => r = Right v))
 checkOk (Left err) f = Left (f err)
@@ -974,80 +1062,38 @@ namespace Lower
                    (0 site : KernelSite) ->
                    (0 fromWorld : facts.producers = producerKeys world) ->
                    (0 nonEmpty : isNil facts.producers = False) ->
-                   (0 spec : KernelConstruction) ->
+                   (0 input : KernelSource) ->
                    (0 ord : KernelOrder) ->
-                   (0 ck : ConstructedKernel spec) ->
-                   (0 origin : KernelOrigin world gd owner site spec ord) ->
-                   (0 exact : chk.mod = kernelModule (sourceGraph (constructKernel spec)) []) ->
+                   (0 origin : KernelOrigin world gd owner site input ord) ->
+                   (0 exact : chk.mod = kernelModule (sourceGraph input) []) ->
                    (0 labels : distinctLabels chk.mod.fns = Right ()) ->
                    (0 siteRecorded : facts.kernelOrigin = Just site) ->
                    Admission world ProgramImage chk facts
 
   export
-  0 admissionProducers : {0 img : ImageKind} -> {0 chk : VerifiedModule PhPreDefunc imports} ->
-                         Admission world img chk facts -> facts.producers = producerKeys world
-  admissionProducers (Issued _ _ fromWorld _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = fromWorld
-  admissionProducers (KernelIssued _ _ _ fromWorld _ _ _ _ _ _ _ _) = fromWorld
-
-  export
   data SourceGraph : (0 hw : HwTarget) -> (0 imports : RustRegistry) -> Type where
     Translated : {0 world : CheckedWorld} -> Execution hw imports -> (image : ImageKind) -> String ->
                  (checked : VerifiedModule PhPreDefunc imports) -> (facts : Interpretation) ->
-                 (decls : Declarations) -> (0 declsEq : decls = linkedDeclarations checked.linked) ->
                  ImageLibrary image ->
                  (0 issued : Admission world image checked facts) -> SourceGraph hw imports
 
   export 0 (.checkedIn) : SourceGraph hw imports -> CheckedWorld
-  (.checkedIn) (Translated {world} _ _ _ _ _ _ _ _ _) = world
+  (.checkedIn) (Translated {world} _ _ _ _ _ _ _) = world
   export (.intent) : SourceGraph hw imports -> Execution hw imports
-  (.intent) (Translated intent _ _ _ _ _ _ _ _) = intent
+  (.intent) (Translated intent _ _ _ _ _ _) = intent
   export (.product) : SourceGraph hw imports -> ImageKind
-  (.product) (Translated _ image _ _ _ _ _ _ _) = image
+  (.product) (Translated _ image _ _ _ _ _) = image
   export (.origin) : SourceGraph hw imports -> String
-  (.origin) (Translated _ _ path _ _ _ _ _ _) = path
+  (.origin) (Translated _ _ path _ _ _ _) = path
   export (.input) : SourceGraph hw imports -> VerifiedModule PhPreDefunc imports
-  (.input) (Translated _ _ _ graph _ _ _ _ _) = graph
+  (.input) (Translated _ _ _ graph _ _ _) = graph
   export (.interpretation) : SourceGraph hw imports -> Interpretation
-  (.interpretation) (Translated _ _ _ _ facts _ _ _ _) = facts
-
-  ||| Extract all licensed `OccurrenceOrigin`s from a checked `SourceGraph`
-  ||| for downstream changed-body transport (`UOp.Pass.Sweep.Revision`).
-  export
-  sourceOrigins : SourceGraph hw imports -> List OccurrenceOrigin
-  sourceOrigins src = map carrierOrigin src.interpretation.uses
-
-  ||| Filter licensed `OccurrenceOrigin`s belonging to one function body.
-  export
-  bodyOriginsFor : FnId -> List OccurrenceOrigin -> List OccurrenceOrigin
-  bodyOriginsFor fn = filter (\o => o.occFn == fn)
-
-  ||| Filter licensed `CarrierOutcome`s belonging to one function body (zero
-  ||| per-program side table; hand directly to `Front.Builder` body editors).
-  export
-  bodyOutcomesFor : FnId -> List CarrierOutcome -> List CarrierOutcome
-  bodyOutcomesFor fn = filter (\u => (carrierOrigin u).occFn == fn)
-
-  ||| Single checked `Declarations` (incl. `declaredSumTree` and `sumImmutable`)
-  ||| built once at admission and carried through downstream verification.
-  export
-  sourceDeclarations : SourceGraph hw imports -> Declarations
-  sourceDeclarations (Translated _ _ _ _ _ decls _ _ _) = decls
-
-  export
-  0 sourceDeclarationsEq : (src : SourceGraph hw imports) ->
-                           sourceDeclarations src = linkedDeclarations src.input.linked
-  sourceDeclarationsEq (Translated _ _ _ _ _ _ eq _ _) = eq
-
-  export
-  0 sourceDeclaredSums : (src : SourceGraph hw imports) ->
-                         declaredSums (sourceDeclarations src) = src.input.mod.sums
-  sourceDeclaredSums src =
-    rewrite sourceDeclarationsEq src in linkedDeclaredSums src.input.linked
+  (.interpretation) (Translated _ _ _ _ facts _ _) = facts
 
   ||| Sealed library contract decoded and order-verified once at admission.
   export
   sourceLibrary : (src : SourceGraph hw imports) -> ImageLibrary src.product
-  sourceLibrary (Translated _ _ _ _ _ _ _ lib _) = lib
+  sourceLibrary (Translated _ _ _ _ _ lib _) = lib
 
   ||| Dependent result matching `UOp.Emit.Driver.Translation i w` without
   ||| importing `Driver`. Carries erased intent and world equalities from the
@@ -1058,6 +1104,19 @@ namespace Lower
   AdmittedSource hw imports intent world =
     Subset (SourceGraph hw imports) (\src => (src.intent = intent, src.checkedIn = world))
 
+  ||| Dependent result for any source-issued kernel (constructed or non-matrix
+  ||| incoming DAG graph) binding graph, `EmitKernel` artifact, intent, and
+  ||| checked world together under the single `KernelIssued` protocol.
+  public export 0
+  AdmittedKernelSource : (0 ord : KernelOrder) -> (0 input : KernelSource) ->
+                         (0 intent : Execution (kernelHardware ord) UOp.ExtSym.noImports) ->
+                         (0 world : CheckedWorld) -> Type
+  AdmittedKernelSource ord input intent world =
+    Subset (SourceGraph (kernelHardware ord) UOp.ExtSym.noImports)
+           (\src => ((src.input.mod = kernelModule (sourceGraph input) [],
+                      src.intent.artifact = EmitKernel input ord),
+                     (src.intent = intent, src.checkedIn = world)))
+
   ||| Dependent result for a source-issued constructed kernel binding graph,
   ||| `EmitKernel` artifact, intent, and checked world together.
   public export 0
@@ -1065,10 +1124,7 @@ namespace Lower
                    (0 intent : Execution (kernelHardware ord) UOp.ExtSym.noImports) ->
                    (0 world : CheckedWorld) -> Type
   AdmittedKernel ord spec intent world =
-    Subset (SourceGraph (kernelHardware ord) UOp.ExtSym.noImports)
-           (\src => ((src.input.mod = kernelModule (sourceGraph (constructKernel spec)) [],
-                      src.intent.artifact = EmitKernel (constructKernel spec) ord),
-                     (src.intent = intent, src.checkedIn = world)))
+    AdmittedKernelSource ord (constructKernel spec) intent world
 
   ||| Sealed admission constructor verifying worker reservation bounds, dense
   ||| numbering, distinct linker labels, ordered roots, and (for libraries)
@@ -1084,100 +1140,141 @@ namespace Lower
                      (others : List BuiltBody) -> (0 workers : All (\b => Accounted world b) (worker :: others)) ->
                      (plan : Adapters image) -> (0 targets : attached (worker :: others) plan) ->
                      (start : Bound Functions) -> (wrappers : List1 BuiltBody) ->
-                     (bodies : List BuiltBody) -> (raw : UIRModule) ->
+                     (bodies : List BuiltBody) ->
+                     (attrPlan : List (FnGraph, Maybe (UOpNode -> UOpNode))) ->
+                     (raw : UIRModule) ->
                      (0 made : wrap gd.location worker plan start = Right (wrappers, raw.nextFn)) ->
                      (0 selected : raw.roots = map (\w => (bodyGraph w).fnId) wrappers) ->
                      (0 listed : bodies = worker :: (others ++ forget wrappers)) ->
-                     (0 exact : raw.fns = assembled bodies) ->
+                     (0 attrPlanned : attrPlan = assembledPlan bodies) ->
+                     (0 exact : raw.fns = applyPlan attrPlan) ->
                      Either FrontErr (AdmittedSource hw imports intent world)
-  admitTranslation imports world intent image path owner localRoot worker source others workers plan targets start wrappers bodies raw made selected listed exact = do
+  admitTranslation imports world intent image path owner localRoot worker source others workers plan targets start wrappers bodies attrPlan raw made selected listed attrPlanned exact = do
     Because workersInBound <- checkTrue (all (\b => within start (bodyGraph b).fnId) (worker :: others))
       (ErrInternal path (Unadmitted (ErrAdmitVerify (ErrUnissuedFunction (bodyGraph (fromMaybe worker (find (\b => not (within start (bodyGraph b).fnId)) (worker :: others)))).fnId))))
     Element (m, place) numEq <- checkOk (numbered raw) (ErrInternal path . Misbuilt . show)
     Element linked _ <- checkOk (checkLinked PhPreDefunc imports m) (ErrInternal path . Unadmitted . ErrAdmitVerify)
-    Element () labels <- checkOk (distinctLabels m.fns) (ErrInternal path . Unadmitted)
     Element entryFns entries <- checkOk (imageEntries image m.roots Prelude.Basics.id (\fn => find (\f => f.fnId == fn) m.fns)) (ErrInternal path . Unadmitted)
     Element lib contractOk <- checkOk (admitImageContract image (linkedDeclarations linked) entryFns) (ErrInternal path . Unadmitted)
-    (uses ** transported) <- mapFst (ErrInternal path . Misbuilt . show) (transportAdmitted place bodies m.fns)
+    (uses ** transported) <- mapFst (ErrInternal path . Misbuilt . show) (transportAdmitted place bodies attrPlan raw.fns m.fns)
     Right (Element (Translated {world} intent image path (MkVerifiedModule m linked)
-      (Interpreted (producerKeys world) uses Nothing) (linkedDeclarations linked) Builtin.Refl lib
+      (Interpreted (producerKeys world) uses Nothing) lib
       (Issued owner localRoot Builtin.Refl Builtin.Refl worker source others workers plan targets start workersInBound
-              wrappers raw made selected bodies listed exact place numEq labels
+              wrappers raw made selected bodies listed (trans exact (cong applyPlan attrPlanned)) place numEq (linkedDistinctLabels linked)
               entryFns entries lib contractOk transported))
       (Builtin.Refl, Builtin.Refl))
 
-  ||| Construction- and origin-indexed kernel admission covering all 4 closed
-  ||| `KernelConstruction` constructors. Requires a sealed `KernelOrigin`.
+  ||| Unified origin-indexed kernel admission for both closed constructed
+  ||| kernels and non-matrix incoming DAG graphs. Requires a sealed `KernelOrigin`.
   admitKernel : (world : CheckedWorld) ->
                 {0 gd : GlobalDef} ->
                 (0 owner : Declaration world gd) ->
                 (0 localRoot : (producerModule owner == worldRoot world) = True) ->
                 (site : KernelSite) ->
-                (spec : KernelConstruction) ->
+                (input : KernelSource) ->
                 (ord : KernelOrder) ->
-                (ck : ConstructedKernel spec) ->
-                (0 provenance : KernelOrigin world gd owner site spec ord) ->
+                (0 provenance : KernelOrigin world gd owner site input ord) ->
                 (intent : Execution (kernelHardware ord) UOp.ExtSym.noImports) ->
-                (0 intentEq : intent.artifact = EmitKernel (constructKernel spec) ord) ->
+                (0 intentEq : intent.artifact = EmitKernel input ord) ->
                 (path : String) ->
-                Either FrontErr (AdmittedKernel ord spec intent world)
-  admitKernel world owner localRoot site spec ord ck provenance intent intentEq path = do
+                Either FrontErr (AdmittedKernelSource ord input intent world)
+  admitKernel world owner localRoot site input ord provenance intent intentEq path = do
     Element (p ::: ps) prodEq <- checkNonEmpty (producerKeys world)
       (ErrInternal path (Unadmitted (ErrKernelOrigin "empty checked world producer closure")))
-    Element () labels <- checkOk (distinctLabels (kernelModule (sourceGraph (constructKernel spec)) []).fns) (ErrInternal path . Unadmitted)
-    Element linked _ <- checkOk (checkLinked PhPreDefunc UOp.ExtSym.noImports (kernelModule (sourceGraph (constructKernel spec)) [])) (ErrInternal path . Unadmitted . ErrAdmitVerify)
+    Element linked _ <- checkOk (checkLinked PhPreDefunc UOp.ExtSym.noImports (kernelModule (sourceGraph input) []))
+      (ErrInternal path . Unadmitted . ErrAdmitVerify)
     Right (Element (Translated {world} intent ProgramImage path
-      (MkVerifiedModule (kernelModule (sourceGraph (constructKernel spec)) []) linked)
-      (Interpreted (p :: ps) [] (Just site)) (linkedDeclarations linked) Builtin.Refl NoLibrary
-      (KernelIssued owner localRoot site (sym prodEq) Builtin.Refl spec ord ck provenance Builtin.Refl labels Builtin.Refl))
+      (MkVerifiedModule (kernelModule (sourceGraph input) []) linked)
+      (Interpreted (p :: ps) [] (Just site)) NoLibrary
+      (KernelIssued owner localRoot site (sym prodEq) Builtin.Refl input ord provenance Builtin.Refl (linkedDistinctLabels linked) Builtin.Refl))
       ((Builtin.Refl, intentEq), (Builtin.Refl, Builtin.Refl)))
+
+  0 CheckedLeaf : (world : CheckedWorld) -> {0 gd : GlobalDef} -> Declaration world gd -> Type
+  CheckedLeaf world owner =
+    (rhs : ClosedTerm ** Subset (RootLeaf world gd owner rhs)
+      (\_ => (producerModule owner == worldRoot world) = True))
+
+  readRoot : (world : CheckedWorld) -> {0 gd : GlobalDef} -> (owner : Declaration world gd) ->
+             String -> Core (Either FrontErr (CheckedLeaf world owner))
+  readRoot world owner path = go (declarationDef owner).definition Builtin.Refl
+    where
+      go : (d : Def) -> (0 defEq : (declarationDef owner).definition = d) ->
+           Core (Either FrontErr (CheckedLeaf world owner))
+      go (PMDef meta [] source) defEq = do
+        Element rawTree raw <- readTreeOf source
+        let 0 pm : (gd.definition = PMDef meta [] source)
+            pm = trans (cong (.definition) (sym (declarationDefEq owner))) defEq
+        pure $ do
+          Because localRoot <- checkTrue (producerModule owner == worldRoot world)
+            (ErrInternal path (Unadmitted (ErrKernelOrigin "kernel declaration does not belong to root module")))
+          (clIdx ** rhs ** leafEq) <- checkSTerm rawTree
+            (ErrInternal path (Unadmitted (ErrKernelOrigin "declaration body is not a single STerm leaf")))
+          let 0 occ : DeclOccurrence world gd Scope.empty rhs
+              occ = declOccurrence owner pm raw (rewrite leafEq in HereTree) HereTerm
+          Right (rhs ** Element (ReadLeaf pm raw leafEq occ) localRoot)
+      go _ _ = pure (Left (ErrInternal path (Unadmitted (ErrKernelOrigin "kernel declaration must be a nullary pattern-matching definition"))))
+
+  ||| Decode the exact profile in the type and the plan in the body once.
+  export
+  deriveGpuPolicy : (world : CheckedWorld) -> {0 gd : GlobalDef} ->
+                    Declaration world gd -> (p : GpuProfileId) -> String ->
+                    Core (Either FrontErr (GpuPolicy world p))
+  deriveGpuPolicy world owner p path = do
+    Right env <- runRes (resolveGpuEnv world path) | Left err => pure (Left err)
+    Right (rhs ** Element leaf localRoot) <- readRoot world owner path | Left err => pure (Left err)
+    pure $ do
+      Element req decoded <- checkJust (profileRequest env p (declarationDef owner).type rhs)
+        (ErrInternal path (Unadmitted (ErrKernelOrigin "expected a closed PlanRequest for the requested GPU profile")))
+      let 0 exact : (profileRequest env p gd.type rhs = Just req)
+          exact = rewrite sym (declarationDefEq owner) in decoded
+      Right (Policy owner localRoot req (DecodedPolicy env leaf exact))
+
+  ||| Only the checked policy supplies the order. A caller supplies its
+  ||| graph and requested arithmetic, never a replacement plan.
+  export
+  admitDagKernel : (world : CheckedWorld) -> (p : GpuProfileId) -> GpuPolicy world p ->
+                   (input : KernelSource) -> (grant : FpContract) -> String ->
+                   Either FrontErr
+                     (req : PlanRequest p ** intent : Execution (kernelHardware (Grid p req grant)) UOp.ExtSym.noImports **
+                      AdmittedKernelSource (Grid p req grant) input intent world)
+  admitDagKernel world p (Policy {gd} owner localRoot req declared) input grant path =
+    case splitKernelSource input of
+      Left (g ** kEq) => case decEqFpContract grant fpContractStrict of
+        No _ => Left (ErrInternal path (Unadmitted (ErrKernelOrigin "incoming DAG graph requires strict arithmetic")))
+        Yes Refl => issue fpContractStrict (auxiliary req)
+          (replace {p = \src => KernelOrigin world gd owner (kernelSiteOf owner) src (Grid p (auxiliary req) UOp.Op.fpContractStrict)}
+                   (sym kEq) (OriginDagIncoming {g} declared))
+      Right (_ ** (_, Left rej)) => Left (ErrInternal path (Unadmitted (ErrKernelOrigin (show rej))))
+      Right (spec ** (kEq, Right ck)) => case decEqFpContract grant (policyGrant req) of
+        No _ => Left (ErrInternal path (Unadmitted (ErrKernelOrigin "DAG arithmetic differs from the checked policy")))
+        Yes Refl => do
+          Because orderOk <- checkTrue (kernelOrderMatchesSpec spec (Grid p req (policyGrant req)))
+            (ErrInternal path (Unadmitted (ErrKernelOrigin "DAG kernel order disagrees with construction contract")))
+          issue (policyGrant req) req (replace {p = \src => KernelOrigin world gd owner (kernelSiteOf owner) src (Grid p req (policyGrant req))}
+                             (sym kEq) (OriginDagConstructed declared ck orderOk))
+    where
+      makeIntent : (ord : KernelOrder) ->
+                   Subset (Execution (kernelHardware ord) UOp.ExtSym.noImports)
+                          (\intent => intent.artifact = EmitKernel input ord)
+      makeIntent ord = Element (Requested 1 Nothing True False False False [] [] (EmitKernel input ord)
+                         (sourceGraph input).fnName (GenerateCode Nothing) (BoundInputs (ord, input))) Builtin.Refl
+
+      issue : (grant : FpContract) -> (chosen : PlanRequest p) ->
+              (0 origin : KernelOrigin world gd owner (kernelSiteOf owner) input (Grid p chosen grant)) ->
+              Either FrontErr
+                (r : PlanRequest p ** intent : Execution (kernelHardware (Grid p r grant)) UOp.ExtSym.noImports **
+                 AdmittedKernelSource (Grid p r grant) input intent world)
+      issue grant chosen origin = do
+        let Element intent exact = makeIntent (Grid p chosen grant)
+        admitted <- admitKernel world owner localRoot (kernelSiteOf owner) input (Grid p chosen grant) origin intent exact path
+        Right (chosen ** intent ** admitted)
 
   0 DerivedKernel : (0 world : CheckedWorld) -> {0 gd : GlobalDef} -> (0 owner : Declaration world gd) -> Type
   DerivedKernel world owner =
     (ord : KernelOrder ** spec : KernelConstruction **
-     Subset (ConstructedKernel spec, KernelOrigin world gd owner (kernelSiteOf owner) spec ord)
+     Subset (ConstructedKernel spec, KernelOrigin world gd owner (kernelSiteOf owner) (constructKernel spec) ord)
             (\_ => (producerModule owner == worldRoot world) = True))
 
-  ||| Pure total sealed origin issuer operating directly on an authenticated
-  ||| `KernelEnv` and `TreeOf source rawTree`. Fixes the site strictly to
-  ||| `kernelSiteOf owner` (no caller-supplied ordinal) and captures
-  ||| extraction equality in a single pass.
-  deriveKernelOriginFromTree :
-    (world : CheckedWorld) ->
-    (env : KernelEnv world) ->
-    {0 gd : GlobalDef} ->
-    (owner : Declaration world gd) ->
-    {0 meta : PMDefInfo} ->
-    {0 source : Body Scope.empty} ->
-    (0 pm : gd.definition = PMDef meta Scope.empty source) ->
-    (rawTree : CaseTree Scope.empty) ->
-    (0 raw : TreeOf source rawTree) ->
-    (path : String) ->
-    Either FrontErr (DerivedKernel world owner)
-  deriveKernelOriginFromTree world env owner pm rawTree raw path = do
-    Because localRoot <- checkTrue (producerModule owner == worldRoot world)
-      (ErrInternal path (Unadmitted (ErrKernelOrigin "kernel declaration does not belong to root module")))
-    Because typeOk <- checkTrue (checkKernelDeclType env (declarationDef owner).type)
-      (ErrInternal path (Unadmitted (ErrKernelOrigin "kernel declaration type is not (KernelConstruction, KernelOrder)")))
-    (clIdx ** rhs ** leafEq) <- checkSTerm rawTree
-      (ErrInternal path (Unadmitted (ErrKernelOrigin "declaration body is not a single STerm leaf")))
-    Element (spec, ord) extEq <- checkJust (extractKernelTerm env rhs)
-      (ErrInternal path (Unadmitted (ErrKernelOrigin "declaration body is not a closed authenticated (KernelConstruction, KernelOrder) pair")))
-    ck <- mapFst (ErrInternal path . Unadmitted . ErrKernelOrigin . show) (constructClaimed spec)
-    Because orderOk <- checkTrue (kernelOrderMatchesSpec spec ord)
-      (ErrInternal path (Unadmitted (ErrKernelOrigin "kernel order disagrees with construction contract")))
-    let 0 gdTypeOk : (checkKernelDeclType env gd.type = True)
-        gdTypeOk = rewrite sym (declarationDefEq owner) in typeOk
-        0 occ : DeclOccurrence world gd Scope.empty rhs
-        occ = declOccurrence owner pm raw (rewrite leafEq in HereTree) HereTerm
-        0 prov : KernelProvenance world gd owner (kernelSiteOf owner) spec ord
-        prov = DerivedFromDecl env pm raw leafEq occ gdTypeOk extEq Builtin.Refl
-        origin : KernelOrigin world gd owner (kernelSiteOf owner) spec ord
-        origin = OriginIssued localRoot ck orderOk Builtin.Refl prov
-    Right (ord ** spec ** Element (ck, origin) localRoot)
-
-  ||| Derive a sealed `KernelOrigin` reusing a `KernelEnv` resolved once per
-  ||| `CheckedWorld`.
   deriveKernelOriginWithEnv :
     (world : CheckedWorld) ->
     (env : KernelEnv world) ->
@@ -1186,16 +1283,22 @@ namespace Lower
     (path : String) ->
     Core (Either FrontErr (DerivedKernel world owner))
   deriveKernelOriginWithEnv world env owner path =
-    go (declarationDef owner).definition Builtin.Refl
-    where
-      go : (d : Def) -> (0 defEq : (declarationDef owner).definition = d) ->
-           Core (Either FrontErr (DerivedKernel world owner))
-      go (PMDef meta [] source) defEq = do
-        Element rawTree raw <- readTreeOf source
-        let 0 pm : (gd.definition = PMDef meta [] source)
-            pm = trans (cong (.definition) (sym (declarationDefEq owner))) defEq
-        pure (deriveKernelOriginFromTree world env owner pm rawTree raw path)
-      go _ _ = pure (Left (ErrInternal path (Unadmitted (ErrKernelOrigin "kernel declaration must be a nullary pattern-matching definition"))))
+    do Right (rhs ** Element leaf localRoot) <- readRoot world owner path | Left err => pure (Left err)
+       pure $ do
+         Because typeOk <- checkTrue (checkKernelDeclType env (declarationDef owner).type)
+           (ErrInternal path (Unadmitted (ErrKernelOrigin "kernel declaration type is not (KernelConstruction, KernelOrder)")))
+         Element (spec, ord) extEq <- checkJust (extractKernelTerm env rhs)
+           (ErrInternal path (Unadmitted (ErrKernelOrigin "declaration body is not a closed authenticated (KernelConstruction, KernelOrder) pair")))
+         ck <- mapFst (ErrInternal path . Unadmitted . ErrKernelOrigin . show) (constructClaimed spec)
+         Because orderOk <- checkTrue (kernelOrderMatchesSpec spec ord)
+           (ErrInternal path (Unadmitted (ErrKernelOrigin "kernel order disagrees with construction contract")))
+         let 0 gdTypeOk : (checkKernelDeclType env gd.type = True)
+             gdTypeOk = rewrite sym (declarationDefEq owner) in typeOk
+             0 prov : KernelProvenance world gd owner (kernelSiteOf owner) spec ord
+             prov = DerivedFromDecl env leaf gdTypeOk extEq Builtin.Refl
+             origin : KernelOrigin world gd owner (kernelSiteOf owner) (constructKernel spec) ord
+             origin = OriginIssued localRoot ck orderOk Builtin.Refl prov
+         Right (ord ** spec ** Element (ck, origin) localRoot)
 
   ||| End-to-end sealed derivation & admission reusing a `KernelEnv` resolved
   ||| once per `CheckedWorld`. Returns dependent `(ord, spec, intent, ck,
@@ -1218,7 +1321,7 @@ namespace Lower
     Right (ord ** spec ** Element (ck, origin) localRoot) <- deriveKernelOriginWithEnv world env owner path
       | Left err => pure (Left err)
     let Element intent intentEq = mkIntent ord spec
-    case admitKernel world owner localRoot (kernelSiteOf owner) spec ord ck origin intent intentEq path of
+    case admitKernel world owner localRoot (kernelSiteOf owner) (constructKernel spec) ord origin intent intentEq path of
       Left err => pure (Left err)
       Right admitted => pure (Right (ord ** spec ** intent ** (ck ** admitted)))
 
@@ -1242,6 +1345,6 @@ namespace Lower
     Right (foundOrd ** foundSpec ** Element (ck, origin) localRoot) <- deriveKernelOriginWithEnv world env owner path
       | Left err => pure (Left err)
     case (decEqKernelOrder foundOrd ord, decEqKernelConstruction foundSpec spec) of
-      (Yes Refl, Yes Refl) => pure (admitKernel world owner localRoot (kernelSiteOf owner) spec ord ck origin intent intentEq path)
+      (Yes Refl, Yes Refl) => pure (admitKernel world owner localRoot (kernelSiteOf owner) (constructKernel spec) ord origin intent intentEq path)
       (No _, _) => pure (Left (ErrInternal path (Unadmitted (ErrKernelOrigin "declaration kernel order differs from requested order"))))
       (_, No _) => pure (Left (ErrInternal path (Unadmitted (ErrKernelOrigin "declaration kernel construction differs from requested spec"))))

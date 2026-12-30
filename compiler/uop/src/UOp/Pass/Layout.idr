@@ -56,9 +56,12 @@ mkKnownTag layouts sid cid = do
     _ => Nothing
 
 public export
-knownCtorIdWithCountST : Nat -> Maybe Nat -> (UOpId -> ST s (Maybe UOpNode)) -> (RegionId -> ST s (Maybe RegionNode)) ->
-                         Nat -> RegionId -> UOpId -> ST s (Maybe Nat)
-knownCtorIdWithCountST numCtors singleCtor nodeAt regionAt maxSteps start val = do
+knownCtorIdWithTagST : Nat -> Maybe Nat ->
+                       (UOpId -> ST s (Maybe UOpNode)) ->
+                       (UOpId -> ST s (Maybe UOpId)) ->
+                       (RegionId -> ST s (Maybe RegionNode)) ->
+                       Nat -> RegionId -> UOpId -> ST s (Maybe Nat)
+knownCtorIdWithTagST numCtors singleCtor nodeAt tagSubject regionAt maxSteps start val = do
   case map (.instr) !(nodeAt val) of
     Just (InstCon _ cid _)   => pure (Just cid)
     Just (InstReuse _ cid _) => pure (Just cid)
@@ -66,13 +69,19 @@ knownCtorIdWithCountST numCtors singleCtor nodeAt regionAt maxSteps start val = 
       Just only => pure (Just only)
       Nothing => ascend SS.empty maxSteps start
   where
+    tagOfSc : UOpId -> ST s (Maybe UOpId)
+    tagOfSc sc = case !(nodeAt sc) of
+      Just tagNd => pure $ case viewNode tagNd of
+        (_, [x], InstTag) => Just x
+        _ => Nothing
+      Nothing => tagSubject sc
+
     atParent : RegionId -> RegionId -> ST s (Maybe Nat)
     atParent pr cur = do
       Just parent <- regionAt pr | Nothing => pure Nothing
       Just cand <- nodeAt parent.term | Nothing => pure Nothing
       let (_, [sc], InstSwitch arms defR) = viewNode cand | _ => pure Nothing
-      Just tagNd <- nodeAt sc | Nothing => pure Nothing
-      let (_, [x], InstTag) = viewNode tagNd | _ => pure Nothing
+      Just x <- tagOfSc sc | Nothing => pure Nothing
       ifST (x == val) (pure (armCtor numCtors cur arms defR)) (pure Nothing)
 
     ascend : SS.SortedSet RegionId -> Nat -> RegionId -> ST s (Maybe Nat)
@@ -84,16 +93,33 @@ knownCtorIdWithCountST numCtors singleCtor nodeAt regionAt maxSteps start val = 
         Nothing <- atParent pr cur | Just cid => pure (Just cid)
         ascend (SS.insert cur seen) k pr
 
+public export
+knownCtorIdWithCountST : Nat -> Maybe Nat -> (UOpId -> ST s (Maybe UOpNode)) -> (RegionId -> ST s (Maybe RegionNode)) ->
+                         Nat -> RegionId -> UOpId -> ST s (Maybe Nat)
+knownCtorIdWithCountST numCtors singleCtor nodeAt =
+  knownCtorIdWithTagST numCtors singleCtor nodeAt (const (pure Nothing))
+
+||| Proven constructor tag from direct producer, single-ctor sum, or dominating
+||| switch arm on `InstTag x` (or a frame-transported `InstTag x`) ONLY.
+||| Never infers a tag from unguarded `InstField`.
+public export
+knownCtorIdWithTagMapST : SumLayoutInfo ->
+                          (UOpId -> ST s (Maybe UOpNode)) ->
+                          (UOpId -> ST s (Maybe UOpId)) ->
+                          (RegionId -> ST s (Maybe RegionNode)) ->
+                          Nat -> RegionId -> UOpId -> ST s (Maybe Nat)
+knownCtorIdWithTagMapST si =
+  knownCtorIdWithTagST (length si.ctors)
+    (case si.ctors of
+      [only] => Just only.ctorId
+      _ => Nothing)
+
 ||| Proven constructor tag from direct producer, single-ctor sum, or dominating
 ||| switch arm on `InstTag x` ONLY. Never infers a tag from unguarded `InstField`.
 public export
 knownCtorIdST : SumLayoutInfo -> (UOpId -> ST s (Maybe UOpNode)) -> (RegionId -> ST s (Maybe RegionNode)) ->
                 Nat -> RegionId -> UOpId -> ST s (Maybe Nat)
-knownCtorIdST si =
-  knownCtorIdWithCountST (length si.ctors)
-    (case si.ctors of
-      [only] => Just only.ctorId
-      _ => Nothing)
+knownCtorIdST si nodeAt = knownCtorIdWithTagMapST si nodeAt (const (pure Nothing))
 
 -- Single-source physical helpers for A7 emitters (retiring emit-time recomputation)
 
@@ -830,35 +856,14 @@ emitLayoutNotes noteCfg tbl = runST (\s => do
     in whenJustST out (emitOptNoteST log PassLayout nm (SubjSum si.sumId)))
   readOptNotesST log)
 
-||| Target- and image-independent query returning sums whose constructors
-||| contain only zero-word or pure scalar fields (never needs RC on any target).
-public export
-alwaysPlainSums : UIRModule -> List Nat
-alwaysPlainSums mod = runST (\s => do
-  (_, arr, _, _, comps) <- orderedSumsST {s} mod.sums (concatMap (\fs => reverse (collectSumIdsList fs [])))
-  plain <- newSTRef {s} (the (SM.SortedMap Nat ()) SM.empty)
-  let plainTy : SM.SortedMap Nat () -> Ty -> Bool
-      plainTy _ TUnit = True; plainTy _ TBool = True; plainTy _ TChar = True
-      plainTy _ (TInt _ _) = True; plainTy _ (TFin _) = True; plainTy _ TF64 = True
-      plainTy _ TF32 = True; plainTy _ TF16 = True; plainTy _ TBF16 = True
-      plainTy _ TF8E4M3 = True; plainTy _ TF8E5M2 = True; plainTy _ (TPacked4 _) = True
-      plainTy m (TSum sid) = isJust (SM.lookup sid m)
-      plainTy _ _ = False
-  forEachST comps (\comp => case comp of
-    [i] => whenJustST !(readSTVec arr i) (\(sid, cs) => do
-      m <- readSTRef plain
-      whenST (allList (allList (plainTy m)) cs) (modifySTRef plain (SM.insert sid ())))
-    _ => pure ())
-  SM.keys <$> readSTRef plain)
-
 ||| Image-indexed layout selection: returns `Left err` directly when a Wasm64
 ||| `LibraryImage` fails root-closure resolution, excluding closure errors by
 ||| construction from every returned `LayoutTable`.
 public export
 computeLayouts : UIRModule -> HwTarget -> LayoutTable
 computeLayouts mod tgt =
-  let (reprMap, rcMap) = classifyProgramSums mod tgt
-  in mkLayoutTableForImage ProgramImage tgt (buildSumLayouts mod reprMap rcMap)
+  let maps = classifyProgramSums mod tgt
+  in mkLayoutTableForImage ProgramImage tgt (buildSumLayouts mod (fst maps) (snd maps))
 
 public export
 computeLayoutsForImageWithRoles : ImageKind -> List (Nat, SumRole) -> UIRModule -> HwTarget ->
@@ -878,6 +883,36 @@ computeLayoutsWithNotesForImage : ImageKind -> OptNotesConfig -> UIRModule -> Hw
 computeLayoutsWithNotesForImage img noteCfg mod tgt = do
   tbl <- computeLayoutsForImage img mod tgt
   Right (if not (optNotesEnabled noteCfg) then (tbl, []) else (tbl, emitLayoutNotes noteCfg tbl))
+
+0 rightEq : {0 e, a : Type} -> {0 x, y : a} -> the (Either e a) (Right x) = Right y -> x = y
+rightEq Refl = Refl
+
+0 rightPairFst : {0 e, a, b : Type} -> {0 x, x' : a} -> {0 y, y' : b} ->
+                 the (Either e (a, b)) (Right (x, y)) = Right (x', y') -> x = x'
+rightPairFst Refl = Refl
+
+0 computeLayoutsForImageMeta : (img : ImageKind) -> (roles : List (Nat, SumRole)) -> (mod : UIRModule) ->
+                               (tgt : HwTarget) -> (tbl : LayoutTable) ->
+                               computeLayoutsForImageWithRoles img roles mod tgt = Right tbl ->
+                               (tbl.target = tgt, tbl.image = img)
+computeLayoutsForImageMeta ProgramImage _ mod tgt _ eq =
+  rewrite sym (rightEq eq) in (Refl, Refl)
+computeLayoutsForImageMeta (LibraryImage contract) roles mod tgt tbl eq
+  with (classifyAllSumsForImage (LibraryImage contract) roles mod tgt)
+  _ | Left _ = absurd eq
+  _ | Right (reprMap, rcMap) = rewrite sym (rightEq eq) in (Refl, Refl)
+
+public export
+0 computeLayoutsMeta : (img : ImageKind) -> (cfg : OptNotesConfig) -> (mod : UIRModule) ->
+                       (tgt : HwTarget) -> (tbl : LayoutTable) -> (notes : List OptNote) ->
+                       computeLayoutsWithNotesForImage img cfg mod tgt = Right (tbl, notes) ->
+                       (tbl.target = tgt, tbl.image = img)
+computeLayoutsMeta img cfg mod tgt tbl notes eq
+  with (computeLayoutsForImageWithRoles img [] mod tgt) proof inner
+  _ | Left _ = absurd eq
+  _ | Right t with (not (optNotesEnabled cfg))
+    _ | True  = rewrite sym (rightPairFst eq) in computeLayoutsForImageMeta img [] mod tgt t inner
+    _ | False = rewrite sym (rightPairFst eq) in computeLayoutsForImageMeta img [] mod tgt t inner
 
 -- Single transitive reuse-taint authority on final physical graph + exact layout.
 public export

@@ -271,11 +271,10 @@ decodeHoleKindCanon (b :: bs) with (decEq b 0)
         _ | Yes eq = Gave (cong (:: bs) (sym eq))
         _ | No _   = Failed
 
-0 openFormationCanon : (m : Bits64) -> (rest : List Bits8) -> encodeBits64LE m ++ rest = bs ->
-                       Yields (Wrote Wire.encodeFormation (2 :: bs)) (openFormation m rest)
-openFormationCanon m rest em with (m == 0)
-  _ | True  = Failed
-  _ | False = Gave (cong (2 ::) em)
+0 openFormationCanon : {b : Bits8} -> b = 2 -> (m : Bits64) -> (rest : List Bits8) -> encodeBits64LE m ++ rest = bs ->
+                       (d : BoolDec (m == 0)) -> Yields (Wrote Wire.encodeFormation (b :: bs)) (openFormation m rest d)
+openFormationCanon _   _ _ _  (IsTrue _)  = Failed
+openFormationCanon tag _ _ em (IsFalse _) = Gave (cons (sym tag) em)
 
 public export
 0 decodeFormationCanon : Canonical Wire.encodeFormation Wire.decodeFormation
@@ -285,7 +284,7 @@ decodeFormationCanon (b :: bs) with (decEq b 0)
   _ | No _ with (decEq b 1)
     _ | Yes eq = Gave (cong (:: bs) (sym eq))
     _ | No _ with (decEq b 2)
-      _ | Yes eq = rewrite eq in andThen (decodeBits64LECanon bs) $ \(m, r1), em => openFormationCanon m r1 em
+      _ | Yes eq = andThen (decodeBits64LECanon bs) $ \(m, r1), em => openFormationCanon eq m r1 em (decideBool (m == 0))
       _ | No _   = Failed
 
 0 readTwoCanon : (tag : Bits8) -> (same : Bool) -> (bs : List Bits8) ->

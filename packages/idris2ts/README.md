@@ -47,8 +47,8 @@ inside the acquired instance and may be replayed. Each acquisition owns its
 memory. A trap retires the instance. Using a service after scope exit is a
 defect. While Wasm is executing, synchronous work cannot be preempted.
 After the first successful open, the loader retains only the compiled module
-and validated codecs. Failed loads can be retried. Hosts supplying precompiled
-Wasm can pass a `WebAssembly.Module` and release digest directly to `load`.
+and validated codecs. Failed loads can be retried. Generated loaders call
+`load(import.meta.url, imageHash, contractHash)` to read the sibling Wasm file.
 
 Add the following top-level entry to the application tsconfig and retain its
 ordinary compiler options. Keep `noEmit` enabled during development.
@@ -121,8 +121,9 @@ the caller. Its returned handle has `deregister()`. This resolves relative
 
 IDRC version 1 contains the checked module, operations and named type graph.
 The mapper hashes canonical release bytes after excluding editor coordinates
-and dependencies. Loading verifies the SHA-256 digest of the single
-`idris2ts` custom section before instantiation. IDRC uses canonical unsigned
+and dependencies. Loading verifies the SHA-256 digest of the full Wasm image
+before compilation and of its single `idris2ts` custom section before
+instantiation. IDRC uses canonical unsigned
 LEB128 for counts, IDs, lengths and coordinates. Operation data uses packed
 little-endian fields with fixed-width lengths.
 

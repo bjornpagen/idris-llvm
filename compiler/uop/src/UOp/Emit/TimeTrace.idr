@@ -7,10 +7,8 @@ import public Core.Trace
 
 import Concurrent.Process
 import Data.Bits
-import Data.Buffer
 import Data.IORef
 import Data.List
-import Data.Maybe
 import Data.String
 import System
 import System.File
@@ -50,8 +48,6 @@ renderArgs [] = ""
 renderArgs kvs =
   ",\"args\":{" ++ joinParts "," (map (\(k, v) => "\"" ++ escapeJson k ++ "\":\"" ++ escapeJson v ++ "\"") kvs) ++ "}"
 
-data JsonText = MkJsonText String
-
 jsonEvent : Int -> Nat -> String -> String -> String -> List String -> List (String, String) -> String
 jsonEvent pid tid name ph cat extra args =
   "{\"name\":\"" ++ escapeJson name ++ "\""
@@ -75,52 +71,6 @@ ingestProcessReceipts : HasIO io => ActiveTrace -> Nat -> String -> List StepRec
 ingestProcessReceipts tr tid groupName receipts = for_ receipts $ \r =>
   recordSpanTidUs tr tid (groupName ++ "." ++ show r.jobIdx ++ "." ++ show r.stepIdx) "process" r.startUs r.endUs
     [("pid", show r.pid), ("userUs", show r.userUs), ("sysUs", show r.sysUs), ("maxRssKib", show r.maxRssKib), ("exit", show r.exitCode)]
-
-startsWithChars : List Char -> List Char -> Bool
-startsWithChars [] _ = True
-startsWithChars (_ :: _) [] = False
-startsWithChars (p :: ps) (c :: cs) = p == c && startsWithChars ps cs
-
-findJsonAfter : List Char -> List Char -> Maybe (List Char)
-findJsonAfter _ [] = Nothing
-findJsonAfter needle cs@(_ :: rest) =
-  if startsWithChars needle cs then Just (drop (length needle) cs) else findJsonAfter needle rest
-
-extractJsonNat : String -> String -> Maybe Integer
-extractJsonNat key line = do
-  after <- findJsonAfter (unpack ("\"" ++ key ++ "\":")) (unpack line)
-  parseInteger (pack (takeWhile (\c => isDigit c || c == '-') (dropWhile (== ' ') after)))
-
-extractJsonStr : String -> String -> Maybe JsonText
-extractJsonStr key line = map (MkJsonText . pack . takeStr) (findJsonAfter (unpack ("\"" ++ key ++ "\":\"")) (unpack line))
-  where
-    takeStr : List Char -> List Char
-    takeStr ('\\' :: c :: cs) = c :: takeStr cs
-    takeStr ('"' :: _) = []
-    takeStr (c :: cs) = c :: takeStr cs
-    takeStr [] = []
-
-||| Ingest `lld --time-trace=<file>` JSON events, clamping every timestamp and
-||| duration inside the parent `clang` `StepReceipt` window `[winStart, winEnd]`.
-export
-ingestLldTimeTrace : HasIO io => ActiveTrace -> String -> Integer -> Integer -> io ()
-ingestLldTimeTrace tr path winStart winEnd = do
-  Right txt <- liftIO (withFile path Read pure $ \h => do
-    Right n <- fileSize h | Left err => pure (Left err)
-    if n <= 0 then pure (Left FileReadError) else do
-      Right s <- fGetChars h n | Left e => pure (Left e)
-      pure (if stringByteLength s == n then Right s else Left FileReadError))
-    | Left _ => pure ()
-  let spanΔ = max 0 (winEnd - winStart)
-      parseRow : String -> Maybe (String, Integer, Integer)
-      parseRow row = do
-        if not (Data.String.isInfixOf "\"ph\":\"X\"" row) then Nothing else do
-          MkJsonText nm <- extractJsonStr "name" row
-          ts <- extractJsonNat "ts" row
-          dur <- extractJsonNat "dur" row
-          let s = winStart + max 0 (min spanΔ ts)
-          pure (nm, s, min winEnd (s + max 0 dur))
-  for_ (mapMaybe parseRow (lines txt)) $ \(nm, s, e) => recordSpanTidUs tr 2 ("lld." ++ nm) "lld" s e []
 
 formatMs : Integer -> String
 formatMs us = show (div us 1000) ++ "." ++ show (div (mod us 1000) 100) ++ " ms"

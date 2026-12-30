@@ -101,12 +101,8 @@ parseModuleSource src =
         ("import" :: nm :: _)             => Just nm
         _                                 => Nothing
 
-insertRawByName : RawUnit -> List RawUnit -> List RawUnit
-insertRawByName u [] = [u]
-insertRawByName u (x :: xs) = if u.name <= x.name then u :: x :: xs else x :: insertRawByName u xs
-
 sortRawByName : List RawUnit -> List RawUnit
-sortRawByName = foldr insertRawByName []
+sortRawByName = sortBy (\a, b => compare a.name b.name)
 
 checkDups : List RawUnit -> Either GraphError ()
 checkDups [] = Right ()
@@ -169,12 +165,10 @@ record ParallelPlan (n : Nat) (p : Nat) where
   phase2Waves : List (Wave n p)
   totalWork, criticalPath, scheduledSpan : Nat
 
-insertByCostDesc : (Fin n, Nat) -> List (Fin n, Nat) -> List (Fin n, Nat)
-insertByCostDesc x [] = [x]
-insertByCostDesc (i, c) ((j, d) :: rest) =
-  if c > d || (c == d && finToNat i <= finToNat j)
-    then (i, c) :: (j, d) :: rest
-    else (j, d) :: insertByCostDesc (i, c) rest
+cmpCostDesc : (Fin n, Nat) -> (Fin n, Nat) -> Ordering
+cmpCostDesc (i, c) (j, d) = case compare d c of
+  EQ  => compare (finToNat i) (finToNat j)
+  ord => ord
 
 argminLoad : {k : Nat} -> Vect (S k) (WorkerBucket n) -> Fin (S k)
 argminLoad (b :: []) = FZ
@@ -183,7 +177,7 @@ argminLoad (b :: c :: cs) =
   in if b.load <= (index restMin (c :: cs)).load then FZ else FS restMin
 
 addToBucket : Fin p -> Fin n -> Nat -> Vect p (WorkerBucket n) -> Vect p (WorkerBucket n)
-addToBucket FZ     tid c (b :: bs) = { tasks := b.tasks ++ [tid], load := b.load + c } b :: bs
+addToBucket FZ     tid c (b :: bs) = { tasks := tid :: b.tasks, load := b.load + c } b :: bs
 addToBucket (FS k) tid c (b :: bs) = b :: addToBucket k tid c bs
 
 initBuckets : (p : Nat) -> Nat -> Vect p (WorkerBucket n)
@@ -195,15 +189,14 @@ initBuckets (S k) i = MkWorkerBucket i 0 [] :: initBuckets k (S i)
 public export
 assignLptBuckets : (b : CoreBudget) -> UnitGraph n -> List (Fin n) -> Vect (pCoreCount b) (WorkerBucket n)
 assignLptBuckets b g waveUnits =
-  let ranked = foldr insertByCostDesc [] (map (\u => (u, (index u g.units).cost)) waveUnits)
-  in foldl step (initBuckets (pCoreCount b) 0) ranked
+  let ranked = sortBy cmpCostDesc (map (\u => (u, (index u g.units).cost)) waveUnits)
+  in map ({ tasks $= reverse }) (foldl step (initBuckets (pCoreCount b) 0) ranked)
   where
     step : Vect (S b.pCoresM1) (WorkerBucket n) -> (Fin n, Nat) -> Vect (S b.pCoresM1) (WorkerBucket n)
     step bs (u, c) = addToBucket (argminLoad bs) u c bs
 
-insertFinAsc : Fin n -> List (Fin n) -> List (Fin n)
-insertFinAsc u [] = [u]
-insertFinAsc u (v :: vs) = if finToNat u <= finToNat v then u :: v :: vs else v :: insertFinAsc u vs
+sortFinAsc : List (Fin n) -> List (Fin n)
+sortFinAsc = sortBy (\u, v => compare (finToNat u) (finToNat v))
 
 splitReady : (Fin n -> Bool) -> (xs : List (Fin n)) ->
              (ready : List (Fin n) ** rest : List (Fin n) ** length ready + length rest = length xs)
@@ -223,7 +216,7 @@ ltFromNonEmptySplit (_ :: rd') rs IsNonEmpty eq =
 
 mkWave : (b : CoreBudget) -> UnitGraph n -> Nat -> List (Fin n) -> Wave n (pCoreCount b)
 mkWave b g wIdx us =
-  let ordered = foldr insertFinAsc [] us
+  let ordered = sortFinAsc us
       bks     = assignLptBuckets b g ordered
       costs   = map (\u => (index u g.units).cost) ordered
       work    = foldl (+) 0 costs
@@ -315,5 +308,5 @@ verifyWaveIndependence g plan =
                      else Just (BackwardEdge cu.name (index d g.units).name wu wd)) cu.deps
     checkBuckets : Wave n p -> Maybe WaveViolation
     checkBuckets w =
-      let flat = foldr insertFinAsc [] (concatMap (.tasks) (toList w.buckets))
+      let flat = sortFinAsc (concatMap (.tasks) (toList w.buckets))
       in if map finToNat flat == map finToNat w.units then Nothing else Just (BucketMismatch w.waveIdx)

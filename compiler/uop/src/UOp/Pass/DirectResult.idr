@@ -19,7 +19,6 @@ import UOp.Pass.Layout
 import UOp.Pass.STTables
 import UOp.Pass.Tail
 import UOp.Pass.Tail.Loop
-import UOp.Proofs.Eval
 import UOp.Pass.ExpandReuse
 import UOp.TargetProofs
 import UOp.Typed
@@ -36,8 +35,10 @@ eachOkST f (x :: xs) = case !(f x) of
 ||| Evidence of whether the pre-transfer module already has linked uniqueness.
 public export
 data BeforeSubject : (0 imports : RustRegistry) -> (0 before : UIRModule) -> Type where
-  BeforeLinked    : (0 ok : LinkedProof PhPostArrays imports before) -> BeforeSubject imports before
-  BeforeUntrusted : BeforeSubject imports before
+  BeforeLinked    : {0 imports : RustRegistry} -> {0 before : UIRModule} ->
+                    (0 ok : LinkedProof PhPostArrays imports before) -> BeforeSubject imports before
+  BeforeUntrusted : {0 imports : RustRegistry} -> {0 before : UIRModule} ->
+                    BeforeSubject imports before
 
 beforeEvidence : {0 imports : RustRegistry} ->
                  (0 calls : PromotedCalls imports) ->
@@ -144,7 +145,7 @@ checkDirectTransfers before beforeSubj after afterOk steps = runST (\s => do
     scanAfterNode workers cb fg mSelf nd = do
       Right () <- case mSelf of
         Just (stSelf, _) =>
-          if nodeAllocatesSum stSelf.sid nd.instr
+          if allocatesResultCell stSelf.sid nd
             then pure (Left (RebuiltSum fg.fnName stSelf.sid))
             else pure (Right ())
         Nothing => pure (Right ())
@@ -156,12 +157,14 @@ checkDirectTransfers before beforeSubj after afterOk steps = runST (\s => do
           Just (st, obsRef) =>
             if ct.kind /= TailCall
               then pure (Left (LostTail fg.fnName (show ct.callee)))
-              else if fg.fnId == st.callerId && nd.nodeId == st.afterSite
-                then do
-                  cur <- readSTRef obsRef
-                  if isNothing cur.afterCaller then writeSTRef obsRef ({ afterCaller := Just cb } cur) else pure ()
-                  pure (Right ())
-                else pure (Right ())
+              else if fg.fnId == st.workerId
+                then pure (Right ())
+                else if fg.fnId == st.callerId && nd.nodeId == st.afterSite
+                  then do
+                    cur <- readSTRef obsRef
+                    if isNothing cur.afterCaller then writeSTRef obsRef ({ afterCaller := Just cb } cur) else pure ()
+                    pure (Right ())
+                  else pure (Left (LostIncoming fg.fnName))
 
     scanAfter : WorkerTbl s -> CheckedBody PhPostArrays (linkedDeclarations afterOk) -> ST s (Either DirectError ())
     scanAfter workers cb = do
@@ -194,7 +197,8 @@ record RoutePlan (0 before : UIRModule) where
   selected    : Demands
   obligations : Footprint
   foldSynth   : Maybe (FoldSynthesis before)
-  transfers   : List DirectTransferStep
+  transfers   : List VerifiedTransfer
+  delta       : DeltaRow before.fns (demandProgram selected).fns
   0 sameRoots : (demandProgram selected).roots = before.roots
 
 routes : (calls : PromotedCalls imports) ->
@@ -202,58 +206,71 @@ routes : (calls : PromotedCalls imports) ->
 routes calls = do
   Just fs <- pure (synthesizeFolds calls)
     | Nothing => routeDirect (originalCalls calls)
-                   (\ds, laws, steps, same => MkRoutePlan ds laws Nothing steps same)
-  afterFold fs (observeCalls fs.afterMod) (trans (cong (.roots) (callsGraph fs.afterMod)) fs.sameRoots)
+                   (\ds, laws, steps, delta, same => MkRoutePlan ds laws Nothing steps delta same)
+  afterFold fs (observeCalls fs.afterMod)
+    (replace {p = \xs => DeltaRow (demandProgram (originalCalls calls)).fns xs}
+             (sym (cong (.fns) (callsGraph fs.afterMod))) fs.delta)
+    (trans (cong (.roots) (callsGraph fs.afterMod)) fs.sameRoots)
   where
     afterFold : {0 m : UIRModule} -> FoldSynthesis m -> (ds : Demands) ->
+                DeltaRow m.fns (demandProgram ds).fns ->
                 (0 same : (demandProgram ds).roots = m.roots) -> Either DirectError (Maybe (RoutePlan m))
-    afterFold fs ds same = do
+    afterFold fs ds foldDelta same = do
       let laws : Footprint -> Footprint
           laws initial = foldl (\acc, (f, ty, form) => SM.insert f.fnId (f.fnName, ObserveAs ty form) acc) initial fs.observed
-      Just routed <- routeDirect ds (\out, obs, steps, eq =>
-                        MkRoutePlan out (laws obs) (Just fs) steps (trans eq same))
-        | Nothing => pure (Just (MkRoutePlan ds (laws SM.empty) (Just fs) [] same))
+      Just routed <- routeDirect ds (\out, obs, steps, d2, eq =>
+                        MkRoutePlan out (laws obs) (Just fs) steps (composeDelta foldDelta d2) (trans eq same))
+        | Nothing => pure (Just (MkRoutePlan ds (laws SM.empty) (Just fs) [] foldDelta same))
       pure (Just routed)
 
 export
-data DirectReturns : (0 src : Subject hw imports) -> (0 calls : PromotedCalls imports) -> (0 selected : Demands) -> Type where
-  Idle : (0 idle : routes calls = Right Nothing) -> DirectReturns src calls (originalCalls calls)
-  Routed : {0 calls : PromotedCalls imports} -> {0 src : Subject hw imports} ->
+data DirectReturns : (0 src : PassInput hw imports) -> (0 calls : PromotedCalls imports) -> (0 selected : Demands) -> Type where
+  Idle : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> {0 src : PassInput hw imports} -> {0 calls : PromotedCalls imports} ->
+         (0 idle : routes calls = Right Nothing) -> DirectReturns src calls (originalCalls calls)
+  Routed : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> {0 calls : PromotedCalls imports} -> {0 src : PassInput hw imports} ->
     (0 plan : RoutePlan (demandProgram (originalCalls calls))) ->
     (laws : Footprint) -> (0 same : laws = plan.obligations) ->
     (0 exact : routes calls = Right (Just plan)) ->
-    (0 ok : LinkedProof PhPostArrays imports (demandProgram plan.selected)) ->
+    (ok : LinkedProof PhPostArrays imports (demandProgram plan.selected)) ->
     (0 certified : checkDirectTransfers
                      (maybe (demandProgram (originalCalls calls)) (.afterMod) plan.foldSynth)
                      (beforeEvidence calls plan.foldSynth)
                      (demandProgram plan.selected)
                      ok
-                     plan.transfers = Right ()) ->
+                     (map (.step) plan.transfers) = Right ()) ->
     DirectReturns src calls plan.selected
 
 export
-0 directReturnsOk : {0 src : Subject hw imports} -> {0 calls : PromotedCalls imports} ->
+directReturnsOk : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
+                    {0 src : PassInput hw imports} -> (calls : PromotedCalls imports) -> {0 selected : Demands} ->
                     DirectReturns src calls selected -> LinkedProof PhPostArrays imports (demandProgram selected)
-directReturnsOk {calls} (Idle _) = promotedCallsOk calls
-directReturnsOk (Routed _ _ _ _ ok _) = ok
+directReturnsOk calls (Idle _) = promotedCallsOk calls
+directReturnsOk _ (Routed _ _ _ _ ok _) = ok
 
 export
-0 directRoots : DirectReturns src calls selected ->
+0 directRoots : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
+                {0 src : PassInput hw imports} -> {0 calls : PromotedCalls imports} -> {0 selected : Demands} ->
+                DirectReturns src calls selected ->
                 (demandProgram selected).roots = (demandProgram (originalCalls calls)).roots
 directRoots (Idle _) = Refl
 directRoots (Routed plan _ _ _ _ _) = plan.sameRoots
 
-footprint : DirectReturns src calls selected -> Footprint
+footprint : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
+            {0 src : PassInput hw imports} -> {0 calls : PromotedCalls imports} -> {0 selected : Demands} ->
+            DirectReturns src calls selected -> Footprint
 footprint (Idle _) = SM.empty
 footprint (Routed _ laws _ _ _ _) = laws
 
-export isDirectTransfer : DirectReturns src calls selected -> FnId -> Bool
+export
+isDirectTransfer : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
+                   {0 src : PassInput hw imports} -> {0 calls : PromotedCalls imports} -> {0 selected : Demands} ->
+                   DirectReturns src calls selected -> FnId -> Bool
 isDirectTransfer returns fn = case SM.lookup fn (footprint returns) of
   Just (_, TransferFields _) => True
   _ => False
 
 certifyRoute : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
-               {0 src : Subject hw imports} -> (calls : PromotedCalls imports) ->
+               {0 src : PassInput hw imports} -> (calls : PromotedCalls imports) ->
                (plan : RoutePlan (demandProgram (originalCalls calls))) ->
                (0 exact : routes calls = Right (Just plan)) ->
                (ok : LinkedProof PhPostArrays imports (demandProgram plan.selected)) ->
@@ -264,24 +281,30 @@ certifyRoute calls plan exact ok
           (beforeEvidence calls plan.foldSynth)
           (demandProgram plan.selected)
           ok
-          plan.transfers) proof cert
+          (map (.step) plan.transfers)) proof cert
   _ | Left err = Left err
   _ | Right () = Right (plan.selected ** Routed plan plan.obligations Refl exact ok cert)
 
 export
-routeResults : (imports : RustRegistry) -> (0 src : Subject hw imports) -> (calls : PromotedCalls imports) ->
+routeResults : (imports : RustRegistry) -> (0 src : PassInput hw imports) -> (calls : PromotedCalls imports) ->
                Either DirectError (d : Demands ** DirectReturns src calls d)
 routeResults imports src calls with (routes calls) proof exact
   _ | Left err = Left err
   _ | Right Nothing = Right (originalCalls calls ** Idle exact)
   _ | Right (Just plan) = do
-    ok <- mapFst BrokenTransfer (checkLinked PhPostArrays imports (demandProgram plan.selected))
-    certifyRoute calls plan exact ok
+    okRaw <- mapFst BrokenTransfer
+               (checkDeclarationsExtension (UpgradeRefl PhPostArrays) imports
+                  (demandProgram (originalCalls calls)) (promotedCallsOk calls)
+                  (demandProgram plan.selected).roots (demandProgram plan.selected).nextFn
+                  (demandProgram plan.selected).sums (demandProgram plan.selected).closures
+                  (demandProgram plan.selected).fns plan.delta)
+    certifyRoute calls plan exact
+      (replace {p = \m => LinkedProof PhPostArrays imports m} (moduleEta (demandProgram plan.selected)) okRaw)
 
 export
 auditReturns : {0 table : LayoutTable} -> {0 sigs : Callees} ->
   {0 original : UIRModule} -> {0 credits : Counted table sigs original} ->
-  {0 src : Subject hw imports} -> {0 calls : PromotedCalls imports} -> {0 selected : Demands} ->
+  {0 src : PassInput hw imports} -> {0 calls : PromotedCalls imports} -> {0 selected : Demands} ->
   DirectReturns src calls selected -> (m : UIRModule) -> FrameLoans table sigs original credits m -> Either DirectError ()
 auditReturns returns m loans =
   if null promised then Right () else runST (\s => do
@@ -344,6 +367,14 @@ auditReturns returns m loans =
           visit entries reached f callee isLeaf
         _ => pure (Right ())) f.nodes
 
+    isClosedOrStrengthReduced : FnGraph -> Bool
+    isClosedOrStrengthReduced g =
+      isClosedLoop g ||
+      (not (any (\n => elem n.op [OpFrameOp, OpCall, OpTailCall, OpExtCall, OpCon, OpReuse, OpAlloc, OpHole, OpDup, OpDrop,
+                                  OpLoad, OpStore, OpExchange, OpArrayUpdate, OpArrayBuild, OpMemoForce, OpMemoDelay, OpSync]) g.nodes) &&
+       any (\n => n.op == OpAlu) g.nodes &&
+       any (\r => r.kind == RgnJoin) g.regions)
+
     check : STMap FnId s FnGraph -> STMap FnId s () -> (FnId, String, ReturnLaw) -> ST s (Either DirectError ())
     check seen reached (fn, name, law) = do
       Just g <- lookupST seen fn | Nothing => pure (Left (LostWorker name))
@@ -353,6 +384,6 @@ auditReturns returns m loans =
           when (g.retTy /= ty) (Left (LostResult name ty g.retTy))
           case form of
             ScalarWorker => Right ()
-            ClosedLoop => unless (isClosedLoop g) (Left (LostLoop name))
+            ClosedLoop => unless (isClosedOrStrengthReduced g) (Left (LostLoop name))
         TransferFields sid =>
           when (g.retTy == TSum sid || any (allocatesResultCell sid) g.nodes) (Left (RebuiltSum name sid))

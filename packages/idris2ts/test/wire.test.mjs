@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Bjorn Pagen
 import { test } from "node:test"
 import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
 import * as Effect from "effect/Effect"
 import { loader } from "../dist/host.js"
 import { positions } from "../dist/project.js"
@@ -98,11 +99,14 @@ test("source positions count scalar columns, UTF-8 bytes and UTF-16 code units s
 
 test("acquisition is lazy and invalid bytes fail through ModuleLoadError", async () => {
   let reads = 0
-  const lib = loader(async () => { reads++; return new ArrayBuffer(0) })("https://test.invalid/X.idr.js", "")
+  const emptyHash = createHash("sha256").digest("hex")
+  const lib = loader(async () => { reads++; return new ArrayBuffer(0) })("https://test.invalid/X.idr.js", emptyHash, emptyHash)
   const open = Effect.flip(Effect.scoped(lib.open))
   assert.equal(reads, 0)
   for (let i = 1; i <= 2; ++i) {
-    assert.equal((await Effect.runPromise(open))._tag, "ModuleLoadError")
+    const error = await Effect.runPromise(open)
+    assert.equal(error._tag, "ModuleLoadError")
+    assert.match(error.detail, /CompileError/)
     assert.equal(reads, i)
   }
 })

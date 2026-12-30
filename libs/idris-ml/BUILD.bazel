@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+load("//bazel:idris.bzl", "idris_library")
+
+idris_library(
+    name = "idris_ml",
+    package_name = "idris-ml",
+    version = "0.1.0",
+    ipkg = "idris-ml.ipkg",
+    srcs = ["ML/UNet.idr"],
+    deps = ["//bazel/stdlib:base"],
+    compiler_mode = "seed",
+    visibility = ["//visibility:public"],
+)

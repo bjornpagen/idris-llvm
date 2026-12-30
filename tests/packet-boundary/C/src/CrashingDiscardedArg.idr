@@ -2,6 +2,7 @@
 module CrashingDiscardedArg
 
 import Sequence
+import System.File
 
 %default covering
 
@@ -16,4 +17,7 @@ copyWithBoom extra (Cons x xs) = x :: copyWithBoom extra xs
 
 partial
 main : IO ()
-main = printLn (copyWithBoom (boom 1) (remember [True, False]))
+main = do
+  putStrLn "before-crash"
+  ignore (fflush stdout)
+  printLn (copyWithBoom (boom 1) (remember [True, False]))

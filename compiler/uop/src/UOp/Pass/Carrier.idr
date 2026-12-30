@@ -46,31 +46,45 @@ singleProducer scope site u = do
   Just 1 <- readIdTable scope.uses u | _ => pure Nothing
   pure (if first.home == site.home then Just (first, fn) else Nothing)
 
--- Propagate rejected fields back to their containers once, including
--- across cycles. Only promotion also seeds the Unique ABI boundaries.
+-- Propagate rejected fields upward to containers, and propagate Unique ABI
+-- boundaries both upward and downward so nested FreshCell fields inside a
+-- Unique constructor cannot be promoted to StaticCell.
 export closedSumsST : (SumMeta -> Maybe (List Nat)) -> TypeEnv -> List FnGraph -> ST s (Nat -> ST s Bool)
 closedSumsST dependencies env fns = do
   let cap = length env.sums
       keys = Representation.ranks (.sumId) env.sums
   outer <- newSTNatMap cap
+  inner <- newSTNatMap cap
   blockedSeeds <- newSTVec 16
+  uniqueSeeds <- newSTVec 16
   let forbid : Nat -> ST s ()
       forbid i = ignore (pushSTVec blockedSeeds i)
+      forbidUnique : Nat -> ST s ()
+      forbidUnique i = ignore (pushSTVec uniqueSeeds i)
       register : Nat -> SumMeta -> ST s Nat
       register i sm = do
         case dependencies sm of
           Nothing => forbid i
           Just deps => forEachST deps $ \sid => case lookupKey sid keys of
             Nothing => forbid i
-            Just j => consNatMap outer j i
+            Just j => consNatMap outer j i >> consNatMap inner i j
         pure (S i)
   _ <- foldListST register 0 env.sums
-  forEachST fns $ \f => forPromisedSumsST f (\sid => whenJustST (lookupKey sid keys) forbid)
-  seeds <- toListSTVec blockedSeeds
-  res <- visitOnceCheckedST cap seeds (\i => lookupNatMapOr outer i [])
-  pure $ case res of
-    Left _ => \_ => pure False
-    Right denied => \sid => maybe (pure False) (\i => map not (memberVisited denied i)) (lookupKey sid keys)
+  forEachST fns $ \f => forPromisedSumsST f (\sid => whenJustST (lookupKey sid keys) forbidUnique)
+  bSeeds <- toListSTVec blockedSeeds
+  uSeeds <- toListSTVec uniqueSeeds
+  resB <- visitOnceCheckedST cap bSeeds (\i => lookupNatMapOr outer i [])
+  resU <- visitOnceCheckedST cap uSeeds (\i => do
+    os <- lookupNatMapOr outer i []
+    is <- lookupNatMapOr inner i []
+    pure (os ++ is))
+  pure $ case (resB, resU) of
+    (Right deniedB, Right deniedU) => \sid =>
+      maybe (pure False) (\i => do
+        b <- memberVisited deniedB i
+        u <- memberVisited deniedU i
+        pure (not b && not u)) (lookupKey sid keys)
+    _ => \_ => pure False
 
 record Uses where
   constructor Seen
@@ -315,12 +329,12 @@ exposeCarriers d with (unpack d) proof selected
 
 export
 data PromotedCalls : (0 imports : RustRegistry) -> Type where
-  FromPromotion : (d : Demands) -> (0 ok : LinkedProof PhPostArrays imports (demandProgram d)) -> PromotedCalls imports
-export promotedCalls : (d : Demands) -> (0 ok : LinkedProof PhPostArrays imports (demandProgram d)) -> PromotedCalls imports
+  FromPromotion : (d : Demands) -> (ok : LinkedProof PhPostArrays imports (demandProgram d)) -> PromotedCalls imports
+export promotedCalls : (d : Demands) -> (ok : LinkedProof PhPostArrays imports (demandProgram d)) -> PromotedCalls imports
 promotedCalls = FromPromotion
 export originalCalls : PromotedCalls imports -> Demands; originalCalls (FromPromotion d _) = d
 export
-0 promotedCallsOk : (c : PromotedCalls imports) -> LinkedProof PhPostArrays imports (demandProgram (originalCalls c))
+promotedCallsOk : (c : PromotedCalls imports) -> LinkedProof PhPostArrays imports (demandProgram (originalCalls c))
 promotedCallsOk (FromPromotion _ ok) = ok
 
 export

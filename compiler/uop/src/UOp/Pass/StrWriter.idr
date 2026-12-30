@@ -7,6 +7,8 @@ module UOp.Pass.StrWriter
 import Data.List
 import Data.Maybe
 import Data.SortedSet
+import Data.SortedMap as SM
+import UOp.Pass.STTables
 import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
@@ -14,7 +16,7 @@ import UOp.Op
 import UOp.Pass.Body
 import UOp.Pass.Dce
 import UOp.Pass.Inline.Graph
-import UOp.Pass.Rewrite
+import UOp.Pass.Rewrite.Body
 import UOp.Pass.Tail.Loop
 import UOp.TargetProofs
 import UOp.Typed
@@ -50,27 +52,36 @@ calls op fn nd = nd.op == op && maybe False ((== fn) . (.callee)) (directCall nd
 
 data Writer = Accumulator RegionNode | Recursive RegionNode Nat
 
--- An uninlined leaf is transparent only if its entire body returns one
--- string argument unchanged or one append of all its arguments in order.
-data TextLeaf = OpaqueCall | ForwardText | AppendText
+-- A lifted leaf receives its explicit arguments before its captures.
+-- Keep the concatenation order and the slots it leaves unused.
+data TextLeaf = OpaqueCall | ForwardText | AppendText | Project (List Nat) (List Nat)
 
 textLeaf : FnGraph -> TextLeaf
 textLeaf fg = case fg.regions of
   [r] => if fg.retTy == TStr && null r.decls &&
-            allList (\p => p.argTy == TStr && p.argMode /= Unique) r.args
+            allList (\p => p.argMode /= Unique && not (isStrictlyLinearTy p.argTy)) r.args
     then case fg.nodes of
       [ret] => if null r.stmts && length r.args == 1 && returns r ret (map argId r.args)
                   then ForwardText else OpaqueCall
-      [a, b] => if exact r a b || exact r b a then AppendText else OpaqueCall
+      [a, b] => if strConcat a then exact r a b else exact r b a
       _ => OpaqueCall
     else OpaqueCall
   _ => OpaqueCall
   where
     returns : RegionNode -> UOpNode -> List UOpId -> Bool
     returns r ret xs = r.term == ret.nodeId && ret.instr == InstReturn && ret.src == xs
-    exact : RegionNode -> UOpNode -> UOpNode -> Bool
-    exact r cat ret = r.stmts == [cat.nodeId] && strConcat cat &&
-      cat.src == map argId r.args && returns r ret [cat.nodeId]
+    exact : RegionNode -> UOpNode -> UOpNode -> TextLeaf
+    exact r cat ret = case cat.src of
+      (_ :: _ :: _) =>
+        if r.stmts /= [cat.nodeId] || not (strConcat cat && returns r ret [cat.nodeId]) then OpaqueCall
+        else if cat.src == map argId r.args then AppendText
+        else let slots = indexFrom 0 r.args
+                 str = SM.fromList (map (\(i, p) => (p.argId, i)) (filter ((== TStr) . argTy . snd) slots))
+                 live = Data.SortedSet.fromList cat.src
+             in case traverse (flip SM.lookup str) cat.src of
+                  Just order => Project order (map fst (filter (not . flip contains live . argId . snd) slots))
+                  Nothing => OpaqueCall
+      _ => OpaqueCall
 
 pieceOp : FnFacts TextLeaf -> UOpNode -> TextLeaf
 pieceOp leaves n = case n.instr of
@@ -200,7 +211,7 @@ tryLowerTailAcc appends writer label rootR fg = runST (\s => do
         (map (Execute sid ::) (rwStmts g cats aliasMap rid rest))
     tryParams : STFnArena s -> List UOpNode -> Nat -> List BlockArg -> ST s (Maybe (FnGraph, FnGraph))
     tryParams g outside accIdx (a :: ps) =
-      ifST (a.argTy /= TStr) (tryParams g outside (S accIdx) ps) $ do
+      ifST (a.argTy /= TStr || a.argMode == Unique) (tryParams g outside (S accIdx) ps) $ do
         Just cats <- checkTailAccST appends g rootR outside accIdx a.argId | Nothing => tryParams g outside (S accIdx) ps
         nCap <- readSTRef g.nextNode
         aliasMap <- newSTNatMap nCap
@@ -265,6 +276,27 @@ tryLowerSelfRec {s} separate leaves writer label rootR arity fg0 = do
       True <- allListST available us | False => pure Nothing
       pure (Just (AroundCall (reverseOnto xs pre) (reverseOnto rev us)))
 
+    -- Erase only invariant, non-exclusive environment arguments. An
+    -- apparent last use at a Unique call can be exactly what forbids it.
+    carried : UOpNode -> List UOpId -> Bool
+    carried _ [] = True
+    carried call unused =
+      let forwarded = zip rootR.args call.src
+          ownSlot = \(p, u) => p.argMode /= Unique && p.argId == u
+          stable = Data.SortedSet.fromList (map snd (filter ownSlot forwarded))
+          exclusive = Data.SortedSet.fromList (map snd (filter ((== Unique) . argMode . fst) forwarded))
+      in allList (\u => contains u stable && not (contains u exclusive)) unused
+
+    pieces : UOpNode -> UOpNode -> TextLeaf -> Maybe (List UOpId)
+    pieces call n leaf = case leaf of
+      AppendText => Just n.src
+      Project order dropped => do
+        let inputs = slotsOf n.src
+        unused <- traverse (flip slotAt inputs) dropped
+        let True = carried call unused | False => Nothing
+        traverse (flip slotAt inputs) order
+      _ => Nothing
+
     scan : STFnArena s -> STMap UOpId s WriterFact -> (UOpId -> ST s Bool) -> (RegionId -> ST s Bool) ->
            Maybe UOpNode -> List UOpId -> List SpineItem -> ST s (Maybe (List UOpId, Maybe UOpNode))
     scan _ _ _ _ pending kept [] = pure (Just (reverse kept, pending))
@@ -280,16 +312,16 @@ tryLowerSelfRec {s} separate leaves writer label rootR arity fg0 = do
               insertST ready u (AroundCall [] [])
               scan g ready available enter (Just nd) kept us)
           (insertST ready u BeforeCall >> scan g ready available enter Nothing (u :: kept) us)
-        Just _ => case pieceOp leaves nd of
-          AppendText => do
-            Just fact <- surround ready available [] nd.src | Nothing => pure Nothing
-            insertST ready u fact
-            scan g ready available enter pending kept us
+        Just call => case pieceOp leaves nd of
           ForwardText => do
             True <- allListST available nd.src | False => pure Nothing
             insertST ready u BeforeCall
             scan g ready available enter pending (u :: kept) us
-          OpaqueCall => pure Nothing
+          leaf => do
+            Just parts <- pure (pieces call nd leaf) | Nothing => pure Nothing
+            Just fact <- surround ready available [] parts | Nothing => pure Nothing
+            insertST ready u fact
+            scan g ready available enter pending kept us
 
     walk : Nat -> STMap UOpId s BlockArg -> STIdTable UOpId s Nat -> STSet RegionId s ->
            STMap UOpId s WriterFact -> STRef s Bool -> STFnArena s -> UOpId -> Bound Definitions ->
@@ -347,8 +379,8 @@ tryLowerSelfRec {s} separate leaves writer label rootR arity fg0 = do
           Just (AroundCall xs rev) <- case (tn.instr, tn.src) of
             (InstReturn, [retV]) => lookupST ready retV
             (InstTailCall fn, _) => case factAt leaves fn of
-              OpaqueCall => pure Nothing
-              _ => surround ready available [] tn.src
+              ForwardText => surround ready available [] tn.src
+              leaf => maybe (pure Nothing) (surround ready available []) (pieces call tn leaf)
             _ => pure Nothing
             | _ => pure False
           pre <- filterNonEmptyST g.nodeMap xs
@@ -372,20 +404,17 @@ public export
 data Written : (0 input : UIRModule) -> Type where
   WritersUnchanged : (m : UIRModule) -> (0 same : m = input) -> Written input
   WritersChanged   : (base : UIRModule) -> (0 same : base = input) ->
-                     (ext : BodyExtension (\_ => ()) base) -> StrWriterStats -> Written input
+                     (nextFn : Bound Functions) -> (outFns : List FnGraph) ->
+                     (delta : DeltaRow base.fns outFns) -> StrWriterStats -> Written input
 
 export (.written) : Written input -> UIRModule
 (.written) (WritersUnchanged m _) = m
-(.written) (WritersChanged base _ ext _) = extendedModule base ext
-export
-0 writerRoots : (w : Written input) -> w.written.roots = input.roots
-writerRoots (WritersUnchanged _ Refl) = Refl
-writerRoots (WritersChanged (MkUIRModule _ _ _ _ _) Refl (SameSpace _) _) = Refl
-writerRoots (WritersChanged (MkUIRModule _ _ _ _ _) Refl (ExtendedSpace _ _ _) _) = Refl
+(.written) (WritersChanged base _ nextFn outFns _ _) =
+  MkUIRModule base.roots nextFn base.sums base.closures outFns
 
 export (.writerStats) : Written input -> StrWriterStats
 (.writerStats) (WritersUnchanged _ _) = MkStrWriterStats 0 0
-(.writerStats) (WritersChanged _ _ _ stats) = stats
+(.writerStats) (WritersChanged _ _ _ _ _ stats) = stats
 
 export
 lowerStringWriters : (m : UIRModule) -> Written m
@@ -416,28 +445,39 @@ lowerStringWriters m = runST (\s => do
         Just a <- lookupST groups caller | Nothing => pure False
         Just b <- lookupST groups callee | Nothing => pure False
         pure (a /= b)
-  Right rev <- editBodies {err = ()} m.fns (\fg => do
-    Just job <- pure (writerFor fg) | Nothing => pure (Right (Preserve ()))
-    (end, added, stats) <- readSTRef state
-    used <- cached names (moduleLabels m)
-    let (writer, next) = allot end
-        label = freshLabel used (fg.fnName ++ "__sw")
-    text <- cached leaves (factsFrom OpaqueCall m.nextFn (map (\f => (f.fnId, textLeaf f)) m.fns))
-    Just (wrapper, sw) <- case job of
-      Accumulator r => pure (tryLowerTailAcc text writer label r fg)
-      Recursive r ar => tryLowerSelfRec (separate fg.fnId) text writer label r ar fg
-      | Nothing => pure (Right (Preserve ()))
-    Yes sig <- pure (sameSignatureDec wrapper fg) | No _ => pure (Right (Preserve ()))
-    (worker, counts) <- case job of
-      Accumulator _ => pure (sw, { tailAccLowered $= S } stats)
-      Recursive _ _ => do
+      visit : FnGraph -> ST s (Maybe FnGraph)
+      visit fg = do
+        Just job <- pure (writerFor fg) | Nothing => pure Nothing
+        (end, added, stats) <- readSTRef state
+        used <- cached names (moduleLabels m)
+        let (writer, next) = allot end
+            label = freshLabel used (fg.fnName ++ "__sw")
+        text <- cached leaves (factsFrom OpaqueCall m.nextFn (map (\f => (f.fnId, textLeaf f)) m.fns))
+        Just (wrapper, sw) <- case job of
+          Accumulator r => pure (tryLowerTailAcc text writer label r fg)
+          Recursive r ar => tryLowerSelfRec (separate fg.fnId) text writer label r ar fg
+          | Nothing => pure Nothing
+        Yes _ <- pure (sameSignatureDec wrapper fg) | No _ => pure Nothing
         permit <- cached facts (callPermissions m)
-        pure (fst (dceAndCompact permit sw), { selfRecLowered $= S } stats)
-    writeSTRef names (Just (insert label used))
-    writeSTRef state (next, worker :: added, counts)
-    pure (Right (Recheck wrapper sig)))
-    | Left _ => pure (WritersUnchanged m Refl)
+        let worker = fst (dceAndCompact permit sw)
+            counts = case job of
+              Accumulator _ => { tailAccLowered $= S } stats
+              Recursive _ _ => { selfRecLowered $= S } stats
+        writeSTRef names (Just (insert label used))
+        writeSTRef state (next, worker :: added, counts)
+        pure (Just wrapper)
+      walk : (fs : List FnGraph) -> ST s (outFns : List FnGraph ** DeltaRow fs outFns)
+      walk [] = do
+        (_, added, _) <- readSTRef state
+        pure (reverse added ** DeltaAdd)
+      walk (fg :: rest) = do
+        mWrapped <- visit fg
+        (ys ** delta) <- walk rest
+        case mWrapped of
+          Nothing => pure (fg :: ys ** DeltaKeep delta)
+          Just w  => pure (w :: ys ** DeltaReplace delta)
+  (outFns ** delta) <- walk m.fns
   (end, added, stats) <- readSTRef state
   pure $ case added of
     [] => WritersUnchanged m Refl
-    _  => WritersChanged m Refl (ExtendedSpace end rev (reverse added)) stats)
+    _  => WritersChanged m Refl end outFns delta stats)

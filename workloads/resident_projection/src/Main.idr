@@ -16,7 +16,7 @@ import System.File
 %default total
 
 usage : String
-usage = "resident_projection --check-source FILE MOD DECL [--save-request P|--revalidate-request P|--request-only P] | --gpu-batch-prepare PROFILE REV IN.uirm OUT_DIR | --gpu-batch-commit IN.uirm JOB.tsv RECEIPT.txt OUT.bin OUT.uirm | --from-source FILE MOD DECL DIR "
+usage = "resident_projection --check-source FILE MOD DECL [--save-request P|--revalidate-request P|--request-only P] | --gpu-batch-prepare FILE MOD DECL PROFILE REV REGISTRY ORDINAL IN.uirm OUT_DIR OUT.uirm | --gpu-batch-commit PROFILE REV ORDINAL IN.uirm PLAN.gpup JOB.tsv RECEIPT.txt OUT.bin OUT.uirm | --from-source FILE MOD DECL DIR "
      ++ joinBy "|" ("cpu" :: map show allGpuProfiles)
      ++ " static|dynamic product|relaxed-product|half|relaxed-half|bf16|transpose|gram|sum|parallel-sum|scaled|fanout|scale|windows|segments|scatter M K N [--save-request P|--revalidate-request P|--request-only P]"
 
@@ -27,14 +27,6 @@ extent : String -> Either Refusal Nat
 extent s = case the (Maybe Nat) (parsePositive s) of
   Just n => if show n == s then Right n else refuse s
   Nothing => refuse s
-
-parseRev : String -> Either Refusal Bits64
-parseRev s =
-  let cs = unpack s
-  in if null cs || not (all isDigit cs) then refuse ("invalid revision: " ++ s)
-     else case parseInteger {a = Integer} s of
-       Just n => if n >= 0 && n <= 18446744073709551615 then Right (cast n) else refuse ("revision out of range: " ++ s)
-       Nothing => refuse ("invalid revision: " ++ s)
 
 binding : String -> Either Refusal RowBinding
 binding "static" = Right StaticRows
@@ -161,15 +153,22 @@ main = do
       Right TargetCpuNative => putStrLn "cpu"
       Right (TargetGpu (ProfMetal _)) => putStrLn "metal"
       Right (TargetGpu (ProfPtx _)) => putStrLn "ptx"
-    ["--gpu-batch-prepare", targetName, revStr, inUirm, outDir] => do
+    ["--gpu-batch-prepare", srcFile, modName, declName, targetName, revStr, regStr, ordStr, inUirm, outDir, outUirm] => do
       Right (TargetGpu profile) <- pure (parseDeviceTarget targetName)
         | Left err => report err
         | Right TargetCpuNative => report (refuse "gpu-batch-prepare requires a GPU profile, not cpu")
-      Right rev <- pure (parseRev revStr) | Left err => report err
-      Right summary <- prepareGpuAddZeroBatch profile rev inUirm outDir | Left err => die err
+      Right rev <- pure (parseBatchRevision revStr) | Left err => die err
+      Right reg <- pure (parseBatchRegistry regStr) | Left err => die err
+      Right ord <- pure (extent ordStr) | Left err => report err
+      Right summary <- prepareGpuAddZeroBatch srcFile modName declName profile rev reg ord inUirm outDir outUirm | Left err => die err
       putStrLn summary
-    ["--gpu-batch-commit", inUirm, jobPath, receiptPath, outBinPath, outUirm] => do
-      Right summary <- commitGpuAddZeroBatch inUirm jobPath receiptPath outBinPath outUirm | Left err => die err
+    ["--gpu-batch-commit", targetName, revStr, ordStr, inUirm, planPath, jobPath, receiptPath, outBinPath, outUirm] => do
+      Right (TargetGpu profile) <- pure (parseDeviceTarget targetName)
+        | Left err => report err
+        | Right TargetCpuNative => report (refuse "gpu-batch-commit requires a GPU profile, not cpu")
+      Right rev <- pure (parseBatchRevision revStr) | Left err => die err
+      Right ord <- pure (extent ordStr) | Left err => report err
+      Right summary <- commitGpuAddZeroBatch profile rev ord inUirm planPath jobPath receiptPath outBinPath outUirm | Left err => die err
       putStrLn summary
     "--check-source" :: srcFile :: modName :: declName :: rest => do
       Right (reqMode, tailArgs) <- pure (parseRequestMode rest) | Left err => report err

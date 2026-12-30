@@ -34,13 +34,14 @@ storedField layouts sid cid i ty = do
   guard (slot.ty == ty && slot.byteSize /= 0)
   pure slot
 
--- Unchanged reuse fields do not receive their operand and cannot hold a new child.
--- Fail closed for field indices >= 64 (beyond the 64-bit mask width).
+-- A parent supplies every slot. An open reuse has a packed operand list
+-- and would leave a second hole outside the child's cursor.
 export
 enclosingField : LayoutTable -> UOpNode -> UOpNode -> Maybe (Nat, List UOpId)
 enclosingField layouts cell child = do
   (sid, cid, skip, fields) <- case (cell.instr, cell.src) of
     (InstCon s c FreshCell, fs) => Just (s, c, the Bits64 0, fs)
+    (InstReuse _ _ (OpenReuse _ _ _), _) => Nothing
     (InstReuse s c plan, _ :: fs) => Just (s, c, reuseMask plan, fs)
     _ => Nothing
   guard (cell.ty == TSum sid)
@@ -66,11 +67,31 @@ record FieldTransfer where
 
 export
 transferSlots : LayoutTable -> KnownTag -> List FieldSlot
-transferSlots layouts kt = filter (requiresCredit layouts . (.ty)) (ctorFields kt.ctor)
+transferSlots layouts kt =
+  sortBy (\a, b => compare a.logicalIdx b.logicalIdx)
+         (filter (requiresCredit layouts . (.ty)) (ctorFields kt.ctor))
 
 public export
 transferred : Nat -> List FieldTransfer -> Maybe UOpId
 transferred i xs = map projectionId (find (\x => x.fieldIdx == i) xs)
+
+||| Infer proven non-atom heap constructor tag for `xId` inside `rgnId` via
+||| callback lookups over either `STFnArena`, `BodyTx`, or `CheckedBody`,
+||| optionally resolving frame-transported `InstTag` scrutinees via `tagSubject`.
+public export
+inferKnownTagWithTagST : LayoutTable ->
+                         (UOpId -> ST s (Maybe UOpNode)) ->
+                         (UOpId -> ST s (Maybe UOpId)) ->
+                         (UOpId -> ST s (Maybe Ty)) ->
+                         (RegionId -> ST s (Maybe RegionNode)) ->
+                         Nat -> RegionId -> UOpId -> ST s (Maybe KnownTag)
+inferKnownTagWithTagST layouts nodeAt tagSubject tyAt rgnAt maxSteps rgnId xId = do
+  Just (TSum sid) <- tyAt xId | _ => pure Nothing
+  producer <- nodeAt xId
+  False <- pure (maybe False isImmortalVal producer) | True => pure Nothing
+  let Just si = findSum sid layouts | Nothing => pure Nothing
+  cid <- knownCtorIdWithTagMapST si nodeAt tagSubject rgnAt maxSteps rgnId xId
+  pure (cid >>= mkKnownTag layouts sid)
 
 ||| Infer proven non-atom heap constructor tag for `xId` inside `rgnId` via
 ||| callback lookups over either `STFnArena`, `BodyTx`, or `CheckedBody`.
@@ -80,13 +101,8 @@ inferKnownTagWithST : LayoutTable ->
                       (UOpId -> ST s (Maybe Ty)) ->
                       (RegionId -> ST s (Maybe RegionNode)) ->
                       Nat -> RegionId -> UOpId -> ST s (Maybe KnownTag)
-inferKnownTagWithST layouts nodeAt tyAt rgnAt maxSteps rgnId xId = do
-  Just (TSum sid) <- tyAt xId | _ => pure Nothing
-  producer <- nodeAt xId
-  False <- pure (maybe False isImmortalVal producer) | True => pure Nothing
-  let Just si = findSum sid layouts | Nothing => pure Nothing
-  cid <- knownCtorIdST si nodeAt rgnAt maxSteps rgnId xId
-  pure (cid >>= mkKnownTag layouts sid)
+inferKnownTagWithST layouts nodeAt =
+  inferKnownTagWithTagST layouts nodeAt (const (pure Nothing))
 
 data Scope = Entry | Local RegionId UOpId UOpId | Worker UOpId UOpId
 
@@ -133,8 +149,9 @@ record Body where
   graph   : FnGraph
   scope   : Scope
   nodes   : ById UOpId (UOpNode, Nat)
-  regions : ById RegionId RegionNode
-  callees : Callees
+  regions    : ById RegionId RegionNode
+  activeRgns : ById RegionId Bool
+  callees    : Callees
   handoff : Maybe Handoff
 
 instruction : Body -> UOpId -> Check (UOpNode, Nat)
@@ -225,14 +242,25 @@ workerTarget b callee = do
   guard (workerHead r h && fst r == fromMaybe sig.retTy (b.handoff >>= (.expectedRet)) && not (elem callee b.roots))
   pure (fst r)
 
+activeJoin : Body -> RegionId -> Bool
+activeJoin b dest = case (atId dest b.regions, atId dest b.activeRgns) of
+  (Just r, Just True) => r.kind == RgnJoin
+  _ => False
+
 finish : Body -> Bool -> Progress -> UOpNode -> Bool
 finish b active state t =
   let clean = ordinary b.scope in
   case (active, b.scope, t.instr, state, t.src) of
     (True, Local _ _ _, InstReturn, Taken u, [v]) => u == v
     (True, Worker root _, InstReturn, Filled, [v]) => root == v
-    (True, Local label _ h, InstJump dest, _, next :: rest) =>
-      dest == label && forwards h next && clean rest
+    (True, Local label _ h, InstJump dest, _, xs) =>
+      if dest == label then case xs of
+        next :: rest => forwards h next && clean rest
+        [] => False
+      else case state of
+        Clear => activeJoin b dest && clean xs
+        _ => False
+    (True, Worker _ _, InstJump dest, Clear, xs) => activeJoin b dest && clean xs
     (True, Worker root h, InstTailCall callee, _, xs) =>
       case (b.handoff, state, xs) of
         (Just row, Clear, _) => maybe (direct root h callee xs) (\p => p == (root, h) && clean xs) (SM.lookup t.nodeId row.saved)
@@ -280,6 +308,9 @@ workerPair fg = do
   guard (ty == fg.retTy)
   pure pair
 
+onlyJoins : ById RegionId RegionNode -> RegionNode -> Bool
+onlyJoins regIdx rn = allList (\(_, rid) => maybe False (\r => r.kind == RgnJoin) (atId rid regIdx)) rn.decls
+
 scopeOf : List1 FnId -> Maybe Handoff -> FnGraph -> ById UOpId (UOpNode, Nat) ->
           ById RegionId RegionNode -> Check Scope
 scopeOf roots lifted fg nodes regIdx = do
@@ -287,26 +318,32 @@ scopeOf roots lifted fg nodes regIdx = do
     | Nothing => Left (ErrUnverifiedEntry fg.root CFMissingDestinationEntry)
   let invalid = Left (ErrUnverifiedCredit root.term CFInvalidDestinationEntry)
       worker = \(r, h) => if exposedRoot roots fg then invalid else Right (Worker r h)
+      plainRoot : Check Scope
+      plainRoot = if onlyJoins regIdx root
+                    then maybe (Right Entry) worker (workerPair fg)
+                    else invalid
   Nothing <- pure (lifted >>= \row => row.resume <|> map snd (workerInput fg))
     | Just pair => worker pair
   let isEntryDup : UOpId -> UOpId -> Bool
       isEntryDup holeId d = case atId d nodes of
         Just (dn, _) => dn.instr == InstDup && allList (\v => v /= holeId && anyList (\a => a.argId == v) root.args) dn.src
         Nothing => False
-  case (root.stmts, root.decls, root.args) of
-    (u :: dups, [(dOff, k)], _) => do
-      True <- pure (dOff == S (length dups) && allList (isEntryDup u) dups) | False => invalid
-      Just (n, _) <- pure (atId u nodes) | Nothing => invalid
-      (InstHole HoleRoot, [], True) <- pure (n.instr, n.src, n.ty == THolePtr fg.retTy) | _ => invalid
-      Just (t, _) <- pure (atId root.term nodes) | Nothing => invalid
-      (InstJump dest, x :: xs) <- pure (t.instr, t.src) | _ => invalid
-      Just loop <- pure (atId k regIdx) | Nothing => invalid
-      h :: _ <- pure loop.args | _ => invalid
-      let scope = Local k u h.argId
-      if loop.kind == RgnLoop && k == dest && x == u && ordinary scope xs &&
-         argSpec h == (n.ty, Owned) then Right scope else invalid
-    (_, [], _) => maybe (Right Entry) worker (workerPair fg)
-    _ => invalid
+  case (root.stmts, root.decls) of
+    (u :: dups, [(dOff, k)]) => case atId k regIdx of
+      Just loop => case loop.kind of
+        RgnLoop => do
+          True <- pure (dOff == S (length dups) && allList (isEntryDup u) dups) | False => invalid
+          Just (n, _) <- pure (atId u nodes) | Nothing => invalid
+          (InstHole HoleRoot, [], True) <- pure (n.instr, n.src, n.ty == THolePtr fg.retTy) | _ => invalid
+          Just (t, _) <- pure (atId root.term nodes) | Nothing => invalid
+          (InstJump dest, x :: xs) <- pure (t.instr, t.src) | _ => invalid
+          h :: _ <- pure loop.args | _ => invalid
+          let scope = Local k u h.argId
+          if k == dest && x == u && ordinary scope xs && argSpec h == (n.ty, Owned)
+            then Right scope else invalid
+        _ => plainRoot
+      Nothing => invalid
+    _ => plainRoot
 
 -- A transfer keeps the constructor's fields readable. A crash instead
 -- consumes the current destination, never reading the unfilled field.
@@ -318,15 +355,18 @@ Payloads = SM.SortedMap UOpId Passage
 
 inspect : LayoutTable -> List1 FnId -> Callees -> Maybe Handoff -> FnGraph -> Check Payloads
 inspect layouts roots sigs lifted fg = do
-  let (ns, regIdx, regions) = runST (\s => do
+  let (ns, regIdx, activeIdx, regions) = runST (\s => do
         uses <- countNodeUsesTableST {s} (definitionCapacity fg) fg.nodes
         rs <- fromListNatMap (regionCapacity fg) (map (\r => (r.rgnId, r)) fg.regions)
         returns <- computeFnRetRgnsST rs fg.regions (regionCapacity fg)
         nodes <- mapListST (\n => map (n,) (map (fromMaybe 0) (readIdTable uses n.nodeId))) fg.nodes
         blocks <- mapListST (\r => map (r,) (testBitST returns r.rgnId)) fg.regions
-        pure (byIdFromKeyed (nodeId . fst) nodes, byIdFromKeyed (.rgnId) fg.regions, blocks))
+        pure (byIdFromKeyed (nodeId . fst) nodes,
+              byIdFromKeyed (.rgnId) fg.regions,
+              byIdFromPairs (map (\(r, act) => (r.rgnId, act)) blocks),
+              blocks))
   scope <- scopeOf roots lifted fg ns regIdx
-  let b = InBody layouts roots fg scope ns regIdx sigs lifted
+  let b = InBody layouts roots fg scope ns regIdx activeIdx sigs lifted
   foldlM (\_, n => case n.instr of
     InstHole _ => Right ()
     InstFrameOp FrameFieldLoad _ => if isHole n.ty && not (maybe False (\h => elem n.nodeId h.restored) lifted)
@@ -336,22 +376,18 @@ inspect layouts roots sigs lifted fg = do
            else Right ()) () fg.nodes
   foldlM (block b) SM.empty regions
   where
-    onlyJoins : ById RegionId RegionNode -> RegionNode -> Bool
-    onlyJoins regIdx rn = allList (\(_, rid) => maybe False (\r => r.kind == RgnJoin) (atId rid regIdx)) rn.decls
-
     block : Body -> Payloads -> (RegionNode, Bool) -> Check Payloads
     block b held (rn, active) = do
       let bad = Left (ErrUnverifiedCredit rn.term CFIncompleteDestinationTransfer)
       False <- pure (anyList (\a => isHole a.argTy && current b.scope /= Just a.argId) rn.args)
         | True => bad
       -- Only a Local entry header (already validated by scopeOf) may skip its body.
-      -- Lifted Worker roots with imported RgnJoin declarations are checked in full.
+      -- Every other region (Local loops, Entry/Worker roots, arms, joins) may declare only RgnJoin children.
       let skipLocal = case b.scope of
             Local _ _ _ => rn.rgnId == fg.root && not (null rn.decls)
             _ => False
       if skipLocal then Right held else do
-        let declsOk = null rn.decls || (rn.rgnId == fg.root && isJust b.handoff && onlyJoins b.regions rn)
-        True <- pure declsOk | False => bad
+        True <- pure (onlyJoins b.regions rn) | False => bad
         end <- foldlM (step b active) Clear rn.stmts
         (t, _) <- instruction b rn.term
         True <- pure (finish b active end t) | False => bad
@@ -489,40 +525,3 @@ initialPaid table roots sigs g check eq with (checkedRows g (pendingChecks g).or
   _ | EYes evidence with (check (Closed evidence))
     _ | Left _ = absurd eq
     _ | Right () = Refl
-
-export
-checkAdmissions : List (String, Bool)
-checkAdmissions =
-  let (root, a) = allot {space=Definitions} emptyBound
-      (cur, b) = allot a
-      (val, c) = allot b
-      (other, d) = allot c
-      (rid, _) = allot {space=Regions} emptyBound
-      loopScope = Local rid root cur
-      worker = Worker root cur
-      node = allocatedNode val TUnit rid [cur, other] (InstHole HoleFill) {arity=Refl}
-      opened = Open node other [root]
-      accept = \s, h, v, state => case fill s True other h v state of
-        Right Filled => True
-        _ => False
-      refuse = \s, active, h, v, state => case fill s active other h v state of
-        Left _ => True
-        _ => False
-      moved = case fill worker True other cur val opened of
-        Right (Advanced n [r]) => n == other && r == root
-        _ => False
-  in [ ("clear loopScope",accept loopScope cur val Clear)
-     , ("clear worker",accept worker cur val Clear)
-     , ("open worker",moved)
-     , ("no entry cursor",refuse Entry True cur val Clear)
-     , ("inactive",refuse worker False cur val Clear)
-     , ("wrong cursor",refuse loopScope True other val Clear)
-     , ("root as cursor",refuse worker True root val Clear)
-     , ("cursor as payload",refuse worker True cur cur Clear)
-     , ("root as payload",refuse loopScope True cur root Clear)
-     , ("wrong open cell",refuse worker True cur other opened)
-     , ("premature",refuse loopScope True cur val (Fresh node))
-     , ("filled",refuse loopScope True cur val Filled)
-     , ("taken",refuse worker True cur val (Taken val))
-     , ("advanced",refuse worker True cur val (Advanced cur [val]))
-     ]

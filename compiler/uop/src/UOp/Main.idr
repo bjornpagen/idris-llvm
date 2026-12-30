@@ -428,6 +428,16 @@ checkRewrites = do
   home <- assertLeftEq "a retired home symbol cannot dispatch or fall back"
             (ErrUnboundPlacement "idris_at_home_1") (replay "idris_at_home_1")
   _ <- assertOk "user names containing placement text remain ordinary" (replay "idr_idris_batch_0")
+  let ty = TSum 91
+      rust = MkFnGraph g.fnId "rust" ty 0
+        [allocatedNode 0 ty 0 [] (InstExtCall (RustCall "fixture::value")), (mkTermNode 1 0 [0] InstReturn).node]
+        [MkRegionNode 0 Nothing RgnFnBody [] [] [0] 1]
+      inspect = \rows => decodeRequestEnvelope (header ++ encodeModule ({sums := rows} (kernelModule rust [])))
+  signature <- assertLeftEq "a Rust-only request still checks its signature"
+                 (ErrRequestVerify (ErrOpenType ty)) (inspect [])
+  valid <- assertOk "a declared Rust result passes inspection" (inspect [(91, [[TBool]])])
+  VerifiedRustHost _ <- pure valid.verified
+    | _ => Left (Broken "inspection cannot certify a Rust import")
   m <- compile [] g
   out <- invoke m [mkVBits W64 Signed 9] emptyHeap
   OutReturned (_ ** VBits W64 Signed x) _ <- pure out
@@ -442,7 +452,7 @@ checkRewrites = do
     [effIO, effExit, effCrash, pureEff]
     (map localEffects [InstExtCall (BuiltinCall SymIoPutStr), InstExtCall (BuiltinCall SymExit),
        InstGuard GuardNonZero CrashDivisionByZero (MkLoc "divide" 1 1), InstAlu AluAdd])
-  Right [batch, home, r53, r53b, r54]
+  Right [batch, home, signature, r53, r53b, r54]
 
 reject : String -> VerifyError -> Either VerifyError () -> Tested String
 reject label err (Left (ErrInFunction _ why)) = assertEq label err why

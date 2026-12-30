@@ -1,11 +1,8 @@
 module Main
 
--- base's concat over a list of strings: a left fold whose step, a
--- closure's, appends each element to the text so far. Copied at each step,
--- the text of four million one-character strings is about 8 * 10^12 bytes
--- copied, which no run finishes within its step limit; carried as one
--- builder through the fold and its step, each piece is written once. The
--- count is read, so no compile can fold the text away.
+-- List concat's right fold would copy eight terabytes of suffixes here.
+-- The lifted step receives the suffix before the captured head, so check
+-- the order of distinct pieces as well as the cost of the large fold.
 
 import Prelude
 import Data.List
@@ -13,4 +10,5 @@ import Data.List
 main : IO ()
 main = do
   line <- getLine
+  putStrLn (concat ["a", line, "β", "", "z"])
   printLn (length (concat (replicate (4000000 + length line) "x")))

@@ -66,10 +66,10 @@ specialize layouts m = do
   linked <- assertOk "memory linkage" (checkLinked PhPostMemory noImports m)
   paid <- assertOk "initial ownership" (verifyModulePerceus layouts m linked)
   revision <- assertOk "specialization" (runDropSpecAndExpandReuse layouts m linked paid)
-  verified <- assertOk "revised linkage" (checkRevision PhPostMemory noImports m linked revision)
+  verified <- assertOk "revised linkage" (checkSameSpaceDelta (UpgradeRefl PhPostMemory) noImports m linked revision.bodies revision.delta)
   let Element answer _ = checkSpecializations layouts m linked paid revision verified
   _ <- assertOk "specialized ownership" answer
-  Right (revisedModule m revision, map (.fnName) revision.pending)
+  Right (reuseModule m revision, map (.fnName) revision.pending)
 
 showM : ReuseMetrics -> String
 showM m = "dups=" ++ show m.totalDups ++ "(hot=" ++ show m.hotPathDups ++ "), drops=" ++ show m.totalDrops

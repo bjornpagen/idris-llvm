@@ -8,6 +8,7 @@ import Concurrent.Parallel
 import Control.WellFounded
 import Array
 import Data.List
+import Data.List1
 import Data.Maybe
 import Data.Nat
 import Data.SortedMap as SM
@@ -61,13 +62,25 @@ claimSymbol mod seen sid = do
   unlessST taken (setBitST seen slot)
   pure (not taken)
 
+sccPopTier : FnOptTier
+sccPopTier = OptHot
+
+releaseFnTier : ReleaseKind -> SumLayoutInfo -> FnOptTier
+releaseFnTier RelAcyclic si = if length si.ctors >= 8 then OptColdSize else OptCold
+releaseFnTier _          si = if length si.ctors >= 8 then OptSize else OptHot
+
+releaseDeclAttrs : FnOptTier -> String
+releaseDeclAttrs tier = fmtAttrs ((True, "nounwind") :: tierFnAttrs tier True)
+
 callRelease : EmitCtx s -> Nat -> ReleaseKind -> LlvmVal -> ST s ()
 callRelease ctx sid kind val = do
   whenST (ctx.mod.shardRole /= ShardSingle) $ do
     fresh <- claimSymbol ctx.mod ctx.mod.sumReleaseKnown sid
-    whenST fresh $ do
-      let (cc, args) = releaseABI kind
-      ignore (declareHiddenExtern ctx.mod (MkExternDecl (sumReleaseName sid) (plainAbi lVoid) args "cold nounwind optsize noinline" True cc))
+    whenST fresh $ case findSum sid ctx.mod.layouts of
+      Nothing => recordError ctx.mod (ErrOpenType (TSum sid))
+      Just si => do
+        let (cc, args) = releaseABI kind
+        ignore (declareHiddenExtern ctx.mod (MkExternDecl (sumReleaseName sid) (plainAbi lVoid) args (releaseDeclAttrs (releaseFnTier kind si)) True cc))
   emitReleaseCall ctx (FullRelease sid kind) val
 
 callSumRelease : EmitCtx s -> Nat -> LlvmVal -> ST s ()
@@ -370,7 +383,7 @@ ensureSumReleaseChildrenHelper mod si = do
   fresh <- claimSymbol mod mod.sumReleaseChildDone si.sumId
   whenST fresh $ do
     let tier = if length si.ctors >= 8 then OptColdSize else OptCold
-    ignore $ emitHelperFn mod nm lVoid "" [MkAbiSlot lPtr ExtNone (cellArgAttrs 8)] CCC tier True (\ctx, args => case args of
+    ignore $ emitHelperFn mod nm lVoid "" [MkAbiSlot lPtr ExtNone (cellArgAttrs 8)] CCC tier True (\ctx, _, args => case args of
       [cur] => do
         exitBB <- mkBB ctx "exit"
         arms <- groupReleaseArms ctx.mod si False
@@ -416,7 +429,7 @@ popParams = [plainAbi lPtr, plainAbi lI64]
 
 emitSccPop : ModCtx s -> ST s ()
 emitSccPop mod = ignore $
-  emitHelperFn mod sccPopName lVoid "" popParams CCTail OptHot True (\ctx, args => case args of
+  emitHelperFn mod sccPopName lVoid "" popParams CCTail sccPopTier True (\ctx, _, args => case args of
     [_, cnt] => popRelease ctx (Stored ()) cnt
     _ => recordHelperError mod sccPopName)
 
@@ -565,7 +578,11 @@ emitSumSccStep mod myGrp shape si ctx argCell argPushed = do
       forEachManagedField ctx curCell arm.rep (\slot, fv => do
         crossing <- case releaseTargetSlotsOf mod.sumOrder slot.ty of
           Left err => recordError mod err >> pure False
-          Right slots => anyListST (\fi => (maybe False (inGroup myGrp)) <$> releaseKindAt mod (index1 mod.layouts.bySlot fi).sumId) slots
+          Right slots => anyListST (\fi => do
+            let sid = (index1 mod.layouts.bySlot fi).sumId
+            case !(releaseKindAt mod sid) of
+              Nothing => recordError mod (ErrOpenType (TSum sid)) >> pure False
+              Just k  => pure (inGroup myGrp k)) slots
         ifST crossing (modifySTRef children ((slot.ty, fv) ::)) (emitDropOfTy ctx fv slot.ty DropFull))
       rev <- readSTRef children
       case rev of
@@ -659,23 +676,21 @@ export
 emitSumReleases : ModCtx s -> ST s ()
 emitSumReleases mod = do
   let groups = mod.shard.releases
-  forEachST groups (\g => forEachST g.members (\si => ignore (claimSymbol mod mod.sumReleaseKnown si.sumId)))
+  forEachST groups (\g => forEachST (forget g.members) (\fi => ignore (claimSymbol mod mod.sumReleaseKnown (index1 mod.layouts.bySlot fi).sumId)))
   let defs = case mod.shardRole of ShardSingle => mod; _ => hiddenHelpers mod
   case mod.shardRole of
     ShardMultiLeaf => whenST (any needsSharedPop groups) $
-      ignore (declareHiddenExtern mod (MkExternDecl sccPopName (plainAbi lVoid) popParams "cold nounwind optsize noinline" True CCTail))
+      ignore (declareHiddenExtern mod (MkExternDecl sccPopName (plainAbi lVoid) popParams (releaseDeclAttrs sccPopTier) True CCTail))
     _ => whenST mod.sharedPop (emitSccPop defs)
-  forEachST groups (\g => forEachST g.members (\si => do
-    let (cc, params) = releaseABI g.releaseKind
-        large = length si.ctors >= 8
-        tier = case g.releaseKind of
-          RelAcyclic => if large then OptColdSize else OptCold
-          _          => if large then OptSize else OptHot
-    ignore $ emitHelperFn defs (sumReleaseName si.sumId) lVoid "" params cc tier True (\ctx, args =>
+  forEachST groups (\g => forEachST (forget g.members) (\fi => do
+    let si = index1 mod.layouts.bySlot fi
+        (cc, params) = releaseABI g.releaseKind
+        tier = releaseFnTier g.releaseKind si
+    ignore $ emitHelperFn defs (sumReleaseName si.sumId) lVoid "" params cc tier True (\ctx, _, args =>
       case (g.releaseKind, args) of
         (RelAcyclic, [cell])       => emitSumRelease si ctx cell
         (RelSpine _, [cell])       => emitSumSpineRelease defs si ctx cell
-        (RelStepped c, [cell, dp]) => emitSumSccStep defs c (stepShape g) si ctx cell dp
+        (RelStepped c, [cell, dp]) => emitSumSccStep defs c (stepShape mod.layouts g) si ctx cell dp
         _ => recordHelperError mod (sumReleaseName si.sumId))))
 
 public export emitReset : EmitCtx s -> LlvmVal -> Ty -> ST s LlvmVal

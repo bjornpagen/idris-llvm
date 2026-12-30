@@ -22,8 +22,9 @@ import UOp.Pass.Inline.Fold
 import UOp.Pass.Inline.Memo
 import public UOp.Pass.Inline.Score
 import UOp.Pass.OptNotes
-import UOp.Pass.Rewrite
+import UOp.Pass.Rewrite.Body
 import UOp.Props
+import UOp.Typed
 import UOp.Types
 
 %hide Prelude.(>>)
@@ -49,6 +50,14 @@ record ConstructorPlan (0 imports : RustRegistry) (0 roots : List1 FnId) where
 LegalOp HardBlocked = Void
 LegalOp _ = ()
 
+-- Replacing one incoming edge by several outgoing edges duplicates a
+-- shared subtree at every level. Only a move can carry such a body.
+0 Copyable : OpClass -> Type
+Copyable LeafClean = ()
+Copyable NonLeafClean = ()
+Copyable SingleDelay = ()
+Copyable _ = Void
+
 0 LegalUse : UniqueUse -> Type
 LegalUse ConsumesUnique = Void
 LegalUse _ = ()
@@ -58,7 +67,7 @@ LegalUse _ = ()
 -- outside it. A known constructor can still select just one arm.
 data Admitted : (0 op : OpClass) -> (0 u : UniqueUse) -> (0 ex : Bool) -> (0 ret : Bool) -> (0 cnt : Nat) -> (0 cyclic : Bool) -> Type where
   AdmitRetire : (0 _ : LegalOp op) -> (0 _ : LegalUse u) -> (0 _ : ex = True) -> Admitted op u ex False 1 cyclic
-  AdmitCopy   : (0 _ : LegalOp op) -> (0 _ : LegalUse u) -> (0 _ : ex = True) -> Admitted op u ex ret cnt False
+  AdmitCopy   : (0 _ : Copyable op) -> (0 _ : LegalUse u) -> (0 _ : ex = True) -> Admitted op u ex ret cnt False
 
 admitUse : (op : OpClass) -> ScopeShape -> (0 allowed : LegalUse u) ->
            (tail, ret : Bool) -> (cnt : Nat) -> (cyclic : Bool) -> Either OptDeclineReason (Admitted op u True ret cnt cyclic)
@@ -70,6 +79,8 @@ admitUse SingleDelay _ use _ False _ False = Right (AdmitCopy () use Refl)
 admitUse SingleDelay _ _ _ True _ _ = Left DeclInlineRetained
 admitUse _ HasScopedArgs _ False _ _ _ = Left DeclInlineHasJoin
 admitUse _ HasJoins _ False True _ _ = Left DeclInlineRetained
+admitUse BranchingClean _ use _ False 1 _ = Right (AdmitRetire () use Refl)
+admitUse BranchingClean _ _ _ _ _ _ = Left DeclInlineSingleUseBlock
 admitUse NonLeafClean _ use _ False 1 _ = Right (AdmitRetire () use Refl)
 admitUse LeafClean _ use _ False 1 _ = Right (AdmitRetire () use Refl)
 admitUse NonLeafClean _ _ False True _ _ = Left DeclInlineRetained
@@ -161,13 +172,33 @@ peelAtDefinition env cal root cid = do
 
 data Expansion = Body Bool | Arm Nat RegionId (PeelPlan UOpId)
 
+-- A direct substitution can replace a call by a value or one pure operation.
+-- It creates no new call edges. A larger expansion spends its caller/callee
+-- pair even when the last edge would retire the callee.
+substitution : List UOpNode -> Bool
+substitution = go True
+  where
+    go : Bool -> List UOpNode -> Bool
+    go _ [] = True
+    go free (n :: ns) = case n.op of
+      OpReturn => go free ns
+      OpConst => go free ns
+      op => free && opRole op == RolePure && go False ns
+
+-- Borrow removes a release obligation, never an evaluation obligation.
+-- Check the union of all omitted argument graphs once per proposed splice.
 keepsDrops : BodyIndex s -> List UOpNode -> RegionNode -> UOpNode -> ST s Bool
 keepsDrops scope usedNodes root n =
-  allListST (\(param, actual) =>
-    if param.argMode == Borrow || any (\nd => elem param.argId nd.src) usedNodes then pure True
-    else case !(indexedNode scope actual) of
-      Nothing => pure (independentValue param.argTy && param.argMode /= Unique)
-      Just nd => pure (independentValue nd.ty && param.argMode /= Unique && nodeDroppable nd)) (zip root.args n.src)
+  let omitted = filter (\(p, _) => not (any (\nd => elem p.argId nd.src) usedNodes))
+                       (zip root.args n.src)
+      mayDrop = \(p, u) => case p.argMode of
+        Borrow => pure True
+        Unique => pure False
+        Owned => if independentValue p.argTy then pure True else do
+          Just actual <- indexedNode scope u | _ => pure False
+          InstConst (CAtom _ _) <- pure actual.instr | _ => pure False
+          pure True
+  in ifST !(allListST mayDrop omitted) (discardActuals scope (map snd omitted)) (pure False)
 
 -- Ownership is mandatory, even with optimization disabled. A private case
 -- continuation can split the last use of an exclusive cell from its rebuild.
@@ -279,25 +310,31 @@ sweepCaller env i = do
                   (writeSTRef changed True >> note (OptApplied AppInlinePeel)) (note (OptDeclined DeclInlineRetained))
               _ => note (OptDeclined DeclInlineRetained)
         let whole = admitWholeBody info tail retained count cyclic
-        choiceAt <- case whole of
-          Right (AdmitRetire _ _ _) => pure (Just (Body True))
-          Right (AdmitCopy _ _ _) => pure (Just (Body False))
-          Left _ => case (info.switchInput, key) of
-            (TagOf _ p, Just arg) => do
-              Just (sid, cid, fs) <- indexedConstructor scope n.home arg | Nothing => pure Nothing
-              Just sw <- pure (find (\nd => nd.nodeId == root.term) cal.nodes) | Nothing => pure Nothing
-              InstSwitch arms fall <- pure sw.instr | _ => pure Nothing
-              let r = dispatch (cast cid) arms fall
-              cand <- canPeelArmST cal r p sid cid (Just fs) (n.op == OpCall) False
-              map (map (Arm cid r)) (preserveFieldOwners env scope n arg cand)
-            _ => pure Nothing
+        -- A known arm must win before the whole dispatcher introduces a
+        -- dynamic test and a return join across an intervening call.
+        peeled <- case (info.switchInput, key) of
+          (TagOf _ p, Just arg) => do
+            Just (sid, cid, fs) <- indexedConstructor scope n.home arg | Nothing => pure Nothing
+            Just sw <- pure (find (\nd => nd.nodeId == root.term) cal.nodes) | Nothing => pure Nothing
+            InstSwitch arms fall <- pure sw.instr | _ => pure Nothing
+            let r = dispatch (cast cid) arms fall
+            cand <- canPeelArmST cal r p sid cid (Just fs) (n.op == OpCall) False
+            map (map (Arm cid r)) (preserveFieldOwners env scope n arg cand)
+          _ => pure Nothing
+        let choiceAt = case peeled of
+              Just arm => Just arm
+              Nothing => case whole of
+                Right (AdmitRetire _ _ _) => Just (Body True)
+                Right (AdmitCopy _ _ _) => Just (Body False)
+                Left _ => Nothing
         Just choice <- pure choiceAt | Nothing => note (OptDeclined (either id (const DeclInlineSpliceFailed) whole))
         let armKey = case choice of Body _ => Nothing; Arm c _ _ => Just c
             label = (callerKey, specKeyOf env cal, armKey)
             retiring = case (choice, retained) of (Body True, False) => True; _ => False
             usedNodes = case choice of Body _ => cal.nodes; Arm _ _ pl => pl.armNodes
+            replicates = not (substitution cal.nodes)
         prior <- readSTRef env.spentInlines
-        False <- pure (not retiring && isJust (SM.lookup label prior)) | True => note (OptDeclined DeclInlineHistorySeen)
+        False <- pure (replicates && isJust (SM.lookup label prior)) | True => note (OptDeclined DeclInlineHistorySeen)
         safeDrops <- keepsDrops scope usedNodes root n
         ifST safeDrops (do
           mEdit <- case choice of
@@ -319,7 +356,7 @@ sweepCaller env i = do
               callerCons1 = foldl (\acc, (oldId, newId) =>
                 maybe acc (\orig => SM.insert newId orig acc) (SM.lookup oldId calCons)) callerCons0 (spliceOriginMap edit)
           writeSTRef env.conOriginsRef (SM.insert i callerCons1 allCons)
-          unlessST retiring (modifySTRef env.spentInlines (SM.insert label ()))
+          whenST (replicates && not retiring) (modifySTRef env.spentInlines (SM.insert label ()))
           modifySTRef env.novelSpent S
           writeSTRef changed True
           publish scope edit) (note (OptDeclined DeclInlineRetained))

@@ -7,9 +7,10 @@ import public Core.Name.Ident
 import Data.List
 import Data.String
 import Libraries.Text.PrettyPrint.Prettyprinter
-import Libraries.Utils.Path
 
 %default total
+
+export infixr 7 <.>
 
 -------------------------------------------------------------------------------------
 -- TYPES

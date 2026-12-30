@@ -271,15 +271,15 @@ parseTargetSpec name = case parseCpuTargetSpec name of
 public export
 parseRuntimeHostTarget : String -> Maybe ConcreteTarget
 parseRuntimeHostTarget txt =
-  if isPrefixOf "[\"aarch64-apple-darwin\"," txt then Just (TgtMac MacHost)
-  else if isPrefixOf "[\"aarch64-unknown-linux-gnu\",{\"page_size_bytes\":16384," txt
-       || isPrefixOf "[\"aarch64-unknown-linux-gnu\",{\"page_size_bytes\":16384}" txt
-    then Just (TgtArm64Linux Arm64Linux16K)
-  else if isPrefixOf "[\"aarch64-unknown-linux-gnu\",{\"page_size_bytes\":4096," txt
-       || isPrefixOf "[\"aarch64-unknown-linux-gnu\",{\"page_size_bytes\":4096}" txt
-    then Just (TgtArm64Linux Arm64Linux4K)
-  else if isPrefixOf "[\"x86_64-unknown-linux-gnu\"," txt then Just (TgtX86 Zen3)
-  else Nothing
+  let has : String -> Nat -> Bool
+      has triple page =
+        let pfx = "[\"" ++ triple ++ "\",{\"page_size_bytes\":" ++ show page
+        in isPrefixOf (pfx ++ ",") txt || isPrefixOf (pfx ++ "}") txt
+  in if has "aarch64-apple-darwin" 16384 then Just (TgtMac MacHost)
+     else if has "aarch64-unknown-linux-gnu" 16384 then Just (TgtArm64Linux Arm64Linux16K)
+     else if has "aarch64-unknown-linux-gnu" 4096 then Just (TgtArm64Linux Arm64Linux4K)
+     else if has "x86_64-unknown-linux-gnu" 4096 then Just (TgtX86 Zen3)
+     else Nothing
 
 -- The stock host exposes its OS but not its architecture or page size.
 -- Pure callers fall back here; the CLI resolves SpecHost from `rust-target`.

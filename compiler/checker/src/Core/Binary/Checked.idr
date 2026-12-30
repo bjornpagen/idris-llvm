@@ -24,8 +24,8 @@ wholeImage (Verified payload) = { loc := 0 } payload
 
 ||| Only the decoding session owns the names in this head and body.
 export
-data CheckedTTC : (head, body : Type) -> Type where
-  MkCheckedTTC : head -> Either Binary body -> CheckedTTC head body
+data CheckedTTC : (h, c : Type) -> Type where
+  MkCheckedTTC : h -> Either Binary c -> CheckedTTC h c
 
 export
 ttcHead : CheckedTTC h c -> h

@@ -51,14 +51,19 @@ pinned_idris() {
    bounded "$idris2" "$@")
 }
 
+# The stock command line needs the installed checker's direct imports.
+checker_idris() {
+  pinned_idris -p typecomb -p idris-linear -p idris-array -p idris-hash \
+    -p idris-contrib -p idris-llvm-checker "$@"
+}
+
 # Interpret the generated checker once. Its support image and packages must
 # belong to the same hosted build unless the runner selected another runtime.
 snapshot_witness() (
   src=$1 app=$work/bin/witness_app packages=$(echo "$IDRIS_LLVM_HOSTED"/host/idris2-*)
   shift
-  chez=/usr/bin/true pinned_idris --source-dir "${src%/*}" --build-dir "$work/ttc" --output-dir "$work/bin" \
-    -p typecomb -p idris-linear -p idris-array -p idris-concurrency -p idris-hash \
-    -p idris-llvm-checker -p idris-llvm-foundation -p idris-llvm-worker -o witness "$src" >&2 || exit $?
+  chez=/usr/bin/true checker_idris --source-dir "${src%/*}" --build-dir "$work/ttc" --output-dir "$work/bin" \
+    -p idris-concurrency -p idris-llvm-foundation -p idris-llvm-worker -o witness "$src" >&2 || exit $?
   case "$triple" in *-apple-macosx*) ext=dylib ;; *) ext=so ;; esac
   image=$IDRIS_LLVM_HOSTED/exec/idris-llvm_app/libidris2_support.$ext
   if [ "$IDRIS_LLVM_RUNTIME_DIR" = "$IDRIS_LLVM_HOSTED/runtime" ] && [ -f "$image" ] && [ ! -L "$image" ]; then

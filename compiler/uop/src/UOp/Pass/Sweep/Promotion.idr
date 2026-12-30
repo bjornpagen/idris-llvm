@@ -376,47 +376,30 @@ promoteFnFromOrder allowed fg order with (promotedMapOf order) proof made
     Right (PromotedFunctionBy (MkFnGraph fg.fnId fg.fnName fg.retTy fg.root ns fg.regions)
                    (MkFnPromoProof order Refl Refl Refl Refl Refl exact orderOk) Refl)
 
-0 revAll2 : {0 r : a -> b -> Type} -> {0 xs, ys : List a} -> {0 zs, ws : List b} ->
-            All2 r xs zs -> All2 r ys ws -> All2 r (reverseOnto ys xs) (reverseOnto ws zs)
-revAll2 Nil2 acc = acc
-revAll2 (Cons2 h t) acc = revAll2 t (Cons2 h acc)
-
-revBodyEdits : {0 keep : FnGraph -> Type} ->
-               {0 xs, ys, ps, us, vs, qs : List FnGraph} ->
-               BodyEdits keep xs ys ps -> BodyEdits keep us vs qs ->
-               BodyEdits keep (reverseOnto us xs) (reverseOnto vs ys) (reverseOnto qs ps)
-revBodyEdits Unedited acc = acc
-revBodyEdits (RetainedBody ok rest) acc = revBodyEdits rest (RetainedBody ok acc)
-revBodyEdits (ReplacedBody sig rest) acc = revBodyEdits rest (ReplacedBody sig acc)
-
 public export
 record PromotedFunctions (0 allowed : SumTree ()) (0 before : List FnGraph) where
   constructor PromotedInOrder
-  revision : BodyRevision (\_ => ()) before
-  count    : Nat
-  0 laws   : All2 (FnPromoProof allowed) before revision.bodies
+  bodies : List FnGraph
+  delta  : DeltaRow before bodies
+  count  : Nat
+  0 laws : All2 (FnPromoProof allowed) before bodies
 
 export
 promoteFnsST : (allowed : SumTree ()) -> (fns : List FnGraph) ->
                (discover : FnGraph -> ST s (Maybe (List UOpId))) ->
                ST s (Either (String, PromotionError) (PromotedFunctions allowed fns))
-promoteFnsST allowed fns discover = go fns [] [] [] Nil2 Unedited 0
+promoteFnsST allowed fns discover = go fns
   where
-    go : (rem : List FnGraph) -> (0 accIn : List FnGraph) -> (accOut, accTodo : List FnGraph) ->
-         (0 accPrf : All2 (FnPromoProof allowed) accIn accOut) ->
-         (accEdits : BodyEdits (\_ => ()) accIn accOut accTodo) ->
-         (cnt : Nat) ->
-         ST s (Either (String, PromotionError) (PromotedFunctions allowed (reverseOnto rem accIn)))
-    go [] accIn accOut accTodo accPrf accEdits cnt =
-      pure (Right (PromotedInOrder (Revised (reverseOnto [] accOut) (reverseOnto [] accTodo) (revBodyEdits accEdits Unedited))
-                                   cnt (revAll2 accPrf Nil2)))
-    go (fg :: rest) accIn accOut accTodo accPrf accEdits cnt = do
+    go : (rem : List FnGraph) -> ST s (Either (String, PromotionError) (PromotedFunctions allowed rem))
+    go [] = pure (Right (PromotedInOrder [] DeltaNil 0 Nil2))
+    go (fg :: rest) = do
       mOrd <- discover fg
       case mOrd of
-        Nothing => go rest (fg :: accIn) (fg :: accOut) accTodo
-                      (Cons2 (fnPromoRefl fg) accPrf) (RetainedBody () accEdits) cnt
+        Nothing => do
+          Right (PromotedInOrder ys delta cnt laws) <- go rest | Left err => pure (Left err)
+          pure (Right (PromotedInOrder (fg :: ys) (DeltaKeep delta) cnt (Cons2 (fnPromoRefl fg) laws)))
         Just ord => case promoteFnFromOrder allowed fg ord of
           Left err => pure (Left (fg.fnName, err))
-          Right (PromotedFunctionBy after prf _) =>
-            go rest (fg :: accIn) (after :: accOut) (after :: accTodo)
-               (Cons2 prf accPrf) (ReplacedBody (fnPromoSameSig prf) accEdits) (cnt + length ord)
+          Right (PromotedFunctionBy after prf _) => do
+            Right (PromotedInOrder ys delta cnt laws) <- go rest | Left err => pure (Left err)
+            pure (Right (PromotedInOrder (after :: ys) (DeltaReplace delta) (cnt + length ord) (Cons2 prf laws)))

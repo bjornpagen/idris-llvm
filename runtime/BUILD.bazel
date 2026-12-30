@@ -4,6 +4,8 @@ load("//bazel:runtime.bzl", "idris_native_runtime")
 
 package(default_visibility = ["//visibility:public"])
 
+exports_files(["rust/Cargo.lock"])
+
 idris_native_runtime(
     name = "idris_rt",
     cargo_toml = "rust/Cargo.toml",

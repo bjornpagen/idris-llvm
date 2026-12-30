@@ -40,7 +40,7 @@ def _idris_runtime_deps_impl(ctx):
             direct = [ctx.file.snmalloc_cc, ctx.file.simd_cc, ctx.file.simd_h, seed.chez_scheme],
             transitive = [llvm.llvm_tree_files, llvm.snmalloc_hdrs, llvm.simdutf_srcs],
         ),
-        tools = [ctx.executable.deps_builder],
+        tools = [ctx.attr.deps_builder[DefaultInfo].files_to_run],
         outputs = [out],
         env = {"IDRIS_BAZEL_SCHEME": seed.chez_scheme.path},
         command = 'exec "$1" --explicit "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9"',
@@ -108,7 +108,8 @@ def _idris_native_runtime_impl(ctx):
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/idris-rt.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/cargo-target" "$2/wasm64-unknown-unknown"
-"$1" --explicit "$3" "$4" "$5" "." "$2" "$6" "$7" "$8" "$9" "$WORK/cargo-target" "${10}" "${11}" "${12}" "${13}" "${14}" "${15}"
+# Native changes into the crate before invoking Cargo and extracting members.
+"$1" --explicit "$3" "$4" "$5" "$PWD" "$PWD/$2" "$PWD/$6" "$PWD/$7" "$PWD/$8" "$PWD/$9" "$WORK/cargo-target" "${10}" "${11}" "${12}" "${13}" "${14}" "${15}"
 BAD=$(find "$2" ! -type d ! \\( -type f -links 1 -size +0c \\))
 [ -z "$BAD" ] || { echo "invalid runtime outputs: $BAD" >&2; exit 1; }
 """
@@ -126,7 +127,7 @@ BAD=$(find "$2" ! -type d ! \\( -type f -links 1 -size +0c \\))
             ] + ctx.files.rust_srcs + ctx.files.runtime_hdrs,
             transitive = [llvm.llvm_tree_files, rust.toolchain_files],
         ),
-        tools = [ctx.executable.runtime_builder],
+        tools = [ctx.attr.runtime_builder[DefaultInfo].files_to_run],
         outputs = all_outputs,
         env = {"IDRIS_BAZEL_SCHEME": seed.chez_scheme.path},
         command = script,

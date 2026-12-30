@@ -146,25 +146,20 @@ project g d _ def rs = do
         before <- spine root; after <- spine arm
         let merged = withSpine ({term := arm.term} root) (before ++ after)
             move = \n => if n.home == r then rehomeNode g.root n else n
+            adopt : RegionNode -> RegionNode
             adopt = \b => if b.rgnId == g.root then merged else if b.parent == Just r then { parent := Just g.root } b else b
         Right ({ nodes $= map move . filter (\n => n.nodeId /= d.term),
                  regions $= map adopt . filter (\b => b.rgnId /= r) } g)
 
-rebind : (f : FnGraph) -> (g : FnGraph) ->
-         Either VerifyError (Subset FnGraph (\h => graphSignature h = graphSignature f))
-rebind f g = case sameSignatureDec g f of
-  Yes eq => Right (Element g eq)
-  No _   => Left (ErrInFunction f.fnName (ErrBadRootRegion g.root))
-
 export
 pruneDispatch : (m : UIRModule) -> (linked : LinkedProof PhPostDefunc imports m) ->
-                Either VerifyError (BodyRevision (\_ => ()) m.fns)
+                Either VerifyError (RowEdits m.fns)
 pruneDispatch m linked =
   let (cap, rows) = foldl (indexWorker linked m.roots) (1, []) m.fns in
-  if null rows then Right (unchangedRevision m.fns) else runST (\s => do
+  if null rows then Right (RevisedRows m.fns (identityDelta m.fns)) else runST (\s => do
     let ws = factsFrom Nothing m.nextFn (map (\(f, d) => (f, Just d)) rows)
     Right seen <- reachable {s} cap ws rows m.fns | Left err => pure (Left err)
-    editBodies m.fns (dispatch seen ws))
+    editRowsST (edit seen ws) m.fns)
   where
     edit : VisitedView Nat s -> Workers -> FnGraph -> ST s (Either VerifyError (Maybe FnGraph))
     edit seen ws g = do
@@ -175,15 +170,9 @@ pruneDispatch m linked =
         else case map fst live of
           [] => Right Nothing
           rs@(def :: _) => case choose (all (selectorOnly d) g.nodes) of
-            Left only => Just <$> project g d only def rs
+            Left only => do
+              out <- project g d only def rs
+              Yes _ <- pure (sameSignatureDec out g)
+                | No _ => Left (ErrInFunction g.fnName (ErrBadRootRegion out.root))
+              Right (Just out)
             Right _ => Right Nothing
-
-    dispatch : VisitedView Nat s -> Workers -> (f : FnGraph) ->
-               ST s (Either VerifyError (BodyAction (\_ => ()) f))
-    dispatch seen ws f = do
-      Right (Just g) <- edit seen ws f
-        | Right Nothing => pure (Right (Preserve ()))
-        | Left e => pure (Left e)
-      pure $ do
-        Element h equal <- rebind f g
-        Right (Recheck h equal)

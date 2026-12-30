@@ -6,6 +6,7 @@ module UOp.Emit.Error
 
 import Concurrent.Process
 import public Control.Monad.Either
+import Data.List1
 import Data.String
 import System
 import System.File
@@ -80,19 +81,17 @@ export
 
 public export
 data FileUse
-  = OpenRequest String | WriteRequest String | WriteOutput String | WriteStdout | ReadCopy
-  | WriteScratch String | ReadFrames String | ReadArchive String | ReadReactorStack
+  = OpenRequest String | WriteOutput String | WriteStdout | ReadCopy
+  | WriteScratch String | ReadFrames String | ReadReactorStack
   | ReadHostTarget String | WriteOptNotes String
 
 Show FileUse where
   show (OpenRequest path)    = "cannot open input file '" ++ path ++ "': "
-  show (WriteRequest path)   = "failed writing " ++ path ++ ": "
   show (WriteOutput path)    = "cannot write '" ++ path ++ "': "
   show WriteStdout           = ""
   show ReadCopy              = "cannot read temp output: "
   show (WriteScratch path)   = "cannot write " ++ path ++ ": "
   show (ReadFrames path)     = "cannot read " ++ path ++ ": "
-  show (ReadArchive path)    = "cannot read archive '" ++ path ++ "': "
   show ReadReactorStack      = "missing reactor stack report: "
   show (ReadHostTarget path) = "cannot read host target descriptor " ++ path ++ ": "
   show (WriteOptNotes path)  = "cannot write opt-notes file '" ++ path ++ "': "
@@ -104,6 +103,21 @@ Show Place where
   show StartDirectory  = "cannot determine working directory"
   show OutputDirectory = "cannot return to the output directory"
   show RustDirectory   = "cannot resolve Rust package directory"
+
+||| Explicit failure while attempting to restore or remove a partially committed output.
+public export
+data RestoreError
+  = RestoreMoveFailed String ToolFailure
+  | RestoreReadFailed String FileError
+  | RestoreDigestMismatch String
+  | RestoreRemoveFailed String FileError
+
+public export
+Show RestoreError where
+  show (RestoreMoveFailed p e)   = "restore '" ++ p ++ "' failed: " ++ show e
+  show (RestoreReadFailed p e)   = "verify restored '" ++ p ++ "' failed: " ++ show e
+  show (RestoreDigestMismatch p) = "restored '" ++ p ++ "' digest mismatch"
+  show (RestoreRemoveFailed p e) = "remove partial '" ++ p ++ "' failed: " ++ show e
 
 public export
 data CompileError
@@ -121,6 +135,7 @@ data CompileError
   | CheckedWasm | WasmContract ContractError | WasmRefused String WasmRefusal
   | UnknownHost String String | RuntimeTargetMismatch ConcreteTarget ConcreteTarget | MissingBinding String
   | MissingArtifact String | ArtifactWriteFailed String
+  | PublishRollbackFailed CompileError (List1 RestoreError)
   | BadRustReceipt | BadRustPackage RustDecodeError | RustChanged String | RustConflict ExtSymError
 
 export
@@ -166,6 +181,8 @@ Show CompileError where
   show (MissingBinding key)   = "supply an absolute path for " ++ key
   show (MissingArtifact p)    = "missing required runtime/output artifact: " ++ p
   show (ArtifactWriteFailed p) = "final artifact write verification failed: " ++ p
+  show (PublishRollbackFailed cause errs) =
+    show cause ++ "; rollback failed: " ++ joinBy "; " (map show (forget errs))
   show BadRustReceipt         = "invalid Rust package binding receipt"
   show (BadRustPackage e)     = show e
   show (RustChanged dir)      = "Rust package contract changed at " ++ dir

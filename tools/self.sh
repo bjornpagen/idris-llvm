@@ -37,7 +37,8 @@ source_paths() {
     packages/device-hosts/Ml/MetalAdmission.h
   dev_source_paths
   find compiler libs third_party/typecomb/idris .toolchain/idris2/src/libs/prelude .toolchain/idris2/src/libs/base \
-    -name 'build*' -prune -o \( -name '*.idr' -o -name '*.ipkg' \) -print0
+    tests/packet-boundary \
+    -name 'build*' -prune -o \( -name '*.idr' -o -name '*.ipkg' -o -name 'expected*' \) -print0
 }
 
 # Relative names make the same receipt meaningful in both directories.
@@ -134,13 +135,12 @@ compile() {
     --source-dir "$PWD" --prefix "$IDRIS2_PREFIX" "$@" --save-request="$out/$name.uirm" "$PWD/$main" -o "$out/$name"
 }
 
-# Strip only the TTC version directory. Compare the exact declared paths
-# before comparing whole trees, so two incomplete builds cannot agree.
-interfaces() (
-  cd "$2"
-  find . -type f -name '*.ttc' -size +0c | cut -d/ -f3- | LC_ALL=C "$sort_tool" > "$out/$1.interfaces"
-  diff -u "$run/$1.interfaces" "$out/$1.interfaces"
-)
+# Delegate interface manifest verification to parity-check so one parser and
+# comparator governs both shell self-hosting and Bazel parity gates.
+interfaces() {
+  IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_TIMEOUT="$timeout_cmd" \
+    "${IDRIS_LLVM_TOOL:-$root/dev}" parity-check --check-interfaces "$run/$1.interfaces" "$2"
+}
 
 stage() {
   prev=$run/stage$(($1 - 1))
@@ -162,6 +162,8 @@ stage() {
   # bytes, so their count is fixed here and never follows the host.
   compile "$compiler" "$compiler_main" --cgu=8 $compiler_packages
   interfaces idris-llvm-front "$out/$compiler.idris-build/ttc"
+  IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_TIMEOUT="$timeout_cmd" \
+    "${IDRIS_LLVM_TOOL:-$root/dev}" parity-check --classify-native "$out/$compiler"
 }
 
 # Apple's diff exits 0 after reporting a file that faces a folder. It also
@@ -180,10 +182,16 @@ client() (
   phase run "$out/revision" "$(cat toolchain.lock.json)"
   cmp expected run-stdout
   # The tool works in a checkout, using the runtime from its publication.
+  # Keep the independent pre-client judge for semantic-witness, matching parity-check.
   cd "$root"
+  judge=${IDRIS_LLVM_TOOL:-$root/dev}
   export IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_TOOL="$out/dev" IDRIS_LLVM_TIMEOUT="$timeout_cmd"
   phase dev-help "$IDRIS_LLVM_TOOL" --help
   phase dev-archive "$IDRIS_LLVM_TOOL" archive-check wrapper "$IDRIS_LLVM_RUNTIME_DIR/libidris_rt.a"
+  IDRIS_LLVM_TOOL="$judge" phase semantic-witness "$judge" semantic-witness --stages \
+    "$run/stage2/idris-llvm" "$run/stage2/prefix" \
+    "$run/stage3/idris-llvm" "$run/stage3/prefix" \
+    "$IDRIS_LLVM_RUNTIME_DIR" "$run/witness"
 )
 
 # Publish the compiler, package tree and runtime together.

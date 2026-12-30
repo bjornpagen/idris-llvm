@@ -16,7 +16,6 @@ import Data.SortedSet as SS
 import Decidable.Equality
 import Linear.ST
 import UOp.Arena
-import UOp.Pass.Body
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
@@ -32,15 +31,51 @@ import UOp.Props
 
 -- Shallow resets are the sole reason the post-expansion ledger would
 -- consult a different tag environment on the same body.
-export
+public export
 0 NoShallow : FnGraph -> Type
 NoShallow f = filter Destination.takesFields f.nodes = []
 
+public export
+data ReuseEdits : (0 before, after, pending : List FnGraph) -> Type where
+  ReNil  : ReuseEdits [] [] []
+  ReKeep : {0 f : FnGraph} -> (0 clean : NoShallow f) -> ReuseEdits xs ys todo ->
+           ReuseEdits (f :: xs) (f :: ys) todo
+  ReEdit : {0 f, g : FnGraph} -> (0 sig : graphSignature g = graphSignature f) ->
+           ReuseEdits xs ys todo -> ReuseEdits (f :: xs) (g :: ys) (g :: todo)
+
+public export
+record ReuseRevision (0 input : List FnGraph) where
+  constructor MkReuseRevision
+  bodies  : List FnGraph
+  pending : List FnGraph
+  delta   : DeltaRow input bodies
+  0 edits : ReuseEdits input bodies pending
+
+public export
+reuseModule : (m : UIRModule) -> ReuseRevision m.fns -> UIRModule
+reuseModule m r = MkUIRModule m.roots m.nextFn m.sums m.closures r.bodies
+
 export
-untouchedCell : (f : FnGraph) -> BodyAction NoShallow f
-untouchedCell f with ((pendingChecks f).shallowResets) proof sr
-  _ | [] = Preserve (trans (pendingChecks f).exactResets sr)
-  _ | (_ :: _) = Recheck f Refl
+0 reuseEditsSigs : ReuseEdits xs ys todo ->
+                   map UOp.Arena.graphSignature ys = map UOp.Arena.graphSignature xs
+reuseEditsSigs ReNil = Refl
+reuseEditsSigs (ReKeep {f} _ rest) = cong (graphSignature f ::) (reuseEditsSigs rest)
+reuseEditsSigs (ReEdit sig rest) = cong2 (::) sig (reuseEditsSigs rest)
+
+export
+0 reuseResidual : (before : FnGraph -> Either e ()) -> (after : FnGraph -> Either h ()) ->
+                  ((f : FnGraph) -> NoShallow f -> before f = Right () -> after f = Right ()) ->
+                  ReuseEdits xs ys todo -> firstResult before xs = Right () ->
+                  firstResult after todo = firstResult after ys
+reuseResidual _ _ _ ReNil _ = Refl
+reuseResidual before after preserve (ReKeep {f} clean rest) ok with (before f) proof paid
+  _ | Left _ = case ok of {}
+  _ | Right () = rewrite preserve f clean paid in reuseResidual before after preserve rest ok
+reuseResidual before after preserve (ReEdit {f} {g} _ rest) ok with (before f)
+  _ | Left _ = case ok of {}
+  _ | Right () with (after g)
+    _ | Left _ = Refl
+    _ | Right () = reuseResidual before after preserve rest ok
 
 -- A probe is an observation of the count, valid only until a possible
 -- write. Each branch needs positive evidence for its own action.
@@ -230,12 +265,57 @@ projection (Result n) = case (n.src, n.instr) of
   _ => Nothing
 projection _ = Nothing
 
+-- A direct constructor remains the producer after its cell crosses a
+-- call. A saved switch arm, in contrast, is outside every resumed arm.
+public export
+data TagOrigin = KnownProducer KnownTag | KnownArm KnownTag
+
+public export
+sameTagOrigin : TagOrigin -> TagOrigin -> Bool
+sameTagOrigin (KnownProducer x) (KnownProducer y) = x.sumId == y.sumId && x.ctorId == y.ctorId
+sameTagOrigin (KnownArm x) (KnownArm y) = x.sumId == y.sumId && x.ctorId == y.ctorId
+sameTagOrigin _ _ = False
+
+public export
+record SlotOrigin where
+  constructor MkSlotOrigin
+  tag       : Maybe TagOrigin
+  projected : Maybe SlotKey
+  tagOf     : Maybe UOpId
+  savedNode : Maybe UOpNode
+
+public export
+noSlotOrigin : SlotOrigin
+noSlotOrigin = MkSlotOrigin Nothing Nothing Nothing Nothing
+
 public export
 record Origins where
   constructor FromCall
-  tags : SM.SortedMap UOpId KnownTag
+  tags   : SM.SortedMap UOpId TagOrigin
   fields : SM.SortedMap UOpId SlotKey
-  saved : SM.SortedMap UOpId UOpNode
+  tagOf  : SM.SortedMap UOpId UOpId
+  saved  : SM.SortedMap UOpId UOpNode
+
+public export
+emptyOrigins : Origins
+emptyOrigins = FromCall SM.empty SM.empty SM.empty SM.empty
+
+sameListBy : (a -> a -> Bool) -> List a -> List a -> Bool
+sameListBy _ [] [] = True
+sameListBy eq (x :: xs) (y :: ys) = eq x y && sameListBy eq xs ys
+sameListBy _ _ _ = False
+
+sameMapBy : Eq k => (v -> v -> Bool) -> SM.SortedMap k v -> SM.SortedMap k v -> Bool
+sameMapBy eq a b =
+  sameListBy (\(k1, v1), (k2, v2) => k1 == k2 && eq v1 v2) (SM.toList a) (SM.toList b)
+
+public export
+sameOrigins : Origins -> Origins -> Bool
+sameOrigins a b =
+  sameMapBy sameTagOrigin a.tags b.tags &&
+  sameMapBy (==) a.fields b.fields &&
+  sameMapBy (==) a.tagOf b.tagOf &&
+  sameMapBy (==) a.saved b.saved
 
 -- A reset claims one exact tag. Check its provenance independently
 -- of the projection names, including tags transported by a frame.
@@ -254,8 +334,13 @@ resetTags origins layouts fg facts = case facts.shallowResets of
       tags <- newSTRef SM.empty
       forEachST resets $ \n => case n.src of
         x :: _ => do
-          kt <- inferKnownTagWithST layouts (lookupST nodes) (lookupValueTyST nodes args) (lookupST blocks) height.size n.home x
-          whenJustST (kt <|> SM.lookup x origins.tags) (\k => modifySTRef tags (SM.insert n.nodeId k))
+          let local = inferKnownTagWithTagST layouts (lookupST nodes) (\sc => pure (SM.lookup sc origins.tagOf))
+                        (lookupValueTyST nodes args) (lookupST blocks) height.size n.home x
+          kt <- case SM.lookup x origins.tags of
+            Just (KnownProducer k) => pure (Just k)
+            Just (KnownArm k) => map (<|> Just k) local
+            Nothing => local
+          whenJustST kt (\k => modifySTRef tags (SM.insert n.nodeId k))
         _ => pure ()
       readSTRef tags
 
@@ -274,7 +359,7 @@ record FrameRights where
 
 public export
 noFrameRights : FrameRights
-noFrameRights = FrameRules SM.empty [] SM.empty SM.empty (FromCall SM.empty SM.empty SM.empty)
+noFrameRights = FrameRules SM.empty [] SM.empty SM.empty emptyOrigins
 
 -- A live credit stops the search at this value. An uncounted view
 -- instead depends on every possible backing value, including both
@@ -769,23 +854,38 @@ export
 remainingCredit : CallCredits table sigs g -> UOpId -> UOpId -> Either OwnershipError Nat
 remainingCredit cs site u = quantity <$> remainingAmount cs site u
 
-0 paidBody : (g : FnGraph ** CallCredits table sigs g) -> FnGraph
-paidBody (g ** _) = g
+-- Keep each balance at its source position, including acyclic members.
+-- A row stores the graph and its credits together, with no second list.
+data PaidRows : (0 table : LayoutTable) -> (0 sigs : Callees) -> (0 fs : List FnGraph) -> Type where
+  EmptyRows : PaidRows table sigs []
+  PaidRow : (g : FnGraph) -> CallCredits table sigs g ->
+            PaidRows table sigs gs -> PaidRows table sigs (g :: gs)
 
--- The actual table consumed by the splitter. Its erased projection is
--- exactly the admitted source order, including acyclic members.
 export
 data Counted : (0 table : LayoutTable) -> (0 sigs : Callees) -> (0 m : UIRModule) -> Type where
-  CheckedCalls : (groups : List (List FnId)) -> (rows : List (g : FnGraph ** CallCredits table sigs g)) ->
-                 (0 exact : map Ledger.paidBody rows = m.fns) -> Counted table sigs m
+  CheckedCalls : List (List FnId) -> PaidRows table sigs m.fns -> Counted table sigs m
 
 export
-countedRows : Counted table sigs m -> List (g : FnGraph ** CallCredits table sigs g)
-countedRows (CheckedCalls _ rows _) = rows
+foldCounted : Counted table sigs m -> a ->
+              (a -> (g : FnGraph) -> CallCredits table sigs g -> a) -> a
+foldCounted (CheckedCalls _ rows) initial step = go initial rows
+  where
+    go : a -> PaidRows table sigs fs -> a
+    go acc EmptyRows = acc
+    go acc (PaidRow g credit rest) = go (step acc g credit) rest
+
+export
+forCountedST : Counted table sigs m ->
+               ((g : FnGraph) -> CallCredits table sigs g -> ST s ()) -> ST s ()
+forCountedST (CheckedCalls _ rows) step = go rows
+  where
+    go : PaidRows table sigs fs -> ST s ()
+    go EmptyRows = pure ()
+    go (PaidRow g credit rest) = step g credit >> go rest
 
 export
 frameGroups : Counted table sigs m -> List (List FnId)
-frameGroups (CheckedCalls groups _ _) = groups
+frameGroups (CheckedCalls groups _) = groups
 
 -- Before reset expansion there are no shallow grants or open destinations.
 verifyIndexed : (layouts : LayoutTable) -> (roots : List1 FnId) -> (sigs : Callees) ->
@@ -824,19 +924,16 @@ verifySpecializations : (layouts : LayoutTable) -> (m : UIRModule) -> (linked : 
 verifySpecializations layoutTable m linked = do
   let groups = suspendingGroups m
       suspending = factsFrom False m.nextFn (map (, True) (concat groups))
-  Element rows exact <- collect (linkedSignatures linked) suspending m.fns
-  Right (CheckedCalls groups rows exact)
+  CheckedCalls groups <$> collect (linkedSignatures linked) suspending m.fns
   where
     collect : (sigs : Callees) -> FnFacts Bool -> (gs : List FnGraph) ->
-              Either (String, OwnershipError) (Subset
-                (List (g : FnGraph ** CallCredits layoutTable sigs g)) (\rows => map Ledger.paidBody rows = gs))
-    collect _ _ [] = Right (Element [] Refl)
+              Either (String, OwnershipError) (PaidRows layoutTable sigs gs)
+    collect _ _ [] = Right EmptyRows
     collect sigs suspending (g :: gs) = do
       let keep = factAt suspending g.fnId
-      let facts = pendingChecks g
+          facts = pendingChecks g
       balance <- linkedRow layoutTable m.roots sigs g facts (recordSites keep layoutTable sigs g facts)
-      Element rest same <- collect sigs suspending gs
-      Right (Element ((g ** balance) :: rest) (cong (g ::) same))
+      PaidRow g balance <$> collect sigs suspending gs
 
 export
 verifyRestored : {0 roots : List1 FnId} -> {0 lifted : Maybe Handoff} ->
@@ -863,25 +960,30 @@ kept table roots sigs f none ok =
     0 noTags : resetTags Ledger.noFrameRights.origins table f (pendingChecks f) = SM.empty
     noTags = rewrite trans (sym (pendingChecks f).exactResets) none in Refl
 
--- The residual scan returns the first *full* post-expansion diagnostic.
--- A signature change cannot silently invalidate the earlier charge.
+-- The residual scan checks only `r.pending` and proves the answer equals a
+-- full post-expansion scan over `r.bodies`. Unchanged `NoShallow` bodies reuse
+-- their pre-expansion credit proof via `linkedSignaturesEq` + `kept`.
 export
 checkSpecializations : (table : LayoutTable) -> (m : UIRModule) ->
                        (0 prior : LinkedProof PhPostMemory imports m) ->
                        (0 paid : Charged table m.roots (linkedSignatures prior) m.fns) ->
-                       (r : BodyRevision NoShallow m.fns) ->
-                       (linked : LinkedProof PhPostMemory imports (revisedModule m r)) ->
+                       (r : ReuseRevision m.fns) ->
+                       (linked : LinkedProof PhPostMemory imports (reuseModule m r)) ->
                        Subset (Either (String, OwnershipError) ())
                          (\answer => answer = firstResult
                            (specialized table m.roots (linkedSignatures linked)) r.bodies)
 checkSpecializations table m prior (Accepted paid) r admission =
-  Element (firstResult (specialized table m.roots (linkedSignatures admission)) r.pending) exact
+  Element (firstResult (specialized table m.roots (linkedSignatures admission)) r.pending)
+          (reuseResidual (verifyIndexed table m.roots (linkedSignatures prior))
+                         (specialized table m.roots (linkedSignatures admission))
+                         preserve r.edits paid)
   where
-    0 exact : firstResult (specialized table m.roots (linkedSignatures admission)) r.pending =
-              firstResult (specialized table m.roots (linkedSignatures admission)) r.bodies
-    exact =
-      rewrite revisedSignatures m r prior admission in
-      residual (verifyIndexed table m.roots (linkedSignatures prior))
-               (specialized table m.roots (linkedSignatures prior))
-               (kept table m.roots (linkedSignatures prior))
-               r.edits paid
+    0 sameSigs : linkedSignatures admission = linkedSignatures prior
+    sameSigs = linkedSignaturesEq {m1 = m} {m2 = reuseModule m r}
+                 Refl Refl (reuseEditsSigs r.edits) prior admission
+
+    0 preserve : (f : FnGraph) -> NoShallow f ->
+                 verifyIndexed table m.roots (linkedSignatures prior) f = Right () ->
+                 specialized table m.roots (linkedSignatures admission) f = Right ()
+    preserve f clean ok =
+      rewrite sameSigs in kept table m.roots (linkedSignatures prior) f clean ok

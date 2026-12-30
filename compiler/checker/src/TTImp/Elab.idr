@@ -19,16 +19,17 @@ import Libraries.Data.NameMap
 
 %default covering
 
--- The names the pattern-lets give a left-hand side's binders, by the binder
--- each renames, the first written winning.
+-- The names the pattern-lets give a left-hand side's binders, keyed by target
+-- binder depth so shadowing never collides; the first written wins and its
+-- own depth is kept so only that exact PLet is dropped.
 findPLetRenames : {vars : _} ->
-                  Term vars -> NameMap (RigCount, Name)
-findPLetRenames (Bind fc n (PLet _ c (Local _ _ idx p) ty) sc)
-    = case nameAt p of
-           x@(MN {}) => NameMap.insert x (c, n) (findPLetRenames sc)
-           _ => findPLetRenames sc
-findPLetRenames (Bind fc n _ sc) = findPLetRenames sc
-findPLetRenames tm = NameMap.empty
+                  Nat -> Term vars -> IntMap (RigCount, Name, Nat)
+findPLetRenames d (Bind fc n (PLet _ c (Local _ _ idx p) ty) sc)
+    = case (idx < d, nameAt p) of
+           (True, MN {}) => IntMap.insert (cast (minus d (S idx))) (c, n, d) (findPLetRenames (S d) sc)
+           _ => findPLetRenames (S d) sc
+findPLetRenames d (Bind fc n _ sc) = findPLetRenames (S d) sc
+findPLetRenames _ _ = IntMap.empty
 
 -- What the binders of a left-hand side met so far made of its scope,
 -- innermost first: each binder kept, perhaps under a new name, or gone, its
@@ -76,22 +77,25 @@ pruned pr (TType fc u) = TType fc u
 -- of the scope and reads each part of the term in it once: a case block's
 -- clauses bind every local in scope this way.
 doPLetRenames : {vars : _} ->
-                NameMap (RigCount, Name) ->
+                IntMap (RigCount, Name, Nat) ->
                 Term vars -> Term vars
 doPLetRenames renames tm
-    = if NameMap.null renames then tm else go Untouched tm
+    = if IntMap.isEmpty renames then tm else go 0 Untouched tm
   where
-    go : {xs : _} -> {0 ys : Scope} -> Pruned xs ys -> Term xs -> Term ys
-    go pr (Bind fc n b@(PLet _ _ (Local _ _ _ p) _) sc)
-        = if map snd (NameMap.lookup (nameAt p) renames) == Just n
-             then go (Gone (snd (prunedVar pr p)) pr) sc
-             else Bind fc n (map (pruned pr) b) (go (keep pr) sc)
-    go pr (Bind fc n b sc)
-        = case NameMap.lookup n renames of
-               Just (c, n') => Bind fc n' (setMultiplicity (map (pruned pr) b) (c `max` multiplicity b))
-                                    (go (Kept pr) sc)
-               Nothing => Bind fc n (map (pruned pr) b) (go (keep pr) sc)
-    go pr tm = pruned pr tm
+    go : {xs : _} -> {0 ys : Scope} -> Nat -> Pruned xs ys -> Term xs -> Term ys
+    go d pr (Bind fc n b@(PLet _ _ (Local _ _ idx p) _) sc)
+        = let dropThis = idx < d && case IntMap.lookup (cast (minus d (S idx))) renames of
+                                         Just (_, n', pd) => pd == d && n' == n
+                                         Nothing => False
+          in if dropThis
+                then go (S d) (Gone (snd (prunedVar pr p)) pr) sc
+                else Bind fc n (map (pruned pr) b) (go (S d) (keep pr) sc)
+    go d pr (Bind fc n b sc)
+        = case IntMap.lookup (cast d) renames of
+               Just (c, n', _) => Bind fc n' (setMultiplicity (map (pruned pr) b) (c `max` multiplicity b))
+                                       (go (S d) (Kept pr) sc)
+               Nothing => Bind fc n (map (pruned pr) b) (go (S d) (keep pr) sc)
+    go _ pr tm = pruned pr tm
 
 getRigNeeded : ElabMode -> RigCount
 getRigNeeded InType = erased -- unrestricted usage in types
@@ -121,7 +125,7 @@ elabTermSubMarked {vars} defining mode opts nest env env' sub tm ty
          -- holes is completely solved so this needs to be accurate.
          oldhs <- if not incase
                      then saveHoles
-                     else pure empty
+                     else pure IntMap.empty
          olddelayed <- get DLY
          put DLY (the DelayedElabs [])
          constart <- getNextEntry
@@ -174,7 +178,7 @@ elabTermSubMarked {vars} defining mode opts nest env env' sub tm ty
          -- solved. A case block may leave holes; a guess would match anything.
          chktm <- case mode of
               InLHS _ => do if not incase then checkUserHolesAfter constart True
-                               else when (any (>= constart) (keys !getGuesses)) $ throw
+                               else when (any (>= constart) (IntMap.keys !getGuesses)) $ throw
                                  (CaseCompile (getFC tm) !(getFullName (Resolved defining)) UnknownType)
                             pure chktm
               InTransform => do checkUserHolesAfter constart True; pure chktm
@@ -194,14 +198,14 @@ elabTermSubMarked {vars} defining mode opts nest env env' sub tm ty
                                                     (IntMap.toList oldhs)))
 
          est <- get EST
-         traverse_ addToSave (keys (saveHoles est))
+         traverse_ addToSave (NameMap.keys (saveHoles est))
 
          -- On the LHS, finish by tidying up the plets (changing things that
          -- were of the form x@_, where the _ is inferred to be a variable,
          -- to just x)
          case mode of
               InLHS _ =>
-                 do let vs = findPLetRenames chktm
+                 do let vs = findPLetRenames 0 chktm
                     let ret = doPLetRenames vs chktm
                     pure (ret, gnf env (doPLetRenames vs !(getTerm chkty)),
                           unified est)

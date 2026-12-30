@@ -129,6 +129,7 @@ data BuiltinSym
   | SymIoGrant | SymIoJobs
   -- 120..123: Native RFC 9861 KT128 (KangarooTwelve)
   | SymKt128Init | SymKt128Update | SymKt128Finalize | SymKt128Oneshot
+  | SymPhysicalLink | SymPhysicalInput | SymPhysicalReply
 
 ||| Sealed builtin ABI descriptor. Constructible only inside `UOp.ExtSym`
 ||| via `builtinExtSym`, preventing forged effect or memory summaries.
@@ -282,6 +283,9 @@ builtinExtSym SymIoPipeOpen              = MkExtSym 116 "idris_rt_io_pipe_open" 
 builtinExtSym SymIoPipeClose             = MkExtSym 117 "idris_rt_io_pipe_close" (FixedParams [br ti64]) ti64 (joinEff effIO effWait) MemWrite False
 builtinExtSym SymIoGrant                 = MkExtSym 118 "idris_rt_io_grant" (FixedParams []) ti64 effIO MemWrite False
 builtinExtSym SymIoJobs                  = MkExtSym 119 "idris_rt_io_jobs" (FixedParams [br TStr]) TStr (joinEff effIO effWait) MemWrite True
+builtinExtSym SymPhysicalLink            = MkExtSym 124 "idris_physical_link" (FixedParams []) ti64 effIO MemWrite False
+builtinExtSym SymPhysicalInput           = MkExtSym 125 "idris_physical_input" (FixedParams [br tu64]) tu64 effIO MemWrite False
+builtinExtSym SymPhysicalReply           = MkExtSym 126 "idris_physical_reply" (FixedParams [br ti64, br ti64, br tu64, br tu64, br TBuffer]) ti64 (joinEff effIO effWait) MemWrite False
 builtinExtSym SymIoFileError             = MkExtSym 60 "idris_rt_io_file_error" (FixedParams [br ti64]) ti64 effIO MemWrite False
 builtinExtSym SymIoFileErrno             = MkExtSym 61 "idris_rt_io_file_errno" (FixedParams []) ti64 effIO MemRead False
 builtinExtSym SymIoFileReadLine          = MkExtSym 62 "idris_rt_io_file_read_line" (FixedParams [br ti64]) ti64 effIO MemWrite False
@@ -371,6 +375,7 @@ allBuiltinSyms =
   , SymHandleHoldsString, SymIoNProcessors, SymStrConcat, SymStrPutS, SymStrPutC, SymStrPutI
   , SymStrPutU, SymStrPutD, SymStrPutB, SymIoPipeOpen, SymIoPipeClose, SymIoGrant
   , SymIoJobs, SymKt128Init, SymKt128Update, SymKt128Finalize, SymKt128Oneshot
+  , SymPhysicalLink, SymPhysicalInput, SymPhysicalReply
   ]
 
 ||| Decode a canonical 1-byte wire tag via `UOp.Types.decodeCodeTable`.
@@ -501,6 +506,9 @@ symCodeRoundtrip SymIoPipeOpen = Refl
 symCodeRoundtrip SymIoPipeClose = Refl
 symCodeRoundtrip SymIoGrant = Refl
 symCodeRoundtrip SymIoJobs = Refl
+symCodeRoundtrip SymPhysicalLink = Refl
+symCodeRoundtrip SymPhysicalInput = Refl
+symCodeRoundtrip SymPhysicalReply = Refl
 symCodeRoundtrip SymKt128Init = Refl
 symCodeRoundtrip SymKt128Update = Refl
 symCodeRoundtrip SymKt128Finalize = Refl

@@ -15,7 +15,6 @@ import Data.DPair
 import Data.List
 import Data.Maybe
 import Data.Vect
-import Decidable.Equality
 import Front.Builder
 import Front.Diag
 import Front.Lower.Env
@@ -23,7 +22,6 @@ import Front.Lower.FnSig
 import Front.Lower.Hooks.Util
 import Front.Lower.State
 import Front.Lower.SumType
-import Front.Prims.Arith
 import Front.Prims.Hooks
 import Front.Prims.Types
 import Libraries.Data.IntMap
@@ -38,46 +36,35 @@ import UOp.Types
 
 %default covering
 
-verifyRecipe : (info : FnInfo) -> (recipe : SynthRecipe) ->
-               Either FrontErr (Subset BuiltBody (\b => (end : RegionEnd ** (buildSynthRecipe recipe (bodyInfo b) = Right end, finishRoot end = Right b))))
-verifyRecipe info recipe with (buildSynthRecipe recipe info) proof built
-  _ | Left err = Left err
-  _ | Right end = case finishRootProofE end of
-    Left err => Left err
-    Right (Element body sealed) => case decEqFnInfo (bodyInfo body) info of
-      No _ => Left (ErrInternal info.mangledName Misfit)
-      Yes infoEq => Right (Element body (end ** (rewrite infoEq in built, sealed)))
-
--- Smaller, single-source synth helper registration backed by `Front.Builder.buildSynthRecipe`.
+-- Smaller, single-source synth helper registration backed by `Front.Builder.buildVerifiedRecipe`.
 export
 ensureRecipeFn : {0 world : CheckedWorld} -> {0 n : Nat} -> String -> String -> Vect n (Ty, OwnershipMode) -> Ty ->
                  SynthRecipe -> LowerM {world} FnInfo
 ensureRecipeFn key stem params retTy recipe =
   withMemoFn key ("idr___" ++ stem) (toList params) retTy $ \info =>
-    case verifyRecipe info recipe of
+    case buildVerifiedRecipe {w = world} info recipe of
       Left err => failE err
-      Right (Element body prf) => do
+      Right (Element body acc) => do
         st' <- get LSt
-        let 0 acc : SupportBody world body
-            acc = case prf of (_ ** (built, sealed)) => DerivedSynth recipe built sealed
         st'.installSupport body acc
         ok ()
 
-needCtor : Loc -> Nat -> Nat -> LowerM CtorInfo
-needCtor loc sid cid = get LSt >>= \st => pure (requireCtorReg loc st.sumReg sid cid)
+needNamedCtor : Loc -> Nat -> String -> Nat -> LowerM CtorInfo
+needNamedCtor loc sid expectedLeaf cid =
+  get LSt >>= \st => pure (requireNamedCtorReg loc st.sumReg sid expectedLeaf cid)
 
 ensureListToStrFn : Loc -> Nat -> Ty -> LowerM FnInfo
 ensureListToStrFn loc listSid elemTy =
-  bindL (needCtor loc listSid 0) $ \cNil =>
-  bindL (needCtor loc listSid 1) $ \cCons =>
+  bindL (needNamedCtor loc listSid "Nil" 0) $ \cNil =>
+  bindL (needNamedCtor loc listSid "::" 1) $ \cCons =>
     ensureRecipeFn ("__idr_list_to_str[" ++ show listSid ++ "," ++ show elemTy ++ "]") "list_to_str"
       [(TSum listSid, Owned), (TBuilder, Owned)] TStr (RListToStr loc cNil cCons)
 
 ||| O(N) forward UTF-8 string unpacker lowered to a zero-stack TRMC destination loop.
 ensureStrUnpackFn : Loc -> Nat -> LowerM FnInfo
 ensureStrUnpackFn loc listSid =
-  bindL (needCtor loc listSid 0) $ \cNil =>
-  bindL (needCtor loc listSid 1) $ \cCons =>
+  bindL (needNamedCtor loc listSid "Nil" 0) $ \cNil =>
+  bindL (needNamedCtor loc listSid "::" 1) $ \cCons =>
     ensureRecipeFn ("__idr_str_unpack[" ++ show listSid ++ "]") "str_unpack"
       [(TStr, Borrow), (ti64, Owned), (ti64, Owned)] (TSum listSid) (RStrUnpack loc cNil cCons)
 
@@ -133,7 +120,7 @@ lowerStrNatHook cb fc StrCharAt args lenv _ b0 = bindL (ensureStrCharAtFn (fcToL
   lowerTwo cb fc TStr ti64 lenv args b0 (\s, i => emitCall (fcToLoc fc) info [s, i])
 lowerStrNatHook cb fc NatCmp   args lenv (TSum ordSid) b0 = do
   st <- get LSt; let loc = fcToLoc fc
-  case (requireCtorReg loc st.sumReg ordSid 0, requireCtorReg loc st.sumReg ordSid 1, requireCtorReg loc st.sumReg ordSid 2) of
+  case (requireNamedCtorReg loc st.sumReg ordSid "LT" 0, requireNamedCtorReg loc st.sumReg ordSid "EQ" 1, requireNamedCtorReg loc st.sumReg ordSid "GT" 2) of
     (Right cLT, Right cEQ, Right cGT) => lowerTwo cb fc TBig TBig lenv args b0 (\a, b => emitHookOp loc (OpNatCmp cLT cEQ cGT) [a, b])
     (Left e, _, _) => failE e; (_, Left e, _) => failE e; (_, _, Left e) => failE e
 lowerStrNatHook _ fc _ _ _ _ _ =
@@ -178,7 +165,7 @@ arrayElement arrSid = bindL (lookupSumInfo arrSid) $ \info =>
 ensureIdx1DFn : Loc -> Nat -> Ty -> Ty -> LowerM FnInfo
 ensureIdx1DFn loc arrSid jTy elTy =
   let jMode = if jTy == TBig then Borrow else Owned in
-  bindL (needCtor loc arrSid 1) $ \cSto =>
+  bindL (needNamedCtor loc arrSid "Stored" 1) $ \cSto =>
     ensureRecipeFn ("__idr_Array_idx1d[" ++ show arrSid ++ "," ++ show jTy ++ "," ++ show elTy ++ "@" ++ show loc ++ "]") "Array_idx1d"
       [(TSum arrSid, Borrow), (jTy, jMode)] elTy (RArrIdx1D loc cSto jTy)
 
@@ -189,9 +176,9 @@ ensureDecEqFn fc argTy decSid [TSum eqSid] [TClosure noCid] =
       let loc = fcToLoc fc
           key = "__idr_deceq[" ++ show argTy ++ "," ++ show decSid ++ "," ++ show eqSid ++ "," ++ show noCid ++ "]"
           mode = if argTy == TBig then Borrow else Owned
-      in bindL (needCtor loc eqSid 0) $ \cEq =>
-         bindL (needCtor loc decSid 0) $ \cYes =>
-         bindL (needCtor loc decSid 1) $ \cNo =>
+      in bindL (needNamedCtor loc eqSid "Refl" 0) $ \cEq =>
+         bindL (needNamedCtor loc decSid "Yes" 0) $ \cYes =>
+         bindL (needNamedCtor loc decSid "No" 1) $ \cNo =>
            map Just <$> ensureRecipeFn key "deceq" [(argTy, mode), (argTy, mode)] (TSum decSid)
              (RDecEq loc argTy cEq cYes cNo noH)
     ErasedBinder => ok Nothing
@@ -315,12 +302,12 @@ public export
 ensureFinStrengthenFn : FC -> Nat -> Ty -> Ty -> Maybe Integer -> LowerM FnInfo
 ensureFinStrengthenFn fc maySid srcTy dstTy (Just bnd) = let loc = fcToLoc fc in
   let srcMode = if srcTy == TBig then Borrow else Owned in
-  bindL (needCtor loc maySid 0) $ \cNothing =>
-  bindL (needCtor loc maySid 1) $ \cJust =>
+  bindL (needNamedCtor loc maySid "Nothing" 0) $ \cNothing =>
+  bindL (needNamedCtor loc maySid "Just" 1) $ \cJust =>
     ensureRecipeFn ("__idr_fin_strengthen[" ++ show maySid ++ "," ++ show srcTy ++ "," ++ show dstTy ++ "," ++ show bnd ++ "]") "fin_strengthen"
       [(srcTy, srcMode)] (TSum maySid) (RFinStrengthenBound loc cNothing cJust srcTy dstTy bnd)
 ensureFinStrengthenFn fc maySid _ dstTy Nothing = let loc = fcToLoc fc in
-  bindL (needCtor loc maySid 0) $ \cNothing =>
-  bindL (needCtor loc maySid 1) $ \cJust =>
+  bindL (needNamedCtor loc maySid "Nothing" 0) $ \cNothing =>
+  bindL (needNamedCtor loc maySid "Just" 1) $ \cJust =>
     ensureRecipeFn ("__idr_fin_strengthen_dyn[" ++ show maySid ++ "]") "fin_strengthen_dyn"
       [(TBig, Borrow), (TBig, Borrow)] (TSum maySid) (RFinStrengthenDyn loc cNothing cJust dstTy)

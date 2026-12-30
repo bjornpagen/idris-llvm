@@ -9,6 +9,7 @@ import Data.List1
 import Data.Maybe
 import Data.Nat
 import Data.String
+import Decidable.Equality
 import Linear.ST
 import Linear.String.Iterator as StrIter
 import UOp.Arena
@@ -38,14 +39,6 @@ import UOp.Types
 %default total
 
 public export
-data RuntimeMode = RtRelease | RtChecked
-
-public export
-runtimeModeOf : Bool -> RuntimeMode
-runtimeModeOf True  = RtChecked
-runtimeModeOf False = RtRelease
-
-public export
 record LlvmEmitOptions where
   constructor MkLlvmEmitOptions
   target         : TargetProfile
@@ -69,17 +62,44 @@ llvmOptions src target imports result =
   let run = src.intent in MkLlvmEmitOptions target run.checked run.improve run.debug
                        run.programName imports (emissionRoles result)
 
-public export
-data Image : (0 src : SourceGraph hw imports) -> (0 kind : ImageKind) -> (0 opts : LlvmEmitOptions) -> Type where
+||| Sealed emission image tying layout target, image kind, and Wasm release mode
+||| to the exact `SourceGraph` and `PipelineResult` once at admission.
+export
+data Image : (0 src : SourceGraph hw imports) -> (0 opts : LlvmEmitOptions) -> Type where
   Rendering : {0 src : SourceGraph hw imports} -> {0 tp : TargetProfile} ->
-              (p : PipelineResult imports hw (subjectOf src)) -> (0 same : tp.hw = hw) ->
-              (0 managed : Managed (hwBackend hw) src.product) -> (0 permission : Permission src) ->
+              (p : PipelineResult imports hw (subjectOf src)) ->
+              (0 same : tp.hw = hw) ->
+              (0 managed : Managed (hwBackend hw) src.product) ->
+              (0 permission : Permission src) ->
               (0 physical : machineOutput src.intent.artifact = True) ->
-              Image src src.product (llvmOptions src tp imports p)
+              (0 layoutTarget : hwTargetId (emissionLayouts p).target = hwTargetId hw) ->
+              (0 layoutImage : (emissionLayouts p).image = src.product) ->
+              (0 wasmRelease : hwBackend hw = BackendWasm64 -> src.intent.checked = False) ->
+              Image src (llvmOptions src tp imports p)
 
 export
-(.result) : {0 src : SourceGraph hw imports} -> Image src kind opts -> PipelineResult imports hw (subjectOf src)
-(.result) (Rendering result _ _ _ _) = result
+sealImage : {0 hw : HwTarget} -> (imports : RustRegistry) ->
+            (src : SourceGraph hw imports) -> (tp : TargetProfile) ->
+            (p : PipelineResult imports hw (subjectOf src)) ->
+            (0 same : tp.hw = hw) ->
+            (0 managed : Managed (hwBackend hw) src.product) ->
+            (0 permission : Permission src) ->
+            (0 physical : machineOutput src.intent.artifact = True) ->
+            Either CompileError (Image src (llvmOptions src tp imports p))
+sealImage imports src tp p same managed permission physical =
+  let 0 targetOk : (hwTargetId (emissionLayouts p).target = hwTargetId hw)
+      targetOk = cong hwTargetId (emissionLayoutTarget p)
+      0 imageOk : ((emissionLayouts p).image = src.product)
+      imageOk = emissionLayoutImage p
+  in case (decEq (hwBackend tp.hw) BackendWasm64, decEq src.intent.checked False) of
+       (Yes _, No _)      => Left CheckedWasm
+       (Yes _, Yes isRel) => Right (Rendering p same managed permission physical targetOk imageOk (\_ => isRel))
+       (No notW, _)       => Right (Rendering p same managed permission physical targetOk imageOk
+                                      (\isW => absurd (notW (trans (cong hwBackend same) isW))))
+
+export
+(.result) : {0 src : SourceGraph hw imports} -> Image src opts -> PipelineResult imports hw (subjectOf src)
+(.result) (Rendering result _ _ _ _ _ _ _) = result
 
 export
 (.redZoneBytes) : TargetProfile -> Nat
@@ -122,53 +142,64 @@ returnSlot tp = if isX86Target tp.targetId then wordBytes else 0
 -- Both scalar register banks cover this prefix. After the first aggregate
 -- a bank may have been exhausted by a consecutive group. Allow every
 -- remaining value on the stack. A builder is four machine words.
-scalarArg : Maybe LayoutTable -> Ty -> Bool
-scalarArg _ (TProd (_ :: _)) = False
-scalarArg _ TBuilder = False
-scalarArg _ (TVec _ _) = False
-scalarArg (Just lays) (TSum sid) =
-  maybe True (\si => not (sumIsInlineAggregate si.repr)) (findSum sid lays)
-scalarArg _ _ = True
+scalarArg : (Nat -> Either VerifyError (Bool, Nat)) -> Ty -> Either VerifyError Bool
+scalarArg _ (TProd (_ :: _)) = Right False
+scalarArg _ TBuilder = Right False
+scalarArg _ (TVec _ _) = Right False
+scalarArg sumArg (TSum sid) = Builtin.fst <$> sumArg sid
+scalarArg _ _ = Right True
 
 -- A fixed vector can be split, widened or scalarized. Allow each lane
 -- one native vector slot and up to another slot of alignment padding.
 mutual
-  argumentBytes : Maybe LayoutTable -> Nat -> Ty -> Nat
-  argumentBytes ml v (TProd (t :: ts)) = argumentBytes ml v t + fieldBytes ml v ts
-  argumentBytes _  v (TVec n _) = n * (v + v)
-  argumentBytes _  _ TBuilder = builderBytes
-  argumentBytes (Just lays) _ (TSum sid) = case findSum sid lays of
-    Just si => case si.repr of
-      SLInlineProd _ sa         => max wordBytes (alignUp sa.byteSize A8)
-      SLInlineOption _ _ _ sa   => max wordBytes (alignUp sa.byteSize A8)
-      SLInlineEither _ _ _ _ sa => max wordBytes (alignUp sa.byteSize A8)
-      _ => wordBytes
-    Nothing => wordBytes
-  argumentBytes _  _ _ = wordBytes
+  argumentBytes : (Nat -> Either VerifyError (Bool, Nat)) -> Nat -> Ty -> Either VerifyError Nat
+  argumentBytes sumArg v (TProd (t :: ts)) = [| (+) (argumentBytes sumArg v t) (fieldBytes sumArg v ts) |]
+  argumentBytes _      v (TVec n _) = Right (n * (v + v))
+  argumentBytes _      _ TBuilder = Right builderBytes
+  argumentBytes sumArg _ (TSum sid) = Builtin.snd <$> sumArg sid
+  argumentBytes _      _ _ = Right wordBytes
 
-  fieldBytes : Maybe LayoutTable -> Nat -> List Ty -> Nat
-  fieldBytes _  _ [] = 0
-  fieldBytes ml v (t :: ts) = argumentBytes ml v t + fieldBytes ml v ts
+  fieldBytes : (Nat -> Either VerifyError (Bool, Nat)) -> Nat -> List Ty -> Either VerifyError Nat
+  fieldBytes _      _ [] = Right 0
+  fieldBytes sumArg v (t :: ts) = [| (+) (argumentBytes sumArg v t) (fieldBytes sumArg v ts) |]
 
 -- Reserve ordinary arguments too. A caller may adjust its stack at
 -- the call site instead of reserving a fixed outgoing area at entry.
-export
-incomingArea : Maybe LayoutTable -> TargetProfile -> CallConv -> Ty -> List (Ty, a) -> Nat
-incomingArea ml tp cc result args =
+incomingAreaWith : (Nat -> Either VerifyError (Bool, Nat)) -> TargetProfile -> CallConv -> Ty -> List (Ty, a) -> Either VerifyError Nat
+incomingAreaWith sumArg tp cc result args = do
   let registers : Nat = if isArm64Target tp.targetId then 8
                         else if isX86Target tp.targetId then 6
                         else 0
       slot = if cc == CCTail then returnSlot tp else 0
       simd = if isX86Target tp.targetId then divNatNZ (hwVectorBits tp.hw) 8 ItIsSucc else 16
-      raw = if scalarArg ml result then spilled simd registers args
-            else wordBytes + spilled simd 0 args
-  in if registers == 0 then 0 else minus (16 * divNatNZ (raw + slot + 15) 16 ItIsSucc) slot
+  retScalar <- scalarArg sumArg result
+  argBytes <- spilled simd (if retScalar then registers else 0) args
+  let raw = if retScalar then argBytes else wordBytes + argBytes
+  Right (if registers == 0 then 0 else minus (16 * divNatNZ (raw + slot + 15) 16 ItIsSucc) slot)
   where
-    spilled : Nat -> Nat -> List (Ty, a) -> Nat
-    spilled v k [] = 0
-    spilled v (S k) ((t,_) :: rest) =
-      if scalarArg ml t then spilled v k rest else argumentBytes ml v t + spilled v 0 rest
-    spilled v Z ((t,_) :: rest) = argumentBytes ml v t + spilled v 0 rest
+    spilled : Nat -> Nat -> List (Ty, a) -> Either VerifyError Nat
+    spilled _ _ [] = Right 0
+    spilled v (S k) ((t, _) :: rest) = do
+      sc <- scalarArg sumArg t
+      if sc then spilled v k rest else [| (+) (argumentBytes sumArg v t) (spilled v 0 rest) |]
+    spilled v Z ((t, _) :: rest) = [| (+) (argumentBytes sumArg v t) (spilled v 0 rest) |]
+
+sumArgFor : LayoutTable -> Nat -> Either VerifyError (Bool, Nat)
+sumArgFor lays sid = case findSum sid lays of
+  Nothing => Left (ErrOpenType (TSum sid))
+  Just si => case si.repr of
+    SLInlineProd _ sa         => Right (False, max wordBytes (alignUp sa.byteSize A8))
+    SLInlineOption _ _ _ sa   => Right (False, max wordBytes (alignUp sa.byteSize A8))
+    SLInlineEither _ _ _ _ sa => Right (False, max wordBytes (alignUp sa.byteSize A8))
+    _                         => Right (True, wordBytes)
+
+incomingArea : LayoutTable -> TargetProfile -> CallConv -> Ty -> List (Ty, a) -> Either VerifyError Nat
+incomingArea lays = incomingAreaWith (sumArgFor lays)
+
+||| Scalar-only incoming area for checked Rust leaves (rejects any `TSum` argument/result).
+export
+rustIncomingArea : TargetProfile -> Ty -> List (Ty, a) -> Either VerifyError Nat
+rustIncomingArea tp = incomingAreaWith (\sid => Left (ErrOpenType (TSum sid))) tp CCC
 
 record StackActivation where
   constructor Calls
@@ -187,16 +218,16 @@ record Component where
   depthBound : Nat
 
 export
-data StackPlan = Components TargetProfile (Bound Functions) RustRegistry (List String) (StrMap ()) (List Component)
+data StackPlan = Components TargetProfile (Bound Functions) RustRegistry (List String) (List String) (StrMap ()) (List Component)
 
 -- A clone needs a backend ownership record. Its spelling proves nothing.
 ownsFrame : List RustPackage -> StackPlan -> String -> Bool
-ownsFrame imports (Components _ _ registry _ names _) name =
+ownsFrame imports (Components _ _ registry _ _ names _) name =
   isJust (smLookup name names) || isJust (resolveImport registry name) ||
   any (\p => isJust (lookup name p.helpers)) imports
 
 ownership : List RustPackage -> StackPlan -> StrMap Nat -> Either CompileError ()
-ownership imports plan@(Components _ _ _ keys _ _) rows = do
+ownership imports plan@(Components _ _ _ keys _ _ _) rows = do
   unless (map (.digest) imports == keys) (Left BadRustReceipt)
   for_ (smEntries rows) $ \(name,_) =>
     unless (ownsFrame imports plan name) (Left (UnownedFrame name))
@@ -206,7 +237,6 @@ mapShardError ShardWrongUnits         = WrongUnits
 mapShardError (ShardEmptyUnits n got) = EmptyUnits n got
 
 -- Sealed backend frame-size parsers (linear `StrIter` scan; no O(N^2) indexing).
-public export
 parseRadixNat : Nat -> String -> Maybe Nat
 parseRadixNat base s =
   let t = trim s
@@ -329,7 +359,7 @@ data SymbolCensus
 -- colliding with the plan. Mach-O's local section labels have no frame.
 export
 classifyObjectSymbols : ObjectOwner -> List RustPackage -> StackPlan -> String -> SymbolCensus
-classifyObjectSymbols owner imports plan@(Components tp _ _ _ _ _) report =
+classifyObjectSymbols owner imports plan@(Components tp _ _ _ _ _ _) report =
   let (owned, bad) = foldl step ([], []) (lines report)
   in case bad of
        [] => AllOwned (reverse owned)
@@ -374,28 +404,36 @@ elfMeasurements path txt names = do
   rows <- objectFrames path txt
   sizesFor (Observed rows) names
 
-public export
-data FrameCapture = Codegen String | ElfReadObj String String | LinkedObject ObjectOwner (List String) String
+export
+data FrameCapture : Type where
+  MkFrameCapture : StrMap Nat -> FrameCapture
 
 export
-data Measured : StackPlan -> Type where
-  Claimed : {0 imports : List RustPackage} -> (rows : StrMap Nat) ->
-            (0 exact : ownership imports plan rows = Right ()) -> Measured plan
-
-captureRows : FrameCapture -> Either CompileError (StrMap Nat)
-captureRows (ElfReadObj path txt) = objectFrames path txt
-captureRows (Codegen txt) = do
+captureCodegen : String -> Either CompileError FrameCapture
+captureCodegen txt = do
   Observed rows <- machineRows txt
-  pure rows
-captureRows (LinkedObject owner ns txt) = do
+  Right (MkFrameCapture rows)
+
+export
+captureElfReadObj : String -> String -> Either CompileError FrameCapture
+captureElfReadObj path txt = MkFrameCapture <$> objectFrames path txt
+
+export
+captureLinkedObject : ObjectOwner -> List String -> String -> Either CompileError FrameCapture
+captureLinkedObject owner ns txt = do
   measured@(Observed rows) <- machineRows txt
   exact <- sizesFor measured ns
   unless (exact == txt) (Left (UnreadReport "object frame inventory"))
   -- The runtime has a separate stack reserve. Its census must still
   -- match the machine object before we charge just the program rows.
-  pure $ case owner of
+  Right $ MkFrameCapture $ case owner of
     ProgramTask => rows
     RuntimeTask _ => smEmpty
+
+export
+data Measured : StackPlan -> Type where
+  Claimed : {0 imports : List RustPackage} -> (rows : StrMap Nat) ->
+            (0 exact : ownership imports plan rows = Right ()) -> Measured plan
 
 -- The raw plan is an upper bound on calls. Inlined and removed bodies
 -- retain their edges but need no separate local frame. Complete the map
@@ -405,29 +443,22 @@ claimFrames imports plan rows with (ownership imports plan rows) proof exact
   _ | Left err = Left err
   _ | Right () = Right (Claimed {imports} rows exact)
 
-entrySymbols : StackPlan -> List String
-entrySymbols (Components tp _ _ _ names _) =
-  if hwBackend tp.hw == BackendCpu
-     then "main" :: bodyName :: ["__idris_release_cells" | isJust (smLookup "__idris_release_cells" names)]
-     else ["run"]
-
 completeFrames : StackPlan -> StrMap Nat -> StrMap Nat
-completeFrames (Components _ _ _ _ names _) rows =
+completeFrames (Components _ _ _ _ _ names _) rows =
   foldl (\acc, (n, _) => insertMaxStr n 0 acc) rows (smEntries names)
 
 export
 claimBackendFrames : List RustPackage -> (plan : StackPlan) -> List FrameCapture ->
                      Either CompileError (Measured plan)
-claimBackendFrames imports plan captures = do
-  observed <- foldlM merge smEmpty captures
-  for_ (entrySymbols plan) $ \entry =>
+claimBackendFrames imports plan@(Components _ _ _ _ entries _ _) captures = do
+  let observed = foldl merge smEmpty captures
+  for_ entries $ \entry =>
     unless (isJust (smLookup entry observed)) (Left (MissingFrameReceipt entry))
   claimFrames imports plan (completeFrames plan observed)
   where
-    merge : StrMap Nat -> FrameCapture -> Either CompileError (StrMap Nat)
-    merge acc c = do
-      fresh <- captureRows c
-      pure (foldl (\m, (k, v) => insertMaxStr k v m) acc (smEntries fresh))
+    merge : StrMap Nat -> FrameCapture -> StrMap Nat
+    merge acc (MkFrameCapture fresh) =
+      foldl (\m, (k, v) => insertMaxStr k v m) acc (smEntries fresh)
 
 export
 frameSizes : Measured plan -> StrMap Nat
@@ -439,13 +470,14 @@ lost = BrokenGraph . ErrAdmitVerify
 -- Only entry-reachable components can contribute to the bound. All
 -- successors precede their callers in Tarjan order.
 -- Bounded-cycle countdown proofs come directly from `FrameCycles.verifyBoundedCycleST`.
-sealStackST : {lays : LayoutTable} -> (0 m : UIRModule) -> LlvmEmitOptions -> SumOrder lays -> List String -> (roots, end : Bound Functions) -> STMap FnId s FnGraph ->
+sealStackST : {lays : LayoutTable} -> (0 m : UIRModule) -> LlvmEmitOptions -> SumOrder lays ->
+              List String -> List String -> (roots, end : Bound Functions) -> STMap FnId s FnGraph ->
               STSet FnId s -> Vertices s -> ST s (Either CompileError StackPlan)
-sealStackST m opts order providers roots end fns tailCC rows = do
+sealStackST m opts order providers entries roots end fns tailCC rows = do
   adj <- newSTIdTable end (the (List FnId) [])
   callersOf <- newSTIdTable end (the (List FnId) [])
   -- An unreachable function can still be emitted, so it keeps its name.
-  names <- newSTRef (if hwBackend opts.target.hw == BackendCpu then smInsert "main" () smEmpty else smEmpty)
+  names <- newSTRef (the (StrMap ()) smEmpty)
   forIdsST end (\i => do
     Just members <- lookupST rows i | Nothing => pure ()
     modifySTRef names (\seen => foldr (\row => smInsert row.symbol ()) seen members)
@@ -495,7 +527,7 @@ sealStackST m opts order providers roots end fns tailCC rows = do
       forEachST part (clearBitST inside)
       modifySTRef groups (TogetherAt part members bound ::))
   Nothing <- readSTRef err | Just e => pure (Left e)
-  Right <$> (Components opts.target end opts.rustImports providers <$> readSTRef names <*> readSTRef groups)
+  Right <$> (Components opts.target end opts.rustImports providers entries <$> readSTRef names <*> readSTRef groups)
 
 record Disposal where
   constructor Release
@@ -540,28 +572,32 @@ dropValue order g i ty = case releaseTargetSlotsOf order ty of
 -- Each full-release group is already maximal under musttail or an iterative
 -- spine loop. A reset retains the child helper even when it calls back into
 -- that group.
-releaseGraph : {lays : LayoutTable} -> SumOrder lays -> Nat -> StackGraph s -> List ReleaseGroup -> ST s ()
+releaseGraph : {lays : LayoutTable} -> SumOrder lays -> Nat -> StackGraph s -> List (ReleaseGroup lays) -> ST s ()
 releaseGraph order tailBase g groups = do
   let failOpen = \sid => writeSTRef g.failed (Just (lost (ErrOpenType (TSum sid))))
   forEachST groups (\group => do
     full <- addRow g.rows g.next (if needsSharedPop group then [Calls sccPopName tailBase []] else [])
-    forEachST group.members (\si => do
+    forEachST (forget group.members) (\fi => do
+      let si = index1 lays.bySlot fi
       children <- addRow g.rows g.next [Calls (sumReleaseChildName si.sumId) 0 []]
       whenJustST !(putSumEntryChecked g.sums si.sumId (Release full children group.releaseKind))
         (\err => writeSTRef g.failed (Just (lost err)))))
-  forEachST groups (\group => forEachST group.members (\si => do
+  forEachST groups (\group => forEachST (forget group.members) (\fi => do
+    let si = index1 lays.bySlot fi
     Just node <- lookupSumEntry g.sums si.sumId | Nothing => failOpen si.sumId
     Just peers <- lookupST g.rows node.full | Nothing => failOpen si.sumId
     insertST g.rows node.full (Calls (sumReleaseName si.sumId) (if isSteppedKind node.kind then tailBase else 0) [] :: peers)
-    case slotOfSum lays si.sumId of
-      Nothing => failOpen si.sumId
-      Just fi => forEachST (index1 order.helperAdj fi) (\destFi =>
-        withDisposal g (index1 lays.bySlot destFi) $ \dest => do
-          connect g node.children dest.full RetainFrame
-          unlessST (sameReleaseCycle node.kind dest.kind)
-                   (connect g node.full dest.full RetainFrame))))
+    forEachST (index1 order.helperAdj fi) (\destFi =>
+      withDisposal g (index1 lays.bySlot destFi) $ \dest => do
+        connect g node.children dest.full RetainFrame
+        unlessST (sameReleaseCycle node.kind dest.kind)
+                 (connect g node.full dest.full RetainFrame))))
 
 -- Only subtrees of a value-producing region return into a continuation.
+export
+physicalEntry : FnGraph -> UOpNode -> String
+physicalEntry f n = "__idris_home_" ++ show f.fnId ++ "_" ++ show n.nodeId
+
 -- The same parent walk classifies these sites during tail lowering.
 callsST : {lays : LayoutTable} -> TargetProfile -> SumOrder lays -> StackGraph s -> STMap FnId s FnGraph -> STSet FnId s -> FnGraph -> ST s ()
 callsST tp order g fns tailCC f = do
@@ -579,7 +615,8 @@ callsST tp order g fns tailCC f = do
                      (if caller then CCTail else CCC) (if callee then CCTail else CCC)
                      f.retTy target.retTy)) (pure RetainFrame)
             connect g f.fnId fn transfer
-    let release = \x => do
+    let definition : UOpId -> ST s (Maybe Definition)
+        definition x = do
           seen <- readSTRef defs
           table <- case seen of
             Just d => pure d
@@ -587,7 +624,9 @@ callsST tp order g fns tailCC f = do
               d <- definitionTableST f
               writeSTRef defs (Just d)
               pure d
-          Just arg <- lookupST table x | Nothing => writeSTRef g.failed (Just (lost (ErrMissingNode x)))
+          lookupST table x
+    let release = \x => do
+          Just arg <- definition x | Nothing => writeSTRef g.failed (Just (lost (ErrMissingNode x)))
           case (nd.instr, defTy arg) of
             -- Fused unpack bypasses the helper, but its children fit the
             -- same entry bound (fusedDropBound).
@@ -599,6 +638,18 @@ callsST tp order g fns tailCC f = do
     case nd.instr of
       InstCall fn => call fn False
       InstTailCall fn => call fn True
+      InstExtCall (BuiltinCall SymPhysicalReply) => do
+        let [_, _, _, result, _] = nd.src | _ => pure ()
+        source <- definition result
+        let calls = case source of
+              Just (Result application) => case application.instr of
+                InstCall fn => [(fn, RetainFrame)]
+                _ => []
+              _ => []
+        -- An independent stack starts at the worker, then calls this kernel.
+        -- Charging both here also covers the primary's direct invocation.
+        worker <- addRow g.rows g.next [Calls (physicalEntry f nd) 0 calls]
+        connect g f.fnId worker RetainFrame
       InstAlloc AllocCaf => whenJustST g.finalizer (\j => dropValue order g j nd.ty)
       InstDrop DropFull => forEachST nd.src release
       InstDrop DropUniqueDeep => forEachST nd.src release
@@ -617,14 +668,7 @@ invokeName i = "__idris_invoke_" ++ show i
 export
 record WasmBoundary (0 lays : LayoutTable) where
   constructor MkWasmBoundary
-  bySlot  : SealedSumVec lays (Maybe WireShape)
   ordered : List (Fin lays.sumCount, WireShape)
-
-export
-boundaryShape : WasmBoundary lays -> Nat -> Maybe WireShape
-boundaryShape wb sid = case lookupSealedSum wb.bySlot sid of
-  Just (Just sh) => Just sh
-  _              => Nothing
 
 export
 boundaryOrdered : WasmBoundary lays -> List (Fin lays.sumCount, WireShape)
@@ -694,45 +738,45 @@ sealWasmBoundaryST lays roles = do
             unlessST (eqWireShape old sh) $
               modifySTRef errRef (<|> Just (WasmRefused ("@__idris_shape_" ++ show sid) RefInconsistentShape))
   Nothing <- readSTRef errRef | Just err => pure (Left err)
-  frozen <- freezeSTArray arr
   ord <- readSTRef orderedRef
-  pure (Right (MkWasmBoundary (sealSumVec lays frozen) (reverse ord)))
+  pure (Right (MkWasmBoundary (reverse ord)))
 
-0 outputKind : {0 src : SourceGraph hw imports} -> (0 img : Image src kind opts) -> kind = src.product
-outputKind (Rendering _ _ _ _ _) = Refl
-
-planStack : (src : SourceGraph hw imports) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
+planStack : (src : SourceGraph hw imports) -> (opts : LlvmEmitOptions) -> (image : Image src opts) ->
             (order : SumOrder (emissionLayouts image.result)) ->
             ShardPlan count (emissionModule image.result) (emissionLayouts image.result) ->
-            Either CompileError (StackPlan, EntryPlan kind (emissionLayouts image.result) (emissionModule image.result).roots, FnFacts CallConv)
-planStack src opts image order plan = rewrite outputKind image in runST (\s => do
+            Either CompileError (StackPlan, EntryPlan src.product (emissionLayouts image.result) (emissionModule image.result).roots, FnFacts CallConv)
+planStack src opts image order plan = runST (\s => do
   let tp = opts.target
       checked = opts.checkedRuntime
       m = emissionModule image.result
       lays = emissionLayouts image.result
-  Right () <- pure (distinctLabels m.fns) | Left err => pure (Left (BrokenGraph err))
   Right () <- pure (coversSumLayouts lays m) | Left err => pure (Left (lost err))
   fns <- indexFnsST {s} m
-  tailCC <- tailConventionsST tp.hw order m
+  tailCC <- tailConventionsST tp.hw order m fns
   callConvs <- fnCallConvsST m.nextFn tailCC
   next <- newSTRef m.nextFn
   rows <- newSTTable m.nextFn
+  inErr <- newSTRef (the (Maybe CompileError) Nothing)
   forEachST m.fns (\f => do
     tail <- testBitST tailCC f.fnId
-    let incoming = incomingArea (Just lays) tp (if tail then CCTail else CCC) f.retTy f.params
-    insertST rows f.fnId [Calls f.fnName incoming []])
+    case incomingArea lays tp (if tail then CCTail else CCC) f.retTy f.params of
+      Left err => modifySTRef inErr (<|> Just (lost err))
+      Right incoming => insertST rows f.fnId [Calls f.fnName incoming []])
+  Nothing <- readSTRef inErr | Just e => pure (Left e)
   let groups = concatMap (.releases) (codeUnits plan)
-      buildEntry : (img : ImageKind) -> ImageLibrary img -> List CguShard -> (rs : List1 FnId) ->
-                   ST s (Either CompileError (Maybe (FnId, Ty), EntryPlan img (emissionLayouts image.result) rs))
+      buildEntry : (img : ImageKind) -> ImageLibrary img ->
+                   List (CguShard (emissionModule image.result) (emissionLayouts image.result)) ->
+                   (rs : List1 FnId) ->
+                   ST s (Either CompileError (Maybe (FnId, Ty), List String, EntryPlan img (emissionLayouts image.result) rs))
       buildEntry ProgramImage _ (_ :: _) (entry ::: []) = do
         Just f <- lookupST fns entry | Nothing => pure (Left (lost (ErrMissingFunction entry)))
         body <- addRow rows next [Calls bodyName 0 [(entry, RetainFrame)]]
-        whenST (hwBackend tp.hw == BackendCpu) $
-          ignore (addRow rows next [Calls "main" 0 [(body, RetainFrame)]])
-        pure (Right (Just (body, f.retTy), ProgramRoot entry Refl))
+        entries <- ifST (hwBackend tp.hw == BackendCpu)
+          (do _ <- addRow rows next [Calls "main" 0 [(body, RetainFrame)]]; pure ["main", bodyName])
+          (pure [bodyName])
+        pure (Right (Just (body, f.retTy), entries, ProgramRoot entry Refl))
       buildEntry ProgramImage _ (_ :: _) _ = pure (Left WrongImage)
       buildEntry (LibraryImage contract) lib [_] rs = do
-        False <- pure checked | True => pure (Left CheckedWasm)
         let ops = libraryOps lib
             defs = libraryDefs lib
             ids = List1.forget rs
@@ -741,19 +785,17 @@ planStack src opts image order plan = rewrite outputKind image in runST (\s => d
           | Left e => pure (Left (WasmContract e))
         Right boundary <- sealWasmBoundaryST (emissionLayouts image.result) reachable
           | Left e => pure (Left e)
-        case lays.image of
-          ProgramImage   => pure (Left WrongImage)
-          LibraryImage _ => do
-            edges <- mapReverseST (\(op,fn) => do
-              adapter <- addRow rows next [Calls (invokeName op.id) 0 [(fn, RetainFrame)]]
-              pure (adapter, RetainFrame)) bound
-            _ <- addRow rows next [Calls "run" 0 edges]
-            pure (Right (Nothing, WireRoots contract bound defs wireIdx boundary))
+        edges <- mapReverseST (\(op,fn) => do
+          adapter <- addRow rows next [Calls (invokeName op.id) 0 [(fn, RetainFrame)]]
+          pure (adapter, RetainFrame)) bound
+        _ <- addRow rows next [Calls "run" 0 edges]
+        pure (Right (Nothing, ["run"], WireRoots contract bound defs wireIdx boundary))
       buildEntry _ _ _ _ = pure (Left WrongUnits)
-  Right (root, boundary) <- buildEntry src.product (sourceLibrary src) (codeUnits plan) (emissionModule image.result).roots
+  Right (root, baseEntries, boundary) <- buildEntry src.product (sourceLibrary src) (codeUnits plan) (emissionModule image.result).roots
     | Left e => pure (Left e)
   finalizer <- ifST checked
     (Just <$> addRow rows next [Calls "__idris_release_cells" 0 []]) (pure Nothing)
+  let requiredEntries = baseEntries ++ ["__idris_release_cells" | isJust finalizer]
   roots <- readSTRef next
   g <- Graph rows next finalizer <$> newSumTable lays <*> newSTRef Nothing
   releaseGraph order (returnSlot tp) g groups
@@ -761,24 +803,25 @@ planStack src opts image order plan = rewrite outputKind image in runST (\s => d
   forEachST m.fns (callsST tp order g fns tailCC)
   Nothing <- readSTRef g.failed | Just e => pure (Left e)
   end <- readSTRef next
-  map (map (\sp => (sp, boundary, callConvs))) (sealStackST m opts order src.intent.providers roots end fns tailCC rows))
+  map (map (\sp => (sp, boundary, callConvs))) (sealStackST m opts order src.intent.providers requiredEntries roots end fns tailCC rows))
 
 -- Every destination consumes a checked stack computed on this very split
 -- and the single A6 `LayoutPlan` carried through `PipelineResult`.
 export
-record Distribution (0 opts : LlvmEmitOptions) (0 image : Image src kind opts) where
+record Distribution (0 opts : LlvmEmitOptions) (0 image : Image src opts) where
   constructor Split
   order : SumOrder (emissionLayouts image.result)
   0 samePlan : order.plan = emissionLayoutPlan image.result
   jobs : ShardPlan src.intent.units (emissionModule image.result) (emissionLayouts image.result)
-  checked : (StackPlan, EntryPlan kind (emissionLayouts image.result) (emissionModule image.result).roots, FnFacts CallConv)
+  checked : (StackPlan, EntryPlan src.product (emissionLayouts image.result) (emissionModule image.result).roots, FnFacts CallConv)
   0 exact : partitionModule (emissionModule image.result) (emissionLayouts image.result) order
               src.intent.units = Right jobs
   0 kept : (emissionModule image.result).roots = src.input.mod.roots
+  0 labelsOk : distinctLabels (emissionModule image.result).fns = Right ()
   0 safe : planStack src opts image order jobs = Right checked
 
 export
-distribute : (src : SourceGraph hw imports) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
+distribute : (src : SourceGraph hw imports) -> (opts : LlvmEmitOptions) -> (image : Image src opts) ->
              Either CompileError (Distribution opts image)
 distribute src opts image =
   build (buildSumOrder (emissionLayouts image.result) (emissionLayoutPlan image.result))
@@ -792,23 +835,30 @@ distribute src opts image =
       _ | Left err = Left (mapShardError err)
       _ | Right jobs with (planStack src opts image order jobs) proof safe
         _ | Left err = Left err
-        _ | Right checked = Right (Split order samePlan jobs checked cut (emissionRoots image.result) safe)
+        _ | Right checked = Right (Split order samePlan jobs checked cut (emissionRoots image.result) (linkedDistinctLabels (emissionLinked image.result)) safe)
 
 export
 sumOrderOf : Distribution opts image -> SumOrder (emissionLayouts image.result)
 sumOrderOf = (.order)
 
 export
-partitionPlan : {0 src : SourceGraph hw imports} -> {0 image : Image src kind opts} -> Distribution opts image ->
+partitionPlan : {0 src : SourceGraph hw imports} -> {0 image : Image src opts} -> Distribution opts image ->
                 ShardPlan src.intent.units (emissionModule image.result) (emissionLayouts image.result)
 partitionPlan = (.jobs)
+
+export
+0 partitionExact : {0 src : SourceGraph hw imports} -> {0 image : Image src opts} ->
+                   (d : Distribution opts image) ->
+                   partitionModule (emissionModule image.result) (emissionLayouts image.result)
+                     (sumOrderOf d) src.intent.units = Right (partitionPlan d)
+partitionExact d = d.exact
 
 export
 stackPlan : Distribution opts image -> StackPlan
 stackPlan d = fst d.checked
 
 export
-entryPlan : {0 image : Image src kind opts} -> Distribution opts image -> EntryPlan kind (emissionLayouts image.result) (emissionModule image.result).roots
+entryPlan : {0 src : SourceGraph hw imports} -> {0 image : Image src opts} -> Distribution opts image -> EntryPlan src.product (emissionLayouts image.result) (emissionModule image.result).roots
 entryPlan d = fst (snd d.checked)
 
 export
@@ -837,7 +887,7 @@ edgeBelow ReplaceFrame _ _ below = below
 
 export
 computeMaxStackBytes : (plan : StackPlan) -> Measured plan -> Either CompileError StackReport
-computeMaxStackBytes (Components tp n _ _ _ parts) measured = runST (\s => do
+computeMaxStackBytes (Components tp n _ _ _ _ parts) measured = runST (\s => do
   let frames = frameSizes measured
       maxFrame = Prelude.foldl (\mx, (_, sz) => maxOf mx sz) 0 (smEntries frames)
       slot = returnSlot tp

@@ -13,7 +13,6 @@ import Manifest
 import SelfPlan
 import System
 import System.Directory
-import System.Escape
 import System.File
 import System.File.Buffer
 
@@ -271,9 +270,9 @@ run compiler packages = do
   pure (rc == 0)
 
 -- Absorbed from tests/checker-ttc-inputs/run: hole ordering, warm/cold fixed
--- timestamps, package graph coherence, foreign TTC rejection, same-path reinstall,
--- indexed layout replay/tamper (including 66 KiB big.uir), erased middle index,
--- and handle -1 wire spelling.
+-- timestamps, package graph coherence, foreign TTC rejection, and same-path reinstall.
+-- Indexed layout replay/tamper (including 66 KiB stream boundary), erased middle index,
+-- and handle -1 wire spelling live in SemanticWitness.idr.
 mkDirs : String -> IO ()
 mkDirs p = do
   (_, 0) <- System.Escaped.run ["mkdir", "-p", p] | (out, _) => die ("mkdir -p " ++ p ++ ": " ++ out)
@@ -288,34 +287,6 @@ startsWithDigit : String -> Bool
 startsWithDigit s = case unpack s of
   (c :: _) => isDigit c
   [] => False
-
-replaceOnce : String -> String -> String -> Maybe String
-replaceOnce needle repl hay = go (unpack needle) (unpack hay) ""
-  where
-    starts : List Char -> List Char -> Maybe (List Char)
-    starts [] ys = Just ys
-    starts (_ :: _) [] = Nothing
-    starts (x :: xs) (y :: ys) = if x == y then starts xs ys else Nothing
-    go : List Char -> List Char -> String -> Maybe String
-    go _ [] _ = Nothing
-    go ns cs@(c :: rest) acc = case starts ns cs of
-      Just after => Just (acc ++ repl ++ pack after)
-      Nothing => go ns rest (acc ++ singleton c)
-
-mutateSet : String -> String -> Int -> IO ()
-mutateSet src pfx flipIdx = do
-  Right buf <- createBufferFromFile src | Left err => die (src ++ ": " ++ show err)
-  sz <- rawSize buf
-  when (sz <= flipIdx) (die ("mutateSet index out of range for " ++ src))
-  Right () <- writeBufferToFile (pfx ++ ".trunc.uir") buf (sz - 1) | Left (e, _) => die (show e)
-  Just ext <- newBuffer (sz + 1) | Nothing => die "cannot allocate suffix buffer"
-  copyData buf 0 sz ext 0
-  setBits8 ext sz 0
-  Right () <- writeBufferToFile (pfx ++ ".suffix.uir") ext (sz + 1) | Left (e, _) => die (show e)
-  b <- getBits8 buf flipIdx
-  setBits8 buf flipIdx (b + 1)
-  Right () <- writeBufferToFile (pfx ++ ".flip.uir") buf sz | Left (e, _) => die (show e)
-  pure ()
 
 findNamedFile : String -> String -> IO (Maybe String)
 findNamedFile dir target = do
@@ -502,135 +473,9 @@ testPackageCoherence budget compiler prefixDir stdlib version tmp = do
   refreshedOk <- rejectStale "x" ["--build-pkg", tmp ++ "/warm/c.ipkg"]
   pure (all id (concat goalOks ++ [localOk, s1, s2, s3, s4, s5, noRebuild, fDirOk, fHeadOk, refreshedOk]))
 
-testLayoutReplay : Budget -> String -> String -> String -> String -> String -> IO Bool
-testLayoutReplay budget compiler prefixDir stdlib version tmp = do
-  let installPkg = installPkgWith budget compiler tmp stdlib
-  for_ ["old", "new"] $ \rev => do
-    let a = tmp ++ "/" ++ rev
-        b = tmp ++ "/" ++ rev ++ "-b"
-        (field, val, pat) = if rev == "new" then ("Bool -> ", "False ", "_ ") else ("", "", "")
-    mkDirs a
-    mkDirs b
-    writeStr (a ++ "/Sequence.idr") $ unlines
-      [ "module Sequence", "%default total", "public export", "data Packet : Type -> Nat -> Type where"
-      , "  Empty : Packet a Z", "  Cons : {0 k : Nat} -> a -> " ++ field ++ "Packet a k -> Packet a (S k)"
-      , "export", "sample : Bool -> Packet Bool 1", "sample x = Cons x " ++ val ++ "Empty" ]
-    writeStr (a ++ "/a.ipkg") "package family\nversion = 0.1.0\ndepends = base\nmodules = Sequence\n"
-    installPkg a ["--install-pkg", a ++ "/a.ipkg"]
-    writeStr (b ++ "/Observe.idr") $ unlines
-      [ "module Observe", "import public Sequence", "%default total", "export"
-      , "first : Packet a (S n) -> a", "first (Cons x " ++ pat ++ "_) = x" ]
-    writeStr (b ++ "/b.ipkg") "package consumer\nversion = 0.1.0\ndepends = base, family\nmodules = Observe\n"
-    installPkg b ["--package-path", a ++ "/" ++ version, "--install-pkg", b ++ "/b.ipkg"]
-  let layoutArgs : String -> String -> String -> List String
-      layoutArgs p1 p2 tgt =
-        ["--prefix", tmp ++ "/" ++ p1, "--package-path", stdlib, "--package-path", tmp ++ "/" ++ p2 ++ "-b/" ++ version,
-         "-p", "family", "-p", "consumer", "--checked", "--tool-processes=1", "--save-request=" ++ tgt ++ "." ++ p1 ++ ".uir",
-         "-o", tgt, tmp ++ "/Main.idr"]
-      replayArgs : String -> String -> String -> String -> String -> List String -> List String
-      replayArgs pref cons req src tgt extra =
-        ["--prefix", tmp ++ "/" ++ pref, "--package-path", stdlib, "--package-path", tmp ++ "/" ++ cons ++ "-b/" ++ version]
-        ++ extra ++ ["--checked", "--tool-processes=1", "--replay-request=" ++ req, "-o", tgt, src]
-      runTrue : String -> IO Bool
-      runTrue exe = do
-        Right r <- invoke (Limit budget.timer 10) "run_checked" tmp "/dev/null" (tmp ++ "/actual") (tmp ++ "/errors") [exe]
-          | Left e => issue "replay" (snd (report e))
-        pure (r.status == 0 && !(text r.errors) == "" && !(text r.output) == "True\n")
-      assertSame : String -> String -> String -> IO Bool
-      assertSame mode before path =
-        if mode == "warm"
-          then pure (!(bytes before) == !(bytes path))
-          else not <$> exists path
-      seedOut : String -> String -> String -> IO ()
-      seedOut mode before path =
-        if mode == "warm"
-          then do
-            Right () <- copyFile before path | Left err => die (show err)
-            pure ()
-          else ignore (removeFile path)
-  writeStr (tmp ++ "/Main.idr") "module Main\nimport Observe\nmain : IO ()\nmain = printLn (first (sample True))\n"
-  writeStr (tmp ++ "/Other.idr") "module Main\nimport Observe\nmain : IO ()\nmain = printLn (first (sample False))\n"
-  let warmTgt = tmp ++ "/warm/program"
-      before = tmp ++ "/before"
-      saved = warmTgt ++ ".old.uir"
-      staleMsg = "request differs from the current checked translation"
-  ignore (mustOk budget compiler tmp (layoutArgs "old" "old" warmTgt))
-  True <- runTrue warmTgt | False => issue "replay" "initial run_checked failed"
-  Right () <- copyFile warmTgt before | Left err => issue "replay" (show err)
-  standaloneOk <- refuseMatch budget compiler tmp [2] "supply the Idris source and --replay-request"
-    ["--checked", "--tool-processes=1", "-o", tmp ++ "/cold/standalone", saved]
-  noStandalone <- not <$> exists (tmp ++ "/cold/standalone")
-  mutateSet saved (tmp ++ "/saved") 8
-  let bigSrc = tmp ++ "/Big.idr"
-      bigOut = tmp ++ "/big.out"
-      bigUir = tmp ++ "/big.uir"
-      bigStr = fastConcat (replicate 660 (pack (replicate 100 'a')))
-  writeStr bigSrc ("module Main\nmain : IO ()\nmain = putStrLn \"" ++ bigStr ++ "\"\n")
-  ignore (mustOk budget compiler tmp ["--prefix", prefixDir, "--checked", "--tool-processes=1", "--save-request=" ++ bigUir, "-o", bigOut, bigSrc])
-  mutateSet bigUir (tmp ++ "/big") 65536
-  modeOks <- for ["warm", "cold"] $ \mode => do
-    let tgt = tmp ++ "/" ++ mode ++ "/program"
-        bigTgt = tmp ++ "/" ++ mode ++ "/big.out"
-    seedOut mode before tgt
-    ignore (mustOk budget compiler tmp (replayArgs "old" "old" saved (tmp ++ "/Main.idr") tgt ["-p", "family", "-p", "consumer"]))
-    r1 <- runTrue tgt
-    when (mode == "cold") (ignore (removeFile tgt))
-    let rej : List Int -> String -> String -> String -> String -> String -> List String -> IO Bool
-        rej codes reason p1 p2 req src extra = do
-          ok <- refuseMatch budget compiler tmp codes reason (replayArgs p1 p2 req src tgt extra)
-          unch <- assertSame mode before tgt
-          pure (ok && unch)
-    c1 <- rej [3] "stale interface Observe" "new" "old" saved (tmp ++ "/Main.idr") ["-p", "family", "-p", "consumer"]
-    c2 <- rej [1] staleMsg "new" "new" saved (tmp ++ "/Main.idr") ["-p", "family", "-p", "consumer"]
-    c3 <- rej [3] "" "old" "old" saved (tmp ++ "/Main.idr") ["-p", "family"]
-    c4 <- rej [1, 3] "" "old" "old" saved (tmp ++ "/Main.idr") ["-p", "family", "-p", "consumer", "--rewrite-rule", "Observe.first"]
-    c5 <- rej [1] staleMsg "old" "old" saved (tmp ++ "/Other.idr") ["-p", "family", "-p", "consumer"]
-    muts <- for ["trunc", "suffix", "flip"] $ \bad =>
-      rej [1] staleMsg "old" "old" (tmp ++ "/saved." ++ bad ++ ".uir") (tmp ++ "/Main.idr") ["-p", "family", "-p", "consumer"]
-    seedOut mode bigOut bigTgt
-    ignore (mustOk budget compiler tmp ["--prefix", prefixDir, "--checked", "--tool-processes=1", "--replay-request=" ++ bigUir, "-o", bigTgt, bigSrc])
-    when (mode == "cold") (ignore (removeFile bigTgt))
-    bigMuts <- for ["flip", "trunc", "suffix"] $ \bad => do
-      ok <- refuseMatch budget compiler tmp [1] staleMsg
-        ["--prefix", prefixDir, "--checked", "--tool-processes=1", "--replay-request=" ++ tmp ++ "/big." ++ bad ++ ".uir", "-o", bigTgt, bigSrc]
-      unch <- assertSame mode bigOut bigTgt
-      pure (ok && unch)
-    layBad <- refuseMatch budget compiler tmp [3] "stale interface Observe" (layoutArgs "new" "old" tgt)
-    noNewUir <- not <$> exists (tgt ++ ".new.uir")
-    layUnch <- assertSame mode before tgt
-    ignore (mustOk budget compiler tmp (layoutArgs "new" "new" tgt))
-    r2 <- runTrue tgt
-    pure (all id (r1 :: c1 :: c2 :: c3 :: c4 :: c5 :: layBad :: noNewUir :: layUnch :: r2 :: (muts ++ bigMuts)))
-  pure (standaloneOk && noStandalone && all id modeOks)
-
-testErasedIndexAndNullHandle : Budget -> String -> String -> String -> String -> IO Bool
-testErasedIndexAndNullHandle budget compiler prefixDir dir tmp = do
-  seqTxt <- text (dir ++ "/../packet-boundary/A/src/Sequence.idr")
-  let Just s1 = replaceOnce "module Sequence" "module Main" seqTxt | Nothing => issue "erased" "missing module Sequence"
-      Just s2 = replaceOnce "{0 k : Nat} -> a -> Packet a k" "a -> {0 k : Nat} -> Packet a k" s1
-        | Nothing => issue "erased" "missing Packet field order"
-  writeStr (tmp ++ "/Main.idr") (s2 ++ "\nmain : IO ()\nmain = putStrLn (pack (forget (remember (unpack !getLine))))\n")
-  graph <- mustOk budget compiler tmp ["--prefix", prefixDir, "--no-opt", "--dump-uir", "--emit=request", "-o", tmp ++ "/index.uir", tmp ++ "/Main.idr"]
-  let ls = lines graph
-      isSum : String -> Bool
-      isSum l = case words l of
-        ("sum" :: _) => True
-        _ => False
-      isCon : String -> Bool
-      isCon l = case words l of
-        (_ :: _ :: "con" :: _) => True
-        _ => False
-      sumCount = length (filter isSum ls)
-      conCount = length (filter isCon ls)
-  True <- pure (sumCount == 1 && conCount == 1)
-    | False => issue "erased" ("expected sum=1 con=1, got " ++ show sumCount ++ "/" ++ show conCount)
-  writeStr (tmp ++ "/Main.idr") "module Main\nimport System.File\nmain : IO ()\nmain = ignore (readFile \"none\")\n"
-  ignore (mustOk budget compiler tmp ["--prefix", prefixDir, "--emit=request", "-o", tmp ++ "/null.uir", tmp ++ "/Main.idr"])
-  pure True
-
 export
 runInputs : String -> String -> String -> IO Bool
-runInputs compiler packages dir = do
+runInputs compiler packages _ = do
   Just timer <- getEnv "IDRIS_LLVM_TIMEOUT" | Nothing => die "set IDRIS_LLVM_TIMEOUT"
   Right entries <- listDir packages | Left err => die (show err)
   let [version] = filter (isPrefixOf "idris2-") entries | _ => die ("expected one idris2-* in " ++ packages)
@@ -640,8 +485,6 @@ runInputs compiler packages dir = do
     oks <- traverse id
       [ testHoleOrder budget compiler packages tmp
       , testFixedPairs budget compiler packages tmp
-      , testPackageCoherence budget compiler packages stdlib version tmp
-      , testLayoutReplay budget compiler packages stdlib version tmp
-      , testErasedIndexAndNullHandle budget compiler packages dir tmp ]
+      , testPackageCoherence budget compiler packages stdlib version tmp ]
     pure (if all id oks then 0 else 1)
   pure (rc == 0)

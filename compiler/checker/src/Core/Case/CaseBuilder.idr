@@ -294,7 +294,7 @@ data ClauseType : PatClause (a :: todo) vars -> Type where
      VarClause : ClauseType p
 
 patVars : (splitOnly : Bool) -> Pat -> List Name
-patVars _ (PAs _ n p) = n :: patVars False p
+patVars splitOnly (PAs _ n p) = n :: patVars splitOnly p
 patVars False (PCon _ _ _ _ ps) = concatMap (patVars False) ps
 patVars True (PCon _ _ _ ar ps) = if ar == length ps then concatMap (patVars True) ps else []
 patVars False (PTyCon _ _ _ ps) = concatMap (patVars False) ps

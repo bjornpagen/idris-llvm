@@ -12,9 +12,6 @@ import Data.String
 
 %default total
 
-------------------------------------------------------------------------------
--- Versions
-
 public export
 data PkgVersion = MkPkgVersion (List1 Nat)
 
@@ -22,19 +19,20 @@ export
 Show PkgVersion where
   show (MkPkgVersion vs) = showSep "." (map show (forget vs))
 
+cmpVersionSegs : List Nat -> List Nat -> Ordering
+cmpVersionSegs [] [] = EQ
+cmpVersionSegs [] (y :: ys) = compare 0 y <+> cmpVersionSegs [] ys
+cmpVersionSegs (x :: xs) [] = compare x 0 <+> cmpVersionSegs xs []
+cmpVersionSegs (x :: xs) (y :: ys) = compare x y <+> cmpVersionSegs xs ys
+
 export
 Eq PkgVersion where
-  MkPkgVersion p == MkPkgVersion q = p == q
+  MkPkgVersion p == MkPkgVersion q = cmpVersionSegs (forget p) (forget q) == EQ
 
 export
 Ord PkgVersion where
-  -- list ordering gives us what we want
-  compare (MkPkgVersion p) (MkPkgVersion q) = compare p q
+  compare (MkPkgVersion p) (MkPkgVersion q) = cmpVersionSegs (forget p) (forget q)
 
-------------------------------------------------------------------------------
--- Version Bounds
-
--- Each bound is met with or without equality
 public export
 record PkgVersionBounds where
   constructor MkPkgVersionBounds
@@ -82,17 +80,11 @@ inBounds mv bounds
                            then v <= v'
                            else v < v') bounds.upperBound
 
-------------------------------------------------------------------------------
--- Dependencies
-
 public export
 record Depends where
   constructor MkDepends
   pkgname : String
   pkgbounds : PkgVersionBounds
-
-------------------------------------------------------------------------------
--- Package description
 
 public export
 record PkgDesc where

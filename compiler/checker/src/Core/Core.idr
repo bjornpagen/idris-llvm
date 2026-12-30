@@ -253,6 +253,7 @@ data Error : Type where
      InRHS : FC -> Name -> Error -> Error
 
      WarningAsError : Warning -> Error
+     ModuleCycle : FC -> (start : ModuleIdent) -> (via : List ModuleIdent) -> Error
 
 %name Error err
 
@@ -346,6 +347,7 @@ getErrorLoc (LazyPatternVar loc) = Just loc
 getErrorLoc (LexFail loc _) = Just loc
 getErrorLoc (ParseFail ((loc, _) ::: _)) = Just loc
 getErrorLoc (ModuleNotFound loc _) = Just loc
+getErrorLoc (ModuleCycle loc _ _) = Just loc
 getErrorLoc (InternalError _) = Nothing
 getErrorLoc (Unsupported loc _) = Just loc
 getErrorLoc (UserError _) = Nothing
@@ -533,10 +535,15 @@ Catchable Core Error where
   breakpoint = breakpointCore
   throw = coreFail
 
--- Prelude.Monad.foldlM hand specialised for Core
+-- Run each step before taking the next. Folding the actions themselves
+-- retains one pending bind for every definition in a package.
 export
 foldlC : Foldable t => (a -> b -> Core a) -> a -> t b -> Core a
-foldlC fm a0 = foldl (\ma,b => ma >>= flip fm b) (pure a0)
+foldlC step initial xs = go initial (toList xs)
+  where
+    go : a -> List b -> Core a
+    go acc [] = pure acc
+    go acc (x :: rest) = go !(step acc x) rest
 
 -- Traversable (specialised)
 traverse' : (a -> Core b) -> List a -> List b -> Core (List b)

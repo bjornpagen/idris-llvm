@@ -4,7 +4,6 @@ module TTImp.TTImp
 
 import Core.Context.Log
 import Core.Env
-import Core.Normalise
 import Core.UnifyState
 import Core.Value
 
@@ -44,6 +43,10 @@ export
 Weaken NestedApp where
   weakenNs {ns = wkns} s (MkNestedApp {inner} {made} entered app)
       = rewrite appendAssociative wkns inner made in MkNestedApp (s + entered) app
+
+public export
+data CaseArgs : Type where
+  Captured : {0 vs : Scope} -> Subst (\_ => Name) vs [] -> List (Term vs) -> CaseArgs
 
 -- Information about names in nested blocks
 public export
@@ -103,7 +106,7 @@ mutual
        -- 'internalName' to 'args'.
        ICaseLocal : FC -> (uname : Name) ->
                     (internalName : Name) ->
-                    (args : List Name) -> RawImp' nm -> RawImp' nm
+                    (args : CaseArgs) -> RawImp' nm -> RawImp' nm
 
        IUpdate : FC -> List (IFieldUpdate' nm) -> RawImp' nm -> RawImp' nm
 
@@ -504,125 +507,6 @@ lhsInCurrentNS nest = mapAppHeadM $ \case
         -- parent name.
         Just _ => pure (IVar loc n)
     tm => pure tm
-
--- Prepend each written binder to the names on its right. A left-associated
--- application spine never copies the names of its function.
-export
-findIBinds : RawImp' nm -> List Ident
-findIBinds tm = collect tm []
-  where
-    mutual
-      collect : RawImp' nm -> List Ident -> List Ident
-      collect (IPi _ _ _ _ t r) ns = collect t (collect r ns)
-      collect (ILam _ _ _ _ t r) ns = collect t (collect r ns)
-      collect (IApp _ f a) ns = collect f (collect a ns)
-      collect (IAutoApp _ f a) ns = collect f (collect a ns)
-      collect (INamedApp _ f _ a) ns = collect f (collect a ns)
-      collect (IWithApp _ f a) ns = collect f (collect a ns)
-      collect (IAs _ _ _ (UN (Basic n)) t) ns = n :: collect t ns
-      collect (IAs _ _ _ _ t) ns = collect t ns
-      collect (IMustUnify _ _ t) ns = collect t ns
-      collect (IAlternative _ _ ts) ns = alts ts ns
-      collect (ITypeOrValue _ (PairOf l r)) ns = collect l (collect r ns)
-      collect (ITypeOrValue _ (DPairOf _ _ _ r)) ns = collect r ns
-      collect (IDelayed _ _ t) ns = collect t ns
-      collect (IDelay _ t) ns = collect t ns
-      collect (IForce _ t) ns = collect t ns
-      collect (IQuote _ t) ns = collect t ns
-      collect (IUnquote _ t) ns = collect t ns
-      collect (IRunElab _ t) ns = collect t ns
-      collect (IBindHere _ _ t) ns = collect t ns
-      collect (IBindVar _ (UN (Basic n))) ns = n :: ns
-      collect (IUpdate _ us t) ns = collect t (fields us ns)
-      collect _ ns = ns
-
-      alts : List (RawImp' nm) -> List Ident -> List Ident
-      alts [] ns = ns
-      alts (t :: ts) ns = collect t (alts ts ns)
-
-      fields : List (IFieldUpdate' nm) -> List Ident -> List Ident
-      fields [] ns = ns
-      fields (ISetField _ t :: ts) ns = collect t (fields ts ns)
-      fields (ISetFieldApp _ t :: ts) ns = collect t (fields ts ns)
-
--- Update the lhs of a clause so that any implicits named in the type are
--- bound as @-patterns (unless they're already explicitly bound or appear as
--- IBindVar anywhere else in the pattern) so that they will be available on the
--- rhs
--- Covering: it reads a type's normal form.
-export covering
-implicitsAs : {auto c : Ref Ctxt Defs} ->
-              Int -> Defs ->
-              (vars : List Name) ->
-              RawImp -> Core RawImp
-implicitsAs n defs ns tm
-  = do let implicits = findIBinds tm
-       log "declare.def.lhs.implicits" 30 $ "Found implicits: " ++ show implicits
-       setAs (map (Just . UN . Basic) implicits) [] tm
-  where
-    -- A named argument can discharge either an implicit or an explicit binder.
-    setAs : List (Maybe Name) -> List (Maybe Name) -> RawImp -> Core RawImp
-    setAs is es (IApp loc f a)
-        = do f' <- setAs is (Nothing :: es) f
-             pure $ IApp loc f' a
-    setAs is es (IAutoApp loc f a)
-        = do f' <- setAs (Nothing :: is) es f
-             pure $ IAutoApp loc f' a
-    setAs is es (INamedApp loc f n a)
-        = do f' <- setAs (Just n :: is) (Just n :: es) f
-             pure $ INamedApp loc f' n a
-    setAs is es (IWithApp loc f a)
-        = do f' <- setAs is es f
-             pure $ IWithApp loc f' a
-    setAs is es (IVar loc nm)
-        -- Use the (already) resolved name rather than the local one
-        = case !(lookupTyExact (Resolved n) (gamma defs)) of
-            Nothing =>
-               do log "declare.def.lhs.implicits" 30 $
-                    "Could not find variable " ++ show n
-                  pure $ IVar loc nm
-            Just ty =>
-               do ty' <- nf defs Env.empty ty
-                  insertMissing is es ns ty' (IVar loc nm)
-      where
-        -- A positional argument consumes the next binder in its own list.
-        updateNs : Name -> List (Maybe Name) -> Maybe (List (Maybe Name))
-        updateNs n (Nothing :: ns) = Just ns
-        updateNs n (x :: ns)
-            = if Just n == x
-                 then Just ns -- found it
-                 else do ns' <- updateNs n ns
-                         pure (x :: ns')
-        updateNs n [] = Nothing
-
-        -- Peel the parent telescope, then apply missing binders directly to
-        -- the head in telescope order. Stop at the first absent explicit.
-        insertMissing : List (Maybe Name) -> List (Maybe Name) ->
-                        List Name -> ClosedNF -> RawImp -> Core RawImp
-        insertMissing given explicit locals (NBind fc x (Pi _ _ info _) sc) hd = do
-          body <- applyScope defs sc (toClosure defaultOpts Env.empty (Erased fc Placeholder))
-          let here = virtualiseFC loc
-          case locals of
-            _ :: rest => insertMissing given explicit rest body hd
-            [] => case info of
-              Explicit => case explicit of
-                Just (UN Underscore) :: _ => insertMissing given explicit [] body hd
-                _ => case updateNs x explicit of
-                  Nothing => pure hd
-                  Just rest => insertMissing given rest [] body hd
-              AutoImplicit => case updateNs x given of
-                Just rest => insertMissing rest explicit [] body hd
-                Nothing => case x of
-                  UN (Basic _) => insertMissing given explicit [] body (INamedApp here hd x (IBindVar here x))
-                  _ => insertMissing given explicit [] body hd
-              _ => let hd' = if Just x `elem` given then hd
-                             else INamedApp here hd x (IAs here EmptyFC UseLeft x (Implicit here True))
-                    in insertMissing given explicit [] body hd'
-        insertMissing _ _ locals _ hd
-          = do log "declare.def.lhs.implicits" 50 $
-                  "Giving up with the following locals left: " ++ show locals
-               pure hd
-    setAs is es tm = pure tm
 
 ||| `definedInBlock` is used to figure out which definitions should
 ||| receive the additional arguments introduced by a Parameters directive.

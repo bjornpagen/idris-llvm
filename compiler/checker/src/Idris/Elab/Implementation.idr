@@ -181,6 +181,7 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
                                   throw (CantConvert (getFC impTy) (gamma defs) Env.empty fullty declared)
                    -- The body is written with this header's names
                    updateTy tidx fullty
+                   bumpEpoch
 
          -- If the body is empty, we're done for now (just declaring that
          -- the implementation exists and define it later)

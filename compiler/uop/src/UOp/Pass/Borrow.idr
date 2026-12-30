@@ -19,8 +19,8 @@ import UOp.ExtSym
 import UOp.Module
 import UOp.Op
 import UOp.Types
-import UOp.Pass.Body
 import UOp.Pass.Carrier
+import UOp.Pass.ExpandReuse.Ledger
 import UOp.Pass.Inline.Env
 import UOp.Pass.Inline.Graph
 import UOp.Pass.Layout
@@ -102,27 +102,43 @@ select masks fn xs = case factAt masks fn of
       _ | True = Just (project xs (replace {p=(\k => Projection k bs)} (equalNatSound n (length xs) eq) ps))
       _ | False = Nothing
 
--- Only operands of linked direct transfers may disappear. Other uses keep
--- their full count, including captures, ordered effects and explicit drops.
+-- A call can be the last demand for a floating recipe. Propagate its
+-- evaluation obligation to users, stopping at independently scheduled
+-- statements. A fixed-ABI caller can still pin a private callee's slot.
+requiredActuals : FnGraph -> ST s (UOpId -> ST s Bool)
+requiredActuals f = case mapMaybe seed f.nodes of
+  [] => pure (\_ => pure False)
+  roots => do
+    let cap = definitionCapacity f
+    readers <- newSTTable cap
+    forEachST f.nodes (\n => whenST (floatingRecipe n) (indexReaders readers n))
+    Right required <- visitOnceCheckedST cap roots (\u => lookupNatMapOr readers u [])
+      | Left _ => pure (\_ => pure True)
+    pure (memberVisited required)
+  where
+    seed : UOpNode -> Maybe UOpId
+    seed n = if floatingRecipe n && isNothing (discardInputs n) then Just n.nodeId else Nothing
+
 usesOf : FnFacts (Maybe (Formals d)) -> STIdTable Nat s Nat -> STNatMap s (List Nat) -> FnGraph -> ST s ()
 usesOf formals uses callers f = do
-  Just root <- pure (factAt formals f.fnId) | Nothing => pure ()
   ids <- newSTNatMap (definitionCapacity f)
-  -- Protected positions keep an irreducible use. A forwarding caller
-  -- cannot lose its actual while the receiving formal still exists.
-  _ <- foldListST (\k, a => do
-    insertST ids a.argId k
-    unlessST (omissible a) (modifyIdTable uses k S)
-    pure (S k)) root.first root.args
+  whenJustST (factAt formals f.fnId) $ \root => do
+    _ <- foldListST (\k, a => do
+      insertST ids a.argId k
+      unlessST (omissible a) (modifyIdTable uses k S)
+      pure (S k)) root.first root.args
+    pure ()
+  required <- requiredActuals f
   forEachST f.nodes $ \n => do
     let dst = do
           ct <- directCall n
           target <- factAt formals ct.callee
           if length n.src == target.arity then Just target.first else Nothing
     _ <- foldListST (\pos, u => do
-      Just k <- lookupST ids u | Nothing => pure (map S pos)
-      modifyIdTable uses k S
-      whenJustST pos (\j => consNatMap callers j k)
+      whenJustST pos (\j => whenST !(required u) (modifyIdTable uses j S))
+      whenJustST !(lookupST ids u) $ \k => do
+        modifyIdTable uses k S
+        whenJustST pos (\j => consNatMap callers j k)
       pure (map S pos)) dst n.src
     pure ()
 
@@ -199,55 +215,47 @@ returnsValueST _ _ _ _ = pure False
 hasCall : FnGraph -> Bool
 hasCall f = any (\n => n.op == OpCall) f.nodes
 
-data CallSite : (0 f : FnGraph) -> Type where
-  HasSite : (0 seen : hasCall f = True) -> CallSite f
+markTailCallsInFnST : STMap FnId s FnGraph -> (f : FnGraph) -> ST s (Maybe FnGraph)
+markTailCallsInFnST bodies f =
+  ifST (not (hasCall f)) (pure Nothing) $ do
+    arena <- loadFnArenaST f
+    nCap <- readSTRef arena.nextNode
+    rCap <- readSTRef arena.nextRgn
+    uses <- countNodeUsesTableST nCap f.nodes
+    returns <- computeFnRetRgnsST arena.rgnMap f.regions rCap
+    seen <- newSTNatMap rCap
+    removed <- newSTBitSet nCap
+    edited <- newSTRef False
+    forEachST f.regions $ \r => do
+      True <- testBitST returns r.rgnId | False => pure ()
+      Just rn <- lookupRegionST arena r.rgnId | Nothing => pure ()
+      Just term <- lookupNodeST arena rn.term | Nothing => pure ()
+      let [v] = term.src | _ => pure ()
+      True <- returnsValueST arena seen f.regions term.instr | False => pure ()
+      Just 1 <- readIdTable uses v | _ => pure ()
+      let True = last' rn.stmts == Just v | False => pure ()
+      Just call <- lookupNodeST arena v | Nothing => pure ()
+      let InstCall fn = call.instr | _ => pure ()
+      Just callee <- lookupST bodies fn | Nothing => pure ()
+      Just cRoot <- pure (fastRootRegion callee) | Nothing => pure ()
+      whenST (callee.retTy == f.retTy && length cRoot.args == length call.src) $ do
+        putNodeST arena (mkTermNode term.nodeId term.home call.src (InstTailCall fn)).node
+        setBitST removed v
+        writeSTRef edited True
+    True <- readSTRef edited | False => pure Nothing
+    map Just (compactFnArenaST arena removed)
 
-inspectCalls : (f : FnGraph) -> ST s (Verdict (hasCall f = False) (CallSite f))
-inspectCalls f = pure (case decideBool (hasCall f) of
-  IsFalse none => Reuse none
-  IsTrue seen => Run (HasSite seen))
-
-markTailCallsInFnST : STMap FnId s FnGraph -> (f : FnGraph) -> CallSite f ->
-                      ST s (Maybe FnGraph)
-markTailCallsInFnST bodies f (HasSite _) = do
-  arena <- loadFnArenaST f
-  nCap <- readSTRef arena.nextNode
-  rCap <- readSTRef arena.nextRgn
-  uses <- countNodeUsesTableST nCap f.nodes
-  returns <- computeFnRetRgnsST arena.rgnMap f.regions rCap
-  seen <- newSTNatMap rCap
-  removed <- newSTBitSet nCap
-  edited <- newSTRef False
-  forEachST f.regions $ \r => do
-    True <- testBitST returns r.rgnId | False => pure ()
-    Just rn <- lookupRegionST arena r.rgnId | Nothing => pure ()
-    Just term <- lookupNodeST arena rn.term | Nothing => pure ()
-    let [v] = term.src | _ => pure ()
-    True <- returnsValueST arena seen f.regions term.instr | False => pure ()
-    Just 1 <- readIdTable uses v | _ => pure ()
-    let True = last' rn.stmts == Just v | False => pure ()
-    Just call <- lookupNodeST arena v | Nothing => pure ()
-    let InstCall fn = call.instr | _ => pure ()
-    Just callee <- lookupST bodies fn | Nothing => pure ()
-    Just cRoot <- pure (fastRootRegion callee) | Nothing => pure ()
-    whenST (callee.retTy == f.retTy && length cRoot.args == length call.src) $ do
-      putNodeST arena (mkTermNode term.nodeId term.home call.src (InstTailCall fn)).node
-      setBitST removed v
-      writeSTRef edited True
-  True <- readSTRef edited | False => pure Nothing
-  map Just (compactFnArenaST arena removed)
-
--- Projection changes the call ABI, so the old callee index no longer
--- describes this subject. Obtain a new link before borrowing from it.
-exposeTailCalls : (imports : RustRegistry) -> (m : UIRModule) ->
-                  ST s (Either VerifyError (VerifiedModule PhPostArrays imports))
-exposeTailCalls imports m = do
+-- Expose tail calls in-place before borrow inference without running a
+-- redundant full-module `checkLinked` whose proof would be discarded.
+exposeTailCallsST : UIRModule -> ST s UIRModule
+exposeTailCallsST m = do
   bodies <- indexFnsST m
-  Right changes <- selectBodies {stable = \f => hasCall f = False} {task = \f => CallSite f}
-                     m inspectCalls (markTailCallsInFnST bodies)
-    | Left err => pure (Left err)
-  let out = revisedModule m changes
-  pure (map (\ok => MkVerifiedModule out ok) (checkLinked PhPostArrays imports out))
+  dirty <- newSTRef False
+  fns <- mapListST (\f => do
+    mEdited <- markTailCallsInFnST bodies f
+    whenJustST mEdited (\_ => writeSTRef dirty True)
+    pure (fromMaybe f mEdited)) m.fns
+  pure (if !(readSTRef dirty) then { fns := fns } m else m)
 
 -- Flat O(1) Linear.ST interprocedural borrow inference
 
@@ -411,8 +419,52 @@ collectAlwaysAliasedST slots totalSlots fs = do
   forEachBitST alone (clearBitST shared)
   pure shared
 
-buildBorrowEnv : OptNotesConfig -> Demands -> UIRModule -> LayoutTable -> ST s (BorrowEnv s, Nat)
-buildBorrowEnv noteCfg boundaries mod layouts = do
+-- Rewrapping every field of the same constructor, in order, does not
+-- change a cell. An open destination omits a field even when the
+-- remaining projections form an unchanged prefix.
+changedCell : (UOpNode -> ST s (Maybe UOpNode)) -> STMap UOpId s UOpNode -> UOpId -> UOpNode -> ST s Bool
+changedCell source nodes cell nd = case nd.instr of
+  InstCon sid cid FreshCell => fields sid cid 0 nd.src
+  _ => pure True
+  where
+    fields : Nat -> Nat -> Nat -> List UOpId -> ST s Bool
+    fields _ _ _ [] = pure False
+    fields sid cid i (u :: us) = do
+      Just actual <- lookupST nodes u | Nothing => pure True
+      Just field <- source actual | Nothing => pure True
+      if projection (Result field) == Just (cell, sid, cid, i)
+         then fields sid cid (S i) us else pure True
+
+-- A call can perform effects yet return one of its inputs unchanged.
+-- Only the returned field is identified. The call remains scheduled.
+unchangedInput : STMap FnId s FnGraph -> FnGraph -> ST s (Maybe Nat)
+unchangedInput bodies f = do
+  Just root <- pure (fastRootRegion f) | Nothing => pure Nothing
+  Just [v] <- pure (map (.src) (find (\n => n.op == OpReturn) f.nodes)) | _ => pure Nothing
+  nodes <- newSTTable (definitionCapacity f)
+  forEachST f.nodes (\n => insertST nodes n.nodeId n)
+  u <- case !(lookupST nodes v) of
+    Just n => do
+      h :: _ <- pure n.src | _ => pure v
+      Just p <- lookupST nodes h | Nothing => pure v
+      pure (maybe v (\(x,_,_,_) => x) (projection (Result p)))
+    Nothing => pure v
+  Just (i,a) <- pure (parameterAt root u) | Nothing => pure Nothing
+  True <- pure (a.argTy == f.retTy) | False => pure Nothing
+  True <- allListST (\n => case n.instr of
+    InstReturn => do
+      [out] <- pure n.src | _ => pure False
+      False <- pure (out == u) | True => pure True
+      Just made <- lookupST nodes out | Nothing => pure False
+      if null made.src then pure False else map not (changedCell (pure . Just) nodes u made)
+    InstTailCall k => if k == f.fnId then pure (getAt i n.src == Just u) else do
+      Just next <- lookupST bodies k | Nothing => pure False
+      pure (not (any (\t => t.op == OpReturn || t.op == OpTailCall) next.nodes))
+    _ => pure True) f.nodes | False => pure Nothing
+  pure (Just i)
+
+buildBorrowEnv : OptNotesConfig -> Demands -> UIRModule -> LayoutTable -> (Nat -> ST s ()) -> ST s (BorrowEnv s, Nat)
+buildBorrowEnv noteCfg boundaries mod layouts reserve = do
   let (n, totP, rows) = foldl (\(i, at, acc), f =>
         let arity = f.paramCount in (S i, at + arity, (f.fnId, i, at, arity) :: acc)) (0, 0, []) mod.fns
       fnSlots = factsFrom (n, 0, 0) mod.nextFn rows
@@ -424,6 +476,8 @@ buildBorrowEnv noteCfg boundaries mod layouts = do
   alwaysAliased <- collectAlwaysAliasedST fnSlots totP live.fns
   dirty <- newSTVec 16
   conRgnsTbl <- newSTTable layouts.sumCount
+  bodies <- indexFnsST mod
+  stable <- newSTTable mod.nextFn
   forEachST mod.fns (\fg => do
     let (_, pOff, pLen) = factAt fnSlots fg.fnId
         nCap = definitionCapacity fg
@@ -453,15 +507,53 @@ buildBorrowEnv noteCfg boundaries mod layouts = do
           whenST (not (ctorIsAtom c) && ctorTotalBytes c >= 8) $ do
             prev <- lookupST conRgnsTbl i
             whenST (isNothing prev) (ignore (pushSTVec dirty i))
-            insertST conRgnsTbl i (nd.home :: fromMaybe [] prev)
+            insertST conRgnsTbl i (nd :: fromMaybe [] prev)
         _ => pure ())
+    slots <- newSTTable nCap
+    tour <- buildEulerTourST rCap fg.root fg.regions
+    -- A source-linear parameter is consumed once. Only a possible
+    -- rebuild of it or one of its fields needs an exclusive input.
+    -- Seed that obligation only from the promised roots. Forwarding
+    -- through all other parameters is handled by the call graph.
+    whenJustST mRoot $ \r => whenST (any ((== Unique) . argMode) r.args) $ do
+      let priv = privateBoundary boundaries fg.fnId
+          source : UOpNode -> ST s (Maybe UOpNode)
+          source n = case n.instr of
+            InstCall k => do
+              slot <- case !(lookupST stable k) of
+                Just pos => pure pos
+                Nothing => do
+                  Just cal <- lookupST bodies k | Nothing => pure Nothing
+                  pos <- unchangedInput bodies cal
+                  insertST stable k pos
+                  pure pos
+              maybe (pure Nothing) (lookupST nodeTbl) (slot >>= flip getAt n.src)
+            _ => pure (Just n)
+          changed : UOpId -> Nat -> ST s Bool
+          changed u sid = do
+            Just i <- pure (sumSlot sid layouts) | Nothing => pure True
+            Just cs <- lookupST conRgnsTbl i | Nothing => pure False
+            anyListST (changedCell source nodeTbl u) cs
+      _ <- foldListST (\gs,a => do
+        whenST (a.argMode == Unique) $ do
+          insertST slots a.argId gs
+          case a.argTy of
+            TSum sid => whenST (not priv || !(changed a.argId sid)) (reserve gs)
+            _ => reserve gs
+        pure (S gs)) pOff r.args
+      let meta = MkFnBorrowMeta fg pOff pLen nCap nodeTbl slots rgnTbl mRoot destr
+      vis <- newSTBitSet nCap; trail <- newSTVec 8
+      forEachST fg.nodes $ \n => do
+        (InstField _ _ _, TSum sid) <- pure (n.instr, n.ty) | _ => pure ()
+        Just i <- pure (sumSlot sid layouts) | Nothing => pure ()
+        Just cs <- lookupST conRgnsTbl i | Nothing => pure ()
+        ds <- lookupNatMapOr destrRgnsTbl n.nodeId []
+        True <- hasDominatedConST tour ds (map (.home) cs) | False => pure ()
+        True <- changed n.nodeId sid | False => pure ()
+        whenJustST !(ownerSlot meta vis trail n.nodeId) reserve
     whenJustST (case fg.retTy of TSum sid => sumSlot sid layouts; _ => Nothing) (\i => do
       Just _ <- lookupST conRgnsTbl i | Nothing => pure ()
       whenST !(freshResultsST layouts fg pLen nodeTbl rgnTbl) (deleteST conRgnsTbl i))
-    slots <- newSTTable nCap
-    -- Single O(R) Euler-tour interval table for non-strict region containment
-    -- (`cr == dr` is True so single-region FBIP updates stay protected).
-    tour <- buildEulerTourST rCap fg.root fg.regions
     -- Every declaration contributes its existing loans. Only private
     -- binders can become new loans, since all their callers are visible.
     whenJustST mRoot (\r => initFnSlots noteLog fg.fnName tour origBorrow candBorrow alwaysAliased
@@ -514,7 +606,7 @@ buildBorrowEnv noteCfg boundaries mod layouts = do
 
     initFnSlots : OptNoteLog s -> String -> (STIdTable RegionId s Nat, STIdTable RegionId s Nat) ->
                   STBitSet s -> STBitSet s -> STBitSet s ->
-                  STMap UOpId s (List RegionId) -> STTable s (List RegionId) ->
+                  STMap UOpId s (List RegionId) -> STTable s (List UOpNode) ->
                   STMap UOpId s Nat -> Bool -> Nat -> Nat -> List BlockArg -> ST s ()
     initFnSlots _ _ _ _ _ _ _ _ _ _ _ _ [] = pure ()
     initFnSlots nlog fnNm tour origB candB aliased dRgns cRgns slots infer idx gs (a :: rest) = do
@@ -530,69 +622,63 @@ buildBorrowEnv noteCfg boundaries mod layouts = do
                   ifST isAliased (pure True) $ do
                     Just crs <- lookupST cRgns i | Nothing => pure True
                     drs <- lookupNatMapOr dRgns a.argId []
-                    dom <- hasDominatedConST tour drs crs
+                    dom <- hasDominatedConST tour drs (map (.home) crs)
                     whenST dom (emitOptNoteST nlog PassBorrow fnNm (SubjParam idx) (OptDeclined (DeclBorrowFbipReserved sid)))
                     pure (not dom)
                 _ => pure True
               whenST okFbip (setBitST candB gs))
       initFnSlots nlog fnNm tour origB candB aliased dRgns cRgns slots infer (S idx) (S gs) rest
 
--- The final edit can only turn Owned into Borrow. It preserves the
--- argument identities, types, original loans and uniqueness promises.
--- The index counts the exact number of new loans, not the number of
--- candidates before propagation.
-data Promotions : List BlockArg -> List BlockArg -> Nat -> Type where
-  Same : Promotions xs xs 0
-  Keep : Promotions xs ys n -> Promotions (arg :: xs) (arg :: ys) n
-  Lend : Promotions xs ys n ->
-         Promotions (MkBlockArg u t Owned :: xs) (MkBlockArg u t Borrow :: ys) (S n)
-
--- An unchanged suffix shares the original spine, including when a
--- function has no candidates. Only build the prefix up to the last edit.
-data Slots : (0 args : List BlockArg) -> Type where
-  Unchanged : Slots xs
-  Changed : (ys : List BlockArg) -> (prior : Nat) ->
-            (0 how : Promotions xs ys (S prior)) -> Slots xs
-
-keepSlot : (arg : BlockArg) -> Slots xs -> Slots (arg :: xs)
-keepSlot _ Unchanged = Unchanged
-keepSlot arg (Changed ys n how) = Changed (arg :: ys) n (Keep how)
-
-promoteSlots : STBitSet s -> Nat -> (args : List BlockArg) -> ST s (Slots args)
-promoteSlots _ _ [] = pure Unchanged
-promoteSlots bits i (a :: xs) = do
-  rest <- promoteSlots bits (S i) xs
+-- A private forwarding parameter carries its consumer's obligation back
+-- to every actual. Original loans and exported signatures cannot change.
+promoteSlots : STBitSet s -> VisitedView Nat s -> Nat -> List BlockArg -> ST s (Maybe (List BlockArg, Nat))
+promoteSlots _ _ _ [] = pure Nothing
+promoteSlots bits claims i (a :: xs) = do
+  rest <- promoteSlots bits claims (S i) xs
   case a of
+    MkBlockArg u t@(TSum _) Unique =>
+      ifST !(memberVisited claims i) (pure (map (\(ys,n) => (a :: ys,n)) rest))
+        (pure (Just (MkBlockArg u t Owned :: maybe xs fst rest, maybe 0 snd rest)))
     MkBlockArg u t Owned => do
-      True <- testBitST bits i | False => pure (keepSlot (MkBlockArg u t Owned) rest)
-      pure $ case rest of
-        Unchanged => Changed (MkBlockArg u t Borrow :: xs) 0 (Lend Same)
-        Changed ys n how => Changed (MkBlockArg u t Borrow :: ys) (S n) (Lend how)
-    _ => pure (keepSlot a rest)
+      unique <- case t of
+        TSum _ => memberVisited claims i
+        _ => pure False
+      loan <- testBitST bits i
+      True <- pure (unique || loan) | False => pure (map (\(ys, n) => (a :: ys, n)) rest)
+      let updated = MkBlockArg u t (if unique then Unique else Borrow)
+          count : Nat = if unique then 0 else 1
+      pure $ Just $ case rest of
+        Nothing => (updated :: xs, count)
+        Just (ys, n) => (updated :: ys, count + n)
+    _ => pure (map (\(ys, n) => (a :: ys, n)) rest)
 
-applyBorrowToFn : STBitSet s -> FnBorrowMeta s -> ST s (FnGraph, Nat)
-applyBorrowToFn candBorrow meta = do
+applyBorrowToFn : STBitSet s -> VisitedView Nat s -> FnBorrowMeta s -> ST s (FnGraph, Nat)
+applyBorrowToFn candBorrow claims meta = do
   let Just root = meta.mRoot | Nothing => pure (meta.fg, 0)
-  Changed args n _ <- promoteSlots candBorrow meta.pOff root.args
-    | Unchanged => pure (meta.fg, 0)
+  Just (args, n) <- promoteSlots candBorrow claims meta.pOff root.args
+    | Nothing => pure (meta.fg, 0)
   let replaceRoot : RegionNode -> RegionNode
       replaceRoot r = if r.rgnId == root.rgnId then { args := args } root else r
-  pure ({ regions $= map replaceRoot } meta.fg, S n)
+  pure ({ regions $= map replaceRoot } meta.fg, n)
 
 ||| The slot index and its rewritten callers leave inference together.
 export
-data CalleeModes = Resolved (List FnGraph) (ById FnId (List BlockArg, List (UOpId, Nat)))
+data CalleeModes = Resolved (List FnGraph) (ById FnId (Ty, List BlockArg, List (UOpId, Nat)))
 
 export calleeBodies : CalleeModes -> List FnGraph
 calleeBodies (Resolved fs _) = fs
 
 export
+calleeRetTy : FnId -> CalleeModes -> Maybe Ty
+calleeRetTy fn (Resolved _ rows) = map (\(ty, _, _) => ty) (atId fn rows)
+
+export
 calleeArgs : FnId -> CalleeModes -> Maybe (List BlockArg)
-calleeArgs fn (Resolved _ rows) = map fst (atId fn rows)
+calleeArgs fn (Resolved _ rows) = map (\(_, args, _) => args) (atId fn rows)
 
 export
 calleeParamCtors : FnId -> CalleeModes -> List (UOpId, Nat)
-calleeParamCtors fn (Resolved _ rows) = maybe [] snd (atId fn rows)
+calleeParamCtors fn (Resolved _ rows) = maybe [] (\(_, _, tags) => tags) (atId fn rows)
 
 -- An acyclic tail call passing an owned local value to a read-only callee's
 -- borrowed parameter is demoted to Call + Return so Perceus frees the value
@@ -624,7 +710,7 @@ demoteAcyclicTailCalls env sccOf cyclic finalBorrow protected fi meta fg =
                 arena <- case !(readSTRef arenaRef) of
                   Just a => pure a
                   Nothing => do a <- loadFnArenaST fg; writeSTRef arenaRef (Just a); pure a
-                ignore (demoteTailCallST arena nd.home nd.nodeId callee nd.src))
+                ignore (demoteTailCallST arena nd.home nd.nodeId callee cMeta.fg.retTy nd.src))
       _ => pure ())
     maybe (pure fg) freezeFnArenaST !(readSTRef arenaRef)
 
@@ -635,34 +721,32 @@ data ParamTag = TagUnseen | TagKnown Nat | TagMixed
 export
 preparedCallsWithNotes : RustRegistry -> OptNotesConfig -> (FnId -> Bool) -> LayoutTable ->
                          Demands -> Either VerifyError (CalleeModes, Nat, List OptNote)
-preparedCallsWithNotes imports noteCfg protected layouts boundaries = runST (\s => do
+preparedCallsWithNotes _ noteCfg protected layouts boundaries = runST (\s => do
     projected <- projectFormals {s} boundaries
     let input = demandProgram boundaries
         preparedIn = case projected of Nothing => input; Just fs => { fns := fs } input
-    Right prepared <- exposeTailCalls imports preparedIn | Left err => pure (Left err)
-    let mod = prepared.mod
-    (env, totP) <- buildBorrowEnv {s} noteCfg boundaries mod layouts
+    mod <- exposeTailCallsST preparedIn
+    exclSeeds <- newSTVec 16
+    let reserve : Nat -> ST s ()
+        reserve k = ignore (pushSTVec exclSeeds k)
+    (env, totP) <- buildBorrowEnv {s} noteCfg boundaries mod layouts reserve
     nFns <- lenSTVec env.fnMetas
     cg <- computeCallGraphST mod
     hasNonTail <- newSTBitSet nFns
     paramTag <- newSTArray {s} totP TagUnseen
-    exclSeeds <- newSTVec 16
     forwarded <- newSTTable {a = List Nat} totP
-    let reserve : Nat -> ST s ()
-        reserve k = ignore (pushSTVec exclSeeds k)
-        linkArgs : Bool -> FnBorrowMeta s -> STSet UOpId s -> STVec s UOpId -> Nat -> List BlockArg -> List UOpId -> ST s ()
+    let linkArgs : Bool -> FnBorrowMeta s -> STSet UOpId s -> STVec s UOpId -> Nat -> List BlockArg -> List UOpId -> ST s ()
         linkArgs _ _ _ _ _ [] _ = pure ()
         linkArgs _ _ _ _ _ _ [] = pure ()
         linkArgs self caller vis dirty gs (a :: as) (u :: us) = do
           let isUniq = a.argMode == Unique
-          ifST isUniq (pure ())
-            (whenJustST !(lookupST caller.rootSlots u) (\k => whenST !(testBitST env.candBorrow k) (addClearDep env gs k)))
+          mOwner <- ownerSlot caller vis dirty u
+          ifST isUniq (whenJustST mOwner (enqueueClear env))
+            (whenJustST mOwner (\k => whenST !(testBitST env.candBorrow k) (addClearDep env gs k)))
           let sumInfo = case a.argTy of
                 TSum sid => if self && u == a.argId then Nothing else Just sid
                 _ => Nothing
           whenST (isUniq || isJust sumInfo) $ do
-            mOwner <- ownerSlot caller vis dirty u
-            whenST isUniq (whenJustST mOwner reserve)
             whenJustST sumInfo (\sid => do
               whenJustST mOwner (\k => modifyST forwarded gs (\xs => Just (k :: fromMaybe [] xs)))
               cur <- map (fromMaybe TagMixed) (readSTArrayNat paramTag gs)
@@ -694,11 +778,11 @@ preparedCallsWithNotes imports noteCfg protected layouts boundaries = runST (\s 
           fixedUses env meta vis dirty nd
         linkArgs (fi == cfi) meta vis dirty callee.pOff (maybe [] (.args) callee.mRoot) nd.src)))
     eSeeds <- toListSTVec exclSeeds
-    case !(visitOnceCheckedST totP eSeeds (\gs => do
+    claims <- case !(visitOnceCheckedST totP eSeeds (\gs => do
       enqueueClear env gs
       map (fromMaybe []) (lookupST forwarded gs))) of
-      Left _  => forRangeST 0 totP (enqueueClear env)
-      Right _ => pure ()
+      Left _  => forRangeST 0 totP (enqueueClear env) >> pure Nothing
+      Right view => pure (Just view)
     sccOf <- newSTIdTable nFns (the Nat 0)
     cyclic <- newSTBitSet nFns
     sccIdRef <- newSTRef (the Nat 0)
@@ -753,11 +837,15 @@ preparedCallsWithNotes imports noteCfg protected layouts boundaries = runST (\s 
               (emitOptNoteST env.optNotes PassBorrow meta.fg.fnName (SubjParam pi) (OptApplied AppBorrowInferred))
               (whenJustST !(lookupST env.declineWhy gs) (\why =>
                 emitOptNoteST env.optNotes PassBorrow meta.fg.fnName (SubjParam pi) (OptDeclined why))))
-        (fg1, c) <- applyBorrowToFn env.candBorrow meta
+        (fg1, c) <- case claims of
+          Just view => if privateBoundary boundaries meta.fg.fnId
+                         then applyBorrowToFn env.candBorrow view meta
+                         else pure (meta.fg, 0)
+          Nothing => pure (meta.fg, 0)
         fg2 <- demoteAcyclicTailCalls env sccOf cyclic finalBorrow protected fi meta fg1
         whenJustST fg2.rootArgs $ \args => do
           tags <- collectTags meta.pOff args
-          ignore (pushSTVec rowsVec (fg2.fnId, (args, tags)))
+          ignore (pushSTVec rowsVec (fg2.fnId, (fg2.retTy, args, tags)))
         ignore (pushSTVec outFns fg2)
         modifySTRef totCnt (+ c)))
     fns' <- toListSTVec outFns; cnt <- readSTRef totCnt

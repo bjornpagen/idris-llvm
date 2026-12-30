@@ -20,6 +20,7 @@ import Wasm
 import Archive
 import Native
 import RuntimeTest
+import SemanticWitness
 import System
 import System.Escape
 
@@ -32,6 +33,7 @@ usage = putStrLn $ unlines
   , "./dev contracts --help | check-archive | verify-prefix | configure | archive-check wrapper ARCHIVE"
   , "./dev archive-test ARCHIVE | package-test, checker-test or wasm-check COMPILER PREFIX"
   , "./dev checker-inputs COMPILER PREFIX DIR | runtime-test TEST COMPILER PREFIX RUNTIME DIR"
+  , "./dev semantic-witness [--checked] COMPILER PREFIX RUNTIME DIR | --stages S2 P2 S3 P3 RUNTIME DIR"
   , "./dev self-plan FILE | parity-check [--platform KIND] RUN_DIR | parity-check --classify-native PATH | parity-check --self-test"
   , "./dev bench-build DIR NAME ID SECONDS"
   , "./dev package-check FILE.ipkg | devices"
@@ -55,6 +57,7 @@ dispatch ("archive-check" :: args) = require (Archive.check args)
 dispatch ["checker-test", compiler, packages] = require (CheckerTest.run compiler packages)
 dispatch ["checker-inputs", compiler, packages, dir] = require (CheckerTest.runInputs compiler packages dir)
 dispatch ("runtime-test" :: args) = require (RuntimeTest.run args)
+dispatch ("semantic-witness" :: args) = require (SemanticWitness.run args)
 dispatch ("chez-support" :: args) = require (Native.runChezSupport args)
 dispatch ["package-test", compiler, packages] = require (PackageTest.run compiler packages)
 dispatch ("package-check" :: args) = require (checkPackage args)

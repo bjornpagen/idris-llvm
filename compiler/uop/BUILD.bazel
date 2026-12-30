@@ -47,6 +47,7 @@ idris_library(
     ipkg = "idris-llvm-emit.ipkg",
     srcs = glob(["src/**/*.idr"]),
     deps = _BASE_DEPS + [
+        "//libs/idris-contrib:idris_contrib",
         ":idris_llvm_foundation",
         ":idris_llvm_pipeline",
     ],

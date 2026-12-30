@@ -188,6 +188,17 @@ data DispatchKind : CloseStage -> Type where
   NarrowClosure : DispatchKind Functions
   ResumeDelay : DispatchKind Suspensions
 
+-- An unknown value elsewhere in a family cannot enter a private formal
+-- with one actual, or a capture with one source. Preserve just those
+-- edges. Any join, public entry or cycle loses the direct-call fact.
+data Origin = Unseen | Unknown | Forwarded Nat | Exact LambdaSite
+
+data Application = WithEnvironment FnId | WithoutEnvironment FnId
+
+applyTo : UOpNode -> Application -> UOpNode
+applyTo n (WithEnvironment fn) = rewriteApplyToCall fn n.src n
+applyTo n (WithoutEnvironment fn) = rewriteApplyToCall fn (drop 1 n.src) n
+
 -- Single monovariant 0-CFA engine. Exhausting the finite-domain worklist marks
 -- unresolved closure families opaque (Bug #10b).
 partitionDispatches : UIRModule -> List ResolvedFamily -> STMap FnId s (List LambdaSite) ->
@@ -196,15 +207,32 @@ partitionDispatches m families bySource = do
   let nClos = length families
       famArr = slotsOf (map (\f => (f, slotsOf f.sites, length f.sig.argParams)) families)
   adj <- newSTVec {a = List Nat} 128
+  origins <- newSTVec {a = Origin} 128
   opaque <- newSTBitSet (max 1 nClos)
   sumFields <- newSTRef (the (SM.SortedMap (Nat, Nat, Nat) Nat) SM.empty)
   let allocF : ST s Nat
       allocF = do
         fid <- lenSTVec adj
         ignore (pushSTVec adj [])
+        ignore (pushSTVec origins Unseen)
         pure fid
       edge : Nat -> Nat -> ST s ()
       edge u v = whenJustST !(readSTVec adj u) (\cur => ignore (replaceSTVec adj u (v :: cur)))
+      forward : Nat -> Nat -> ST s ()
+      forward u v = do
+        edge u v
+        old <- readSTVec origins v
+        ignore (replaceSTVec origins v (case old of Just Unseen => Forwarded u; _ => Unknown))
+      origin : Nat -> Nat -> ST s Origin
+      origin Z _ = pure Unknown
+      origin (S k) i = case !(readSTVec origins i) of
+        Just (Forwarded u) => do
+          ignore (replaceSTVec origins i Unknown)
+          known <- origin k u
+          ignore (replaceSTVec origins i known)
+          pure known
+        Just exact => pure exact
+        _ => pure Unknown
       markComp : Ty -> ST s ()
       markComp t = forEachST (compoundClosures False t) (setBitST opaque)
       sfId : (Nat, Nat, Nat) -> ST s Nat
@@ -232,8 +260,8 @@ partitionDispatches m families bySource = do
         case trackedClos a.argTy of
           Nothing => pure Nothing
           Just pc => do
-            whenST (exposedRoot m.roots fg) (setBitST opaque pc)
             fid <- allocF
+            whenST (exposedRoot m.roots fg) (setBitST opaque pc >> ignore (replaceSTVec origins fid Unknown))
             pure (Just (a.argId, fid))) root.args
       whenST (any isJust ps) (insertST fnParams fg.fnId ps))
     whenJustST (trackedClos fg.retTy) (\_ => allocF >>= insertST fnRet fg.fnId))
@@ -257,11 +285,14 @@ partitionDispatches m families bySource = do
           edge gs gd
         transfer : FnId -> List UOpId -> ST s ()
         transfer fn us = whenJustST !(lookupST fnParams fn) (\ps =>
-          forEachST (zip ps us) (\(p, u) => whenJustST p (\(_, dst) => getF u >>= flip edge dst)))
+          forEachST (zip ps us) (\(p, u) => whenJustST p (\(_, dst) => getF u >>= flip forward dst)))
         bindArgs : RegionId -> Nat -> List UOpId -> ST s ()
         bindArgs rid skip us = whenJustST !(lookupST rgnTbl rid) (\br =>
           forEachST (zip us (drop skip br.args)) (\(su, a) =>
-            whenJustST !(lookupST closTbl a.argId) (\_ => addEdge su a.argId)))
+            whenJustST !(lookupST closTbl a.argId) (\_ =>
+              if br.kind == RgnLambda || br.kind == RgnMemo
+                then forward !(getF su) !(getF a.argId)
+                else addEdge su a.argId)))
         markOp : UOpId -> ST s ()
         markOp u = whenJustST !(lookupST closTbl u) (setBitST opaque)
     forEachST fg.regions (\r => forEachST r.args (\a =>
@@ -300,7 +331,9 @@ partitionDispatches m families bySource = do
         _ => pure ()
       _ => markOp nd.nodeId >> forEachST nd.src markOp)
     forEachST !(lookupNatMapOr bySource fg.fnId []) (\site =>
-      whenJustST !(lookupST flowTbl site.lamNodeId) (insertST lamStart site.lifted)))
+      whenJustST !(lookupST flowTbl site.lamNodeId) (\u => do
+        insertST lamStart site.lifted u
+        ignore (replaceSTVec origins u (Exact site)))))
   nNodes <- lenSTVec adj
   nApps <- lenSTVec apps
   appAt <- newSTIdTable nNodes (the (List Nat) [])
@@ -330,9 +363,9 @@ partitionDispatches m families bySource = do
   narrowed <- newSTIdTable nClos (the (SM.SortedMap (List Nat) ResolvedFamily) SM.empty)
   nextSub <- newSTIdTable nClos (the Nat 0)
   narrowedVec <- newSTVec 16
-  edits <- newSTIdTable m.nextFn (the (List (UOpId, FnId)) [])
-  forRangeST 0 nApps (\ai => whenJustST !(readSTVec apps ai) (\(srcFn, nid, cid, _) =>
-    whenJustST (slotAt cid famArr) (\(fam, byCtor, _) => do
+  edits <- newSTIdTable m.nextFn (the (List (UOpId, Application)) [])
+  let dispatch : FnId -> UOpId -> Nat -> ResolvedFamily -> Slots LambdaSite -> Nat -> ST s ()
+      dispatch srcFn nid cid fam byCtor ai = do
       tgt <- ifST !(testBitST opaque cid) (setBitST usedFull cid >> pure fam.dispatcher) $ do
         ctors <- map reverse (readIdTableOr appReach ai [])
         ifST (length ctors == slotCount byCtor) (setBitST usedFull cid >> pure fam.dispatcher) $ do
@@ -347,13 +380,20 @@ partitionDispatches m families bySource = do
               writeIdTable narrowed cid (SM.insert ctors nf cache)
               ignore (pushSTVec narrowedVec (NarrowClosure, nf))
               pure fn
-      modifyIdTable edits srcFn ((nid, tgt) ::))))
+      modifyIdTable edits srcFn ((nid, WithEnvironment tgt) ::)
+  forRangeST 0 nApps (\ai => whenJustST !(readSTVec apps ai) (\(srcFn, nid, cid, u) =>
+    whenJustST (slotAt cid famArr) (\(fam, byCtor, _) => do
+      Exact site <- origin (S nNodes) u
+        | _ => dispatch srcFn nid cid fam byCtor ai
+      if site.closId == cid && null site.capParams
+         then modifyIdTable edits srcFn ((nid, WithoutEnvironment site.lifted) ::)
+         else dispatch srcFn nid cid fam byCtor ai)))
   rewritten <- mapListST (\fg => do
     es <- map (fromMaybe []) (readIdTable edits fg.fnId)
     ifST (null es) (pure fg) $ do
       tbl <- newSTTable (definitionCapacity fg)
       forEachST es (uncurry (insertST tbl))
-      ns <- mapListST (\nd => map (maybe nd (\fn => rewriteApplyToCall fn nd.src nd)) (lookupST tbl nd.nodeId)) fg.nodes
+      ns <- mapListST (\nd => map (maybe nd (applyTo nd)) (lookupST tbl nd.nodeId)) fg.nodes
       pure (withGraphNodes ns fg)) m.fns
   full <- filterListST (testBitST usedFull . (.closId)) families
   pure ({ fns := rewritten, nextFn := !(readSTRef supply) } m, map (WholeClosure,) full ++ !(toListSTVec narrowedVec))

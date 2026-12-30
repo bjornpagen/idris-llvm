@@ -17,6 +17,7 @@ import Libraries.Data.SparseMatrix
 
 import Data.List
 import Data.List1
+import Data.Maybe
 import Data.SortedMap
 import Data.SortedSet
 import Data.String
@@ -85,9 +86,10 @@ data SizeMemo : Type where
 -- A step from a term into one of its parts: into the term a dotted pattern
 -- holds, into either side of an as pattern, into a metavariable's
 -- solution, or into an application's argument, by its position.
-data Step = Undotted | AsPattern | AsTerm | Solution | Argument Nat
+data Step = Undotted | AsPattern | AsTerm | Solution Int | Argument Nat
 
 stepOrder : Step -> Step -> Ordering
+stepOrder (Solution i) (Solution j) = compare i j
 stepOrder (Argument i) (Argument j) = compare i j
 stepOrder x y = compare (kind x) (kind y)
   where
@@ -95,7 +97,7 @@ stepOrder x y = compare (kind x) (kind y)
     kind Undotted = 0
     kind AsPattern = 1
     kind AsTerm = 2
-    kind Solution = 3
+    kind (Solution _) = 3
     kind (Argument _) = 4
 
 Eq Step where
@@ -140,22 +142,17 @@ data LetsRead : Type where
 -- Remove every Delay and Force of a Lazy type, so that each one left guards
 -- a coinductive call. The type itself stays, since a function may match on
 -- it: `foo (Lazy T) (Delay x)` and `foo T x` need not be equal.
-delazy : Defs -> Term vars -> Term vars
-delazy defs (TDelayed fc r ty) = TDelayed fc r (delazy defs ty)
-delazy defs (TDelay fc d@(MkDelaying LInf _) ty tm) = TDelay fc d (delazy defs ty) (delazy defs tm)
-delazy defs (TDelay _ _ _ tm) = delazy defs tm
-delazy defs (TForce fc LInf t) = TForce fc LInf (delazy defs t)
-delazy defs (TForce _ _ t) = delazy defs t
-delazy defs (Meta fc n i args) = Meta fc n i (map (delazy defs) args)
--- A written Delay runs nothing at its `let`: that is a quantity of 0.
-delazy defs (Bind fc x (Let lfc _ val@(TDelay {}) ty) sc)
-    = Bind fc x (Let lfc erased (delazy defs val) (delazy defs ty)) (delazy defs sc)
-delazy defs (Bind fc x b sc)
-    = Bind fc x (map (delazy defs) b) (delazy defs sc)
-delazy defs (App fc f a) = App fc (delazy defs f) (delazy defs a)
-delazy defs (As fc s a p) = As fc s (delazy defs a) (delazy defs p)
-delazy defs (Erased fc (Dotted t)) = Erased fc (Dotted (delazy defs t))
-delazy defs tm = tm
+delazy : {0 vars : Scope} -> Term vars -> Term vars
+delazy tm = fromMaybe tm (mapTermOpt step tm)
+  where
+    step : {0 outer : Scope} -> SizeOf outer -> Term (outer ++ vars) -> Maybe (Term (outer ++ vars))
+    step _ (TDelay _ (MkDelaying LInf _) _ _) = Nothing
+    step _ (TDelay _ _ _ t) = Just (delazy t)
+    step _ (TForce _ LInf _) = Nothing
+    step _ (TForce _ _ t) = Just (delazy t)
+    step _ (Bind fc x (Let lfc _ val@(TDelay {}) ty) sc)
+        = Just (Bind fc x (Let lfc erased (delazy val) (delazy ty)) (delazy sc))
+    step _ _ = Nothing
 
 -- The `let`s of the normal form the graph is read off, which shares each
 -- `let`'s value: it reads it back once, at the `let`, and refers to it by the
@@ -325,7 +322,7 @@ mutual
   inTree {vs} defs leaf mine (STerm _ x) = do
     let tm = Builtin.replace {p = Term} (appendNilRightNeutral vs) !(leafTerm leaf x)
     rhs <- normaliseOpts tcOnly defs (mkEnv (getLoc tm) vs) tm
-    inTerm defs mine (Just 0) (delazy defs rhs)
+    inTerm defs mine (Just 0) (delazy rhs)
   inTree _ _ _ _ = pure True
 
   -- The same in a term. `over` is how many of the Delays around it no Force has
@@ -403,28 +400,31 @@ mutual
       takesMore _ _ = pure False
 
       atBinder : Binder (Term vars) -> Core (SnocList SCCall)
-      atBinder (Let _ _ (Bind _ _ (Lam {}) _) _) = pure found
-      atBinder (Let _ c val _)
-          = if isErased c then pure found else
-              do let (fn, args) = getFnArgs val
-                 waits <- takesMore fn (length args)
-                 met <- if waits then foldlC (\acc, arg => findSC defs env inner Unguarded pats arg acc) found args
-                                 else findSC defs env inner g pats val found
-                 update LetsRead ((if waits then id else SortedSet.insert (inner, g)) . below inner)
-                 pure met
+      atBinder (Let _ _ (Bind _ _ (Lam {}) _) ty)
+          = findSC defs env inner Unguarded pats ty found
+      atBinder (Let _ c val ty)
+          = do foundTy <- findSC defs env inner Unguarded pats ty found
+               if isErased c then pure foundTy else
+                 do let (fn, args) = getFnArgs val
+                    waits <- takesMore fn (length args)
+                    met <- if waits then foldlC (\acc, arg => findSC defs env inner Unguarded pats arg acc) foundTy args
+                                    else findSC defs env inner g pats val foundTy
+                    update LetsRead ((if waits then id else SortedSet.insert (inner, g)) . below inner)
+                    pure met
       atBinder b = foldlC (\acc, ty => findSC defs env inner Unguarded pats ty acc) found b
   -- The totality normal form retains aliases and dots. As in reference
   -- collection the value, not its alias, carries the occurrence.
   findSC defs env inner g pats (As _ _ _ tm) found = findSC defs env inner g pats tm found
   findSC defs env inner g pats (Erased _ (Dotted tm)) found = findSC defs env inner g pats tm found
   -- If we're Guarded and find a Delay, continue with the argument as InDelay
-  findSC defs env inner g pats (TDelay _ _ _ tm) found
-      = findSC defs env inner (if g == Guarded then InDelay else g) pats tm found
+  findSC defs env inner g pats (TDelay _ _ ty tm) found
+      = do foundTy <- findSC defs env inner Unguarded pats ty found
+           findSC defs env inner (if g == Guarded then InDelay else g) pats tm foundTy
   findSC defs env inner g pats (TForce _ _ tm) found
       = findSC defs env inner Unguarded pats tm found
   -- A type under Inf is to a type what a value under Delay is to a value
   findSC defs env inner g pats (TDelayed _ r ty) found
-      = findSC defs env inner (if r == LInf && g /= Unguarded then InDelay else g) pats ty found
+      = findSC defs env inner (if r == LInf && g == Guarded then InDelay else g) pats ty found
   -- A variable a `let` of the normal form binds stands for its value: the calls
   -- its value makes, read once at each guardedness it is used at, so only the
   -- first use looks for the binder. The normal form refers to a shared value
@@ -495,6 +495,7 @@ mutual
                            pure c
 
   compareNew rs ls s (Erased _ (Dotted t)) = sizeCompare rs (Undotted :: ls) s t
+  compareNew rs ls (Erased _ (Dotted s)) t = sizeCompare (Undotted :: rs) ls s t
   compareNew rs ls _ (Erased {}) = pure Unknown -- incomparable!
   -- for an as pattern, it's smaller if it's smaller than either part
   compareNew rs ls s (As _ _ p t)
@@ -504,10 +505,11 @@ mutual
   -- if they're both metas, let sizeEq check if they're the same
   compareNew rs ls s@(Meta {}) t@(Meta {}) = pure (if equal s t then Same else Unknown)
   -- otherwise try to expand RHS meta
-  compareNew rs ls s@(Meta n _ i args) t = do
+  compareNew rs ls s@(Meta _ _ i args) t = do
+    let False = Solution i `elem` rs | True => pure Unknown
     Just gdef <- lookupCtxtExact (Resolved i) (gamma defs) | _ => pure Unknown
     Just tm <- metaSolution (definition gdef) | _ => pure Unknown
-    sizeCompare (Solution :: rs) ls (expandMeta (getLoc s) tm args) t
+    sizeCompare (Solution i :: rs) ls (expandMeta (getLoc s) tm args) t
 
   -- Against a closed natural's literal, only a closed natural is smaller
   -- or the same, by its count, read at once (`literalCountIn`,
@@ -536,10 +538,15 @@ mutual
   -- strict descent. A data constructor can, by a child or the whole product.
   compareSpines rs ls s t = do
     let (f, xs) = getFnArgs s
-    let (g, ys) = getFnArgs t
-    case !(byConstructor f g xs ys) of
-      Unknown => if equal f g then checkArgs xs ys else pure Unknown
-      change => pure change
+    case f of
+         Meta _ _ i margs =>
+           if Solution i `elem` rs
+              then pure Unknown
+              else do
+                Just gdef <- lookupCtxtExact (Resolved i) (gamma defs) | _ => compareRest f xs
+                Just tm <- metaSolution (definition gdef) | _ => compareRest f xs
+                sizeCompare (Solution i :: rs) ls (expandMeta (getLoc s) tm (margs ++ xs)) t
+         _ => compareRest f xs
     where
       throughChild : Nat -> List (Term vars) -> Core Bool
       throughChild _ [] = pure False
@@ -569,6 +576,13 @@ mutual
           _ => pure Unknown
       checkArgs (s :: ss) (t :: ts) = if equal s t then checkArgs ss ts else pure Unknown
       checkArgs _ (t :: ts) = pure Unknown
+
+      compareRest : Term vars -> List (Term vars) -> Core SizeChange
+      compareRest f xs = do
+        let (g, ys) = getFnArgs t
+        case !(byConstructor f g xs ys) of
+          Unknown => if equal f g then checkArgs xs ys else pure Unknown
+          change => pure change
 
   -- Compares a term with an argument it might be smaller than, each pair
   -- of their subterms once.
@@ -661,7 +675,7 @@ mutual
 
       matchArgs : List (Term vars) -> (vs ** (Env Term vs, Term vs, Term vs)) -> CaseInput
       matchArgs actuals (_ ** (env', lhs, rhs))
-         = let patMatch = reverse (zip actuals (getArgs (delazy defs lhs))) in
+         = let patMatch = reverse (zip actuals (getArgs (delazy lhs))) in
                (_ ** (env', map (updateRHS lets patMatch) pats, rhs))
 
   -- A call of a case block is read as the block's own clauses, its
@@ -723,13 +737,13 @@ mutual
           -- normal form copies it, and after for those that unfolding brings
           rhs <- settleLiterals env !(normaliseOpts tcOnly defs env !(settleLiterals env tm))
           lr <- newRef LetsRead SortedSet.empty
-          findSC defs env 0 g pats (delazy defs rhs) found
+          findSC defs env 0 g pats (delazy rhs) found
 
 findCalls : {auto c : Ref Ctxt Defs} ->
             Defs -> SnocList SCCall -> (vars ** (Env Term vars, Term vars, Term vars)) ->
             Core (SnocList SCCall)
 findCalls defs found (_ ** (env, lhs, rhs))
-   = findInCase defs Toplevel (_ ** (env, getArgs (delazy defs lhs), rhs)) found
+   = findInCase defs Toplevel (_ ** (env, getArgs (delazy lhs), rhs)) found
 
 ||| Each call once, the first of those `==` makes one (its callee and its
 ||| changes), in their order: the pairs met so far are an ordered set, so

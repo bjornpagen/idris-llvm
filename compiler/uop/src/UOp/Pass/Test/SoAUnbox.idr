@@ -8,6 +8,7 @@ import Data.List
 import Data.Maybe
 import Data.Nat
 import UOp.Arena
+import UOp.Pass.Body
 import UOp.Id.Numbered
 import UOp.Pass.ExpandReuse
 import UOp.Pass.Inline.Util
@@ -32,9 +33,9 @@ import UOp.Pass.Test.SoAUnbox.Escapes
 probeColumns : UIRModule -> Tested (UIRModule, FnGraph, SoAStats)
 probeColumns m = do
   linked <- assertOk "column input" (checkLinked PhPostDefunc noImports m)
-  (rows, st) <- assertOk "columns" (unboxColumns targetAppleM6 m)
-  _ <- assertOk "column revision" (checkRevision PhPostDefunc noImports m linked rows)
-  let out = revisedModule m rows
+  (RevisedRows outFns delta, st) <- assertOk "columns" (unboxColumns targetAppleM6 m)
+  _ <- assertOk "column revision" (checkSameSpaceDelta (UpgradeRefl PhPostDefunc) noImports m linked outFns delta)
+  let out = { fns := outFns } m
   first <- entryGraph out
   Right (out, first, st)
 

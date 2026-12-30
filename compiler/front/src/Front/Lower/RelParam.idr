@@ -305,14 +305,6 @@ sourceMask ar mask = case compare (length mask) ar of
   LT => Nothing
   GT => let (gone, kept) = splitAt (minus (length mask) ar) mask in toMaybe (all id gone) kept
 
-export total
-substEnvFor : (ps : Scope) -> List (Term vars) -> Maybe (SubstEnv ps vars, List (Term vars))
-substEnvFor [] rest = Just ([], rest)
-substEnvFor (_ :: ps) (a :: as) = do
-  (sub, extra) <- substEnvFor ps as
-  Just (a :: sub, extra)
-substEnvFor (_ :: _) [] = Nothing
-
 -- Relevance depends on the current arguments and fixed point. Neither
 -- those answers nor the resulting physical fields belong in this cache.
 export
@@ -446,8 +438,8 @@ bindersAt demand ctorTy tyArgs = peel 0 ctorTy
           (_, tm) => pure tm
         let arg = eta (stripWrap val0)
         val <- case how of WrittenIndex => pure arg; ScrutineeIndex => openIndex arg; LayoutIndex {} => normaliseHead arg
-        let (ph, pArgs) = getFnArgs (stripWrap (eta pat))
-            (vh, vArgs) = getFnArgs (stripWrap (eta val))
+        let (ph, pArgs) = getFnArgs (bare (stripWrap (eta pat)))
+            (vh, vArgs) = getFnArgs (bare (stripWrap (eta val)))
             within = \same => if same then meets how d pArgs vArgs acc else pure Nothing
         case (ph, vh) of
           (Ref _ Func fn, _) => do
@@ -1091,30 +1083,132 @@ relevantParamPos : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState wo
                    Name -> List (Nat, ClosedTerm) -> Core NatSet
 relevantParamPos = relevantFor False
 
+||| Scope-preserving evidence carried from a `Passage` call into transport
+||| invariance and unchanged-slot checks.
+public export
+data TransportEvidence : Type where
+  NoEvidence   : TransportEvidence
+  CommonPred   : ClosedTerm -> TransportEvidence
+  PassageTerms : {0 bs, vs : Scope} -> Term bs -> Term bs -> Term vs -> Term vs -> TransportEvidence
+
+openPredAt : {auto c : Ref Ctxt Defs} -> Name -> {x : Name} -> Term [x] -> Core (Term [x])
+openPredAt target body0 =
+  let norm = normaliseIn (PVar EmptyFC top Explicit (Erased EmptyFC Placeholder) :: Env.empty) body0
+  in case getFn body0 of
+    Ref _ (TyCon _) h => do
+      fh <- toFullNames h
+      if fh == target then toFullNames body0 else norm
+    _ => norm
+
+predBody : {auto c : Ref Ctxt Defs} -> Name -> ClosedTerm -> Core (x : Name ** Term [x])
+predBody target (Bind _ x (Lam {}) sc) = (\body => (x ** body)) <$> openPredAt target sc
+predBody target pred =
+  let x = MN (known Kx) 0
+      eta : Term [x]
+      eta = App EmptyFC (weaken pred) (Local EmptyFC Nothing 0 First)
+  in (\body => (x ** body)) <$> openPredAt target eta
+
+termsAgreeForTransport : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
+                         {auto rb : Ref RelBatch Dependencies} -> {0 ws : Scope} ->
+                         List (Nat, ClosedTerm) -> Term ws -> Term ws -> Core Bool
+termsAgreeForTransport hb a b =
+  if sameIndex Transporting a b then pure True
+  else case (getFnArgs a, getFnArgs b) of
+    ((Ref _ (TyCon _) na, as), (Ref _ (TyCon _) nb, bs)) => do
+      fa <- toFullNames na
+      fb <- toFullNames nb
+      True <- pure (fa == fb && length as == length bs) | False => pure False
+      Just full <- transportFamily fa (length as) | Nothing => pure False
+      heads <- collectHeads 0 as bs
+      fam <- family full
+      stored <- discoverRelPos (Left False) full fam heads
+      observed <- discoverRelPos (Left True) full fam heads
+      checkSlots 0 stored observed as bs
+    _ => pure False
+  where
+    collectHeads : Nat -> List (Term ws) -> List (Term ws) -> Core (List (Nat, ClosedTerm))
+    collectHeads _ [] _ = pure []
+    collectHeads _ _ [] = pure []
+    collectHeads i (x :: xs) (y :: ys) = do
+      rest <- collectHeads (S i) xs ys
+      if sameIndex Transporting x y
+        then case transportHead hb x of
+          Just hd => (\fh => (i, fh) :: rest) <$> toFullNames hd
+          Nothing => pure rest
+        else pure rest
+
+    checkSlots : Nat -> NatSet -> NatSet -> List (Term ws) -> List (Term ws) -> Core Bool
+    checkSlots _ _ _ [] [] = pure True
+    checkSlots i stored observed (x :: xs) (y :: ys) = do
+      ok <- if sameIndex Transporting x y then pure True
+              else if NatSet.elem i observed then pure False
+              else if NatSet.elem i stored then termsAgreeForTransport hb x y
+              else pure True
+      if ok then checkSlots (S i) stored observed xs ys else pure False
+    checkSlots _ _ _ _ _ = pure False
+
 export
-transportInvariant : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                     Maybe ClosedTerm -> ClosedTerm -> ClosedTerm -> Core Bool
-transportInvariant shared src dst = do
-  let (Ref _ (TyCon _) n, xs) = getFnArgs src | _ => pure False
-  let (Ref _ (TyCon _) m, ys) = getFnArgs dst | _ => pure False
+analyzeTransport : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
+                   (checkInv : Bool) -> TransportEvidence -> ClosedTerm -> ClosedTerm ->
+                   Core (Bool, NatSet)
+analyzeTransport checkInv ev src dst = do
+  let (Ref _ (TyCon _) n, xs) = getFnArgs src | _ => pure (False, NatSet.empty)
+  let (Ref _ (TyCon _) m, ys) = getFnArgs dst | _ => pure (False, NatSet.empty)
   let ar = length xs
-  True <- pure (n == m && ar == length ys) | False => pure False
-  rb <- newRef RelBatch freshBatch
-  -- For a common predicate the only changing input is its binder. Its
-  -- captures can be opaque, so comparing two instantiations loses facts.
-  case shared of
-    Just (Bind _ _ (Lam {}) body) => case getFnArgs body of
-      (Ref _ (TyCon _) h, args) =>
-        if h == n && length args == ar
-           then not <$> settle (carries False [] 0 body)
-           else pure False
-      _ => pure False
-    _ => do
-      Just full <- transportFamily n ar | Nothing => pure False
-      let slots = zip [0 .. ar] (zipWith (\x, y => toMaybe (sameIndex Transporting x y) x) xs ys)
-          heads = mapMaybe (\(i, same) => map (i,) (same >>= partialHead)) slots
-      used <- settle (family full >>= \fam => discoverRelPos (Left False) full fam heads)
-      pure (all (\(i, same) => isJust same || not (NatSet.elem i used)) slots)
+  fn <- toFullNames n
+  fm <- toFullNames m
+  True <- pure (fn == fm && ar == length ys) | False => pure (False, NatSet.empty)
+  let base = sameSlots 0 xs ys NatSet.empty
+  case ev of
+    NoEvidence =>
+      if checkInv
+        then (\ok => (ok, base)) <$> (newRef RelBatch freshBatch >>= \rb => settle (termsAgreeForTransport [] src dst))
+        else pure (False, base)
+    CommonPred pred => do
+      (_ ** body) <- predBody fn pred
+      samePred <- case getFnArgs body of
+        (Ref _ (TyCon _) h, args) => do
+          fh <- toFullNames h
+          pure (toMaybe (fh == fn && length args == ar) args)
+        _ => pure Nothing
+      let unchanged = maybe base (\args => NatSet.union base (constPredSlots 0 args NatSet.empty)) samePred
+      if not checkInv then pure (False, unchanged) else do
+        rb <- newRef RelBatch freshBatch
+        inv <- case samePred of
+          Just _ => do
+            False <- settle (carries False [] 0 body) | True => settle (termsAgreeForTransport [] src dst)
+            pure True
+          Nothing => settle (termsAgreeForTransport [] src dst)
+        pure (inv, unchanged)
+    PassageTerms srcPat dstPat from to => do
+      unchanged <- (\p1, p2 => NatSet.union base (NatSet.union p1 p2))
+                     <$> pairSlots fn ar srcPat dstPat <*> pairSlots fn ar from to
+      if not checkInv then pure (False, unchanged) else do
+        rb <- newRef RelBatch freshBatch
+        False <- settle (termsAgreeForTransport [] srcPat dstPat) | True => pure (True, unchanged)
+        False <- settle (termsAgreeForTransport [] from to) | True => pure (True, unchanged)
+        inv <- settle (termsAgreeForTransport [] src dst)
+        pure (inv, unchanged)
+  where
+    sameSlots : {0 ws : Scope} -> Nat -> List (Term ws) -> List (Term ws) -> NatSet -> NatSet
+    sameSlots i (x :: restX) (y :: restY) acc =
+      sameSlots (S i) restX restY (if sameIndex Transporting x y then NatSet.insert i acc else acc)
+    sameSlots _ _ _ acc = acc
+
+    constPredSlots : {0 ws : Scope} -> Nat -> List (Term ws) -> NatSet -> NatSet
+    constPredSlots i (arg :: rest) acc =
+      constPredSlots (S i) rest (if NatSet.elem 0 (freeIndicesSet 0 arg) then acc else NatSet.insert i acc)
+    constPredSlots _ [] acc = acc
+
+    pairSlots : {0 ws : Scope} -> Name -> Nat -> Term ws -> Term ws -> Core NatSet
+    pairSlots target ar a b = case (getFnArgs a, getFnArgs b) of
+      ((Ref _ (TyCon _) na, as), (Ref _ (TyCon _) nb, bs)) => do
+        fa <- toFullNames na
+        fb <- toFullNames nb
+        pure (if fa == target && fb == target && length as == ar && length bs == ar
+                then sameSlots 0 as bs NatSet.empty
+                else NatSet.empty)
+      _ => pure NatSet.empty
 
 public export
 isRelevantInType : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->

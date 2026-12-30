@@ -47,7 +47,7 @@ test("browser ESM imports the package and fetches its own Wasm", async t => {
   await new Promise(done => server.listen(0, "127.0.0.1", done))
   const { stdout } = await promisify(execFile)(chromium, [
     "--headless", "--disable-gpu", "--disable-background-networking", "--no-first-run", "--no-default-browser-check",
-    "--user-data-dir=" + isolated(t), "--dump-dom", "--virtual-time-budget=10000",
+    "--user-data-dir=" + isolated(t), "--use-mock-keychain", "--dump-dom", "--virtual-time-budget=10000",
     "http://127.0.0.1:" + server.address().port
   ], { timeout: 30_000 })
   assert.match(stdout, /<body>4295032856🎂<\/body>/)

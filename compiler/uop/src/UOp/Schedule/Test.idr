@@ -25,7 +25,7 @@ import UOp.Proofs.TargetProofs
 import UOp.Typed
 import UOp.Types
 import UOp.Pass.ArraysFuse
-import UOp.Pass.Pipeline.Steps
+import UOp.Pass.Body
 import UOp.Schedule.Spec
 import UOp.Schedule.Legality
 import UOp.Schedule.Apply
@@ -34,6 +34,7 @@ import UOp.Schedule.Contraction
 import UOp.Emit.GpuCommon
 import UOp.Emit.GpuBatch
 import UOp.Emit.GpuBatch.Oracle
+import UOp.Wire
 
 %default total
 
@@ -462,225 +463,426 @@ checkKernelProvenanceContract = do
     , assertEq "rowScale relaxed rejected" False (kernelOrderMatchesSpec rowScale (Grid (ProfMetal MetalM2) ReqElement (MkFpContract True True False False False)))
     , assertEq "relaxed dense rejected on strict grant" False (kernelOrderMatchesSpec relaxed (Grid (ProfPtx PtxSm86) ReqElement fpContractStrict)) ]
 
-checkGpuBatchAndControls : Tested (List String)
-checkGpuBatchAndControls = do
-  -- Build two checked functions with IDENTICAL local UOpIds and OPPOSITE
-  -- zero candidates (fn 1: rhs-zero -> code 1; fn 2: lhs-zero -> code 2)
-  -- using only `UOp.Schedule.Apply` checked constructors.
-  let mkAddZeroFn : String -> FnId -> Bool -> FnGraph
-      mkAddZeroFn name fid rhsZero =
-        { fnId := fid } $ arrayKernel name (FixedRows 4) [(TLArray 1 i32T, Borrow), (TLArray 1 i32T, Unique)] $
-          \[inBuf, outBuf], nRows => do
-            (r ** ix) <- gridAxis
-            let i = ix.counter
-            x   <- emitLoad i32T r inBuf i
-            z   <- int32 0 r
-            add <- if rhsZero then emitAlu AluAdd i32T r [x, z.ref]
-                              else emitAlu AluAdd i32T r [z.ref, x]
-            st  <- emitStore r outBuf i add
-            globalRange rootId r nRows ix [x, st] []
-      mkAddOneFn : String -> FnId -> FnGraph
-      mkAddOneFn name fid =
-        { fnId := fid } $ arrayKernel name (FixedRows 4) [(TLArray 1 i32T, Borrow), (TLArray 1 i32T, Unique)] $
-          \[inBuf, outBuf], nRows => do
-            (r ** ix) <- gridAxis
-            let i = ix.counter
-            x   <- emitLoad i32T r inBuf i
-            c1  <- int32 1 r
-            add <- emitAlu AluAdd i32T r [x, c1.ref]
-            st  <- emitStore r outBuf i add
-            globalRange rootId r nRows ix [x, st] []
-      mkChainFn : String -> FnId -> FnGraph
-      mkChainFn name fid =
-        { fnId := fid } $ arrayKernel name (FixedRows 4) [(TLArray 1 i32T, Borrow), (TLArray 1 i32T, Unique)] $
-          \[inBuf, outBuf], nRows => do
-            (r ** ix) <- gridAxis
-            let i = ix.counter
-            x  <- emitLoad i32T r inBuf i
-            z  <- int32 0 r
-            a1 <- emitAlu AluAdd i32T r [x, z.ref]
-            a2 <- emitAlu AluAdd i32T r [a1, z.ref]
-            a3 <- emitAlu AluAdd i32T r [a2, z.ref]
-            a4 <- emitAlu AluAdd i32T r [a3, z.ref]
-            a5 <- emitAlu AluAdd i32T r [a4, z.ref]
-            st <- emitStore r outBuf i a5
-            globalRange rootId r nRows ix [x, st] []
-      fn1 = mkAddZeroFn "add_zero_rhs" (idAt 1) True
+-- Every fixture maps four elements. The expression alone varies.
+vectorFn : Ty -> String -> FnId -> (RegionId -> UOpId -> BuildM UOpId) -> FnGraph
+vectorFn ty name fid expr =
+  { fnId := fid } $ arrayKernel name (FixedRows 4) [(TLArray 1 ty, Borrow), (TLArray 1 ty, Unique)] $
+    \[inBuf, outBuf], nRows => do
+      (r ** ix) <- gridAxis
+      x <- emitLoad ty r inBuf ix.counter
+      y <- expr r x
+      st <- emitStore r outBuf ix.counter y
+      globalRange rootId r nRows ix [x, st] []
+
+mkAddZeroFn : String -> FnId -> Bool -> FnGraph
+mkAddZeroFn name fid rhsZero = vectorFn i32T name fid $ \r, x => do
+  z <- int32 0 r
+  if rhsZero then emitAlu AluAdd i32T r [x, z.ref]
+             else emitAlu AluAdd i32T r [z.ref, x]
+
+addOneFn : FnGraph
+addOneFn = vectorFn i32T "add_one_untouched" (idAt 3) $ \r, x => do
+  c <- int32 1 r
+  emitAlu AluAdd i32T r [x, c.ref]
+
+mkChainNFn : String -> FnId -> Nat -> FnGraph
+mkChainNFn name fid more = vectorFn i32T name fid $ \r, x => do
+  z <- int32 0 r
+  let buildChain : Nat -> UOpId -> BuildM UOpId
+      buildChain Z cur = pure cur
+      buildChain (S k) cur = emitAlu AluAdd i32T r [cur, z.ref] >>= buildChain k
+  firstAdd <- emitAlu AluAdd i32T r [x, z.ref]
+  lastAdd <- buildChain more firstAdd
+  -- Exercise multiple uses of the first result as well as a deep chain.
+  emitAlu AluAdd i32T r [firstAdd, lastAdd]
+
+planHex, reqHex, bldHex : String
+planHex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+reqHex  = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+bldHex  = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+planHexAlt, reqHexAlt, bldHexAlt, testDst : String
+planHexAlt = "1111111111111111111111111111111111111111111111111111111111111111"
+reqHexAlt  = "2222222222222222222222222222222222222222222222222222222222222222"
+bldHexAlt  = "3333333333333333333333333333333333333333333333333333333333333333"
+testDst    = "/tmp/add_zero_out.uirm"
+
+mkPlanPin :
+  GpuProfileId -> FpContract -> String -> String -> String ->
+  Nat -> Nat -> String -> Tested InstalledPlanPin
+mkPlanPin prof grant pHex rHex bHex dispatches rowCount dst =
+  assertOk "verifyInstalledPlanPin"
+    (verifyInstalledPlanPin prof grant pHex rHex bHex dispatches rowCount
+       (expectedAddZeroH2dBytes rowCount) (expectedAddZeroD2hBytes rowCount) dst)
+
+mkExecReceipt :
+  GpuProfileId -> FpContract -> Bits64 -> String -> String -> String ->
+  Nat -> Nat -> Nat -> Double -> Double -> Nat -> Nat -> Bits64 -> Bits64 -> String
+mkExecReceipt tgt grant reg pHex rHex bHex ord dsp skip stSec enSec h2d d2h inH outH =
+  "[receipt] phase=execute target=" ++ show tgt
+    ++ " registry_id=" ++ hex16 reg
+    ++ " plan=" ++ pHex ++ " requests=" ++ rHex ++ " build=" ++ bHex
+    ++ " grant=" ++ show (fpCode grant)
+    ++ " dispatch_ordinal=" ++ show ord
+    ++ " dispatches=" ++ show dsp
+    ++ " skipped_empty=" ++ show skip
+    ++ " gpu_start_s=" ++ show stSec ++ " gpu_end_s=" ++ show enSec
+    ++ " compile_ms=0.100 h2d_ms=0.200 gpu_ms=500.000 d2h_ms=0.300 wall_ms=510.000"
+    ++ " h2d=" ++ show h2d ++ " d2h=" ++ show d2h
+    ++ " allocs=6 compiles=1 outputs=1/1"
+    ++ " inputs_hash=" ++ hex16 inH
+    ++ " outputs_hash=" ++ hex16 outH
+
+mkPrepReceipt :
+  GpuProfileId -> FpContract -> Bits64 -> String -> String -> String ->
+  Nat -> Nat -> Nat -> Nat -> Nat -> Bits64 -> Bits64 -> String
+mkPrepReceipt tgt grant reg pHex rHex bHex ord dsp skip h2d d2h inH outH =
+  "[receipt] phase=prepare target=" ++ show tgt
+    ++ " registry_id=" ++ hex16 reg
+    ++ " plan=" ++ pHex ++ " requests=" ++ rHex ++ " build=" ++ bHex
+    ++ " grant=" ++ show (fpCode grant)
+    ++ " dispatch_ordinal=" ++ show ord
+    ++ " dispatches=" ++ show dsp
+    ++ " skipped_empty=" ++ show skip
+    ++ " gpu_start_s=0.000000 gpu_end_s=0.000000"
+    ++ " compile_ms=0.100 h2d_ms=0.000 gpu_ms=0.000 d2h_ms=0.000 wall_ms=1.000"
+    ++ " h2d=" ++ show h2d ++ " d2h=" ++ show d2h
+    ++ " allocs=6 compiles=1 outputs=0/1"
+    ++ " inputs_hash=" ++ hex16 inH
+    ++ " outputs_hash=" ++ hex16 outH
+
+rowRange : Nat -> List Nat
+rowRange Z = []
+rowRange (S n) = [0 .. n]
+
+toTuple : AddZeroProposal -> (FnId, UOpId, UOpId, Bits32)
+toTuple p = (p.fnId, p.nodeId, p.survivingOperand, p.candidateBits)
+
+-- Keep each completion, proof and revision indexed by the same input and plan.
+record BatchTrial where
+  constructor Trial
+  source : UIRModule
+  link : LinkedProof PhPostArrays UOp.ExtSym.noImports source
+  cols : ColumnBatch 42 source
+  planPin : InstalledPlanPin
+  expected : ExpectedDispatchJob planPin 42 source
+  observed : ObservedDispatchReceipt
+  output : CompletedBatchOutput
+  completion : CheckedCompletion planPin 42 (planProfile planPin) source cols
+  edit : ValidatedAddZeroBatch UOp.ExtSym.noImports 42 (planProfile planPin) source
+
+trial : String -> Nat -> UIRModule -> Tested BatchTrial
+trial label ord source = do
+  lp <- assertOk (label ++ " link") (checkLinked PhPostArrays noImports source)
+  cols <- assertOk (label ++ " extract") (extractLinkedColumnBatch 42 lp)
+  slots <- evalAddZeroKernel cols
+  pin <- mkPlanPin (ProfMetal MetalM2) fpContractStrict planHex reqHex bldHex 1 (batchDefCount cols) testDst
+  job <- assertOk (label ++ " job") (expectedAddZeroJob pin 1 ord cols)
+  let completed = observeBatchOutput slots
+  obs <- assertOk (label ++ " receipt")
+           (parseRunnerReceipt (mkExecReceipt (ProfMetal MetalM2) fpContractStrict 1 planHex reqHex bldHex
+                                  ord 1 0 10.0 10.5 (planH2dBytes pin) (planD2hBytes pin)
+                                  (jobInputsHash job) (completedOutputsHash completed)))
+  checked <- assertOk (label ++ " complete") (checkCompletion job cols obs completed)
+  let decoded = checkedProposals checked
+  expect (label ++ " column oracle") (referenceAddZeroBatch cols) decoded
+  expect (label ++ " graph oracle") (referenceModuleAddZero lp) (map toTuple decoded)
+  edit <- assertOk (label ++ " validate") (validateProposalsForEditor source lp checked)
+  pure (Trial source lp cols pin job obs completed checked edit)
+
+edited : BatchTrial -> List FnGraph
+edited t = let (change ** _) = applyValidatedAddZero t.edit in (revisedModule t.source change).fns
+
+singleEdit : BatchTrial -> Tested FnGraph
+singleEdit t = case edited t of
+  [fg] => Right fg
+  _ => Left (Broken "expected a single edited function")
+
+forgedTrial : (t : BatchTrial) -> List Int32 ->
+              Tested (CheckedCompletion t.planPin 42 (planProfile t.planPin) t.source t.cols)
+forgedTrial t raws = do
+  let pin = t.planPin
+      job = t.expected
+      output = observeBatchOutput raws
+  obs <- assertOk "forged receipt"
+           (parseRunnerReceipt (mkExecReceipt (planProfile pin) (planGrant pin) (jobRegistryId job)
+                                  (planPlanDigest pin) (planRequestsDigest pin) (planBuildDigest pin)
+                                  (jobExpectedOrdinal job) 1 0 10.0 10.5
+                                  (planH2dBytes pin) (planD2hBytes pin)
+                                  (jobInputsHash job) (completedOutputsHash output)))
+  assertOk "forgery decodes structurally" (checkCompletion job t.cols obs output)
+
+compareI32 : String -> FnGraph -> FnGraph -> Tested String
+compareI32 label before after = do
+  x <- run before
+  y <- run after
+  assertEq ("eval equivalence " ++ label ++ " A/B") x y
+  where
+    run : FnGraph -> Tested (List Integer, List Integer)
+    run fn = [| MkPair (evalI32ArrayKernel fn [0, 1, -2147483648, 2147483647])
+                       (evalI32ArrayKernel fn [-1, 42, -42, 7]) |]
+
+checkMulti : Tested (List String)
+checkMulti = do
+  let fn1 = mkAddZeroFn "add_zero_rhs" (idAt 1) True
       fn2 = mkAddZeroFn "add_zero_lhs" (idAt 2) False
-      fn1Alt = mkAddZeroFn "add_zero_lhs_alt" (idAt 1) False
-      fn3 = mkAddOneFn  "add_one_untouched" (idAt 3)
-      fnChain = mkChainFn "add_zero_chain5" (idAt 4)
-      mod3 = MkUIRModule (idAt 1 ::: [idAt 2, idAt 3]) (boundAt 4) [] [] [fn1, fn2, fn3]
-      modAlt = MkUIRModule (idAt 1 ::: [idAt 2]) (boundAt 3) [] [] [fn1Alt, fn2]
-      modPair = MkUIRModule (idAt 1 ::: [idAt 2]) (boundAt 3) [] [] [fn1, fn2]
-      modChain = MkUIRModule (idAt 4 ::: []) (boundAt 5) [] [] [fnChain]
-      batchAdd0 = addZeroBatchGraph 37
-      batchUse  = useCountBatchGraph 37
-  lnk1 <- assertOk "check fn1" (checkLinked PhPostArrays noImports (kernelModule fn1 []))
-  lnk2 <- assertOk "check fn2" (checkLinked PhPostArrays noImports (kernelModule fn2 []))
-  lnk1Alt <- assertOk "check fn1Alt" (checkLinked PhPostArrays noImports (kernelModule fn1Alt []))
-  modLnk <- assertOk "check 3-fn module" (checkLinked PhPostArrays noImports mod3)
-  pairLnk <- assertOk "check 2-fn module" (checkLinked PhPostArrays noImports modPair)
-  altLnk <- assertOk "check alt 2-fn module" (checkLinked PhPostArrays noImports modAlt)
-  chainLnk <- assertOk "check chain5 module" (checkLinked PhPostArrays noImports modChain)
-  _    <- assertOk "check addZeroBatchGraph 37" (checkLinked PhPostArrays noImports (kernelModule batchAdd0 []))
-  _    <- assertOk "check useCountBatchGraph 37" (checkLinked PhPostArrays noImports (kernelModule batchUse []))
-  let ([(_, kc1)], [(_, kc2)], [(_, kc1Alt)]) = (batchBodies lnk1, batchBodies lnk2, batchBodies lnk1Alt)
-        | _ => Left (Broken "expected single checked bodies")
-      bodies = [(idAt 1, kc1), (idAt 2, kc2)]
-      bodiesAlt = [(idAt 1, kc1Alt), (idAt 2, kc2)]
-  batch <- assertOk "extract multi-fn column batch" (extractColumnBatch 42 bodies)
-  batchAlt <- assertOk "extract same-rev different-input batch" (extractColumnBatch 42 bodiesAlt)
-  batchRev43 <- assertOk "extract equal-size rev43 different-input batch" (extractColumnBatch 43 bodiesAlt)
-  modBatch <- assertOk "extract linked 3-fn batch" (extractLinkedColumnBatch 42 modLnk)
-  chainBatch <- assertOk "extract linked chain5 batch" (extractLinkedColumnBatch 42 chainLnk)
-  let oracle = referenceAddZeroBatch batch
-      oracleAlt = referenceAddZeroBatch batchAlt
-      oracleRev43 = referenceAddZeroBatch batchRev43
-      modOracle = referenceAddZeroBatch modBatch
-      chainOracle = referenceAddZeroBatch chainBatch
-  [p1, p2] <- pure oracle | _ => Left (Broken ("expected 2 proposals, got " ++ show (length oracle)))
-  [a1, a2] <- pure oracleAlt | _ => Left (Broken ("expected 2 alt proposals, got " ++ show (length oracleAlt)))
-  [mp1, mp2] <- pure modOracle | _ => Left (Broken ("expected 2 mod proposals, got " ++ show (length modOracle)))
-  let planHex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-      reqHex  = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-      bldHex  = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
-      job     = expectedAddZeroJob (ProfMetal MetalM2) 1 planHex reqHex bldHex batch
-      jobAlt  = expectedAddZeroJob (ProfMetal MetalM2) 1 planHex reqHex bldHex batchAlt
-      jobRev43 = expectedAddZeroJob (ProfMetal MetalM2) 1 planHex reqHex bldHex batchRev43
-      modJob  = expectedAddZeroJob (ProfMetal MetalM2) 1 planHex reqHex bldHex modBatch
-      chainJob = expectedAddZeroJob (ProfMetal MetalM2) 1 planHex reqHex bldHex chainBatch
-      rowRange : Nat -> List Nat
-      rowRange Z = []
-      rowRange (S n) = [0 .. n]
-      rawFor : Nat -> Int32
-      rawFor r = if r == p1.row then cast p1.candidateBits else if r == p2.row then cast p2.candidateBits else 0
-      rawAltFor : Nat -> Int32
-      rawAltFor r = if r == a1.row then cast a1.candidateBits else if r == a2.row then cast a2.candidateBits else 0
-      rawOk   = map rawFor (rowRange batch.defCount)
-      rawAlt  = map rawAltFor (rowRange batchAlt.defCount)
-      rawSent = map (\r => if r == p1.row then noWriteSentinel else rawFor r) (rowRange batch.defCount)
-      rawBad  = map (\r => if r == p1.row then the Int32 9 else rawFor r) (rowRange batch.defCount)
-      modRaw : List Int32
-      modRaw  = map (\r => if r == mp1.row then cast mp1.candidateBits else if r == mp2.row then cast mp2.candidateBits else 0)
-                    (rowRange modBatch.defCount)
-      chainRaw = map (\r => maybe (the Int32 0) (cast . (.candidateBits)) (find (\p => p.row == r) chainOracle))
-                     (rowRange chainBatch.defCount)
-      completedOk    = observeBatchOutput rawOk
-      completedAlt   = observeBatchOutput rawAlt
-      completedSent  = observeBatchOutput rawSent
-      completedMod   = observeBatchOutput modRaw
-      completedChain = observeBatchOutput chainRaw
-      obsOk  = MkObservedDispatchReceipt (ProfMetal MetalM2) 1 planHex reqHex bldHex 1 1 10.0 10.5
-                 job.h2dBytes job.d2hBytes 1 1 job.inputsHash completedOk.outputsHash
-      obsAlt = MkObservedDispatchReceipt (ProfMetal MetalM2) 1 planHex reqHex bldHex 4 1 13.0 13.5
-                 jobRev43.h2dBytes jobRev43.d2hBytes 1 1 jobRev43.inputsHash completedAlt.outputsHash
-      obsSent : ObservedDispatchReceipt
-      obsSent = { outputsHash := completedSent.outputsHash } obsOk
-      obsMod = MkObservedDispatchReceipt (ProfMetal MetalM2) 1 planHex reqHex bldHex 2 1 11.0 11.5
-                 modJob.h2dBytes modJob.d2hBytes 1 1 modJob.inputsHash completedMod.outputsHash
-      obsChain = MkObservedDispatchReceipt (ProfMetal MetalM2) 1 planHex reqHex bldHex 3 1 12.0 12.5
-                   chainJob.h2dBytes chainJob.d2hBytes 1 1 chainJob.inputsHash completedChain.outputsHash
-      zeroOrd : ObservedDispatchReceipt
-      zeroOrd = { dispatchOrdinal := 0 } obsOk
-      badTime : ObservedDispatchReceipt
-      badTime = { gpuEndSec := 9.0 } obsOk
-      badDev : ObservedDispatchReceipt
-      badDev = { deviceTarget := ProfPtx PtxSm86 } obsOk
-      forgedFn : AddZeroProposal
-      forgedFn = { fnId := idAt 2 } p1
-      forgedBits : AddZeroProposal
-      forgedBits = { candidateBits := 2 } p1
-      forgedNode : AddZeroProposal
-      forgedNode = { nodeId := idAt 99 } p1
-      crossBatch : ColumnBatch
-      crossBatch = case Arr.checkIndex (S batch.defCount) p1.row of
-        Nothing => batch
-        Just fi => { lhsRow := Array.Core.update batch.lhsRow [<fi] (cast p2.row) } batch
-      rcptLine = "[receipt] phase=execute target=metal-m2-max registry_id=0x1 plan=" ++ planHex
-                   ++ " requests=" ++ reqHex ++ " build=" ++ bldHex
-                   ++ " dispatch_ordinal=1 dispatches=1 skipped_empty=0"
-                   ++ " gpu_start_s=10.000000 gpu_end_s=10.500000 gpu_ms=500.000 wall_ms=510.000"
-                   ++ " h2d=" ++ show job.h2dBytes ++ " d2h=" ++ show job.d2hBytes
-                   ++ " allocs=6 compiles=1 outputs=1/1"
-                   ++ " inputs_hash=" ++ hex16 job.inputsHash
-                   ++ " outputs_hash=" ++ hex16 completedOk.outputsHash
+  let fn3 = addOneFn
+  let mod3 = MkUIRModule (idAt 1 ::: [idAt 2, idAt 3]) (boundAt 4) [] [] [fn1, fn2, fn3]
+  let modEmpty = MkUIRModule (idAt 3 ::: []) (boundAt 4) [] [] [fn3]
+  m3 <- trial "3-fn" 2 mod3
+  e <- trial "empty" 5 modEmpty
+  let modAcc = validatedAccounting m3.edit
+      emptyAcc = validatedAccounting e.edit
+      modBodyRev = validatedRevision m3.edit
+      emptyBodyRev = validatedRevision e.edit
+  [efn1, efn2, efn3] <- pure (edited m3) | _ => Left (Broken "expected 3 edited functions")
+  efnEmpty <- singleEdit e
+  let i32VecA : List Integer = [0, 1, -2147483648, 2147483647]
+  ev1BeforeA <- evalI32ArrayKernel fn1 i32VecA
+  ev3BeforeA <- evalI32ArrayKernel fn3 i32VecA
+  traverse id
+    [ assertEq "independent graph oracle matches 3-fn batch" 2 (length (checkedProposals m3.completion))
+    , assertEq "independent graph oracle matches empty-result batch" [] (checkedProposals e.completion)
+    , assertEq "valid empty result yields 0 proposals and preserves function" (0, length fn3.nodes) ((validatedAccounting e.edit).inputEdges, length efnEmpty.nodes)
+    , assertEq "mod3 accounting separates edges, visits, rebuilds, untouched, pending, and node delta"
+        (the (List Nat) [2, 2, 2, 1, 2, minus modAcc.inputNodeCount 2])
+        [modAcc.inputEdges, modAcc.editMetrics.inputEdgeVisits, modAcc.editMetrics.bodyRebuilds, modAcc.untouchedBodies, length modBodyRev.pending, modAcc.outputNodeCount]
+    , assertEq "modEmpty accounting records 0 edges, 0 visits, 0 rebuilds, 1 untouched, 0 pending"
+        (the (List Nat) [0, 0, 0, 1, 0, emptyAcc.inputNodeCount])
+        [emptyAcc.inputEdges, emptyAcc.editMetrics.inputEdgeVisits, emptyAcc.editMetrics.bodyRebuilds, emptyAcc.untouchedBodies, length emptyBodyRev.pending, emptyAcc.outputNodeCount]
+    , compareI32 "fn1" fn1 efn1
+    , compareI32 "fn2" fn2 efn2
+    , compareI32 "fn3" fn3 efn3
+    , assertEq "eval negative oracle: fn3 differs from fn1 on i32VecA" False (ev3BeforeA == ev1BeforeA)
+    , assertEq "BodyLaw editor drops 1 AluAdd from fn1" (minus (length fn1.nodes) 1) (length efn1.nodes)
+    , assertEq "BodyLaw editor drops 1 AluAdd from fn2" (minus (length fn2.nodes) 1) (length efn2.nodes)
+    , assertEq "BodyLaw editor preserves untouched fn3" (length fn3.nodes) (length efn3.nodes) ]
+
+checkTypes : Tested (List String)
+checkTypes = do
+  let fnFloat = vectorFn TF64 "fadd_zero_unsafe" (idAt 5) $ \r, x => do
+        z <- emitFloatBits TF64 f64PosZeroBits r
+        emitAlu AluFAdd TF64 r [x, z]
+      fnU32 = vectorFn (TInt W32 Unsigned) "add_zero_u32" (idAt 6) $ \r, x => do
+        z <- emitU32 0 r
+        emitAlu AluAdd (TInt W32 Unsigned) r [x, z]
+  let modFloat = MkUIRModule (idAt 5 ::: []) (boundAt 6) [] [] [fnFloat]
+      modU32 = MkUIRModule (idAt 6 ::: []) (boundAt 7) [] [] [fnU32]
+      u32Vec  : List Integer = [0, 1, 2147483647, 4294967295]
+      f64Vec  : List Bits64  = [f64NegZeroBits, f64PosZeroBits, 0x3FF0000000000000, 0xBFF0000000000000]
+  f <- trial "float" 6 modFloat
+  u <- trial "unsigned" 7 modU32
+  efnU32 <- singleEdit u
+  -- Forge just the actual floating add's slot. Other nodes and arguments
+  -- must stay untouched so the completion reaches the semantic validator.
+  [add] <- pure (filter (\n => n.instr == InstAlu AluFAdd) fnFloat.nodes)
+    | _ => Left (Broken "expected a single floating add")
+  let slot : Nat -> Int32
+      slot r = case vecAt r (batchRowMeta f.cols) of
+        Just row => if row.defId == add.nodeId then 1 else 0
+        Nothing => 0
+  forgedFloat <- forgedTrial f (map slot (rowRange (batchDefCount f.cols)))
+  [p] <- pure (checkedProposals forgedFloat) | _ => Left (Broken "expected one forged floating add")
+  expect "forged slot selects the floating add" add.nodeId p.nodeId
+  evU32Before  <- evalU32ArrayKernel fnU32 u32Vec
+  evU32After   <- evalU32ArrayKernel efnU32 u32Vec
+  evFloatOut   <- evalF64ArrayKernel fnFloat f64Vec
+  floatSlot0   <- maybe (Left (Broken "missing float output slot 0")) Right (head' evFloatOut)
+  traverse id
+    [ assertEq "float fadd +0.0 produces 0 proposals across column and graph oracles" ([], 0) ((checkedProposals f.completion), (validatedAccounting f.edit).inputEdges)
+    , assertEq "independent graph oracle matches u32 add-zero batch" 1 (length (checkedProposals u.completion))
+    , assertEq "u32 BodyLaw editor drops 1 unsigned AluAdd" (minus (length fnU32.nodes) 1) (length efnU32.nodes)
+    , assertEq "eval equivalence fnU32" evU32Before evU32After
+    , assertEq "eval TF64 -0.0 + +0.0 yields +0.0 (not -0.0)" (f64PosZeroBits, False) (floatSlot0, floatSlot0 == f64NegZeroBits)
+    , assertErr "forged float fadd proposal rejected by CheckedBody issuer" (\case BatchVerify _ => True; _ => False)
+        (validateProposalsForEditor f.source f.link forgedFloat) ]
+
+checkParallel : Tested (List String)
+checkParallel = do
+  let fnPar = vectorFn i32T "add_zero_parallel" (idAt 7) $ \r, x => do
+        z <- int32 0 r
+        u <- emitAlu AluAdd i32T r [x, z.ref]
+        v <- emitAlu AluAdd i32T r [x, z.ref]
+        emitAlu AluAdd i32T r [u, v]
+  let modPar = MkUIRModule (idAt 7 ::: []) (boundAt 8) [] [] [fnPar]
+  t <- trial "parallel" 8 modPar
+  Just cbPar <- pure (linkedBody t.link (idAt 7)) | Nothing => Left (Broken "missing checked parallel body")
+  efnPar <- singleEdit t
+  let parDecoded = checkedProposals t.completion
+  [parU, parV] <- pure (checkedProposals t.completion) | _ => Left (Broken ("expected 2 parallel proposals, got " ++ show (length (checkedProposals t.completion))))
+  let parUId = parU.nodeId
+      parVId = parV.nodeId
+      parXId = parU.survivingOperand
+      parReqValid   = [MkAddZeroRequest parUId parXId, MkAddZeroRequest parVId parXId]
+      parReqStale1  = [MkAddZeroRequest parUId parXId, MkAddZeroRequest parVId parUId]
+      parReqStale2  = [MkAddZeroRequest parVId parUId, MkAddZeroRequest parUId parXId]
+      parWrongSideRaw = map (\r => if r == parV.row then the Int32 2 else if r == parU.row then the Int32 1 else 0)
+                            (rowRange (batchDefCount t.cols))
+  checkedParWrong <- forgedTrial t parWrongSideRaw
+  parIssuerOk <- assertOk "admitAddZeroBatch parallel valid [(u,x),(v,x)]" (admitAddZeroBatch cbPar parReqValid)
+  (parEditRev ** _) <- assertOk "editAddZeroBatch parallel valid [(u,x),(v,x)]" (editAddZeroBatch PhPostArrays t.source t.link (\_ => parReqValid))
+  let parSumRewritten = any (\nd => nd.instr == InstAlu AluAdd && nd.src == [parXId, parXId]) efnPar.nodes
+      parIssuerSumRewritten = any (\nd => nd.instr == InstAlu AluAdd && nd.src == [parXId, parXId]) parIssuerOk.after.nodes
+      parEditSumRewritten = case parEditRev.bodies of
+        [fg] => any (\nd => nd.instr == InstAlu AluAdd && nd.src == [parXId, parXId]) fg.nodes
+        _    => False
+  traverse id
+    [ compareI32 "fnPar" fnPar efnPar
+    , assertEq "parallel both u and v add x" (parXId, parXId) (parU.survivingOperand, parV.survivingOperand)
+    , assertEq "parallel GPU raw pairs match [(u,x),(v,x)]" [(parUId, parXId), (parVId, parXId)] (map (\p => (p.nodeId, p.survivingOperand)) parDecoded)
+    , assertEq "parallel single-pass issuer and GPU editor rewrite s to [x,x]" (True, True, True) (parIssuerSumRewritten, parEditSumRewritten, parSumRewritten)
+    , assertEq "parallel editor drops 2 nodes" (minus (length fnPar.nodes) 2) (length efnPar.nodes)
+    , assertErr "admitAddZeroBatch rejects parallel stale [(u,x),(v,u)]" (const True) (admitAddZeroBatch cbPar parReqStale1)
+    , assertErr "admitAddZeroBatch rejects parallel stale [(v,u),(u,x)]" (const True) (admitAddZeroBatch cbPar parReqStale2)
+    , assertErr "editAddZeroBatch rejects parallel stale [(u,x),(v,u)]" (const True) (editAddZeroBatch PhPostArrays t.source t.link (\_ => parReqStale1))
+    , assertErr "editAddZeroBatch rejects parallel stale [(v,u),(u,x)]" (const True) (editAddZeroBatch PhPostArrays t.source t.link (\_ => parReqStale2))
+    , assertErr "GPU validator rejects parallel wrong-side slot" (\case BatchVerify _ => True; _ => False)
+        (validateProposalsForEditor t.source t.link checkedParWrong) ]
+
+checkChain2 : Tested (List String)
+checkChain2 = do
+  let fnChain2 = vectorFn i32T "add_zero_chain2" (idAt 8) $ \r, x => do
+        z <- int32 0 r
+        u <- emitAlu AluAdd i32T r [x, z.ref]
+        emitAlu AluAdd i32T r [u, z.ref]
+  let modChain2 = MkUIRModule (idAt 8 ::: []) (boundAt 9) [] [] [fnChain2]
+  t <- trial "chain2" 9 modChain2
+  Just cbChain2 <- pure (linkedBody t.link (idAt 8)) | Nothing => Left (Broken "missing checked chain2 body")
+  efnChain2 <- singleEdit t
+  let chain2Decoded = checkedProposals t.completion
+  [c2U, c2V] <- pure (checkedProposals t.completion) | _ => Left (Broken ("expected 2 chain2 proposals, got " ++ show (length (checkedProposals t.completion))))
+  let c2UId  = c2U.nodeId
+      c2VId  = c2V.nodeId
+      c2XId  = c2U.survivingOperand
+      c2ReqFwd      = [MkAddZeroRequest c2UId c2XId, MkAddZeroRequest c2VId c2UId]
+      c2ReqRev      = [MkAddZeroRequest c2VId c2UId, MkAddZeroRequest c2UId c2XId]
+      c2ReqPrem1    = [MkAddZeroRequest c2VId c2XId]
+      c2ReqPrem2    = [MkAddZeroRequest c2UId c2XId, MkAddZeroRequest c2VId c2XId]
+  c2IssuerFwd <- assertOk "admitAddZeroBatch chain2 raw forward [(u,x),(v,u)]" (admitAddZeroBatch cbChain2 c2ReqFwd)
+  c2IssuerRev <- assertOk "admitAddZeroBatch chain2 raw reversed [(v,u),(u,x)]" (admitAddZeroBatch cbChain2 c2ReqRev)
+  (c2EditFwd ** _) <- assertOk "editAddZeroBatch chain2 raw forward" (editAddZeroBatch PhPostArrays t.source t.link (\_ => c2ReqFwd))
+  (c2EditRev ** _) <- assertOk "editAddZeroBatch chain2 raw reversed" (editAddZeroBatch PhPostArrays t.source t.link (\_ => c2ReqRev))
+  let chain2StoreRewritten = any (\nd => nd.instr == InstStore && elem c2XId nd.src) efnChain2.nodes
+      chain2NoUV = all (\nd => nd.nodeId /= c2UId && nd.nodeId /= c2VId) efnChain2.nodes
+  traverse id
+    [ compareI32 "fnChain2" fnChain2 efnChain2
+    , assertEq "chain2 raw GPU pairs preserve [(u,x),(v,u)] (not premature (v,x))" [(c2UId, c2XId), (c2VId, c2UId)] (map (\p => (p.nodeId, p.survivingOperand)) chain2Decoded)
+    , assertEq "chain2 issuer forward and reversed produce identical node list" True (c2IssuerFwd.after.nodes == c2IssuerRev.after.nodes)
+    , assertEq "chain2 editAddZeroBatch forward and reversed produce identical bodies" True (c2EditFwd.bodies == c2EditRev.bodies)
+    , assertEq "chain2 GPU editor drops u and v and rewrites store operand to x" (minus (length fnChain2.nodes) 2, True, True) (length efnChain2.nodes, chain2NoUV, chain2StoreRewritten)
+    , assertErr "admitAddZeroBatch rejects chain2 premature [(v,x)]" (const True) (admitAddZeroBatch cbChain2 c2ReqPrem1)
+    , assertErr "admitAddZeroBatch rejects chain2 premature [(u,x),(v,x)]" (const True) (admitAddZeroBatch cbChain2 c2ReqPrem2)
+    , assertErr "editAddZeroBatch rejects chain2 premature [(v,x)]" (const True) (editAddZeroBatch PhPostArrays t.source t.link (\_ => c2ReqPrem1))
+    , assertErr "editAddZeroBatch rejects chain2 premature [(u,x),(v,x)]" (const True) (editAddZeroBatch PhPostArrays t.source t.link (\_ => c2ReqPrem2)) ]
+
+checkChains : Tested (List String)
+checkChains = do
+  let fnChain = mkChainNFn "add_zero_chain5" (idAt 4) 4
+      fnChain16 = mkChainNFn "add_zero_chain16" (idAt 9) 15
+  let modChain = MkUIRModule (idAt 4 ::: []) (boundAt 5) [] [] [fnChain]
+      modChain16 = MkUIRModule (idAt 9 ::: []) (boundAt 10) [] [] [fnChain16]
+  t5 <- trial "chain5" 3 modChain
+  t16 <- trial "chain16" 10 modChain16
+  let chainOracle = referenceAddZeroBatch t5.cols
+      chain16Oracle = referenceAddZeroBatch t16.cols
+      chain16Decoded = checkedProposals t16.completion
+      chainAcc = validatedAccounting t5.edit
+      chain16Acc = validatedAccounting t16.edit
+      chainBodyRev = validatedRevision t5.edit
+      chain16BodyRev = validatedRevision t16.edit
+  efnChain <- singleEdit t5
+  efnChain16 <- singleEdit t16
+  [chHead] <- pure (take 1 chainOracle) | _ => Left (Broken "expected non-empty chain5 proposals")
+  [ch16Head] <- pure (take 1 chain16Oracle) | _ => Left (Broken "expected non-empty chain16 proposals")
+  let chXId  = chHead.survivingOperand
+      ch16XId = ch16Head.survivingOperand
+      ch16ReqFwd    = map (\p => MkAddZeroRequest p.nodeId p.survivingOperand) chain16Decoded
+      ch16ReqRev    = reverse ch16ReqFwd
+  (ch16CpuFwd ** _) <- assertOk "editAddZeroBatch chain16 raw forward" (editAddZeroBatch PhPostArrays t16.source t16.link (\_ => ch16ReqFwd))
+  (ch16CpuRev ** _) <- assertOk "editAddZeroBatch chain16 raw reversed" (editAddZeroBatch PhPostArrays t16.source t16.link (\_ => ch16ReqRev))
+  let chain5SumRewritten = any (\nd => nd.instr == InstAlu AluAdd && nd.src == [chXId, chXId]) efnChain.nodes
+      chain16SumRewritten = any (\nd => nd.instr == InstAlu AluAdd && nd.src == [ch16XId, ch16XId]) efnChain16.nodes
+  traverse id
+    [ compareI32 "fnChain5" fnChain efnChain
+    , compareI32 "fnChain16" fnChain16 efnChain16
+    , assertEq "independent graph oracle matches chain5 batch" 5 (length (checkedProposals t5.completion))
+    , assertEq "chain5 oracle found all 5 add-zero nodes" 5 (length chainOracle)
+    , assertEq "chain5 single-pass LawAddZeroBatch rewrites both a1 and a5 directly to x" True chain5SumRewritten
+    , assertEq "chain16 oracle and graph oracle agree" 16 (length (checkedProposals t16.completion))
+    , assertEq "chain16 single-pass edit rewrites both firstAdd and lastAdd directly to x" True chain16SumRewritten
+    , assertEq "chain16 GPU vs CPU forward vs reversed bodies identical" (True, True) (ch16CpuFwd.bodies == chain16BodyRev.bodies, ch16CpuFwd.bodies == ch16CpuRev.bodies)
+    , assertEq "chain5 accounting records 5 edges, 5 visits, 1 rebuild, 0 untouched, 1 pending"
+        (the (List Nat) [5, 5, 1, 0, 1, minus chainAcc.inputNodeCount 5])
+        [chainAcc.inputEdges, chainAcc.editMetrics.inputEdgeVisits, chainAcc.editMetrics.bodyRebuilds, chainAcc.untouchedBodies, length chainBodyRev.pending, chainAcc.outputNodeCount]
+    , assertEq "chain16 accounting records 16 edges, 16 visits (never quadratic 136), 1 rebuild, 0 untouched, 1 pending"
+        (the (List Nat) [16, 16, 1, 0, 1, 1, 1, minus chain16Acc.inputNodeCount 16])
+        [chain16Acc.inputEdges, chain16Acc.editMetrics.inputEdgeVisits, chain16Acc.editMetrics.bodyRebuilds, chain16Acc.untouchedBodies, length chain16BodyRev.pending, length ch16CpuFwd.pending, length ch16CpuRev.pending, chain16Acc.outputNodeCount]
+    , assertEq "BodyLaw editor drops 5 chained AluAdds in one pass" (minus (length fnChain.nodes) 5) (length efnChain.nodes) ]
+
+receiptChecks : BatchTrial -> Tested (List String)
+receiptChecks t = do
+  let pin = t.planPin
+      job = t.expected
+      batch = t.cols
+      completedOk = t.output
+      outH = completedOutputsHash completedOk
+      h2d = planH2dBytes pin
+      d2h = planD2hBytes pin
+      inH = jobInputsHash job
+      rcptLine = mkExecReceipt (ProfMetal MetalM2) fpContractStrict 1 planHex reqHex bldHex
+                   (jobExpectedOrdinal job) 1 0 10.0 10.5 h2d d2h inH outH
       rcptMissingHash = "[receipt] phase=execute target=metal-m2-max registry_id=0x1 plan=" ++ planHex
                           ++ " requests=" ++ reqHex ++ " build=" ++ bldHex
-                          ++ " dispatch_ordinal=1 dispatches=1 skipped_empty=0"
-                          ++ " gpu_start_s=10.000000 gpu_end_s=10.500000 gpu_ms=500.000 wall_ms=510.000"
-                          ++ " h2d=" ++ show job.h2dBytes ++ " d2h=" ++ show job.d2hBytes
+                          ++ " grant=0 dispatch_ordinal=1 dispatches=1 skipped_empty=0"
+                          ++ " gpu_start_s=10.000000 gpu_end_s=10.500000"
+                          ++ " compile_ms=0.100 h2d_ms=0.200 gpu_ms=500.000 d2h_ms=0.300 wall_ms=510.000"
+                          ++ " h2d=" ++ show h2d ++ " d2h=" ++ show d2h
                           ++ " allocs=6 compiles=1 outputs=1/1"
-      prepOnlyLine = "[receipt] phase=prepare target=metal-m2-max registry_id=0x1 plan=" ++ planHex
-                       ++ " requests=" ++ reqHex ++ " build=" ++ bldHex
-                       ++ " dispatch_ordinal=0 dispatches=0 skipped_empty=0"
-                       ++ " gpu_start_s=0.000000 gpu_end_s=0.000000 gpu_ms=0.000 wall_ms=1.000"
-                       ++ " h2d=0 d2h=0 allocs=6 compiles=1 outputs=0/1"
-                       ++ " inputs_hash=0x0000000000000000 outputs_hash=0x0000000000000000"
-      zeroDspLine = "[receipt] phase=execute target=metal-m2-max registry_id=0x1 plan=" ++ planHex
-                      ++ " requests=" ++ reqHex ++ " build=" ++ bldHex
-                      ++ " dispatch_ordinal=1 dispatches=0 skipped_empty=1"
-                      ++ " gpu_start_s=10.000000 gpu_end_s=10.500000 gpu_ms=0.000 wall_ms=1.000"
-                      ++ " h2d=0 d2h=0 allocs=0 compiles=0 outputs=1/1"
-                      ++ " inputs_hash=" ++ hex16 job.inputsHash
-                      ++ " outputs_hash=" ++ hex16 completedOk.outputsHash
-      prepMeta = preparedBatchMeta (ProfMetal MetalM2) batch
-      badPrepMeta = unlines
-        [ preparedMetaHeader
-        , joinBy "\t" [ show prepMeta.revisionId, show prepMeta.deviceTarget, show prepMeta.rowCount
-                      , show prepMeta.h2dBytes, show prepMeta.d2hBytes, hex16 prepMeta.inputsHash
-                      , hex16 prepMeta.batchDigest, "ReqElement", "strict", "EXECUTED" ] ]
-      sample  = MkCrossoverSample 37 True 100.0 10.0 25000.0 150.0 20.0 10.0 50.0 30.0
-  decoded <- assertOk "decode valid add-zero proposals" (decodeProposals batch completedOk.rawSlots)
-  decodedAlt <- assertOk "decode alt add-zero proposals" (decodeProposals batchAlt completedAlt.rawSlots)
-  modDecoded <- assertOk "decode linked 3-fn proposals" (decodeProposals modBatch completedMod.rawSlots)
-  validated <- assertOk "A5 validate multi-fn proposals" (validateProposalsForEditor pairLnk job obsOk completedOk batch decoded)
-  modVal <- assertOk "A5 validate linked 3-fn proposals" (validateProposalsForEditor modLnk modJob obsMod completedMod modBatch modDecoded)
-  chainVal <- assertOk "A5 validate chain5 proposals" (validateProposalsForEditor chainLnk chainJob obsChain completedChain chainBatch chainOracle)
-  (editedMod ** _) <- assertOk "applyValidatedAddZero 3-fn module" (applyValidatedAddZero mod3 modLnk modVal)
-  (editedChainMod ** _) <- assertOk "applyValidatedAddZero chain5 module" (applyValidatedAddZero modChain chainLnk chainVal)
-  [efn1, efn2, efn3] <- pure editedMod.fns | _ => Left (Broken "expected 3 edited functions")
-  [efnChain] <- pure editedChainMod.fns | _ => Left (Broken "expected 1 edited chain function")
+      rcptUnknownKey = rcptLine ++ " extra=1"
+      prepOnlyLine = mkPrepReceipt (ProfMetal MetalM2) fpContractStrict 1 planHex reqHex bldHex 0 0 0 0 0 0 0
+      stalePrepBuild = mkPrepReceipt (ProfMetal MetalM2) fpContractStrict 1 planHex reqHex planHex 0 0 0 0 0 0 0
+      badPrepOrd = mkPrepReceipt (ProfMetal MetalM2) fpContractStrict 1 planHex reqHex bldHex 1 0 0 0 0 0 0
+      badPrepH2d = mkPrepReceipt (ProfMetal MetalM2) fpContractStrict 1 planHex reqHex bldHex 0 0 0 4 0 0 0
+      badPrepGrant = mkPrepReceipt (ProfMetal MetalM2) (MkFpContract True True False False False) 1 planHex reqHex bldHex 0 0 0 0 0 0 0
+      zeroDspLine = mkExecReceipt (ProfMetal MetalM2) fpContractStrict 1 planHex reqHex bldHex 1 0 1 10.0 10.5 0 0 inH outH
+      twoDspLine = mkExecReceipt (ProfMetal MetalM2) fpContractStrict 1 planHex reqHex bldHex 1 2 0 10.0 10.5 h2d d2h inH outH
+      skipLine = mkExecReceipt (ProfMetal MetalM2) fpContractStrict 1 planHex reqHex bldHex 1 1 1 10.0 10.5 h2d d2h inH outH
+      jobText : Nat -> Bits64 -> Bits64 -> String -> String
+      jobText rows inputs digest status = unlines
+        [ expectedJobHeader
+        , joinBy "\t" [ show (jobRevisionId job), show (planProfile pin), show (fpCode (planGrant pin))
+                      , hex16 (jobRegistryId job), show (jobExpectedOrdinal job), show (planDispatches pin)
+                      , planPlanDigest pin, planRequestsDigest pin, planBuildDigest pin
+                      , show rows, show h2d, show d2h
+                      , hex16 inputs, hex16 digest, planDestination pin, status ] ]
+      n = planRowCount pin
+      dig = jobBatchDigest job
+      badJobExecuted = jobText n inH dig "EXECUTED"
+      badJobRows = jobText (S n) inH dig "PREPARED_UNRUN"
   parsedRcpt <- assertOk "parse valid runner receipt" (parseRunnerReceipt (prepOnlyLine ++ "\n" ++ rcptLine ++ "\n"))
-  parsedJob <- assertOk "roundtrip expected job TSV" (parseExpectedJobTsv (formatExpectedJobTsv job))
-  parsedMeta <- assertOk "roundtrip prepared batch meta TSV" (parsePreparedMetaTsv (formatPreparedMetaTsv prepMeta))
-  diffEq <- assertOk "linear merge equal" (compareProposals decoded oracle)
-  diffSameRow <- assertOk "linear merge same-row disagreement" (compareProposals [forgedNode, p2] oracle)
-  diffOm <- assertOk "linear merge omission" (compareProposals (drop 1 decoded) oracle)
-  let chainRoot = map (.survivingOperand) (head' chainOracle)
-      chainAllFlat = case validatedForFn chainVal (idAt 4) of
-        Nothing => False
-        Just c  => c.substCount == 5 && all (\p => lookupFinalSurvivor c p.nodeId == chainRoot) chainOracle
+  parsedTwo <- assertOk "parse dispatches=2 receipt" (parseRunnerReceipt twoDspLine)
+  parsedSkip <- assertOk "parse skipped_empty=1 receipt" (parseRunnerReceipt skipLine)
+  parsedJob <- assertOk "roundtrip bound expected job TSV" (parseBoundExpectedJobTsv t.planPin batch (formatExpectedJobTsv job))
+  pinOtherDevice <- mkPlanPin (ProfMetal (MetalFamily Apple10)) fpContractStrict planHex reqHex bldHex 1 n testDst
+  pinOtherDst <- mkPlanPin (ProfMetal MetalM2) fpContractStrict planHex reqHex bldHex 1 (batchDefCount batch) "/tmp/other.uirm"
   traverse id
-    [ assertEq "two functions keep distinct fnIds and opposite codes" (idAt 1, 1, idAt 2, 2, True) (p1.fnId, p1.candidateBits, p2.fnId, p2.candidateBits, p1.nodeId == p2.nodeId)
-    , assertEq "oracle matches decoded multi-fn add-zero batch" oracle decoded
-    , assertEq "A5 validated count matches" 2 (validatedCount validated)
-    , assertEq "chain5 oracle found all 5 add-zero nodes" 5 (length chainOracle)
-    , assertEq "chain5 resolveChainST flattened all 5 survivors directly to x" True chainAllFlat
-    , assertEq "checked editor drops 5 chained AluAdds in one pass" (minus (length fnChain.nodes) 5) (length efnChain.nodes)
-    , assertEq "checked editor drops 1 AluAdd from fn1" (minus (length fn1.nodes) 1) (length efn1.nodes)
-    , assertEq "checked editor drops 1 AluAdd from fn2" (minus (length fn2.nodes) 1) (length efn2.nodes)
-    , assertEq "checked editor preserves untouched fn3" (length fn3.nodes) (length efn3.nodes)
-    , assertErr "validateProposalsForEditor rejects zero dispatch" (\case BatchMissingDispatch => True; _ => False)
-        (validateProposalsForEditor modLnk modJob ({ dispatchOrdinal := 0 } obsMod) completedMod modBatch modDecoded)
-    , assertErr "validateProposalsForEditor rejects wrong device" (\case BatchWrongDevice _ _ => True; _ => False)
-        (validateProposalsForEditor modLnk modJob ({ deviceTarget := ProfPtx PtxSm86 } obsMod) completedMod modBatch modDecoded)
-    , assertErr "validateProposalsForEditor rejects stale revision" (\case BatchStaleRevision 42 41 => True; _ => False)
-        (validateProposalsForEditor modLnk modJob obsMod completedMod ({ revisionId := 41 } modBatch) modDecoded)
-    , assertErr "validateProposalsForEditor rejects forged candidateBits" (\case BatchInvalidProposal _ _ => True; _ => False)
-        (validateProposalsForEditor modLnk modJob obsMod completedMod modBatch [{ candidateBits := 2 } mp1])
-    , assertErr "validateProposalsForEditor rejects non-canonical row order" (\case BatchNonCanonicalRow _ _ => True; _ => False)
-        (validateProposalsForEditor pairLnk job obsOk completedOk batch [p2, p1])
-    , assertEq "zero false positives" [] diffEq.falsePositives
-    , assertEq "zero omissions" [] diffEq.omissions
-    , assertEq "same-row false positive surfaced" 1 (length diffSameRow.falsePositives)
-    , assertEq "same-row omission surfaced" 1 (length diffSameRow.omissions)
-    , assertEq "omission surfaced" 1 (length diffOm.omissions)
-    , assertErr "linear merge rejects duplicate row" (\case BatchDuplicateRow _ => True; _ => False)
-        (compareProposals (forgedNode :: decoded) oracle)
-    , assertErr "linear merge rejects non-canonical row order" (\case BatchNonCanonicalRow _ _ => True; _ => False)
-        (compareProposals [p2, p1] oracle)
-    , "PASS: parsed runner fixture satisfies completion contract" <$ assertOk "parsed runner receipt passes verifyDispatchCompletion" (verifyDispatchCompletion job batch parsedRcpt completedOk)
+    [ assertErr "stale prepare/execute build digest rejected" (\case BatchMalformedReceipt _ => True; _ => False)
+        (parseRunnerReceipt (stalePrepBuild ++ "\n" ++ rcptLine ++ "\n"))
+    , assertErr "prepare line with ord=1 rejected" (\case BatchMalformedReceipt _ => True; _ => False)
+        (parseRunnerReceipt (badPrepOrd ++ "\n" ++ rcptLine ++ "\n"))
+    , assertErr "prepare line with h2d=4 rejected" (\case BatchMalformedReceipt _ => True; _ => False)
+        (parseRunnerReceipt (badPrepH2d ++ "\n" ++ rcptLine ++ "\n"))
+    , assertErr "prepare line with wrong grant rejected" (\case BatchMalformedReceipt _ => True; _ => False)
+        (parseRunnerReceipt (badPrepGrant ++ "\n" ++ rcptLine ++ "\n"))
+    , assertErr "unknown receipt key rejected" (\case BatchMalformedReceipt _ => True; _ => False)
+        (parseRunnerReceipt rcptUnknownKey)
+    , assertErr "PREPARED_UNRUN banner with valid execute rejected" (\case BatchMissingDispatch => True; _ => False)
+        (parseRunnerReceipt ("PREPARED_UNRUN\n" ++ rcptLine ++ "\n"))
+    , "PASS: parsed runner fixture satisfies completion contract" <$ assertOk "parsed runner receipt passes checkCompletion" (checkCompletion job batch parsedRcpt completedOk)
+    , assertErr "dispatches=2 rejected against expected 1" (\case BatchWrongDispatchCount 1 2 => True; _ => False)
+        (checkCompletion job batch parsedTwo completedOk)
+    , assertErr "skipped_empty=1 rejected even with dispatches=1" (\case BatchWrongDispatchCount 1 1 => True; _ => False)
+        (checkCompletion job batch parsedSkip completedOk)
     , assertErr "runner receipt missing inputs_hash/outputs_hash rejected" (\case BatchMalformedReceipt _ => True; _ => False)
         (parseRunnerReceipt rcptMissingHash)
     , assertErr "prepare-only runner receipt rejected" (\case BatchMissingDispatch => True; _ => False)
@@ -689,64 +891,216 @@ checkGpuBatchAndControls = do
         (parseRunnerReceipt zeroDspLine)
     , assertErr "ambiguous multi-execute runner receipt rejected" (\case BatchMalformedReceipt _ => True; _ => False)
         (parseRunnerReceipt (rcptLine ++ "\n" ++ rcptLine))
-    , assertEq "prepared batch meta TSV round-trips revisionId deviceTarget rowCount" (prepMeta.revisionId, prepMeta.deviceTarget, prepMeta.rowCount) (parsedMeta.revisionId, parsedMeta.deviceTarget, parsedMeta.rowCount)
-    , assertEq "prepared batch meta TSV round-trips h2dBytes d2hBytes" (prepMeta.h2dBytes, prepMeta.d2hBytes) (parsedMeta.h2dBytes, parsedMeta.d2hBytes)
-    , assertEq "prepared batch meta TSV round-trips inputsHash batchDigest" (prepMeta.inputsHash, prepMeta.batchDigest) (parsedMeta.inputsHash, parsedMeta.batchDigest)
-    , assertErr "prepared meta TSV rejects EXECUTED status" (\case BatchMalformedJob _ => True; _ => False)
-        (parsePreparedMetaTsv badPrepMeta)
-    , assertEq "expected job TSV round-trips revisionId deviceTarget registryId" (job.revisionId, job.deviceTarget, job.registryId) (parsedJob.revisionId, parsedJob.deviceTarget, parsedJob.registryId)
-    , assertEq "expected job TSV round-trips rowCount h2dBytes d2hBytes" (job.rowCount, job.h2dBytes, job.d2hBytes) (parsedJob.rowCount, parsedJob.h2dBytes, parsedJob.d2hBytes)
-    , assertEq "expected job TSV round-trips inputsHash batchDigest" (job.inputsHash, job.batchDigest) (parsedJob.inputsHash, parsedJob.batchDigest)
-    , assertEq "expected job TSV round-trips planDigest requestsDigest buildDigest" (job.planDigest, job.requestsDigest, job.buildDigest) (parsedJob.planDigest, parsedJob.requestsDigest, parsedJob.buildDigest)
+    , assertErr "bound job TSV rejects EXECUTED status" (\case BatchMalformedJob _ => True; _ => False)
+        (parseBoundExpectedJobTsv pin batch badJobExecuted)
+    , assertErr "bound job TSV rejects row_count N+1" (\case BatchRowCountMismatch _ _ => True; _ => False)
+        (parseBoundExpectedJobTsv pin batch badJobRows)
+    , assertErr "bound job TSV rejects M2 against the Apple10 pin"
+        (\case BatchWrongDevice (ProfMetal (MetalFamily Apple10)) (ProfMetal MetalM2) => True; _ => False)
+        (parseBoundExpectedJobTsv pinOtherDevice batch (formatExpectedJobTsv job))
+    , assertErr "bound job TSV rejects changed destination" (\case BatchWrongDestination _ _ => True; _ => False)
+        (parseBoundExpectedJobTsv pinOtherDst batch (formatExpectedJobTsv job))
+    , assertErr "verifyInstalledPlanPin rejects rowCount 0" (\case BatchRowCountMismatch 1 0 => True; _ => False)
+        (verifyInstalledPlanPin (ProfMetal MetalM2) fpContractStrict planHex reqHex bldHex 1 0 (expectedAddZeroH2dBytes 0) 0 testDst)
+    , assertErr "verifyInstalledPlanPin rejects relaxed grant" (\case BatchWrongGrant _ _ => True; _ => False)
+        (verifyInstalledPlanPin (ProfMetal MetalM2) (MkFpContract True True False False False) planHex reqHex bldHex 1 1 40 4 testDst)
+    , assertErr "verifyInstalledPlanPin rejects dispatches=2" (\case BatchWrongDispatchCount 1 2 => True; _ => False)
+        (verifyInstalledPlanPin (ProfMetal MetalM2) fpContractStrict planHex reqHex bldHex 2 1 40 4 testDst)
+    , assertEq "bound job TSV preserves all planned and dispatch fields" job parsedJob
+    , assertEq "prepared job TSV matches the runner contract" (jobText n inH dig "PREPARED_UNRUN") (formatExpectedJobTsv job)
+    , assertErr "bound job TSV rejects wrong inputs_hash" (\case BatchInputMismatch _ _ => True; _ => False)
+        (parseBoundExpectedJobTsv pin batch (jobText n (inH + 1) dig "PREPARED_UNRUN"))
+    , assertErr "bound job TSV rejects wrong batch_digest" (\case BatchInputMismatch _ _ => True; _ => False)
+        (parseBoundExpectedJobTsv pin batch (jobText n inH (dig + 1) "PREPARED_UNRUN"))
     , assertErr "malformed job TSV rejected" (\case BatchMalformedJob _ => True; _ => False)
-        (parseExpectedJobTsv "bad\theader\n")
-    , assertErr "duplicate FnId rejected" (\case BatchDuplicateFn _ => True; _ => False) (extractColumnBatch 42 [(idAt 1, kc1), (idAt 1, kc1)])
-    , assertErr "cross-function operand row rejected" (\case BatchCrossFunctionRow _ _ => True; _ => False) (decodeProposals crossBatch rawOk)
-    , assertErr "forged fnId rejected" (\case BatchWrongFunction _ _ => True; _ => False) (validateProposalsForEditor pairLnk job obsOk completedOk batch [forgedFn])
-    , assertErr "forged candidateBits rejected" (\case BatchInvalidProposal _ _ => True; _ => False) (validateProposalsForEditor pairLnk job obsOk completedOk batch [forgedBits])
-    , assertErr "forged nodeId rejected" (\case BatchForgedRow _ => True; _ => False) (validateProposalsForEditor pairLnk job obsOk completedOk batch [forgedNode])
-    , assertErr "duplicate row rejected" (\case BatchDuplicateRow _ => True; _ => False) (validateProposalsForEditor pairLnk job obsOk completedOk batch [p1, p1])
-    , assertErr "no-write sentinel rejected" (\case BatchSentinelUncleared _ => True; _ => False) (decodeProposals batch rawSent)
-    , assertErr "invalid proposal code rejected" (\case BatchInvalidCode _ 9 => True; _ => False) (decodeProposals batch rawBad)
+        (parseBoundExpectedJobTsv pin batch "bad\theader\n") ]
+
+dispatchChecks : BatchTrial -> Tested (List String)
+dispatchChecks t = do
+  let pin = t.planPin
+      job = t.expected
+      batch = t.cols
+      obsOk = t.observed
+      completedOk = t.output
+      rawOk = completedRawSlots completedOk
+      h2d = planH2dBytes pin
+      d2h = planD2hBytes pin
+      inH = jobInputsHash job
+      outH = completedOutputsHash completedOk
+      oracle = referenceAddZeroBatch batch
+      decoded = checkedProposals t.completion
+      mkObs : GpuProfileId -> FpContract -> Bits64 -> String -> String -> String -> Nat -> Double -> Nat -> Nat -> Bits64 -> Tested ObservedDispatchReceipt
+      mkObs tgt gr reg pH rH bH ord enS hd dd oH =
+        assertOk "mkObs" (parseRunnerReceipt (mkExecReceipt tgt gr reg pH rH bH ord 1 0 10.0 enS hd dd inH oH))
+  [p1, p2] <- pure oracle | _ => Left (Broken ("expected 2 proposals, got " ++ show (length oracle)))
+  let rawFor : Nat -> Int32
+      rawFor r = if r == p1.row then cast p1.candidateBits else if r == p2.row then cast p2.candidateBits else 0
+      rawPerm : List Int32
+      rawPerm = map (\r => if r == p1.row then cast p2.candidateBits else if r == p2.row then cast p1.candidateBits else 0) (rowRange (batchDefCount batch))
+      rawSent = map (\r => if r == p1.row then noWriteSentinel else rawFor r) (rowRange (batchDefCount batch))
+      rawSent0 = map (\r => if r == 0 then noWriteSentinel else rawFor r) (rowRange (batchDefCount batch))
+      rawBad  = map (\r => if r == p1.row then the Int32 9 else rawFor r) (rowRange (batchDefCount batch))
+      rawTrunc = drop 1 rawOk
+      rawOver  = rawOk ++ [0]
+      completedSent  = observeBatchOutput rawSent
+      completedSent0 = observeBatchOutput rawSent0
+      completedBad   = observeBatchOutput rawBad
+      completedTrunc = observeBatchOutput rawTrunc
+      completedOver  = observeBatchOutput rawOver
+  obsSent  <- mkObs (ProfMetal MetalM2) fpContractStrict 1 planHex reqHex bldHex 1 10.5 h2d d2h (completedOutputsHash completedSent)
+  obsSent0 <- mkObs (ProfMetal MetalM2) fpContractStrict 1 planHex reqHex bldHex 1 10.5 h2d d2h (completedOutputsHash completedSent0)
+  obsBad   <- mkObs (ProfMetal MetalM2) fpContractStrict 1 planHex reqHex bldHex 1 10.5 h2d d2h (completedOutputsHash completedBad)
+  zeroOrd  <- mkObs (ProfMetal MetalM2) fpContractStrict 1 planHex reqHex bldHex 0 10.5 h2d d2h outH
+  wrongOrd <- mkObs (ProfMetal MetalM2) fpContractStrict 1 planHex reqHex bldHex 9 10.5 h2d d2h outH
+  badTime  <- mkObs (ProfMetal MetalM2) fpContractStrict 1 planHex reqHex bldHex 1 9.0  h2d d2h outH
+  badGrant <- mkObs (ProfMetal MetalM2) (MkFpContract True True False False False) 1 planHex reqHex bldHex 1 10.5 h2d d2h outH
+  zeroReg  <- mkObs (ProfMetal MetalM2) fpContractStrict 0 planHex reqHex bldHex 1 10.5 h2d d2h outH
+  badReg   <- mkObs (ProfMetal MetalM2) fpContractStrict 99 planHex reqHex bldHex 1 10.5 h2d d2h outH
+  badH2d   <- mkObs (ProfMetal MetalM2) fpContractStrict 1 planHex reqHex bldHex 1 10.5 0 d2h outH
+  badD2h   <- mkObs (ProfMetal MetalM2) fpContractStrict 1 planHex reqHex bldHex 1 10.5 h2d 0 outH
+  badPlan  <- mkObs (ProfMetal MetalM2) fpContractStrict 1 "abc" reqHex bldHex 1 10.5 h2d d2h outH
+  badReq   <- mkObs (ProfMetal MetalM2) fpContractStrict 1 planHex planHex bldHex 1 10.5 h2d d2h outH
+  badBld   <- mkObs (ProfMetal MetalM2) fpContractStrict 1 planHex reqHex planHex 1 10.5 h2d d2h outH
+  checkedPerm <- forgedTrial t rawPerm
+  diffEq <- assertOk "linear merge equal" (compareProposals decoded oracle)
+  diffSameRow <- assertOk "linear merge same-row disagreement" (compareProposals [({ nodeId := idAt 99 } p1), p2] oracle)
+  diffOm <- assertOk "linear merge omission" (compareProposals (drop 1 decoded) oracle)
+  let offDiag : List (GpuProfileId, GpuProfileId)
+      offDiag = [ (a, b) | a <- allGpuProfiles, b <- allGpuProfiles, a /= b ]
+  crossMsgs <- traverse (\(pa, pb) => do
+    pinA <- mkPlanPin pa fpContractStrict planHex reqHex bldHex 1 (batchDefCount batch) testDst
+    jobA <- assertOk "cross jobA" (expectedAddZeroJob pinA 1 1 batch)
+    obsB <- mkObs pb fpContractStrict 1 planHex reqHex bldHex 1 10.5 h2d d2h outH
+    assertErr ("cross-profile " ++ show pa ++ " vs " ++ show pb) (\case BatchWrongDevice _ _ => True; _ => False)
+      (checkCompletion jobA batch obsB completedOk)) offDiag
+  baseMsgs <- traverse id
+    [ assertEq "all 30 off-diagonal GPU profile pairs tested" 30 (length offDiag)
+    , assertEq "two functions keep distinct fnIds and opposite codes" (idAt 1, 1, idAt 2, 2, True) (p1.fnId, p1.candidateBits, p2.fnId, p2.candidateBits, p1.nodeId == p2.nodeId)
+    , assertEq "oracle matches decoded multi-fn add-zero batch" oracle decoded
+    , assertEq "independent graph oracle matches pair batch" (referenceModuleAddZero t.link) (map toTuple decoded)
+    , assertEq "validated count matches" 2 ((validatedAccounting t.edit).inputEdges)
+    , assertErr "row permutation rejected by CheckedBody issuer" (\case BatchVerify _ => True; _ => False)
+        (validateProposalsForEditor t.source t.link checkedPerm)
+    , assertErr "wrong dispatch ordinal rejected" (\case BatchWrongOrdinal 1 9 => True; _ => False)
+        (checkCompletion job batch wrongOrd completedOk)
+    , assertErr "zero dispatch ordinal rejected" (\case BatchMissingDispatch => True; _ => False)
+        (checkCompletion job batch zeroOrd completedOk)
+    , assertErr "wrong fp contract grant rejected" (\case BatchWrongGrant _ _ => True; _ => False)
+        (checkCompletion job batch badGrant completedOk)
+    , assertErr "truncated completed result rejected" (\case BatchRowCountMismatch _ _ => True; _ => False)
+        (checkCompletion job batch obsOk completedTrunc)
+    , assertErr "oversized completed result rejected" (\case BatchRowCountMismatch _ _ => True; _ => False)
+        (checkCompletion job batch obsOk completedOver)
+    , assertEq "zero false positives" [] diffEq.falsePositives
+    , assertEq "zero omissions" [] diffEq.omissions
+    , assertEq "same-row false positive surfaced" 1 (length diffSameRow.falsePositives)
+    , assertEq "same-row omission surfaced" 1 (length diffSameRow.omissions)
+    , assertEq "omission surfaced" 1 (length diffOm.omissions)
+    , assertErr "linear merge rejects duplicate row" (\case BatchDuplicateRow _ => True; _ => False)
+        (compareProposals (({ nodeId := idAt 99 } p1) :: decoded) oracle)
+    , assertErr "linear merge rejects non-canonical row order" (\case BatchNonCanonicalRow _ _ => True; _ => False)
+        (compareProposals [p2, p1] oracle)
+    , assertErr "no-write sentinel rejected inside checkCompletion" (\case BatchSentinelUncleared _ => True; _ => False)
+        (checkCompletion job batch obsSent completedSent)
+    , assertErr "uncleared -1 on untouched slot 0 rejected" (\case BatchSentinelUncleared 0 => True; _ => False)
+        (checkCompletion job batch obsSent0 completedSent0)
+    , assertErr "invalid proposal code rejected inside checkCompletion" (\case BatchInvalidCode _ 9 => True; _ => False)
+        (checkCompletion job batch obsBad completedBad)
     , "PASS: dispatch fixture satisfies completion contract" <$ assertOk "valid dispatch fixture" (verifyDispatchCompletion job batch obsOk completedOk)
-    , assertEq "equal-size different-revision jobs match size" (job.rowCount, job.h2dBytes, job.d2hBytes) (jobRev43.rowCount, jobRev43.h2dBytes, jobRev43.d2hBytes)
-    , assertErr "swapped completed output rejected (BatchOutputMismatch)" (\case BatchOutputMismatch _ _ => True; _ => False)
-        (verifyDispatchCompletion job batch obsOk completedAlt)
-    , assertErr "validateProposalsForEditor rejects swapped completed output" (\case BatchOutputMismatch _ _ => True; _ => False)
-        (validateProposalsForEditor pairLnk job obsOk completedAlt batch decodedAlt)
-    , assertErr "equal-size diff-rev swapped receipt+output rejected" (\case BatchInputMismatch _ _ => True; _ => False)
-        (verifyDispatchCompletion job batch obsAlt completedAlt)
-    , assertErr "validateProposalsForEditor rejects equal-size diff-rev swapped receipt+output" (\case BatchInputMismatch _ _ => True; _ => False)
-        (validateProposalsForEditor pairLnk job obsAlt completedAlt batch decodedAlt)
-    , assertErr "equal-size diff-rev stale revision rejected" (\case BatchStaleRevision 43 42 => True; _ => False)
-        (verifyDispatchCompletion jobRev43 batch obsOk completedOk)
-    , assertErr "same-rev different-input receipt cross-replay rejected" (\case BatchInputMismatch _ _ => True; _ => False)
-        (verifyDispatchCompletion jobAlt batchAlt obsOk completedAlt)
-    , assertErr "validateProposalsForEditor rejects cross-replay receipt" (\case BatchInputMismatch _ _ => True; _ => False)
-        (validateProposalsForEditor altLnk jobAlt obsOk completedAlt batchAlt oracleAlt)
-    , assertErr "wrong rowCount rejected" (\case BatchRowCountMismatch _ _ => True; _ => False)
-        (verifyDispatchCompletion job batch obsOk ({ observedRowCount := S batch.defCount } completedOk))
     , assertErr "zero registryId rejected" (\case BatchWrongRegistry _ _ => True; _ => False)
-        (verifyDispatchCompletion ({ registryId := 0 } job) batch ({ registryId := 0 } obsOk) completedOk)
+        (verifyDispatchCompletion job batch zeroReg completedOk)
     , assertErr "mismatched registryId rejected" (\case BatchWrongRegistry _ _ => True; _ => False)
-        (verifyDispatchCompletion job batch ({ registryId := 99 } obsOk) completedOk)
+        (verifyDispatchCompletion job batch badReg completedOk)
     , assertErr "wrong h2dBytes rejected" (\case BatchTransferBytesMismatch _ _ _ _ => True; _ => False)
-        (verifyDispatchCompletion job batch ({ h2dBytes := 0 } obsOk) completedOk)
+        (verifyDispatchCompletion job batch badH2d completedOk)
     , assertErr "wrong d2hBytes rejected" (\case BatchTransferBytesMismatch _ _ _ _ => True; _ => False)
-        (verifyDispatchCompletion job batch ({ d2hBytes := 0 } obsOk) completedOk)
+        (verifyDispatchCompletion job batch badD2h completedOk)
     , assertErr "non-64-hex planDigest rejected" (\case BatchBadDigest PlanDigest => True; _ => False)
-        (verifyDispatchCompletion ({ planDigest := "abc" } job) batch ({ planDigest := "abc" } obsOk) completedOk)
+        (verifyDispatchCompletion job batch badPlan completedOk)
     , assertErr "mismatched requestsDigest rejected" (\case BatchBadDigest RequestsDigest => True; _ => False)
-        (verifyDispatchCompletion job batch ({ requestsDigest := planHex } obsOk) completedOk)
+        (verifyDispatchCompletion job batch badReq completedOk)
     , assertErr "mismatched buildDigest rejected" (\case BatchBadDigest BuildDigest => True; _ => False)
-        (verifyDispatchCompletion job batch ({ buildDigest := planHex } obsOk) completedOk)
-    , assertErr "prepared-only zero dispatch rejected" (\case BatchMissingDispatch => True; _ => False) (verifyDispatchCompletion job batch zeroOrd completedOk)
-    , assertErr "invalid GPU timestamp rejected" (\case BatchInvalidTimestamps _ _ => True; _ => False) (verifyDispatchCompletion job batch badTime completedOk)
-    , assertErr "stale revision rejected" (\case BatchStaleRevision 42 41 => True; _ => False) (verifyDispatchCompletion job ({ revisionId := 41 } batch) obsOk completedOk)
-    , assertErr "wrong device rejected" (\case BatchWrongDevice _ _ => True; _ => False) (verifyDispatchCompletion job batch badDev completedOk)
-    , assertErr "uncleared sentinel derived from output buffer rejected" (\case BatchSentinelUncleared _ => True; _ => False)
-        (verifyDispatchCompletion job batch obsSent completedSent)
-    , assertEq "Unicode fα != fβ" False (sanitizeKernelName "fα" == sanitizeKernelName "fβ")
+        (verifyDispatchCompletion job batch badBld completedOk)
+    , assertErr "invalid GPU timestamp rejected" (\case BatchInvalidTimestamps _ _ => True; _ => False)
+        (verifyDispatchCompletion job batch badTime completedOk) ]
+  pure (baseMsgs ++ crossMsgs)
+
+checkReplay : Tested (List String)
+checkReplay = do
+  let fn1 = mkAddZeroFn "add_zero_rhs" (idAt 1) True
+      fn2 = mkAddZeroFn "add_zero_lhs" (idAt 2) False
+      fn1Alt = mkAddZeroFn "add_zero_lhs_alt" (idAt 1) False
+      fnZeroZero = vectorFn i32T "add_zero_both" (idAt 1) $ \r, _ => do
+        z <- int32 0 r
+        emitAlu AluAdd i32T r [z.ref, z.ref]
+      modAlt = MkUIRModule (idAt 1 ::: [idAt 2]) (boundAt 3) [] [] [fn1Alt, fn2]
+      modPair = MkUIRModule (idAt 1 ::: [idAt 2]) (boundAt 3) [] [] [fn1, fn2]
+      modZZ = MkUIRModule (idAt 1 ::: []) (boundAt 2) [] [] [fnZeroZero]
+  t <- trial "pair" 1 modPair
+  alt <- trial "swapped pair" 1 modAlt
+  tzz <- trial "zero+zero" 1 modZZ
+  batchRev43 <- assertOk "extract equal-size rev43 different-input batch" (extractLinkedColumnBatch 43 alt.link)
+  let pin = t.planPin
+      job = t.expected
+      batch = t.cols
+      obsOk = t.observed
+      completedOk = t.output
+      batchAlt = alt.cols
+      completedAlt = alt.output
+  pinNewPlan <- mkPlanPin (ProfMetal MetalM2) fpContractStrict planHexAlt reqHex bldHex 1 (batchDefCount batch) testDst
+  pinNewReq  <- mkPlanPin (ProfMetal MetalM2) fpContractStrict planHex reqHexAlt bldHex 1 (batchDefCount batch) testDst
+  pinNewBld  <- mkPlanPin (ProfMetal MetalM2) fpContractStrict planHex reqHex bldHexAlt 1 (batchDefCount batch) testDst
+  pinRev43   <- mkPlanPin (ProfMetal MetalM2) fpContractStrict planHex reqHex bldHex 1 (batchDefCount batchRev43) testDst
+  jobRev43   <- assertOk "jobRev43" (expectedAddZeroJob pinRev43 1 1 batchRev43)
+  obsAlt <- assertOk "obsAlt" (parseRunnerReceipt (mkExecReceipt (ProfMetal MetalM2) fpContractStrict 1 planHex reqHex bldHex
+                                1 1 0 13.0 13.5 (planH2dBytes pinRev43) (planD2hBytes pinRev43)
+                                (jobInputsHash jobRev43) (completedOutputsHash completedAlt)))
+  obsAltOrd4 <- assertOk "obsAltOrd4" (parseRunnerReceipt (mkExecReceipt (ProfMetal MetalM2) fpContractStrict 1 planHex reqHex bldHex
+                                    4 1 0 13.0 13.5 (planH2dBytes pinRev43) (planD2hBytes pinRev43)
+                                    (jobInputsHash jobRev43) (completedOutputsHash completedAlt)))
+  -- The swapped pair must be valid in its own right. Match its ordinal
+  -- so replay can be rejected only on the tested input identity.
+  _ <- assertOk "revision 43 fixture completes" (checkCompletion jobRev43 batchRev43 obsAlt completedAlt)
+  expect "swapped pair proposal count" 2 (length (checkedProposals alt.completion))
+  [zzProp] <- pure (checkedProposals tzz.completion) | _ => Left (Broken "expected 1 canonical 0+0 proposal")
+  let zzBadRaw = map (\r => if r == zzProp.row then the Int32 2 else 0) (rowRange (batchDefCount tzz.cols))
+      zzBadOut = observeBatchOutput zzBadRaw
+  obsZzBad <- assertOk "obsZzBad" (parseRunnerReceipt (mkExecReceipt (ProfMetal MetalM2) fpContractStrict 1 planHex reqHex bldHex
+                                     1 1 0 10.0 10.5 (planH2dBytes tzz.planPin) (planD2hBytes tzz.planPin)
+                                     (jobInputsHash tzz.expected) (completedOutputsHash zzBadOut)))
+  parsed <- receiptChecks t
+  dispatched <- dispatchChecks t
+  replay <- traverse id
+    [ assertEq "equal-size different-revision jobs match size" (planRowCount pin, planH2dBytes pin, planD2hBytes pin) (planRowCount pinRev43, planH2dBytes pinRev43, planD2hBytes pinRev43)
+    , assertErr "simultaneous stale (job, receipt, out) swap rejected on plan digest" (\case BatchBadDigest PlanDigest => True; _ => False)
+        (parseBoundExpectedJobTsv pinNewPlan batch (formatExpectedJobTsv job))
+    , assertErr "simultaneous stale (job, receipt, out) swap rejected on requests digest" (\case BatchBadDigest RequestsDigest => True; _ => False)
+        (parseBoundExpectedJobTsv pinNewReq batch (formatExpectedJobTsv job))
+    , assertErr "simultaneous stale (job, receipt, out) swap rejected on build digest" (\case BatchBadDigest BuildDigest => True; _ => False)
+        (parseBoundExpectedJobTsv pinNewBld batch (formatExpectedJobTsv job))
+    , assertErr "swapped completed output rejected (BatchOutputMismatch)" (\case BatchOutputMismatch _ _ => True; _ => False)
+        (checkCompletion job batch obsOk completedAlt)
+    , assertErr "wrong ordinal on swapped receipt rejected first" (\case BatchWrongOrdinal 1 4 => True; _ => False)
+        (checkCompletion job batch obsAltOrd4 completedAlt)
+    , assertErr "equal-size diff-rev swapped receipt+output rejected" (\case BatchInputMismatch _ _ => True; _ => False)
+        (checkCompletion job batch obsAlt completedAlt)
+    , assertErr "stale revision rejected when binding the job" (\case BatchStaleRevision 43 42 => True; _ => False)
+        (parseBoundExpectedJobTsv pinRev43 batchRev43 (formatExpectedJobTsv job))
+    , assertErr "same-rev different-input receipt cross-replay rejected" (\case BatchInputMismatch _ _ => True; _ => False)
+        (checkCompletion alt.expected batchAlt obsOk completedAlt)
+    , assertErr "non-canonical 0+0 code 2 rejected" (\case BatchInvalidCode _ 2 => True; _ => False)
+        (checkCompletion tzz.expected tzz.cols obsZzBad zzBadOut) ]
+  pure (parsed ++ dispatched ++ replay)
+
+checkGpuBatchAndControls : Tested (List String)
+checkGpuBatchAndControls = do
+  _    <- assertOk "check reusable ArgumentRows addZeroBatchGraph" (checkLinked PhPostArrays noImports (kernelModule addZeroBatchGraph []))
+  oobRaw <- evalAddZeroKernelCols 1 [1, 0] [32, 0] [-7, 1] [999999, 1] [1, 0]
+  oddRaw <- evalAddZeroKernelCols 3 [1, 1, 0, 0] [32, 32, 32, 0] [2, 2, 3, 3] [2, 0, 3, 3] [0, 0, 1, 0]
+  let sample  = MkCrossoverSample 37 True 100.0 10.0 25000.0 150.0 20.0 10.0 50.0 30.0
+  runs <- sequence $ the (List (Tested (List String))) [checkMulti, checkTypes, checkParallel, checkChain2, checkChains, checkReplay]
+  other <- traverse id
+    [ assertEq "Unicode fα != fβ" False (sanitizeKernelName "fα" == sanitizeKernelName "fβ")
     , assertEq "0 != k_0" False (sanitizeKernelName "0" == sanitizeKernelName "k_0")
     , assertEq "empty != U+000E" False (sanitizeKernelName "" == sanitizeKernelName (singleton (chr 14)))
     , assertEq "empty != idris_kernel" False (sanitizeKernelName "" == sanitizeKernelName "idris_kernel")
@@ -758,8 +1112,27 @@ checkGpuBatchAndControls = do
     , assertEq "Metal refuses W8 SIMD combine" False (tySupportsWarpSimdCombine BackendMetal (TInt W8 Signed))
     , assertEq "Metal permits W16/W32 SIMD combine" True (tySupportsWarpSimdCombine BackendMetal (TInt W16 Signed) && tySupportsWarpSimdCombine BackendMetal (TInt W32 Signed))
     , assertEq "cold single-pass add-zero does not beat CPU" False (gpuBeatsCpu sample)
-    , assertEq "add-zero batch graph has odd-extent safe dense rows" 35 (length batchAdd0.nodes)
-    , assertEq "use-count growth graph has dense rows" 17 (length batchUse.nodes) ]
+    , assertEq "OOB gather indices clamp to trailing sentinel slot" [0] oobRaw
+    , assertEq "odd-extent add-zero batch kernel emits exact codes" [1, 2, 0] oddRaw ]
+  pure (concat runs ++ other)
+
+failing "Mismatch between"
+  staleCompletion : {0 plan : InstalledPlanPin} -> {0 m : UIRModule} ->
+                    ExpectedDispatchJob plan 43 m -> ColumnBatch 42 m ->
+                    ObservedDispatchReceipt -> CompletedBatchOutput -> Either BatchError ()
+  staleCompletion job batch = verifyDispatchCompletion job batch
+
+failing "MkInstalledPlanPin is private"
+  forgedPin : InstalledPlanPin
+  forgedPin = MkInstalledPlanPin (ProfMetal MetalM2) fpContractStrict planHex reqHex bldHex 1 1 40 4 testDst
+
+failing "MkExpectedDispatchJob is private"
+  forgedJob : (pin : InstalledPlanPin) -> {0 m : UIRModule} -> ExpectedDispatchJob pin 42 m
+  forgedJob pin = MkExpectedDispatchJob pin 42 1 1 1 1 Refl
+
+failing "MkObservedDispatchReceipt is private"
+  forgedObs : ObservedDispatchReceipt
+  forgedObs = MkObservedDispatchReceipt (ProfMetal MetalM2) fpContractStrict 1 planHex reqHex bldHex 1 1 0 10.0 10.5 0.0 0.0 0.5 0.0 1.0 40 4 1 1 1 1
 
 export
 scheduleSuites : List (Lazy (Tested (List String)))

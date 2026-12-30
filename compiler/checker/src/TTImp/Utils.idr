@@ -2,7 +2,9 @@
 -- Copyright (c) 2020 Edwin Brady
 module TTImp.Utils
 
+import Core.Context.Log
 import Core.Env
+import Core.Normalise
 import Core.Value
 import Core.UnifyState
 import TTImp.TTImp
@@ -28,7 +30,7 @@ addBindableVar True env nm@(UN (Basic n)) acc
     = if not (nm `elem` env) && identClass n == Lower then acc :< nm else acc
 addBindableVar _ _ _ acc = acc
 
-data ScanMode = ScanBind Bool (List Name) | ScanIBind | ScanQuot (List Name)
+data ScanMode = ScanBind Bool (List Name) | ScanIBind | ScanAllIBinds | ScanQuot (List Name)
 
 argMode : Bool -> ScanMode -> ScanMode
 argMode a (ScanBind _ env) = ScanBind a env
@@ -145,8 +147,9 @@ collectScan m (IVar _ nm) acc = case m of
     ScanBind arg env => addBindableVar arg env nm acc
     _                => acc
 collectScan m (IBindVar _ v) acc = case m of
-    ScanIBind => acc :< v
-    _         => acc
+    ScanIBind     => acc :< v
+    ScanAllIBinds => case v of { UN (Basic _) => acc :< v; _ => acc }
+    _             => acc
 collectScan m (IPi _ _ _ mn aty retty) acc
     = collectScan (bindMode mn m) retty (collectScan (argMode True m) aty acc)
 collectScan m (ILam _ _ _ mn aty sc) acc
@@ -161,9 +164,10 @@ collectScan m (IWithApp _ fn av) acc
     = collectScan (argMode True m) av (collectScan (argMode False m) fn acc)
 collectScan m (IAs _ _ _ nm pat) acc =
     let acc' = case m of
-                    ScanBind _ _ => case nm of { UN (Basic _) => acc :< nm; _ => acc }
-                    ScanIBind    => acc :< nm
-                    ScanQuot _   => acc
+                    ScanBind _ _  => case nm of { UN (Basic _) => acc :< nm; _ => acc }
+                    ScanIBind     => acc :< nm
+                    ScanAllIBinds => case nm of { UN (Basic _) => acc :< nm; _ => acc }
+                    ScanQuot _    => acc
     in collectScan m pat acc'
 collectScan m (IMustUnify _ _ pat) acc = case m of
     ScanIBind => acc
@@ -175,6 +179,7 @@ collectScan m (IUpdate _ updates tm) acc
     = collectUpdated m updates (collectScan (argMode True m) tm acc)
 collectScan m (IQuote _ t) acc = case m of
     ScanBind _ env => collectScan (ScanQuot env) t acc
+    ScanAllIBinds  => collectScan m t acc
     _              => acc
 collectScan m (IQuoteDecl _ ds) acc = case m of
     ScanBind _ env => quotedDecls env ds acc
@@ -189,6 +194,7 @@ collectScan m (ITypeOrValue _ (PairOf l r)) acc = case m of
 collectScan m (ITypeOrValue _ (DPairOf _ _ n r)) acc = case m of
     ScanBind _ env => addBindableVar True env n (collectScan (ScanBind True (n :: env)) r acc)
     ScanIBind      => collectScan ScanIBind r acc
+    ScanAllIBinds  => collectScan ScanAllIBinds r acc
     ScanQuot _     => acc
 collectScan m@(ScanQuot env) (ILet _ _ _ _ nTy nVal scope) acc
     = collectScan m scope (collectScan m nVal (collectScan m nTy acc))
@@ -203,6 +209,9 @@ collectScan m@(ScanQuot _) (IBindHere _ _ y) acc = collectScan m y acc
 collectScan (ScanQuot env) (IUnquote _ x) acc = collectScan (ScanBind True env) x acc
 collectScan m@(ScanQuot _) (IWithUnambigNames _ _ x) acc = collectScan m x acc
 collectScan m@(ScanQuot _) (IUnifyLog _ _ x) acc = collectScan m x acc
+collectScan ScanAllIBinds (IUnquote _ t) acc = collectScan ScanAllIBinds t acc
+collectScan ScanAllIBinds (IRunElab _ t) acc = collectScan ScanAllIBinds t acc
+collectScan ScanAllIBinds (IBindHere _ _ t) acc = collectScan ScanAllIBinds t acc
 -- We've skipped case, let and local outside quotes - rather than guess where the
 -- name should be bound, leave it to the programmer
 collectScan _ _ acc = acc
@@ -449,6 +458,84 @@ findUniqueBindableNames fc arg env used t
     bindApart : (Name, Name) -> Core (Name, Name)
     bindApart (nm, UN (Basic n)) = pure (nm, UN (Basic !(genUniqueIdent used n)))
     bindApart bound = pure bound
+
+-- Update the lhs of a clause so that any implicits named in the type are
+-- bound as @-patterns (unless they're already explicitly bound or appear as
+-- IBindVar anywhere else in the pattern) so that they will be available on the
+-- rhs.
+export covering
+implicitsAs : {auto c : Ref Ctxt Defs} ->
+              Int -> Defs ->
+              (vars : List Name) ->
+              RawImp -> Core RawImp
+implicitsAs n defs ns tm
+  = do let implicits = collectScan ScanAllIBinds tm [<] <>> []
+       log "declare.def.lhs.implicits" 30 $ "Found implicits: " ++ show implicits
+       setAs (map Just implicits) [] tm
+  where
+    -- A named argument can discharge either an implicit or an explicit binder.
+    setAs : List (Maybe Name) -> List (Maybe Name) -> RawImp -> Core RawImp
+    setAs is es (IApp loc f a)
+        = do f' <- setAs is (Nothing :: es) f
+             pure $ IApp loc f' a
+    setAs is es (IAutoApp loc f a)
+        = do f' <- setAs (Nothing :: is) es f
+             pure $ IAutoApp loc f' a
+    setAs is es (INamedApp loc f n a)
+        = do f' <- setAs (Just n :: is) (Just n :: es) f
+             pure $ INamedApp loc f' n a
+    setAs is es (IWithApp loc f a)
+        = do f' <- setAs is es f
+             pure $ IWithApp loc f' a
+    setAs is es (IVar loc nm)
+        -- Use the (already) resolved name rather than the local one
+        = case !(lookupTyExact (Resolved n) (gamma defs)) of
+            Nothing =>
+               do log "declare.def.lhs.implicits" 30 $
+                    "Could not find variable " ++ show n
+                  pure $ IVar loc nm
+            Just ty =>
+               do ty' <- nf defs Env.empty ty
+                  insertMissing is es ns ty' (IVar loc nm)
+      where
+        -- A positional argument consumes the next binder in its own list.
+        updateNs : Name -> List (Maybe Name) -> Maybe (List (Maybe Name))
+        updateNs n (Nothing :: ns) = Just ns
+        updateNs n (x :: ns)
+            = if Just n == x
+                 then Just ns -- found it
+                 else do ns' <- updateNs n ns
+                         pure (x :: ns')
+        updateNs n [] = Nothing
+
+        -- Peel the parent telescope, then apply missing binders directly to
+        -- the head in telescope order. Stop at the first absent explicit.
+        insertMissing : List (Maybe Name) -> List (Maybe Name) ->
+                        List Name -> ClosedNF -> RawImp -> Core RawImp
+        insertMissing given explicit locals (NBind fc x (Pi _ _ info _) sc) hd = do
+          body <- applyScope defs sc (toClosure defaultOpts Env.empty (Erased fc Placeholder))
+          let here = virtualiseFC loc
+          case locals of
+            _ :: rest => insertMissing given explicit rest body hd
+            [] => case info of
+              Explicit => case explicit of
+                Just (UN Underscore) :: _ => insertMissing given explicit [] body hd
+                _ => case updateNs x explicit of
+                  Nothing => pure hd
+                  Just rest => insertMissing given rest [] body hd
+              AutoImplicit => case updateNs x given of
+                Just rest => insertMissing rest explicit [] body hd
+                Nothing => case x of
+                  UN (Basic _) => insertMissing given explicit [] body (INamedApp here hd x (IBindVar here x))
+                  _ => insertMissing given explicit [] body hd
+              _ => let hd' = if Just x `elem` given then hd
+                             else INamedApp here hd x (IAs here EmptyFC UseLeft x (Implicit here True))
+                    in insertMissing given explicit [] body hd'
+        insertMissing _ _ locals _ hd
+          = do log "declare.def.lhs.implicits" 50 $
+                  "Giving up with the following locals left: " ++ show locals
+               pure hd
+    setAs is es tm = pure tm
 
 public export
 data RawWalkMode = WalkAll | WalkRHS

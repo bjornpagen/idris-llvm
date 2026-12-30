@@ -12,6 +12,7 @@ import Data.Maybe
 import Data.Nat
 import Decidable.Equality
 import UOp.Bits
+import UOp.Id
 import UOp.Op
 import UOp.Schedule.Spec
 import UOp.TargetProofs

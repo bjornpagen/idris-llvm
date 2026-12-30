@@ -2,6 +2,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module Main
 
+import Algebra
 import Core.Case.CaseTree
 import Core.Context
 import Core.Core
@@ -29,9 +30,11 @@ import Decidable.Decidable
 import Front.Builder
 import Front.Diag
 import Front.Lower.Audit
+import Front.Lower.Case
 import Front.Lower.CheckedRewrite
 import Front.Lower.Env
 import Front.Lower.State
+import Front.Lower.SumType
 import Front.Prims.Hooks
 import Front.Prims.Types
 import Front.Worker
@@ -70,6 +73,188 @@ failing "between"
 failing "between"
   changeOwner : {d, d' : Declaration w gd} -> Specialized d runsIO b -> Specialized d' runsIO b
   changeOwner p = sameWorker p
+
+sameTreeBody : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} ->
+               {0 tree : CaseTree vs} -> {0 tgt : LowerTarget} -> {0 b0 : FnBuilder} ->
+               {0 b : BuiltBody} -> TreeBody w env tree tgt b0 b -> TreeBody w env tree tgt b0 b
+sameTreeBody p = p
+
+failing "between"
+  swapTreeLiteral : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} ->
+                    {0 tgt : LowerTarget} -> {0 b0 : FnBuilder} -> {0 b : BuiltBody} ->
+                    TreeBody w env (STerm 0 (PrimVal EmptyFC (Str "right"))) tgt b0 b
+                 -> TreeBody w env (STerm 0 (PrimVal EmptyFC (Str "left"))) tgt b0 b
+  swapTreeLiteral p = sameTreeBody p
+
+failing "between"
+  swapTreeEnv : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env, env' : LocalEnv vs} ->
+                {0 tree : CaseTree vs} -> {0 tgt : LowerTarget} -> {0 b0 : FnBuilder} ->
+                {0 b : BuiltBody} -> TreeBody w env' tree tgt b0 b -> TreeBody w env tree tgt b0 b
+  swapTreeEnv p = sameTreeBody p
+
+failing "between"
+  swapTreeBuilder : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} ->
+                    {0 tree : CaseTree vs} -> {0 tgt : LowerTarget} -> {0 b0, b0' : FnBuilder} ->
+                    {0 b : BuiltBody} -> TreeBody w env tree tgt b0' b -> TreeBody w env tree tgt b0 b
+  swapTreeBuilder p = sameTreeBody p
+
+failing "between"
+  swapTreeTarget : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} ->
+                   {0 tree : CaseTree vs} -> {0 b0 : FnBuilder} -> {0 b : BuiltBody} ->
+                   TreeBody w env tree (TargetReturn TStr) b0 b
+                -> TreeBody w env tree (TargetIOReturn TStr) b0 b
+  swapTreeTarget p = sameTreeBody p
+
+failing "between"
+  wrongConstStr : ConstLowering (Str "left") (CStr "right")
+  wrongConstStr = LowerPrimConst Refl
+
+failing "between"
+  wrongConstSigned : ConstLowering (I8 (-1)) (CBits W8 Signed 1)
+  wrongConstSigned = LowerPrimConst Refl
+
+failing "between"
+  wrongConstSignKind : ConstLowering (I8 (-1)) (CBits W8 Unsigned 255)
+  wrongConstSignKind = LowerPrimConst Refl
+
+failing "between"
+  swapBoolBranches : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} ->
+                     {0 nm, cnF, cnT : Name} -> {0 p : IsVar nm 0 vs} ->
+                     {0 scTy : Term vs} -> {0 tgt : LowerTarget} -> {0 b0 : FnBuilder} -> {0 b : BuiltBody} ->
+                     TreeBody w env (Case {name = nm} 0 p scTy
+                       [ ConCase cnF 0 [] (STerm 0 (PrimVal EmptyFC (Str "right")))
+                       , ConCase cnT 1 [] (STerm 1 (PrimVal EmptyFC (Str "left")))
+                       ]) tgt b0 b
+                  -> TreeBody w env (Case {name = nm} 0 p scTy
+                       [ ConCase cnF 0 [] (STerm 0 (PrimVal EmptyFC (Str "left")))
+                       , ConCase cnT 1 [] (STerm 1 (PrimVal EmptyFC (Str "right")))
+                       ]) tgt b0 b
+  swapBoolBranches p = sameTreeBody p
+
+failing "between"
+  swapIntDefault : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} ->
+                   {0 nm : Name} -> {0 p : IsVar nm 0 vs} ->
+                   {0 scTy : Term vs} -> {0 tgt : LowerTarget} -> {0 b0 : FnBuilder} -> {0 b : BuiltBody} ->
+                   TreeBody w env (Case {name = nm} 0 p scTy
+                     [ ConstCase (I 0) (STerm 0 (PrimVal EmptyFC (Str "right")))
+                     , DefaultCase (STerm 1 (PrimVal EmptyFC (Str "left")))
+                     ]) tgt b0 b
+                -> TreeBody w env (Case {name = nm} 0 p scTy
+                     [ ConstCase (I 0) (STerm 0 (PrimVal EmptyFC (Str "left")))
+                     , DefaultCase (STerm 1 (PrimVal EmptyFC (Str "right")))
+                     ]) tgt b0 b
+  swapIntDefault p = sameTreeBody p
+
+failing "between"
+  swapCaseVsTerm : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} ->
+                   {0 nm : Name} -> {0 p : IsVar nm 0 vs} ->
+                   {0 scTy : Term vs} -> {0 tgt : LowerTarget} -> {0 b0 : FnBuilder} -> {0 b : BuiltBody} ->
+                   TreeBody w env (STerm 0 (PrimVal EmptyFC (Str "left"))) tgt b0 b
+                -> TreeBody w env (Case {name = nm} 0 p scTy
+                     [ DefaultCase (STerm 0 (PrimVal EmptyFC (Str "left"))) ]) tgt b0 b
+  swapCaseVsTerm p = sameTreeBody p
+
+failing "between"
+  swapLetLeaf : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} ->
+                {0 nm : Name} -> {0 rig : RigCount} -> {0 scTy : Term vs} ->
+                {0 tgt : LowerTarget} -> {0 b0 : FnBuilder} -> {0 b : BuiltBody} ->
+                TreeBody w env (STerm 0 (Bind EmptyFC nm (Let EmptyFC rig (PrimVal EmptyFC (Str "right")) scTy)
+                                             (Local EmptyFC Nothing 0 First))) tgt b0 b
+             -> TreeBody w env (STerm 0 (Bind EmptyFC nm (Let EmptyFC rig (PrimVal EmptyFC (Str "left")) scTy)
+                                             (Local EmptyFC Nothing 0 First))) tgt b0 b
+  swapLetLeaf p = sameTreeBody p
+
+failing "between"
+  wrongConstBig : ConstLowering (BI 42) (CBig 43)
+  wrongConstBig = LowerPrimConst Refl
+
+failing "between"
+  wrongConstChar : ConstLowering (Ch 'a') (CChar 'b')
+  wrongConstChar = LowerPrimConst Refl
+
+sameSupportBody : {0 w : CheckedWorld} -> {0 b : BuiltBody} -> SupportBody w b -> SupportBody w b
+sameSupportBody p = p
+
+failing "between"
+  swapSupportBody : {0 w : CheckedWorld} -> {0 b, other : BuiltBody} -> SupportBody w b -> SupportBody w other
+  swapSupportBody p = sameSupportBody p
+
+failing "SealedTree is private"
+  forgeTreeBody : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} ->
+                  {0 tree : CaseTree vs} -> {0 tgt : LowerTarget} -> {0 b0 : FnBuilder} -> {0 b : BuiltBody} ->
+                  TreeBody w env tree tgt b0 b
+  forgeTreeBody = SealedTree
+
+failing "DerivedSynth is private"
+  forgeSupportBody : {0 w : CheckedWorld} -> {0 b : BuiltBody} -> SupportBody w b
+  forgeSupportBody = DerivedSynth
+
+passableUniqueOk : passableParamMode Unique = True
+passableUniqueOk = Refl
+
+failing "between"
+  passableBorrowBad : passableParamMode Borrow = True
+  passableBorrowBad = Refl
+
+failing "between"
+  swapSumArmKey : {0 w : CheckedWorld} -> {0 t : Scoped} -> {0 vs : Scope} ->
+                  {0 mode : LeafMode w t} -> {0 sinfo : SumInfo} ->
+                  {0 cn : Name} -> {0 tag : Int} -> {0 cargs : Scope} ->
+                  {0 sc : CaseTree' t (Scope.addInner vs cargs)} ->
+                  {0 rs : List (CaseAlt' t vs)} -> {0 tgt : LowerTarget} ->
+                  {0 b0, b1, b2 : FnBuilder} -> {0 fullC : Name} -> {0 ci : CtorInfo} ->
+                  {0 armEnd : RegionEnd} -> {0 armR : RegionId} -> {0 rest : List (Integer, RegionId)} ->
+                  (0 placed : PlacedCtor sinfo fullC ci) ->
+                  (0 armOk : CtorArmEnd w mode ci cargs sc tgt (enterArm b0) armEnd) ->
+                  (0 closed : finishSubRegion armEnd = Right (armR, b1)) ->
+                  (0 restOk : SumArms w mode sinfo rs tgt b1 (rest, b2)) ->
+                  SumArms w mode sinfo (ConCase cn tag cargs sc :: rs) tgt b0
+                          ((cast {to = Integer} (S ci.ctorId), armR) :: rest, b2)
+  swapSumArmKey placed armOk closed restOk = SumArmsCon placed armOk closed restOk
+
+failing "between"
+  crashSubPrimSaturated : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} ->
+                          {0 fc : FC} -> {0 loc : Loc} -> {0 args : List (Term vs)} ->
+                          {0 aUids : List UOpId} -> {0 u, outU : UOpId} -> {0 ty : Ty} ->
+                          {0 b0, b1, b2, b3 : FnBuilder} ->
+                          (0 argsOk : ExprListEnd w env (zip args (primArgTys (Add IntType))) b0 (aUids, b1)) ->
+                          (0 primOk : lowerPrimValue fc (Add IntType) aUids b1 = Right (u, b2)) ->
+                          (0 tyOk : operandTy (fcToLoc fc) b2 u = Right ty) ->
+                          (0 coerced : CoercedEnd w u ty ti64 b2 (outU, b3)) ->
+                          PrimTailEnd w env (Add IntType) args ti64 b0 (CrashAt CrashPremiseFalse loc, b3)
+  crashSubPrimSaturated argsOk primOk tyOk coerced = PrimSaturated argsOk primOk tyOk coerced
+
+failing "between"
+  crashSubPrimCrash : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} ->
+                      {0 loc : Loc} -> {0 b0 : FnBuilder} ->
+                      (0 revEmpty : reverse (the (List (Term vs)) []) = []) ->
+                      PrimTailEnd w env (Add IntType) [] ti64 b0 (CrashAt CrashUserMessage loc, b0)
+  crashSubPrimCrash revEmpty = PrimCrashBare revEmpty
+
+failing "between"
+  crashSubTailDirect : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} ->
+                       {0 gd : GlobalDef} -> {0 decl : Declaration w gd} ->
+                       {0 args : List (Term vs)} -> {0 actuals : List RtArg} -> {0 argTys : List Ty} ->
+                       {0 fnInfo : FnInfo} -> {0 aUids : List UOpId} ->
+                       {0 b0, b1 : FnBuilder} -> {0 loc : Loc} ->
+                       (0 argsOk : RtArgListEnd w actuals argTys b0 (aUids, b1)) ->
+                       (0 retOk : fnInfo.retTy = ti64) ->
+                       (0 inFn : returnsFromFn b1 = True) ->
+                       FuncTailEnd w env decl args (TargetReturn ti64) b0 (CrashAt CrashPremiseFalse loc, b1)
+  crashSubTailDirect argsOk retOk inFn = FuncTailDirect argsOk retOk inFn Refl
+
+failing "between"
+  crashSubTailCallYield : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} ->
+                          {0 gd : GlobalDef} -> {0 decl : Declaration w gd} ->
+                          {0 args : List (Term vs)} -> {0 actuals : List RtArg} -> {0 argTys : List Ty} ->
+                          {0 fnInfo : FnInfo} -> {0 aUids : List UOpId} ->
+                          {0 rUid, appU, outU : UOpId} -> {0 appTy : Ty} ->
+                          {0 b0, b1, b2, b3, bEnd : FnBuilder} -> {0 loc : Loc} ->
+                          (0 argsOk : RtArgListEnd w actuals argTys b0 (aUids, b1)) ->
+                          (0 callOk : emitCall loc fnInfo aUids b1 = Right (rUid, b2)) ->
+                          (0 coerced : CoercedEnd w appU appTy ti64 b3 (outU, bEnd)) ->
+                          FuncTailEnd w env decl args (TargetReturn ti64) b0 (CrashAt CrashPremiseFalse loc, bEnd)
+  crashSubTailCallYield argsOk callOk coerced = FuncTailCallYield argsOk callOk coerced Refl
 
 fc0 : FC
 fc0 = EmptyFC
@@ -139,7 +324,7 @@ argumentPlan =
       abi : List (Ty, OwnershipMode)
       abi = [(TStr, Borrow), (TBig, Owned), (TStr, Owned), (TBig, Owned)]
       ids = fst (initFnBuilder (fn 0 "binding" abi TUnit))
-  in isYes (decEqParams (runtimeParams formal) abi) && case (ids, bindFormals formal ids) of
+  in isYes (decEqParamList (runtimeParams formal) abi) && case (ids, bindFormals formal ids) of
        ([a,b,c,d], Just [VErased, VStatic _, VRuntime i TStr, VStaticCap _ [(j,TBig),(k,TStr)], VRefined l TBig _, VErased]) =>
          [i,j,k,l] == ids && isNothing (bindFormals formal [a,b]) &&
          isNothing (bindFormals formal (a :: ids)) && isNothing (bindFormals [PUnbound] [])
@@ -152,7 +337,7 @@ denseEdges h (x :: xs) = (x, if isNil xs then [h] else xs) :: denseEdges h xs
 runPureWitnesses : {auto c : Ref Ctxt Defs} -> SumRegistry world -> Core (List (String, Bool))
 runPureWitnesses reg = do
   ruleH <- mkN "k12_ruleHead"
-  vs <- traverse (\i => mkN ("k12_v" ++ show i)) [0..11]
+  vs <- traverse (\i => mkN ("k12_v" ++ show i)) [the Nat 0..11]
   let adjMap = NameMap.fromList (denseEdges ruleH vs)
       step : Name -> List Name
       step n = fromMaybe [] (NameMap.lookup n adjMap)

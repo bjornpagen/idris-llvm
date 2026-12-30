@@ -531,7 +531,7 @@ storeRange fetch f = do
           InstConst _ => True
           InstWhere => True
           InstAlu op => not (aluRequiresNonZero op)
-          InstCast c => not (castNeedsFinite c)
+          InstCast c => not (castNeedsGuard c n.ty)
           _ => False)
         else not (elem iv n.src)
   _ <- guard (all covered fg.nodes)
@@ -604,19 +604,26 @@ realizeFold cb starts plan =
 export
 lowerCountedLoops : (layouts : LayoutTable) -> (m : UIRModule) ->
                     (linked : LinkedProof PhPostTRMC imports m) ->
-                    Either VerifyError (BodyRevision (\_ => ()) m.fns)
+                    Either VerifyError (outFns : List FnGraph ** DeltaRow m.fns outFns)
 lowerCountedLoops layouts m linked = case mapMaybe (orderedFold layouts) (linkedBodies linked) of
-  [] => Right (unchangedRevision m.fns)
-  folds => runST (\s => do
+  [] => Right (m.fns ** identityDelta m.fns)
+  folds =>
     let b = hwBackend layouts.target
         starts = if b == BackendCpu || b == BackendWasm64 then ranges m linked folds else SM.empty
         jobs = SM.fromList (map (\f => (f.source.fnId, f)) folds)
-    editCheckedBodies {s} {stable = \_ => ()} linked $ \cb => do
-      let fg = checkedGraph cb
-      case SM.lookup fg.fnId jobs of
-        Nothing => pure (Right (Preserve ()))
-        Just plan =>
-          let g = realizeFold cb starts plan
-          in pure $ case sameSignatureDec g (checkedGraph cb) of
-               Yes ok => Right (Recheck g ok)
-               No _ => Left (ErrInFunction fg.fnName (ErrBadRootRegion g.root)))
+    in replace {p = \fs => Either VerifyError (outFns : List FnGraph ** DeltaRow fs outFns)}
+               (linkedBodiesGraphs linked)
+               (walk starts jobs (linkedBodies linked))
+  where
+    walk : Origins -> SM.SortedMap FnId OrderedFold ->
+           (cbs : List (CheckedBody PhPostTRMC (linkedDeclarations linked))) ->
+           Either VerifyError (outFns : List FnGraph ** DeltaRow (map UOp.Arena.checkedGraph cbs) outFns)
+    walk _ _ [] = Right ([] ** DeltaNil)
+    walk starts jobs (cb :: cbs) = do
+      (ys ** tl) <- walk starts jobs cbs
+      case SM.lookup (checkedGraph cb).fnId jobs of
+        Nothing => Right (checkedGraph cb :: ys ** DeltaKeep tl)
+        Just plan => case realizeFold cb starts plan of
+          g => case sameSignatureDec g (checkedGraph cb) of
+            Yes _ => Right (g :: ys ** DeltaReplace tl)
+            No _  => Left (ErrInFunction (checkedGraph cb).fnName (ErrBadRootRegion g.root))

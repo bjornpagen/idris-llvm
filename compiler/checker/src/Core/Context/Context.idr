@@ -465,6 +465,52 @@ record PossibleName where
 public export
 data LookupScope = ReturnsEvery | ReturnsReducing
 
+public export
+Eq LookupScope where
+  ReturnsEvery == ReturnsEvery = True
+  ReturnsReducing == ReturnsReducing = True
+  _ == _ = False
+
+public export
+data LookupVisibility = SkipHidden | IncludeHidden
+
+public export
+Eq LookupVisibility where
+  SkipHidden == SkipHidden = True
+  IncludeHidden == IncludeHidden = True
+  _ == _ = False
+
+||| Portable hint observation (full name, mode flag, hidden state, and revision).
+||| Process-local `Resolved Int` handles are never stored here.
+public export
+record ObservedHint where
+  constructor MkObservedHint
+  hintName   : Name
+  hintFlag   : Bool
+  hintHidden : Bool
+  hintRev    : Int
+
+public export
+Eq ObservedHint where
+  a == b = a.hintName == b.hintName && a.hintFlag == b.hintFlag
+           && a.hintHidden == b.hintHidden && a.hintRev == b.hintRev
+
+public export
+Ord ObservedHint where
+  compare a b = compare (a.hintName, a.hintFlag, a.hintHidden, a.hintRev)
+                        (b.hintName, b.hintFlag, b.hintHidden, b.hintRev)
+
+||| Distinct outcome of checking visibility in the active namespace search context,
+||| keeping unavailable/invisible distinct from absent.
+public export
+data VisibilityOutcome = VisAllowed | VisInvisible (Maybe Namespace)
+
+public export
+Eq VisibilityOutcome where
+  VisAllowed == VisAllowed = True
+  VisInvisible a == VisInvisible b = a == b
+  _ == _ = False
+
 ||| What walking an unimported module yields: its definitions and the walks of
 ||| any further unimported modules it reaches. Returning this value instead of
 ||| closing over the context's `IORef Unimported` keeps `Unimported` acyclic.
@@ -564,37 +610,28 @@ unimportedEntry n u = lookup n u.definitions
 
 ||| Opaque single-owner runtime identity of one initialized `Context` world
 ||| (`initCtxtS`), preserved across `branch`/`commit`/rollback inside one
-||| world and strictly distinct across any two worlds.
+||| world and strictly distinct across any two worlds (including forked
+||| `ModuleFiles` reloads).
 |||
 ||| Single-owner invariant: `Core` threads the linear `%World` token
-||| sequentially with zero concurrency (`Front.Prims` compile-time refuses
-||| `System.Concurrency`, `fork`, `threadWait`, and `unsafePerformIO`), and
-||| `Context` already relies on single-owner access to `nextEntry`,
-||| `nextWriteRev`, `content`, and `unimported`. Worlds within one session
-||| share one `sessionCell` and carry distinct monotonic `worldSeq : Bits64`
-||| values (`ModuleFiles.nextWorld`), so intra-session cross-world checks
-||| reject purely without touching any mutable cell; equal-`worldSeq` checks
-||| inspect `sessionCell` in one non-yielding `%World`-threaded `PrimIO` step
-||| (zero clock or scheduling assumption).
+||| sequentially with zero concurrency, so identity is tested in one
+||| non-yielding `%World`-threaded `PrimIO` toggle on a freshly allocated cell.
 export
 data ContextWorld : Type where
-  MkContextWorld : (worldSeq : Bits64) -> (sessionCell : IORef Bool) -> ContextWorld
+  MkContextWorld : (cell : IORef Bool) -> ContextWorld
 
 export
-newContextWorld : Bits64 -> IORef Bool -> ContextWorld
-newContextWorld = MkContextWorld
+freshContextWorld : IO ContextWorld
+freshContextWorld = MkContextWorld <$> newIORef False
 
 export
 sameContextWorldPrim : ContextWorld -> ContextWorld -> PrimIO Bool
-sameContextWorldPrim (MkContextWorld seq₁ r₁) (MkContextWorld seq₂ r₂) w =
-  if seq₁ /= seq₂
-     then MkIORes False w
-     else
-       let MkIORes prev w1 = toPrim (readIORef r₁) w
-           MkIORes ()   w2 = toPrim (writeIORef r₁ (not prev)) w1
-           MkIORes seen w3 = toPrim (readIORef r₂) w2
-           MkIORes ()   w4 = toPrim (writeIORef r₁ prev) w3
-       in MkIORes (seen == not prev) w4
+sameContextWorldPrim (MkContextWorld r₁) (MkContextWorld r₂) w =
+  let MkIORes prev w1 = toPrim (readIORef r₁) w
+      MkIORes ()   w2 = toPrim (writeIORef r₁ (not prev)) w1
+      MkIORes seen w3 = toPrim (readIORef r₂) w2
+      MkIORes ()   w4 = toPrim (writeIORef r₁ prev) w3
+  in MkIORes (seen == not prev) w4
 
 ||| Exact positive or negative query observation recorded during checking of a
 ||| declaration group against one immutable base context.
@@ -602,10 +639,15 @@ public export
 data QueryRead : Type where
   ReadDefHit      : Name -> (owner : Maybe ModuleIdent) -> (digest : Maybe Digest) -> Visibility -> (slotRev : Int) -> QueryRead
   ReadDefMiss     : Name -> QueryRead
-  ReadNameSet     : Name -> List Name -> QueryRead
+  ReadDefExcluded : LookupScope -> Name -> (owner : Maybe ModuleIdent) -> (digest : Maybe Digest) -> Visibility -> (slotRev : Int) -> QueryRead
+  ReadNameSet     : LookupVisibility -> LookupScope -> Name -> List (Name, Visibility, Int) -> QueryRead
   ReadVisibleNS   : Namespace -> Bool -> QueryRead
-  ReadTypeHints   : Name -> List Name -> QueryRead
-  ReadAutoHints   : List Name -> QueryRead
+  ReadVisibility  : (currentNS : Namespace) -> (nestedNS : List Namespace) -> (ownNS : Namespace) ->
+                    Name -> VisibilityOutcome -> QueryRead
+  ReadTypeHints   : Name -> List ObservedHint -> QueryRead
+  ReadAutoHints   : List ObservedHint -> QueryRead
+  ReadOpenHints   : List ObservedHint -> QueryRead
+  ReadLocalHints  : List ObservedHint -> QueryRead
 
 public export
 record ReadLedger where
@@ -670,6 +712,12 @@ record Context where
     -- It follows from what this context binds, so restoring a context
     -- restores it, where what was read of their files stays read.
     reachedVerdicts : NameMap Terminating
+    -- Rollback-safe overrides for semantic updates to unimported definitions
+    -- (never mutates the shared `IORef Unimported` across speculative branches).
+    unimportedOverrides : NameMap (Either GlobalDef LoadedDef)
+    -- Per-name non-recycled revision for unimported semantic updates and
+    -- `reachedVerdicts` updates (rolls back with `Context`, like `slotRevs`).
+    unimportedRevs : NameMap Int
     -- The modules the checked one imports or reaches, by their files, and
     -- the modules of the session whose files hold each name a user wrote.
     program : SortedMap ModuleIdent ()

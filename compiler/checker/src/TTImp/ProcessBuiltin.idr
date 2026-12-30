@@ -5,7 +5,9 @@
 module TTImp.ProcessBuiltin
 
 import Core.Context.Log
+import Core.Env
 import Core.Normalise
+import Core.Value
 
 %default covering
 
@@ -24,40 +26,7 @@ showDefType ImpBind = "bound name"
 showDefType (UniverseLevel {}) = "universe level"
 showDefType Delayed = "delayed"
 
-||| The return type: what follows a type's telescope of arguments (its
-||| leading `Pi`s, a `let` substituted). Every term has one, the term
-||| itself when it binds no argument.
-getReturnType : {vars : _} -> Term vars -> (vars ** Term vars)
-getReturnType tm@(Bind _ x b scope) = case b of
-    Let _ _ val _ => getReturnType $ subst {x} val scope
-    Pi {} => getReturnType scope
-    _ => (vars ** tm)
-getReturnType tm = (vars ** tm)
-
-||| Get the top level type constructor if there is one.
-getTypeCons : Term vars -> Maybe Name
-getTypeCons (Ref _ _ name) = Just name
-getTypeCons (Bind _ x b scope) = case b of
-    Let _ _ val _ => getTypeCons $ subst {x} val scope
-    _ => Nothing
-getTypeCons (App _ fn _) = getTypeCons fn
-getTypeCons _ = Nothing
-
-||| Get all non-erased aruments.
-getNEArgs : {vars : _} -> Term vars -> List (vars ** Term vars)
-getNEArgs (Bind _ x b tm) = case b of
-    Let _ _ val _ => getNEArgs $ subst {x} val tm
-    Pi _ mul _ arg => if isErased mul
-        then getNEArgs tm
-        else (_ ** arg) :: getNEArgs tm
-    _ => []
-getNEArgs _ = []
-
-isInteger : (vars ** Term vars) -> Bool
-isInteger (_ ** PrimVal _ (PrT IntegerType)) = True
-isInteger _ = False
-
-isNatural : Ref Ctxt Defs => FC ->Name -> Core Bool
+isNatural : Ref Ctxt Defs => FC -> Name -> Core Bool
 isNatural fc n = do
     defs <- get Ctxt
     Just gdef <- lookupCtxtExact n defs.gamma
@@ -96,13 +65,13 @@ processNatToInteger fc fn = do
     let PMDef _ _ _ = gdef.definition
         | def => throw $ GenericMsg fc
             $ "Expected function definition, found " ++ showDefType def ++ "."
-    type <- toFullNames gdef.type
-    logTerm "builtin.NaturalToInteger" 25 ("Type of " ++ show_fn) type
-    let [(_ ** arg)] = getNEArgs type
+    logTerm "builtin.NaturalToInteger" 25 ("Type of " ++ show_fn) gdef.type
+    (params, _) <- signature ds Env.empty !(nf ds Env.empty gdef.type)
+    let [arg] = filter (\p => not (isErased (multiplicity p.binder))) params
         | [] => throw $ GenericMsg fc $ "No arguments found for " ++ show_fn ++ "."
         | _ => throw $ GenericMsg fc $ "More than 1 non-erased arguments found for " ++ show_fn ++ "."
-    let Just tyCon = getTypeCons arg
-        | Nothing => throw $ GenericMsg fc
+    NTCon _ tyCon _ _ <- evalClosure ds (binderType arg.binder)
+        | _ => throw $ GenericMsg fc
             $ "No type constructor found for non-erased arguement of " ++ show_fn ++ "."
     True <- isNatural fc tyCon
         | False => throw $ GenericMsg fc $ "Non-erased argument is not a 'Nat'-like type."
@@ -118,17 +87,21 @@ processIntegerToNat fc fn = do
     log "builtin.IntegerToNatural" 5 $ "Processing %builtin IntegerToNatural " ++ show_fn ++ "."
     [(_, _, gdef)] <- lookupCtxtName fn ds.gamma
         | ns => ambiguousName fc fn $ (\(n, _, _) => n) <$> ns
-    type <- toFullNames gdef.type
     let PMDef _ _ _ = gdef.definition
         | def => throw $ GenericMsg fc
             $ "Expected function definition, found " ++ showDefType def ++ "."
-    logTerm "builtin.IntegerToNatural" 25 ("Type of " ++ show_fn) type
-    let [_] = filter isInteger (getNEArgs type)
+    logTerm "builtin.IntegerToNatural" 25 ("Type of " ++ show_fn) gdef.type
+    (params, retTy) <- signature ds Env.empty !(nf ds Env.empty gdef.type)
+    let neArgs = filter (\p => not (isErased (multiplicity p.binder))) params
+    argNFs <- traverse (\p => evalClosure ds (binderType p.binder)) neArgs
+    let isIntNF : ClosedNF -> Bool
+        isIntNF (NPrimVal _ (PrT IntegerType)) = True
+        isIntNF _ = False
+    let [_] = filter isIntNF argNFs
         | [] => throw $ GenericMsg fc $ "No unrestricted arguments of type `Integer` found for " ++ show_fn ++ "."
         | _ => throw $ GenericMsg fc $ "More than one unrestricted arguments of type `Integer` found for " ++ show_fn ++ "."
-    let (_ ** retTy) = getReturnType type
-    let Just retCon = getTypeCons retTy
-        | Nothing => throw $ GenericMsg fc
+    let NTCon _ retCon _ _ = retTy
+        | _ => throw $ GenericMsg fc
             $ "No type constructor found for return type of " ++ show_fn ++ "."
     True <- isNatural fc retCon
         | False => throw $ GenericMsg fc $ "Return type is not a 'Nat'-like type"

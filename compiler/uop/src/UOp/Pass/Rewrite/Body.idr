@@ -6,7 +6,6 @@ import Array
 import Data.List
 import Data.Maybe
 import Data.SortedMap as SM
-import Front
 import Linear.ST
 import UOp.Arena
 import UOp.Bits
@@ -94,7 +93,7 @@ record RwST (0 s : Type) where
   pureVisiting : STMap UOpId s ()
   rgnVis : STSet RegionId s
   keepBinding : STSet UOpId s
-  pureDone : STMap UOpId s ()
+  pureDone : STMap UOpId s Bool
   foldedRef, csedRef, guardsRef, switchesRef : STRef s Nat
 
 aliasVisForST : RwST s -> ST s (Bound Definitions, STSet UOpId s)
@@ -129,11 +128,27 @@ recordFactsSt st (Just dbm) u = do
   (cap, vis) <- aliasVisForST st
   recordScalarFactsST cap st.nodes st.aliases vis u dbm
 
+nonRootDiscardST : RwST s -> UOpId -> ST s Bool
+nonRootDiscardST st u = do
+  False <- testBitST st.keepBinding u | True => pure False
+  case !(lookupNatMap st.pureDone u) of
+    Just ok => pure ok
+    Nothing => case !(lookupNatMap st.nodes u) of
+      Nothing => map (maybe False (\a => a.argMode /= Unique)) (lookupNatMap st.args u)
+      Just m  => pure (not (floatingRecipe m))
+
+recipeNonRootDiscardST : RwST s -> UOpNode -> ST s Bool
+recipeNonRootDiscardST st nd =
+  if not (floatingRecipe nd) then pure True
+  else if not (nodeDroppable nd) then pure False
+  else allListST (nonRootDiscardST st) nd.src
+
 foldToAliasST : RwST s -> GuardZone s -> UOpId -> UOpId -> ST s (Either RewriteError UOpId)
 foldToAliasST st dbm u raw = do
   Right t <- resolveSt st raw | Left err => pure (Left err)
+  tDisc <- nonRootDiscardST st t
   setAliasSt st u t
-  insertNatMap st.pureDone u ()
+  insertNatMap st.pureDone u tDisc
   modifySTRef st.foldedRef S
   recordFactsSt st dbm t
   pure (Right t)
@@ -142,8 +157,8 @@ foldToConstST : RwST s -> GuardZone s -> RegionId -> UOpId -> ConstVal -> ST s U
 foldToConstST st dbm home u cv = do
   cid <- allocConstSt st home cv
   setAliasSt st u cid
-  insertNatMap st.pureDone u ()
-  insertNatMap st.pureDone cid ()
+  insertNatMap st.pureDone u True
+  insertNatMap st.pureDone cid True
   modifySTRef st.foldedRef S
   recordFactsSt st dbm cid
   pure cid
@@ -166,9 +181,18 @@ constantST st u = map (\case
 cseOrKeepST : RegionId -> UOpNode -> Bool -> ScopeStack -> GuardZone s -> RwST s -> ST s (Bool, UOpId, ScopeStack)
 cseOrKeepST layerR nd doFacts sc dbm st =
   let u = nd.nodeId
-      keep = \sc' => do whenST doFacts (recordFactsSt st dbm u); insertNatMap st.pureDone u (); pure (True, u, sc')
+      keep = \sc' => do
+        whenST doFacts (recordFactsSt st dbm u)
+        disc <- recipeNonRootDiscardST st nd
+        insertNatMap st.pureDone u disc
+        pure (True, u, sc')
   in case lookupCse (dominatingScopesFor layerR sc) nd of
-       Just hit => ifST (hit == u) (keep sc) (setAliasSt st u hit >> insertNatMap st.pureDone u () >> modifySTRef st.csedRef S >> pure (False, hit, sc))
+       Just hit => ifST (hit == u) (keep sc) (do
+         hitDisc <- nonRootDiscardST st hit
+         setAliasSt st u hit
+         insertNatMap st.pureDone u hitDisc
+         modifySTRef st.csedRef S
+         pure (False, hit, sc))
        Nothing => keep (updateScopeLayer layerR (insertCseLayer nd) sc)
 
 simplifyST : RwST s -> UOpNode -> UOpNode -> ST s (Either RewriteError SimplifyOutcome)
@@ -213,8 +237,10 @@ materialize st home dbm sc key = do
   let v = recipeNode u home key
   case lookupCse (dominatingScopesFor home sc) v of
     Just hit => pure (hit, sc)
-    Nothing => writeSTRef st.nextId end >> insertNatMap st.nodes u v >> insertNatMap st.pureDone u () >>
-               recordFactsSt st dbm u >> pure (u, updateScopeLayer home (insertCseLayer v) sc)
+    Nothing => do
+      disc <- recipeNonRootDiscardST st v
+      writeSTRef st.nextId end >> insertNatMap st.nodes u v >> insertNatMap st.pureDone u disc >>
+        recordFactsSt st dbm u >> pure (u, updateScopeLayer home (insertCseLayer v) sc)
 
 install : RwST s -> RegionId -> GuardZone s -> ScopeStack -> PeepExpr -> ST s (Either RewriteError (UOpId, ScopeStack))
 install st _ _ sc (PVar u) = map (map (, sc)) (resolveSt st u)
@@ -249,20 +275,44 @@ mutual
               let nd1 = relabelNode u home nd rSrc
               insertNatMap st.nodes u nd1
               Right sOut <- simplifyST st nd nd1 | Left err => pure (Left err)
+              let droppedOk : List UOpId -> ST s Bool
+                  droppedOk kept = allListST (\x => if elem x kept then pure True else nonRootDiscardST st x) nd1.src
+                  keepHere : ST s (Either RewriteError (UOpId, ScopeStack))
+                  keepHere = do (_, resId, sc2) <- cseOrKeepST nd1.home nd1 True sc1 dbm st; pure (Right (resId, sc2))
               case sOut of
-                SimpAlias t => map (map (\r => (r, sc1))) (foldToAliasST st dbm u t)
-                SimpConst cv => map (\r => Right (r, sc1)) (foldToConstST st dbm nd1.home u cv)
+                SimpAlias t =>
+                  ifST !(droppedOk [t])
+                    (map (map (\r => (r, sc1))) (foldToAliasST st dbm u t))
+                    keepHere
+                SimpConst cv =>
+                  ifST !(droppedOk [])
+                    (map (\r => Right (r, sc1)) (foldToConstST st dbm nd1.home u cv))
+                    keepHere
                 SimpRewriteNode newInstr newSrc {ok} {arity} {contextual} => do
                   Right (Remapped rSrc2 same, sc2) <- resolvePureListST fuel sc1 dbm newSrc st | Left err => pure (Left err)
-                  let nd2 = (mkPureNode nd1.nodeId nd1.ty nd1.home rSrc2 newInstr {ok}
-                              {arity = rewrite same in arity} {result = rewrite contextual in Refl}).node
-                  insertNatMap st.nodes u nd2; insertNatMap st.pureDone u (); modifySTRef st.foldedRef S
-                  recordFactsSt st dbm u
-                  pure (Right (u, updateScopeLayer nd2.home (insertCseLayer nd2) sc2))
-                SimpNone => do (_, resId, sc2) <- cseOrKeepST nd1.home nd1 True sc1 dbm st; pure (Right (resId, sc2))
-                SimpRecipe plan => do
-                  Right (v, sc2) <- install st nd1.home dbm sc1 plan | Left err => pure (Left err)
-                  map (map (\r => (r, sc2))) (foldToAliasST st dbm u v)
+                  reorderOk <- case (nd1.instr, nd1.src, newInstr, rSrc2) of
+                    (InstWhere, [_, t1, f1], InstWhere, [_, t2, f2]) =>
+                      if t1 /= t2 || f1 /= f2
+                        then do
+                          dT <- nonRootDiscardST st t1
+                          dF <- nonRootDiscardST st f1
+                          pure (dT || dF)
+                        else pure True
+                    _ => pure True
+                  canRewrite <- if reorderOk then droppedOk rSrc2 else pure False
+                  ifST canRewrite
+                    (do let nd2 = (mkPureNode nd1.nodeId nd1.ty nd1.home rSrc2 newInstr {ok}
+                                    {arity = rewrite same in arity} {result = rewrite contextual in Refl}).node
+                        insertNatMap st.nodes u nd2; modifySTRef st.foldedRef S
+                        deleteNatMap st.pureVisiting u
+                        resolvePureST fuel sc2 dbm u st)
+                    keepHere
+                SimpNone => keepHere
+                SimpRecipe plan =>
+                  ifST !(droppedOk (peepVars plan))
+                    (do Right (v, sc2) <- install st nd1.home dbm sc1 plan | Left err => pure (Left err)
+                        map (map (\r => (r, sc2))) (foldToAliasST st dbm u v))
+                    keepHere
             deleteNatMap st.pureVisiting u
             pure res)
 
@@ -341,33 +391,48 @@ readProjection st sc n = case (n.instr, n.src) of
     Just cell <- lookupNatMap st.nodes u | Nothing => pure SimpNone
     let InstCon s c hm = cell.instr | _ => pure SimpNone
     let True = sid == s && cid == c | False => pure SimpNone
-    let plainOk = case st.rules of
-          Optimizing plain _ => elem sid plain || case hm of
-            FreshCell => isUnboxedScalar n.ty && independentValue n.ty
-            _ => False
+    let plainOk = case (st.rules, hm) of
+          (_, OpenFields _ _) => False
+          (Optimizing plain _, FreshCell)  => elem sid plain || (isUnboxedScalar n.ty && independentValue n.ty)
+          (Optimizing plain _, StaticCell) => elem sid plain
           _ => True
     True <- pure plainOk | False => pure SimpNone
     Just (BuiltCell tag) <- pure (lookupCon sc u) | _ => pure SimpNone
     True <- pure (tag == cid) | False => pure SimpNone
-    discOk <- case st.rules of
-      Optimizing _ _ => allListST (\(j, v) => if j == i then pure True else safeDiscard v) (indexFrom 0 cell.src)
-      _ => pure True
+    let packed = packedField (UOp.Op.holeMask hm) i
+    discOk <- case packed of
+      Nothing => pure False
+      Just pi => allListST (\(j, v) => if j == pi then pure True else safeDiscard v) (indexFrom 0 cell.src)
     True <- pure discOk | False => pure SimpNone
-    select u (fieldAccess (packedField (UOp.Op.holeMask hm) i) cell.src)
+    select u (fieldAccess packed cell.src)
   (InstTag, [u]) => case lookupCon sc u of
-    Just (BuiltCell c) => pure (SimpConst (canonicalBits W32 Unsigned (cast c)))
+    Just (BuiltCell c) => do
+      ok <- case !(lookupNatMap st.nodes u) of
+        Just cell => case cell.instr of
+          InstCon _ _ _ => allListST safeDiscard cell.src
+          _ => pure True
+        Nothing => pure True
+      pure (if ok then SimpConst (canonicalBits W32 Unsigned (cast c)) else SimpNone)
     Just (CheckedTag key) => pure (SimpConst (canonicalBits W32 Unsigned key))
     _ => map (\case Just (CAtom _ c) => SimpConst (canonicalBits W32 Unsigned (cast c)); _ => SimpNone) (constantST st u)
   _ => pure SimpNone
   where
     safeDiscard : UOpId -> ST s Bool
-    safeDiscard v = do
-      Just m <- lookupNatMap st.nodes v | Nothing => do
-        Just a <- lookupNatMap st.args v | Nothing => pure False
-        pure (independentValue a.argTy && a.argMode /= Unique)
-      pure (nodeDroppable m && case m.instr of
-        InstConst (CAtom _ _) => True
-        _ => independentValue m.ty)
+    safeDiscard rawV = do
+      Right v <- resolveSt st rawV | Left _ => pure False
+      False <- testBitST st.keepBinding v | True => pure False
+      case !(lookupNatMap st.nodes v) of
+        Nothing => case !(lookupNatMap st.args v) of
+          Nothing => pure False
+          Just a  => pure (independentValue a.argTy && a.argMode /= Unique)
+        Just m =>
+          let valOk = case m.instr of
+                InstConst (CAtom _ _) => True
+                _ => independentValue m.ty
+          in if not valOk then pure False
+             else if not (floatingRecipe m) then pure True
+             else if not (nodeDroppable m) then pure False
+             else map (fromMaybe False) (lookupNatMap st.pureDone v)
     select : {0 pos : Maybe Nat} -> {0 ys : List UOpId} -> UOpId -> FieldAccess pos ys -> ST s SimplifyOutcome
     select _ (FirstInput x) = pure (SimpAlias x)
     select u (LaterInput j xs) = do
@@ -380,7 +445,15 @@ readProjection st sc n = case (n.instr, n.src) of
 -- Keep the disappearing payloads among the obligations for speculation.
 binaryKeys : RwST s -> ScopeStack -> UOpId -> Maybe UOpNode -> Maybe Ty ->
              ST s (Maybe (UOpId, Integer, Integer, List UOpId))
-binaryKeys _ _ u _ (Just TBool) = pure (Just (u, 1, 0, []))
+binaryKeys _ _ u source (Just TBool) = do
+  -- The switch already demands this comparison. Keep the exact predicate
+  -- in the select and check its inputs without speculating any arm recipe.
+  let roots = case map viewNode source of
+        Just (_, xs, InstAlu op) => case (aluSpec op).rule of
+          RFloatCmp => xs
+          _ => [u]
+        _ => [u]
+  pure (Just (u, 1, 0, roots))
 binaryKeys st sc _ source _ = do
   let tagged = liveTag sc source
   Just n <- maybe (pure source) (lookupST st.nodes) tagged | Nothing => pure Nothing
@@ -392,11 +465,11 @@ binaryKeys st sc _ source _ = do
     Nothing => do
       t <- switchConstKey a
       f <- switchConstKey b
-      pure (c, t, f, [])
+      pure (c, t, f, [c])
     Just _ => do
       t <- tag n.ty a
       f <- tag n.ty b
-      pure (c, t, f, a.src ++ b.src)
+      pure (c, t, f, c :: a.src ++ b.src)
   where
     tag : Ty -> UOpNode -> Maybe Integer
     tag ty n = do
@@ -412,7 +485,7 @@ binaryKeys st sc _ source _ = do
 -- change home. A failed match leaves all arms in the lexical traversal.
 selectLeaves : RwST s -> ScopeStack -> UOpNode -> (Integer -> RegionId) ->
                (UOpId, Integer, Integer, List UOpId) -> ST s (Either RewriteError Bool)
-selectLeaves st sc sw route (cond, yes, no, payload) = do
+selectLeaves st sc sw route (cond, yes, no, roots) = do
   Just owner <- lookupST st.rgns sw.home | Nothing => pure (Left (ErrMissingRegion sw.home))
   let False = isIsolatedKind owner.kind | True => pure (Right False)
   Just a <- leaf (route yes) | Nothing => pure (Right False)
@@ -421,7 +494,7 @@ selectLeaves st sc sw route (cond, yes, no, payload) = do
       Just finish = exitWith a.instr | Nothing => pure (Right False)
   Just picks <- mapStrictST pair (zip a.src b.src) | Nothing => pure (Right False)
   cap <- readSTRef st.nextId
-  True <- readyValuesST st.nodes st.args cap available (cond :: payload ++ a.src ++ b.src)
+  True <- readyValuesST st.nodes st.args cap available (roots ++ a.src ++ b.src)
     | False => pure (Right False)
   Right out <- mapCheckedST render picks | Left err => pure (Left err)
   insertST st.moves a.home sw.home
@@ -509,10 +582,16 @@ mutual
         | Left err => pure (Left err)
       case simp of
         SimpAlias target => do
-          Right _ <- foldToAliasST st dbm sid target | Left err => pure (Left err)
-          pure (Right (Nothing, sc1))
+          okTarget <- nonRootDiscardST st target
+          if okTarget
+            then do
+              Right _ <- foldToAliasST st dbm sid target | Left err => pure (Left err)
+              pure (Right (Nothing, sc1))
+            else case st.rules of
+              Optimizing _ _ => if nd1.op == OpCast then recordFactsSt st dbm sid $> keep else share nd1 sc1
+              _ => pure (Right (Just sid, updateScopeLayer curR (insertCseLayer nd1) sc1))
         SimpConst cv => do
-          insertNatMap st.nodes sid (mkConstNode sid curR cv); modifySTRef st.foldedRef S; recordFactsSt st dbm sid; pure gone
+          insertNatMap st.nodes sid (mkConstNode sid curR cv); insertNatMap st.pureDone sid True; modifySTRef st.foldedRef S; recordFactsSt st dbm sid; pure gone
         _ => case st.rules of
           Optimizing _ _ => if nd1.op == OpCast then recordFactsSt st dbm sid $> keep else share nd1 sc1
           _ => pure (Right (Just sid, updateScopeLayer curR (insertCseLayer nd1) sc1))
@@ -522,13 +601,14 @@ mutual
         used <- testBitST st.keepBinding sid
         (cap, aVis) <- aliasVisForST st
         red <- if used || not full then pure False else checkGuardRedundantST cap st.nodes st.aliases aVis check dbm
+        dropArgsOk <- if red then allListST (\v => if v == check.subject then pure True else nonRootDiscardST st v) nd1.src else pure False
         sc2 <- case (check.condition, !(map (liveTag sc1) (lookupNatMap st.nodes check.subject))) of
           (MatchesTag rhs, Just cell) => case !(constantST st rhs) of
             Just (CBits W32 Unsigned i) => pure (remember cell (CheckedTag (maskBits W32 i)) sc1)
             _ => pure sc1
           _ => pure sc1
-        if red then setAliasSt st sid check.subject >> modifySTRef st.guardsRef S >> pure (Right (Nothing, sc2))
-               else recordGuardFactsST sid check dbm $> Right (Just sid, sc2)
+        if red && dropArgsOk then setAliasSt st sid check.subject >> modifySTRef st.guardsRef S >> pure (Right (Nothing, sc2))
+                             else recordGuardFactsST sid check dbm $> Right (Just sid, sc2)
       (InstExtCall (BuiltinCall SymStrConcat), Optimizing _ _) => do
         flat <- flattenAndMergeStrsST st curR nd1.src
         case flat of
@@ -622,17 +702,24 @@ mutual
     clearBitST st.rgnVis curR
     pure res
 
--- A walk can replace the ordered operations, never the function identity.
-export
-data SpineEdit : (0 input : FnGraph) -> Type where
-  EditedOps : List UOpNode -> List RegionNode -> SpineEdit f
+public export
+data SpineMode : Type where
+  SpineSwitches    : SpineMode
+  SpineProjections : ConstructorRows -> SpineMode
+  SpineOptimize    : (0 plain : List Nat) -> (0 facts : CallPermissions ShareAndDiscard) -> (0 rows : ConstructorRows) -> SpineMode
 
-export
-editedOps : SpineEdit f -> (List UOpNode, List RegionNode)
-editedOps (EditedOps ns rs) = (ns, rs)
+rulesMode : Rules -> ConstructorRows -> SpineMode
+rulesMode SwitchesOnly _ = SpineSwitches
+rulesMode Projections rows = SpineProjections rows
+rulesMode (Optimizing plain facts) rows = SpineOptimize plain facts rows
 
-walkBodyST : Rules -> ConstructorRows -> (f : FnGraph) ->
-             ST s (Either RewriteError (Maybe (SpineEdit f), RewriteStats))
+-- A walk can replace the ordered operations, never the function identity or mode.
+export
+data SpineEdit : (0 mode : SpineMode) -> (0 input : FnGraph) -> Type where
+  EditedOps : List UOpNode -> List RegionNode -> SpineEdit mode f
+
+walkBodyST : (rules : Rules) -> (rows : ConstructorRows) -> (f : FnGraph) ->
+             ST s (Either RewriteError (Maybe (SpineEdit (rulesMode rules rows) f), RewriteStats))
 walkBodyST rules rows fg = do
   let nCap = definitionCapacity fg
       rCap = regionCapacity fg
@@ -656,11 +743,15 @@ walkBodyST rules rows fg = do
     case rules of
       SwitchesOnly => pure ()
       _ => case (nd.instr, nd.src) of
-        (InstReset _, x :: _) => setBitST keep x
+        (InstReset _, us) => forEachST us (setBitST keep)
         (InstExtCall (RustCall _), us) => forEachST us (setBitST keep)
         _ => pure ()
     pure (used || usesBounds nd.instr)) False fg.nodes
-  forEachST fg.regions (\rn => insertNatMap rgns rn.rgnId rn)
+  forEachST fg.regions (\rn => do
+    insertNatMap rgns rn.rgnId rn
+    case rules of
+      SwitchesOnly => pure ()
+      _ => forEachST rn.args (\a => whenST (a.argMode == Unique) (setBitST keep a.argId)))
   args <- case rules of SwitchesOnly => newSTTable emptyBound; _ => argumentTableST nCap fg.regions
   aVis <- newSTBitSet scratch
   aVisRef <- newSTRef (scratch, aVis)
@@ -674,6 +765,11 @@ walkBodyST rules rows fg = do
   (finalCap, remapVis) <- aliasVisForST st
   let remapped : UOpNode -> ST s (Either RewriteError UOpNode)
       remapped nd = do
+        -- A folded value has no second demand. Retaining a partial
+        -- recipe here would force DCE to keep its obsolete operation.
+        let retire = case rules of Projections => True; _ => floatingRecipe nd
+        False <- ifST retire (containsNatMap aliases nd.nodeId) (pure False)
+          | True => pure (Right (mkUnitTombstoneNode nd.nodeId nd.home))
         let fixed = case rules of Projections => not (floatingRecipe nd); _ => False
         h <- if sC == 0 || fixed then pure nd.home else movedHome moves nd.home
         Right ss <- resolveRemapCapST finalCap st.aliases remapVis (const (pure True)) nd.src | Left bad => pure (Left (ErrPureDepCycle bad))
@@ -684,7 +780,7 @@ walkBodyST rules rows fg = do
       rs <- mapListST (movedParent moves) (catMaybes !(mapListST (lookupST rgns . (.rgnId)) fg.regions))
       pure (Right (Just (EditedOps ns rs), stats))
     Projections => ifST (stats.folded == 0 && sC == 0) (pure (Right (Nothing, stats))) $ do
-      Right ns <- mapCheckedST (\n => if !(containsNatMap aliases n.nodeId) then pure (Right (mkUnitTombstoneNode n.nodeId n.home)) else remapped n) !(valuesNatMap nodes)
+      Right ns <- mapCheckedST remapped !(valuesNatMap nodes)
         | Left err => pure (Left err)
       rs <- mapListST (\r => map (fromMaybe r) (lookupNatMap rgns r.rgnId)) fg.regions
       pure (Right (Just (EditedOps ns rs), stats))
@@ -696,19 +792,34 @@ walkBodyST rules rows fg = do
       pure (Right (Just (EditedOps ns rs), stats))
 
 public export
-data LocalFold : Type -> Type where
-  LocalFields : ConstructorRows -> LocalFold ()
-  LocalSwitches : LocalFold ()
+data LocalFold : SpineMode -> Type where
+  LocalFields   : (rs : ConstructorRows) -> LocalFold (SpineProjections rs)
+  LocalSwitches : LocalFold SpineSwitches
+
+localEditsST : {0 mode : SpineMode} -> LocalFold mode -> (f : FnGraph) -> ST s (Either RewriteError (Maybe (SpineEdit mode f)))
+localEditsST (LocalFields rs) g =
+  ifST (anyList (\n => n.op == OpField || n.op == OpTag || n.op == OpSwitch) g.nodes)
+    (map (map fst) (walkBodyST Projections rs g)) (pure (Right Nothing))
+localEditsST LocalSwitches g =
+  ifST (anyList (\n => n.op == OpSwitch) g.nodes)
+    (map (map fst) (walkBodyST SwitchesOnly SM.empty g)) (pure (Right Nothing))
+
+public export
+record FoldedBody where
+  constructor MkFoldedBody
+  graph : FnGraph
+  changed : Bool
 
 export
-localEditsST : LocalFold () -> (f : FnGraph) -> ST s (Either RewriteError (Maybe (SpineEdit f)))
-localEditsST choice g =
-  let (rules, rows, rel) = case choice of
-        LocalFields rs => (Projections, rs, \n => n.op == OpField || n.op == OpTag || n.op == OpSwitch)
-        LocalSwitches => (SwitchesOnly, SM.empty, \n => n.op == OpSwitch)
-  in ifST (anyList rel g.nodes) (map (map fst) (walkBodyST rules rows g)) (pure (Right Nothing))
+installOps : {0 mode : SpineMode} -> (f : FnGraph) -> Maybe (SpineEdit mode f) -> FoldedBody
+installOps f Nothing = MkFoldedBody f False
+installOps f (Just (EditedOps ns rs)) = MkFoldedBody (withGraphBody ns rs f) True
 
 export
-optimizeOpsST : List Nat -> CallPermissions ShareAndDiscard -> ConstructorRows -> (f : FnGraph) ->
-                ST s (Either RewriteError (Maybe (SpineEdit f), RewriteStats))
+foldLocalST : {0 mode : SpineMode} -> LocalFold mode -> FnGraph -> ST s (Either RewriteError FoldedBody)
+foldLocalST choice f = map (map (installOps f)) (localEditsST choice f)
+
+export
+optimizeOpsST : (plain : List Nat) -> (facts : CallPermissions ShareAndDiscard) -> (rows : ConstructorRows) -> (f : FnGraph) ->
+                ST s (Either RewriteError (Maybe (SpineEdit (SpineOptimize plain facts rows) f), RewriteStats))
 optimizeOpsST plain facts = walkBodyST (Optimizing plain facts)

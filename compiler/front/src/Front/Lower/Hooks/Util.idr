@@ -46,54 +46,37 @@ zipVectList (_ :: xs) (y :: ys) = (y ::) <$> zipVectList xs ys
 zipVectList _         _         = Nothing
 
 public export
-lowerConstant : FC -> Constant -> FnBuilder -> LowerM (UOpId, FnBuilder)
-lowerConstant _ (Db d) b = do
+lowerConstant : FC -> (cst : Constant) -> (b0 : FnBuilder) -> LowerM (LoweredConst cst b0)
+lowerConstant _ (Db d) b0 = do
   st <- get LSt
-  Element bits _ <- coreLift (encodeDoubleBits st.scratchBuf d)
-  ok (emitConst (CF64 bits) b)
-lowerConstant _ c      b = ok (emitConst (fromMaybe CUnit (constToUOp c)) b)
+  Element bits bitsOk <- coreLift (encodeDoubleBits st.scratchBuf d)
+  ok (emitLoweredConst (CF64 bits) (LowerDoubleConst bitsOk) b0)
+lowerConstant _ cst b0 = case emitStaticConst cst b0 of
+  Just res => ok res
+  Nothing  => failE (ErrInternal (builderFnName b0) Misfit)
+
+public export
+lowerExprListProof : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> (lenv : LocalEnv vars) ->
+                     (items : List (Term vars, Ty)) -> (b0 : FnBuilder) ->
+                     LowerM {world} (Subset (List UOpId, FnBuilder) (\out => ExprListEnd world lenv items b0 out))
+lowerExprListProof _ _ _ [] b = ok (Element ([], b) ExprListNil)
+lowerExprListProof cb fc lenv ((t, ty) :: rs) b0 =
+  bindL (cb.lowerExprP fc lenv t ty b0) $ \(Element (u, b1) hdOk) =>
+  bindL (lowerExprListProof cb fc lenv rs b1) $ \(Element (us, b2) tlOk) =>
+    ok (Element (u :: us, b2) (ExprListCons hdOk tlOk))
 
 public export
 lowerExprListH : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> List (Term vars, Ty) ->
                  FnBuilder -> LowerM {world} (List UOpId, FnBuilder)
-lowerExprListH _ _ _ [] b = ok ([], b)
-lowerExprListH cb fc lenv ((t, ty) :: rs) b0 =
-  bindL (lowerExprU cb fc lenv t ty b0) $ \(u, b1) =>
-  bindL (lowerExprListH cb fc lenv rs b1) $ \(us, b2) => ok (u :: us, b2)
-
--- The index is the actual Core action. Each step must lower exactly
--- this operand and give the suffix its resulting builder on success.
-0 Step : Type
-Step = FnBuilder -> Core (Either FrontErr (UOpId, FnBuilder))
-
-0 Lower : Scope -> Type
-Lower vs = Term vs -> Ty -> Step
-
-0 Inputs : Nat -> Type
-Inputs n = Core (Either FrontErr (Vect n UOpId, FnBuilder))
-
-data InOrder : (0 evaluateOne : Lower vs) -> (0 inputs : Vect n (Term vs, Ty)) ->
-               (0 start : FnBuilder) -> (0 run : Inputs n) -> Type where
-  Empty : InOrder evaluateOne [] b (ok ([], b))
-  FirstThen : {0 more : FnBuilder -> Inputs n} ->
-              {0 inputs : Vect n (Term vs, Ty)} ->
-              (0 suffix : (next : FnBuilder) -> InOrder evaluateOne inputs next (more next)) ->
-              InOrder evaluateOne ((arg,t) :: inputs) b
-                (bindL (evaluateOne arg t b) $ \pair =>
-                 bindL (more (snd pair)) $ \rest => ok (fst pair :: fst rest, snd rest))
+lowerExprListH cb fc lenv items b0 = map (\(Element out _) => out) <$> lowerExprListProof cb fc lenv items b0
 
 total
-lowerExprVect : {0 n : Nat} -> Lower vs -> (inputs : Vect n (Term vs, Ty)) -> FnBuilder -> Inputs n
+lowerExprVect : {0 n : Nat} -> (Term vs -> Ty -> FnBuilder -> Core (Either FrontErr (UOpId, FnBuilder))) ->
+                Vect n (Term vs, Ty) -> FnBuilder -> Core (Either FrontErr (Vect n UOpId, FnBuilder))
 lowerExprVect _ [] b = ok ([], b)
 lowerExprVect evaluateOne ((arg,t) :: inputs) b =
   bindL (evaluateOne arg t b) $ \pair =>
   bindL (lowerExprVect evaluateOne inputs (snd pair)) $ \rest => ok (fst pair :: fst rest, snd rest)
-
-total
-0 ordered : {0 n : Nat} -> (evaluateOne : Lower vs) -> (inputs : Vect n (Term vs, Ty)) ->
-            (b : FnBuilder) -> InOrder evaluateOne inputs b (lowerExprVect evaluateOne inputs b)
-ordered _ [] _ = Empty
-ordered evaluateOne ((_,_) :: inputs) _ = FirstThen {more = lowerExprVect evaluateOne inputs} (ordered evaluateOne inputs)
 
 
 isPureClosedData : Term vars -> Bool
@@ -241,23 +224,6 @@ captureLayout : Vect n UOpId -> Vect n (Term vs, Ty) -> List (UOpId, Ty)
 captureLayout [] [] = []
 captureLayout (u :: us) ((_,t) :: xs) = (u,t) :: captureLayout us xs
 
-total
-0 captureInputs : (us : Vect n UOpId) -> (xs : Vect n (Term vs, Ty)) ->
-                  unzip (captureLayout us xs) = (toList us, map Builtin.snd (toList xs))
-captureInputs [] [] = Refl
-captureInputs (u :: us) ((tm,t) :: xs) = rewrite captureInputs us xs in Refl
-
-total
-0 captureParams : (us : Vect n a) -> (ids : List b) -> (caps : Vect n b) ->
-                  (0 same : zipVectList us ids = Just caps) -> toList caps = ids
-captureParams [] [] [] Refl = Refl
-captureParams [] (_ :: _) [] Refl impossible
-captureParams (_ :: _) [] _ Refl impossible
-captureParams (_ :: more) (p :: ps) caps same with (zipVectList more ps) proof rec
-  _ | Nothing = absurd same
-  _ | Just xs = case same of
-    Refl => cong (p ::) (captureParams more ps xs rec)
-
 captureIO : {0 n : Nat} -> FC -> Vect n (Term vs, Ty) -> Ty -> Emit n -> FrontErr ->
             Vect n UOpId -> FnBuilder -> LowerM (UOpId, FnBuilder)
 captureIO fc typedArgs expTy emitAct mismatch us b1 = case expTy of
@@ -276,28 +242,6 @@ captureIO fc typedArgs expTy emitAct mismatch us b1 = case expTy of
 ioMismatch : FC -> FrontErr
 ioMismatch fc = refuse RefType fc "IO action signature mismatch" "expect one world argument and the captured values"
 
--- The only constructors describe forming the closure or executing it
--- after the supplied World. Discarding the World value cannot discard
--- its action. Both paths consume the builder produced by the operands.
-data Invocation : (0 evaluateOne : Lower vs) -> (0 inputs : Vect n (Term vs, Ty)) ->
-                  (0 worlds : List (Term vs)) -> (0 emit : Emit n) ->
-                  (0 ioSite : FC) -> (0 expTy : Ty) ->
-                  (0 b : FnBuilder) -> (0 run : Core (Either FrontErr (UOpId,FnBuilder))) -> Type where
-  CaptureAll : {auto 0 c : Ref Ctxt Defs} -> {auto 0 s : Ref Syn SyntaxInfo} ->
-           {auto 0 ls : Ref LSt (LowerState world)} -> {0 values : Inputs n} -> {0 emit : Emit n} ->
-           {0 evaluateOne : Lower vs} -> {0 inputs : Vect n (Term vs, Ty)} ->
-           (0 paid : InOrder evaluateOne inputs b values) ->
-           Invocation evaluateOne inputs [] emit ioSite ty b
-             (bindL values $ \pair => captureIO ioSite inputs ty emit (ioMismatch ioSite) (fst pair) (snd pair))
-  AfterWorld : {0 world : Term vs} -> {0 values : Inputs n} -> {0 emit : Emit n} ->
-           {0 evaluateOne : Lower vs} -> {0 inputs : Vect n (Term vs, Ty)} ->
-           (0 paid : InOrder evaluateOne inputs b values) ->
-           Invocation evaluateOne inputs [world] emit ioSite ty b
-             (bindL values $ \pair =>
-              bindL (evaluateOne world TUnit (snd pair)) $ \unit => pure (emit (fst pair) (snd unit)))
-  Invalid : {0 first, second : Term vs} -> {0 rest : List (Term vs)} ->
-            Invocation evaluateOne inputs (first :: second :: rest) emit ioSite ty b (failE (ioMismatch ioSite))
-
 public export
 lowerWithIOVect : {0 world : CheckedWorld} -> {0 n : Nat} -> LowerCallbacks world -> FC -> LocalEnv vars -> Vect n (Term vars, Ty) ->
                   List (Term vars) -> Ty ->
@@ -310,18 +254,6 @@ lowerWithIOVect cb fc lenv inputs [world] _ emit b =
   bindL (lowerExprVect (\tm, ty, acc => lowerExprU cb fc lenv tm ty acc) inputs b) $ \pair =>
   bindL (lowerExprU cb fc lenv world TUnit (snd pair)) $ \unit => pure (emit (fst pair) (snd unit))
 lowerWithIOVect _ fc _ _ (_ :: _ :: _) _ _ _ = failE (ioMismatch fc)
-
-total
-0 invocationOrder : {0 world : CheckedWorld} -> {0 n : Nat} -> {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-                    {auto ls : Ref LSt (LowerState world)} ->
-                    (cb : LowerCallbacks world) -> (fc : FC) -> (lenv : LocalEnv vs) ->
-                    (inputs : Vect n (Term vs, Ty)) -> (worlds : List (Term vs)) ->
-                    (expTy : Ty) -> (emit : Emit n) -> (b : FnBuilder) ->
-                    Invocation (\tm, ty, acc => lowerExprU cb fc lenv tm ty acc) inputs worlds emit fc expTy b
-                      (lowerWithIOVect cb fc lenv inputs worlds expTy emit b)
-invocationOrder cb fc lenv inputs [] _ _ b = CaptureAll (ordered (\tm, ty, acc => lowerExprU cb fc lenv tm ty acc) inputs b)
-invocationOrder cb fc lenv inputs [_] _ _ b = AfterWorld (ordered (\tm, ty, acc => lowerExprU cb fc lenv tm ty acc) inputs b)
-invocationOrder _ _ _ _ (_ :: _ :: _) _ _ _ = Invalid
 
 -- The split must reconstruct both the declaration and every actual in
 -- order. A partial application is possible only with a genuine shortfall.

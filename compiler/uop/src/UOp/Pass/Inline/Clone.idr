@@ -225,6 +225,12 @@ indexedNode : BodyIndex s -> UOpId -> ST s (Maybe UOpNode)
 indexedNode ix = lookupST ix.nodes
 
 export
+discardActuals : BodyIndex s -> List UOpId -> ST s Bool
+discardActuals ix roots = discardableST !(readSTRef ix.nextNode) roots $ \u => do
+  Just n <- indexedNode ix u | Nothing => pure (Just [])
+  pure (if floatingRecipe n then discardInputs n else Just [])
+
+export
 indexedConstructor : BodyIndex s -> RegionId -> UOpId -> ST s (Maybe (Nat, Nat, List UOpId))
 indexedConstructor ix r u = do
   rCap <- readSTRef ix.nextRegion

@@ -296,6 +296,20 @@ rejectZero x eq with (rawBits x == 0) proof zero
   _ | True  = Refl
   _ | False = absurd (trans (sym zero) (cong (== 0) eq))
 
+export
+0 rawBitsWord : (w : Width) -> (n : Integer) -> rawBits (bitsWord w n) = maskBits w n
+rawBitsWord _ _ = Refl
+
+export
+0 rawZeroWord : (w : Width) -> rawBits (UOp.Bits.zeroWord {w}) = 0
+rawZeroWord _ = Refl
+
+export
+0 bitsWordRawEq : (w : Width) -> (x : BitsWord w) ->
+                  maskBits w (rawBits x) = rawBits x ->
+                  bitsWord w (rawBits x) = x
+bitsWordRawEq w (MkBitsWord r) eq = cong MkBitsWord eq
+
 toBits64 : Width -> Integer -> Bits64
 toBits64 w x = cast (maskBits w x)
 
