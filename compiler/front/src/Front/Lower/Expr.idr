@@ -135,7 +135,7 @@ mutual
         let body : LocalVal -> List UOpId -> Core (Either FrontErr (UOpId, FnBuilder))
             body arg ids =
               bindL (openCaptures b1 (install ids)) $ \inner =>
-              bindL (cb.lowerTailU fc (LCons {x} arg inner) source (TargetReturn h.retTy) b1) $ \(Element term _) =>
+              bindL (cb.lowerTail fc (LCons {x} arg inner) source (TargetReturn h.retTy) b1) $ \term =>
                 pure (finishBody (fcToLoc fc) term)
         in case (isErased rig, h.closBinder, pIds) of
           (True, ErasedBinder, ids) => body VErased ids
@@ -185,7 +185,7 @@ mutual
       let (captured, install) = prepareCaptures (freeIndicesSet 0 source) lenv
       bindL (pure (enterMemo (fcToLoc fc) resTy captured b0)) $ \(capParamUids, b1) =>
         bindL (openCaptures b1 (install capParamUids)) $ \innerEnv =>
-        bindL (cb.lowerTailU fc innerEnv source (TargetReturn resTy) b1) $ \(Element term _) =>
+        bindL (cb.lowerTail fc innerEnv source (TargetReturn resTy) b1) $ \term =>
         bindL (pure (finishBody (fcToLoc fc) term)) $ \(mUid, b4) =>
           coerceUnionVal fc mUid (TMemo resTy) expTy b4
 
@@ -298,110 +298,74 @@ mutual
         bindL (applyClosureArgs cb fc lenv fUid innerTy args b2) $ \(u, t, b3) =>
           coerceUnionVal fc u t expTy b3
 
-  ||| Lower a value-position TT expression with an erased `ExprEnd` derivation.
+  ||| Lower a value-position TT expression into `(UOpId, FnBuilder)`.
   export
-  lowerExprProof : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> (lenv : LocalEnv vars) ->
-                   (tm : Term vars) -> (expTy : Ty) -> (b0 : FnBuilder) ->
-                   LowerM {world} (Subset (UOpId, FnBuilder) (\p => ExprEnd world lenv tm expTy b0 p))
-  lowerExprProof cb fc lenv (Local lfc r idx p) expTy b0 =
-    case lookupLocalProof idx lenv p of
-      Element (VStatic sTm) looked =>
-        bindL (lowerExprProof cb fc LNil sTm expTy b0) $ \(Element out inner) =>
-          ok (Element out (ExprLocalStatic looked inner))
-      Element (VStaticCap capTm capVals) looked =>
-        case peelCapLamsProof lenv (weakenClosed lenv capTm) capVals [] of
-          Nothing => failE (ErrInternal (builderFnName b0) Misfit)
-          Just (MkPeeled _ extEnv bodyTm [] ** peeled) =>
-            bindL (lowerExprProof cb fc extEnv bodyTm expTy b0) $ \(Element out inner) =>
-              ok (Element out (ExprLocalStaticCap looked peeled inner))
-          Just (_ ** _) => failE (ErrInternal (builderFnName b0) Misfit)
-      Element VErased looked => case decEqTy expTy TUnit of
-        Yes Refl =>
-          case emitConstProof CUnit b0 of
-            Element (u, b1) em => ok (Element (u, b1) (ExprLocalErased looked em))
+  lowerExpr : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars ->
+              Term vars -> Ty -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)
+  lowerExpr cb fc lenv (Local _ _ idx p) expTy b0 =
+    case lookupLocal idx lenv p of
+      VStatic sTm => Front.Lower.Expr.lowerExpr cb fc LNil sTm expTy b0
+      VStaticCap capTm capVals =>
+        peelCapLams lenv (weakenClosed lenv capTm) capVals [] $ \extEnv, bodyTm, _ =>
+          Front.Lower.Expr.lowerExpr cb fc extEnv bodyTm expTy b0
+      VErased => case decEqTy expTy TUnit of
+        Yes Refl => ok (emitConst CUnit b0)
         No _ => failE (refuse RefUnsupported fc ("runtime use of erased variable #" ++ show idx ++ " expecting " ++ show expTy)
                         "do not return erased values in non-unit positions")
-      Element (VRuntime uid ty) looked =>
-        bindL (coerceUnionValProof fc uid ty expTy b0) $ \(Element out coerced) =>
-          ok (Element out (ExprLocalRt (rewrite looked in Refl) coerced))
-      Element (VRefined uid ty _) looked =>
-        bindL (coerceUnionValProof fc uid ty expTy b0) $ \(Element out coerced) =>
-          ok (Element out (ExprLocalRt (rewrite looked in Refl) coerced))
-  lowerExprProof cb fc _ (PrimVal _ cst) expTy b0 =
-    bindL (lowerConstant fc cst b0) $ \lc => do
-      ignore (cb.cbRecordConst lc.constUid cst (constTy lc.constVal) lc.constBuilder)
-      bindL (coerceUnionValProof fc lc.constUid (constTy lc.constVal) expTy lc.constBuilder) $ \(Element out coerced) =>
-        ok (Element out (ExprConst lc.constLaw lc.constEmitted coerced))
-  lowerExprProof cb fc lenv (Bind bfc x (Lam lfc rig info dom) sc) e b =
-    bindL (lowerLambda cb fc lenv bfc lfc rig info dom sc e b) $ \out =>
-      ok (Element out ExprLam)
-  lowerExprProof cb fc lenv (Bind bfc x (Let lfc rig v t) sc) e b =
-    case (e, decideMaybe (unwrapDelayedLet sc)) of
-      (TMemo inner, IsJust body uw) =>
-        bindL (lowerMemoDelay cb fc lenv (Erased fc Placeholder) (Bind bfc x (Let lfc rig v t) body) (TMemo inner) b) $ \out =>
-          ok (Element out (ExprDelayedLet uw))
+      VRuntime uid ty => coerceUnionVal fc uid ty expTy b0
+      VRefined uid ty _ => coerceUnionVal fc uid ty expTy b0
+  lowerExpr cb fc _ (PrimVal _ cst) expTy b0 =
+    bindL (lowerConstant fc cst b0) $ \(u, b1) =>
+      bindL (pure (operandTy (fcToLoc fc) b1 u)) $ \ty =>
+        coerceUnionVal fc u ty expTy b1
+  lowerExpr cb fc lenv (Bind bfc x (Lam lfc rig info dom) sc) e b =
+    lowerLambda cb fc lenv bfc lfc rig info dom sc e b
+  lowerExpr cb fc lenv (Bind bfc x (Let lfc rig v t) sc) e b =
+    case (e, unwrapDelayedLet sc) of
+      (TMemo inner, Just body) => lowerMemoDelay cb fc lenv (Erased fc Placeholder) (Bind bfc x (Let lfc rig v t) body) (TMemo inner) b
       _ =>
         bindL (bindLetArg cb fc lenv rig v t sc b) $ \(lv, b1) =>
-        bindL (lowerExprProof cb fc (LCons {x} lv lenv) sc e b1) $ \(Element out scOk) =>
-          ok (Element out (ExprLet scOk))
-  lowerExprProof cb fc lenv (Bind bfc x (PLet lfc rig v t) sc) e b =
-    case (e, decideMaybe (unwrapDelayedLet sc)) of
-      (TMemo inner, IsJust body uw) =>
-        bindL (lowerMemoDelay cb fc lenv (Erased fc Placeholder) (Bind bfc x (Let lfc rig v t) body) (TMemo inner) b) $ \out =>
-          ok (Element out (ExprDelayedLet uw))
+        Front.Lower.Expr.lowerExpr cb fc (LCons {x} lv lenv) sc e b1
+  lowerExpr cb fc lenv (Bind bfc x (PLet lfc rig v t) sc) e b =
+    case (e, unwrapDelayedLet sc) of
+      (TMemo inner, Just body) => lowerMemoDelay cb fc lenv (Erased fc Placeholder) (Bind bfc x (Let lfc rig v t) body) (TMemo inner) b
       _ =>
         bindL (bindLetArg cb fc lenv rig v t sc b) $ \(lv, b1) =>
-        bindL (lowerExprProof cb fc (LCons {x} lv lenv) sc e b1) $ \(Element out scOk) =>
-          ok (Element out (ExprPLet scOk))
-  lowerExprProof cb fc lenv (TDelay _ _ tyTm argTm) expTy b0 =
-    bindL (lowerMemoDelay cb fc lenv tyTm argTm expTy b0) $ \out =>
-      ok (Element out ExprMemo)
-  lowerExprProof cb fc lenv (TForce tfc _ inner) expTy b0 =
+        Front.Lower.Expr.lowerExpr cb fc (LCons {x} lv lenv) sc e b1
+  lowerExpr cb fc lenv (TDelay _ _ tyTm argTm) expTy b0 =
+    lowerMemoDelay cb fc lenv tyTm argTm expTy b0
+  lowerExpr cb fc lenv (TForce tfc _ inner) expTy b0 =
     let useFc = if tfc == EmptyFC then fc else tfc in
     bindL (inferAppHeadTy useFc lenv inner) $ \mMemoTy =>
       let targetMemoTy = case mMemoTy of
             Just m@(TMemo _) => m
             _                => TMemo expTy in
-      bindL (lowerExprProof cb fc lenv inner targetMemoTy b0) $ \(Element (tUid, b1) innerOk) => do
+      bindL (Front.Lower.Expr.lowerExpr cb fc lenv inner targetMemoTy b0) $ \(tUid, b1) => do
         st <- get LSt
-        bindL (pure (checkE (emitMemoForce (crashLoc st useFc) tUid b1))) $ \(Element (fUid, resTy, b2) forceOk) =>
-          bindL (coerceUnionValProof fc fUid resTy expTy b2) $ \(Element out coerced) =>
-            ok (Element out (ExprForce innerOk forceOk coerced))
-  lowerExprProof cb fc lenv (As _ _ _ pat) expTy b0 =
-    bindL (lowerExprProof cb fc lenv pat expTy b0) $ \(Element out inner) =>
-      ok (Element out (ExprAs inner))
-  lowerExprProof _ fc _ (Erased _ Placeholder) expTy b0 = case decEqTy expTy TUnit of
-    Yes Refl =>
-      case emitConstProof CUnit b0 of
-        Element (u, b1) em => ok (Element (u, b1) (ExprPlaceholder em))
+        bindL (pure (emitMemoForce (crashLoc st useFc) tUid b1)) $ \(fUid, resTy, b2) =>
+          coerceUnionVal fc fUid resTy expTy b2
+  lowerExpr cb fc lenv (As _ _ _ pat) expTy b0 =
+    Front.Lower.Expr.lowerExpr cb fc lenv pat expTy b0
+  lowerExpr _ fc _ (Erased _ Placeholder) expTy b0 = case decEqTy expTy TUnit of
+    Yes Refl => ok (emitConst CUnit b0)
     No _ => failE (refuse RefUnsupported fc ("missing runtime value for " ++ show expTy)
                      "retain the binding that supplies this value during specialization")
-  lowerExprProof _ fc _ (Erased _ Impossible) _ _ =
+  lowerExpr _ fc _ (Erased _ Impossible) _ _ =
     failE (refuse RefUnsupported fc "impossible term in value position" "impossible branches must appear in tail position")
-  lowerExprProof _ fc _ (TType tfc uNm) expTy b0 =
-    case emitConstProof CUnit b0 of
-      Element (u, b1) em =>
-        bindL (coerceUnionValProof fc u TUnit expTy b1) $ \(Element out coerced) =>
-          ok (Element out (ExprType em coerced))
-  lowerExprProof cb fc lenv (App afc f a) expTy b0 =
-    let (h, args) = unwindApp (App afc f a) in
-    bindL (lowerApp cb fc lenv h args expTy b0) $ \out =>
-      ok (Element out ExprApp)
-  lowerExprProof cb fc lenv (Ref rfc (DataCon tag ar) dn) e b =
-    bindL (lowerDataCon cb (if rfc == EmptyFC then fc else rfc) dn tag ar [] lenv e b) $ \out =>
-      ok (Element out ExprRef)
-  lowerExprProof cb fc lenv (Ref rfc Func fn) expTy b0 =
-    bindL (lowerFuncApp cb fc rfc fn [] lenv expTy b0) $ \out =>
-      ok (Element out ExprRef)
-  lowerExprProof cb fc lenv (Ref rfc (TyCon ar) tn) expTy b0 =
-    bindL (lowerApp cb fc lenv (Ref rfc (TyCon ar) tn) [] expTy b0) $ \out =>
-      ok (Element out ExprRef)
-  lowerExprProof _ fc lenv tm@(Bind bfc x (Pi pfc rig info dom) sc) expTy b = case decEqTy expTy TUnit of
-    Yes Refl =>
-      case emitConstProof CUnit b of
-        Element (u, b1) em => ok (Element (u, b1) (ExprPi em))
+  lowerExpr _ fc _ (TType _ _) expTy b0 =
+    let (u, b1) = emitConst CUnit b0 in coerceUnionVal fc u TUnit expTy b1
+  lowerExpr cb fc lenv (App afc f a) expTy b0 =
+    let (h, args) = unwindApp (App afc f a) in lowerApp cb fc lenv h args expTy b0
+  lowerExpr cb fc lenv (Ref rfc (DataCon tag ar) dn) e b =
+    lowerDataCon cb (if rfc == EmptyFC then fc else rfc) dn tag ar [] lenv e b
+  lowerExpr cb fc lenv (Ref rfc Func fn) expTy b0 =
+    lowerFuncApp cb fc rfc fn [] lenv expTy b0
+  lowerExpr cb fc lenv (Ref rfc (TyCon ar) tn) expTy b0 =
+    lowerApp cb fc lenv (Ref rfc (TyCon ar) tn) [] expTy b0
+  lowerExpr _ fc lenv tm@(Bind _ _ (Pi {}) _) expTy b = case decEqTy expTy TUnit of
+    Yes Refl => ok (emitConst CUnit b)
     No _ => failE (refuse RefUnsupported fc ("unsupported expression: " ++ show (substStaticEnv lenv tm))
                      "stay within the strict monomorphic Idris 2 subset")
-  lowerExprProof _ fc lenv tm _ _ =
+  lowerExpr _ fc lenv tm _ _ =
     failE (refuse RefUnsupported fc ("unsupported expression: " ++ show (substStaticEnv lenv tm))
              "stay within the strict monomorphic Idris 2 subset")

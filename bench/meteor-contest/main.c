@@ -16,16 +16,8 @@
    stepping on from the last one filled, with each unused piece placed
    there, in the order of the pieces and then of the placements, and
    backtracks. */
-#include <stdint.h>
-#include <stdio.h>
+#include "../common.h"
 #include <string.h>
-
-static long read_int(void) {
-  long n = 0;
-  int c;
-  while ((c = getchar()) >= '0' && c <= '9') n = n * 10 + (c - '0');
-  return n;
-}
 
 static const int piece_def[10][4] = {
   {0, 0, 0, 2},  {2, 0, 10, 0}, {0, 0, 2, 4}, {0, 0, 4, 2},  {2, 0, 10, 3},

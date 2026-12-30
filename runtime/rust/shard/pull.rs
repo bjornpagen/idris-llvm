@@ -2,19 +2,14 @@
 // Copyright (c) 2026 Bjorn Pagen
 //! A generated worker pulls closed descriptors. The pool gate publishes
 //! tasks, protects queue links and retires the whole reserved generation.
-//! Independent leaves borrow disjoint intervals from the same atomic
-//! cursors. Only admission and final retirement need the gate.
-//! No borrowed user payload or continuation enters the scheduler.
 
-use super::{AtomicU64, Guard, Life, Mapping, Relaxed, Runtime, Shard, require};
+use super::{AtomicU64, Dispatch, Guard, Life, Mapping, Relaxed, Runtime, Shard, require};
 use core::ptr::NonNull;
 
 #[path = "../reactor/native/progress.rs"]
 mod progress;
 use progress::{Progress, idris_rt_reactor_activity};
 
-// Only parked workers lend their endpoint to the pool. The owner removes
-// that loan under the same gate before returning to any user code.
 #[repr(u8)]
 pub(super) enum Parked {
     Awake = 0,
@@ -39,8 +34,6 @@ pub struct Descriptor {
     pub(crate) group: u32,
 }
 
-// Fresh identities survive address reuse. Never recycle an arm even when
-// a task repeatedly suspends. Only reservation and arming touch this word.
 fn identities(count: u64) -> Option<u64> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.try_update(Relaxed, Relaxed, |n| n.checked_add(count)).ok()
@@ -57,11 +50,7 @@ enum Phase {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Wake {
-    Quiet,
-    Armed(u64),
-    Fired(u64),
-}
+enum Wake { Quiet, Armed(u64), Fired(u64) }
 
 struct Task {
     job: Descriptor,
@@ -69,15 +58,11 @@ struct Task {
     owner: u32,
     children: u32,
     loans: u32,
-    // While running, the thread owns this count instead.
     futures: usize,
     prev: u64,
     next: u64,
 }
 
-// One initialized prefix of a preallocated array. The whole range of
-// identities was checked and reserved with the epoch. No removal can
-// rewind this cursor, even when a payload's last reader has returned.
 struct Tickets<T> {
     base: *mut T,
     first: u64,
@@ -107,46 +92,23 @@ impl<T> Tickets<T> {
     }
 }
 
-// Both arrays belong to the same scope. The borrower pins the task's
-// slot until repayment. Only the captured byte charge can be recycled.
-struct Loan {
-    task: NonNull<Task>,
-    bytes: u64,
-}
+struct Loan { task: NonNull<Task>, bytes: u64 }
 
 #[derive(Default)]
-struct Queue {
-    head: u64,
-    tail: u64,
-}
+struct Queue { head: u64, tail: u64 }
 
-// Each group has an addressed FIFO and a transferable deque per shard.
-struct Group {
-    local: Queue,
-    mobile: Queue,
-    service: u64,
-    shares: u32,
-}
+struct Group { local: Queue, mobile: Queue, service: u64, shares: u32 }
 
 pub(super) struct Queues {
     active: u64,
-    // Only this shard lends or reclaims its tasks' join rights. A
-    // continuation always returns here, even after a foreign wake.
     waiting_futures: usize,
     started: u64,
     floor: u64,
 }
 
 #[derive(Clone, Copy, Default)]
-struct Leaves {
-    count: u64,
-    base: u64,
-    stride: u64,
-    family: u32,
-}
+struct Leaves { count: u64, base: u64, stride: u64, family: u32 }
 
-// Only the executing thread touches this slot. The charged leaves remain
-// outstanding in Scope until this worker has dropped its last reference.
 #[derive(Default)]
 pub(super) struct Claims {
     leaves: Leaves,
@@ -163,23 +125,15 @@ impl Claims {
             self.indices = rt.claim(self.leaves.count, id, &mut self.lane)?;
         }
         let i = self.indices.start;
-        let input = self.leaves.base + i * self.leaves.stride;
         self.indices.start += 1;
         self.active = self.epoch + 1 + i;
         self.charged += 1;
         Some(Descriptor {
-            token: self.active,
-            parent: 0,
-            input,
-            output: i,
-            family: self.leaves.family,
-            home: self.lane,
-            flags: 0,
-            group: 0,
+            token: self.active, parent: 0, input: self.leaves.base + i * self.leaves.stride,
+            output: i, family: self.leaves.family, home: self.lane, flags: 0, group: 0,
         })
     }
 
-    // Every returned slot remains charged until its last borrow ends.
     fn flush(&self, scope: &mut Scope) {
         require(self.epoch == scope.epoch && self.charged <= scope.remaining);
         scope.remaining -= self.charged;
@@ -201,9 +155,6 @@ pub(super) struct Scope {
     cancelling: bool,
 }
 
-// All park transitions are under the pool gate. Marking a sleeper
-// runnable consumes its wake, so successive injections can select different
-// peers without racing the condition wait or losing addressed work.
 impl Runtime {
     fn notify_worker(&self, id: u32) -> bool {
         let slot = self.slot(id);
@@ -216,9 +167,7 @@ impl Runtime {
     }
 
     pub(super) fn notify_workers(&self) {
-        for id in 0..self.count {
-            self.notify_worker(id);
-        }
+        for id in 0..self.count { self.notify_worker(id); }
     }
 }
 
@@ -228,21 +177,15 @@ fn cpu_time() -> u64 {
     (time.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(time.tv_nsec as u64)
 }
 
-// The domain grants enough resident descriptor space for one request
-// with one scheduling class. Larger scopes reserve a mapping at admission.
 pub(super) fn scope_bytes(width: u32) -> usize {
     size_of::<Task>() + width as usize * size_of::<Group>()
 }
 
 impl Scope {
-    pub(super) fn closed(&self) -> bool {
-        self.epoch == 0
-    }
+    pub(super) fn closed(&self) -> bool { self.epoch == 0 }
 
     fn create(rt: &Runtime, capacity: u32, receipts: u32, bytes: u64, shares: &[u32]) -> Option<Self> {
-        if capacity == 0 || shares.is_empty() || shares.contains(&0) {
-            return None;
-        }
+        if capacity == 0 || shares.is_empty() || shares.contains(&0) { return None; }
         let classes = shares.len() as u32;
         let entries = rt.count as usize * shares.len();
         let tasks_len = capacity as usize * size_of::<Task>();
@@ -257,13 +200,12 @@ impl Scope {
             first: tasks.first + u64::from(capacity), issued: 0, limit: receipts,
         };
         let groups = unsafe { base.add(tasks_len + loans_len).cast::<Group>() };
-        for (index, &weight) in shares.iter().cycle().take(entries).enumerate() {
+        for (index, &shares) in shares.iter().cycle().take(entries).enumerate() {
             unsafe { groups.add(index).write(Group {
-                local: Queue::default(), mobile: Queue::default(), service: 0, shares: weight,
+                local: Queue::default(), mobile: Queue::default(), service: 0, shares,
             }) };
         }
-        Some(Self { _memory: memory, epoch, tasks, receipts, groups, classes,
-            available: bytes, ..Self::default() })
+        Some(Self { _memory: memory, epoch, tasks, receipts, groups, classes, available: bytes, ..Self::default() })
     }
 
     fn running(&self, token: u64, owner: u32) -> Option<*mut Task> {
@@ -285,17 +227,11 @@ impl Scope {
             let q = if task.job.flags & (LOCAL | RESUME) != 0 { &mut g.local } else { &mut g.mobile };
             task.prev = q.tail;
             task.next = 0;
-            if let Some(tail) = self.tasks.get(q.tail) {
-                (*tail).next = task.job.token;
-            } else {
-                q.head = task.job.token;
-            }
+            if let Some(tail) = self.tasks.get(q.tail) { (*tail).next = task.job.token; } else { q.head = task.job.token; }
             q.tail = task.job.token;
         }
     }
 
-    // Choose the least served eligible group on the executing shard. Local
-    // continuations never enter a thief's search, including resumed jobs.
     fn take(&mut self, rt: &Runtime, id: u32, victim: u32) -> Option<Descriptor> {
         let own = id == victim;
         let mut selected = None;
@@ -313,12 +249,7 @@ impl Scope {
         unsafe {
             let task = &mut *self.tasks.get(token)?;
             let g = &mut *self.group(victim, task.job.group);
-            let q = if task.job.flags & (LOCAL | RESUME) != 0 {
-                &mut g.local
-            } else {
-                self.mobile -= 1;
-                &mut g.mobile
-            };
+            let q = if task.job.flags & (LOCAL | RESUME) != 0 { &mut g.local } else { self.mobile -= 1; &mut g.mobile };
             if let Some(prev) = self.tasks.get(task.prev) { (*prev).next = task.next } else { q.head = task.next }
             if let Some(next) = self.tasks.get(task.next) { (*next).prev = task.prev } else { q.tail = task.prev }
             task.phase = Phase::Running(Wake::Quiet);
@@ -360,12 +291,10 @@ impl Scope {
         unsafe {
             (*task).job.flags |= RESUME;
             self.enqueue(rt, task, (*task).owner);
+            rt.notify_worker((*task).owner);
         }
-        rt.notify_worker(unsafe { (*task).owner });
     }
 
-    // A continuation may hold the only right to repay a loan. Wait for
-    // child publication here, and require all loans back at publication.
     fn resume_after_children(&self, rt: &Runtime, task: *mut Task) {
         if unsafe { (*task).phase == Phase::JoiningChildren && (*task).children == 0 } {
             self.resume(rt, task);
@@ -376,34 +305,36 @@ impl Scope {
 unsafe fn here<'a>(h: *mut Shard) -> Option<(&'a Runtime, u32)> {
     let shard = unsafe { h.as_ref() }?;
     let rt = unsafe { shard.rt.as_ref() }?;
-    if matches!(rt.launch, super::Launch::Batch) || shard.id >= rt.count {
-        return None;
-    }
+    if matches!(rt.launch, super::Launch::Batch) || shard.id >= rt.count { return None; }
     let slot = rt.slot(shard.id);
     (slot.handle.get() == h && slot.here()).then_some((rt, shard.id))
 }
 
-fn acquire(rt: &Runtime) -> Option<Guard<'_, super::Dispatch>> {
+fn acquire(rt: &Runtime) -> Option<Guard<'_, Dispatch>> {
     let guard = rt.pool.0.lock();
     (guard.life == Life::Running && !matches!(rt.launch, super::Launch::Batch)).then_some(guard)
 }
 
-// A single reserved graph includes nested descendants. The joining shard
-// owns release. No extra task credit is needed for a parent's continuation.
+unsafe fn enter<'a>(h: *mut Shard) -> Option<(&'a Runtime, u32, Guard<'a, Dispatch>)> {
+    let (rt, id) = unsafe { here(h) }?;
+    Some((rt, id, acquire(rt)?))
+}
+
+unsafe fn with_rt<'a>(raw: *mut Runtime) -> Option<(&'a Runtime, Guard<'a, Dispatch>)> {
+    let rt = unsafe { raw.as_ref() }?;
+    Some((rt, acquire(rt)?))
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idris_rt_shard_reserve_groups(
     h: *mut Shard, tasks: u32, receipts: u32, bytes: u64, shares: *const u32, groups: u32,
 ) -> u64 {
-    let Some((rt, 0)) = (unsafe { here(h) }) else { return 0 };
-    if shares.is_null() { return 0; }
+    let Some((rt, 0, mut state)) = (unsafe { enter(h) }) else { return 0 };
+    if shares.is_null() || !state.scope.closed() { return 0; }
     let shares = unsafe { core::slice::from_raw_parts(shares, groups as usize) };
-    let Some(mut state) = acquire(rt) else { return 0 };
-    if !state.scope.closed() { return 0; }
     let Some(scope) = Scope::create(rt, tasks, receipts, bytes, shares) else { return 0 };
     if groups > 1 {
-        for id in 0..rt.count {
-            unsafe { (*rt.slot(id).queues.get()).floor = 0 };
-        }
+        for id in 0..rt.count { unsafe { (*rt.slot(id).queues.get()).floor = 0 }; }
     }
     state.scope = scope;
     state.scope.epoch
@@ -414,9 +345,6 @@ pub unsafe extern "C" fn idris_rt_shard_reserve(h: *mut Shard, tasks: u32, recei
     unsafe { idris_rt_shard_reserve_groups(h, tasks, receipts, bytes, &1, 1) }
 }
 
-// A closed family of independent leaf jobs needs no queue links, result
-// slots or per-task synchronization. Its owner retains the indexed storage
-// until join. The compact description fits in the dispatch record.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idris_rt_shard_submit_all(
     h: *mut Shard, count: u64, family: u32, base: u64, stride: u64,
@@ -425,40 +353,29 @@ pub unsafe extern "C" fn idris_rt_shard_submit_all(
         (count - 1).checked_mul(stride).and_then(|n| base.checked_add(n)).is_none() {
         return 0;
     }
-    let leaves = Leaves { count, family, base, stride };
-    let Some((rt, 0)) = (unsafe { here(h) }) else { return 0 };
-    let Some(mut state) = acquire(rt) else { return 0 };
+    let Some((rt, 0, mut state)) = (unsafe { enter(h) }) else { return 0 };
     if !state.scope.closed() { return 0; }
     let Some(epoch) = identities(1 + count) else { return 0 };
     let active = rt.prepare(count);
-    state.scope = Scope {
-        epoch, remaining: count, leaves,
-        ..Scope::default()
-    };
-    // The submitting primary already runs. Only lanes with a nonempty
-    // initial interval need an injected wake.
-    for id in 1..active {
-        rt.notify_worker(id);
-    }
+    state.scope = Scope { epoch, remaining: count, leaves: Leaves { count, family, base, stride }, ..Scope::default() };
+    for id in 1..active { rt.notify_worker(id); }
     epoch
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idris_rt_shard_submit(h: *mut Shard, epoch: u64, descriptor: *const Descriptor) -> u64 {
-    let Some((rt, id)) = (unsafe { here(h) }) else { return 0 };
     let Some(&job) = (unsafe { descriptor.as_ref() }) else { return 0 };
-    let Some(mut state) = acquire(rt) else { return 0 };
+    let Some((rt, id, mut state)) = (unsafe { enter(h) }) else { return 0 };
     let s = &mut state.scope;
-    if epoch != s.epoch || s.cancelling || job.home >= rt.count || job.flags & !LOCAL != 0
-        || job.group >= s.classes {
+    if epoch != s.epoch || s.cancelling || job.home >= rt.count || job.flags & !LOCAL != 0 || job.group >= s.classes {
         return 0;
     }
     let parent = if job.parent == 0 {
         if id != 0 { return 0; }
         None
     } else {
-        let Some(parent) = s.running(job.parent, id) else { return 0 };
-        Some(parent)
+        let Some(p) = s.running(job.parent, id) else { return 0 };
+        Some(p)
     };
     let Some((token, task)) = s.tasks.issue(|token| Task {
         job: Descriptor { token, ..job }, phase: Phase::Queued,
@@ -480,23 +397,17 @@ pub unsafe extern "C" fn idris_rt_shard_pull(h: *mut Shard, out: *mut Descriptor
     let slot = rt.slot(id);
     let claims = unsafe { &mut *slot.claims.get() };
     if out.is_null() || claims.active != 0 { return false; }
-    // A managed worker may lend its current task to only one dispatcher.
     let active = unsafe { idris_rt_reactor_activity().as_ref() };
     if active.is_some_and(|a| a.task != 0) { return false; }
-    // A pure dispatch must not poll an unrelated future of its caller.
-    // Only join rights lent by this dispatch authorize a reactor turn.
     let local = active.filter(|_| unsafe { (*slot.queues.get()).waiting_futures != 0 })
         .and_then(|a| NonNull::new(a.endpoint.cast::<Progress>()));
-    let mut reactor = local.filter(|endpoint| unsafe { (endpoint.as_ref().turn)(endpoint.as_ptr(), false) });
+    let mut reactor = local.filter(|ep| unsafe { (ep.as_ref().turn)(ep.as_ptr(), false) });
     if claims.epoch != 0 && let Some(job) = claims.next(rt, id) {
         unsafe { out.write(job) };
         return true;
     }
     let Some(mut state) = acquire(rt) else { return false };
     if unsafe { (*slot.queues.get()).active } != 0 { return false; }
-    // All leaves in this loan have published. Join observes every worker's
-    // preceding payload writes via the common gate. Once a lane and every
-    // peer are drained the immutable batch cannot produce more jobs.
     if claims.charged != 0 {
         let s = &mut state.scope;
         claims.flush(s);
@@ -515,16 +426,12 @@ pub unsafe extern "C" fn idris_rt_shard_pull(h: *mut Shard, out: *mut Descriptor
             *claims = Claims::default();
             if id == 0 && s.remaining == 0 { return false; }
         } else if s.remaining != 0 {
-            // A turn may retire the final pending operation. Its endpoint
-            // still owns the completion even when there is no driver to park.
             if let Some(endpoint) = local {
                 loop {
                     let done = unsafe { (endpoint.as_ref().completed)(endpoint.as_ptr(), s.epoch, s.tasks.issued) };
                     if done.task == 0 { break; }
                     let Some(task) = s.tasks.get(done.task) else { unsafe { libc::abort() } };
-                    super::require(unsafe {
-                        (*task).owner == id && (*task).phase == Phase::Suspended(endpoint, done.key)
-                    });
+                    super::require(unsafe { (*task).owner == id && (*task).phase == Phase::Suspended(endpoint, done.key) });
                     s.resume(rt, task);
                 }
             }
@@ -543,14 +450,10 @@ pub unsafe extern "C" fn idris_rt_shard_pull(h: *mut Shard, out: *mut Descriptor
             return false;
         }
         if !wait { return false; }
-        // Publish a wake destination before releasing the queue gate.
-        // A driver retains a signal across the unlock-to-wait interval.
         if let Some(endpoint) = reactor {
             unsafe { *slot.parked.get() = Parked::Reactor(endpoint) };
             drop(state);
-            if !unsafe { (endpoint.as_ref().turn)(endpoint.as_ptr(), true) } {
-                reactor = None;
-            }
+            if !unsafe { (endpoint.as_ref().turn)(endpoint.as_ptr(), true) } { reactor = None; }
             state = rt.pool.0.lock();
         } else {
             unsafe { *slot.parked.get() = Parked::Cpu };
@@ -561,13 +464,9 @@ pub unsafe extern "C" fn idris_rt_shard_pull(h: *mut Shard, out: *mut Descriptor
     false
 }
 
-// An arm is installed before starting an asynchronous operation. A wake
-// before suspension becomes one pending turn. A late wake must match both
-// identities, even if the same task is already polling again.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idris_rt_shard_arm(h: *mut Shard, token: u64) -> u64 {
-    let Some((rt, id)) = (unsafe { here(h) }) else { return 0 };
-    let Some(state) = acquire(rt) else { return 0 };
+    let Some((_, id, state)) = (unsafe { enter(h) }) else { return 0 };
     let Some(t) = state.scope.running(token, id) else { return 0 };
     if state.scope.cancelling || unsafe { (*t).phase } != Phase::Running(Wake::Quiet) { return 0; }
     let Some(arm) = identities(1) else { return 0 };
@@ -577,12 +476,10 @@ pub unsafe extern "C" fn idris_rt_shard_arm(h: *mut Shard, token: u64) -> u64 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idris_rt_shard_wake(raw: *mut Runtime, token: u64, arm: u64) -> bool {
-    let Some(rt) = (unsafe { raw.as_ref() }) else { return false };
-    let Some(state) = acquire(rt) else { return false };
-    let s = &state.scope;
-    let Some(t) = s.tasks.get(token) else { return false };
+    let Some((rt, state)) = (unsafe { with_rt(raw) }) else { return false };
+    let Some(t) = state.scope.tasks.get(token) else { return false };
     match unsafe { (*t).phase } {
-        Phase::Waiting(key) if key == arm => s.resume(rt, t),
+        Phase::Waiting(key) if key == arm => state.scope.resume(rt, t),
         Phase::Running(Wake::Armed(key)) if key == arm => unsafe { (*t).phase = Phase::Running(Wake::Fired(arm)) },
         _ => return false,
     }
@@ -590,8 +487,7 @@ pub unsafe extern "C" fn idris_rt_shard_wake(raw: *mut Runtime, token: u64, arm:
 }
 
 unsafe fn park(h: *mut Shard, token: u64, arm: Option<u64>) -> bool {
-    let Some((rt, id)) = (unsafe { here(h) }) else { return false };
-    let Some(state) = acquire(rt) else { return false };
+    let Some((rt, id, state)) = (unsafe { enter(h) }) else { return false };
     let s = &state.scope;
     let Some(t) = s.running(token, id) else { return false };
     let task = unsafe { &mut *t };
@@ -616,15 +512,11 @@ pub unsafe extern "C" fn idris_rt_shard_suspend(h: *mut Shard, token: u64, arm: 
     unsafe { park(h, token, Some(arm)) }
 }
 
-// Transfer one task's wait to the pinned operation on its execution
-// shard. Cancellation can win before registration. The terminal event
-// still has to pass through this same owner's completion queue.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idris_rt_shard_await(h: *mut Shard, token: u64, key: u64) -> bool {
-    let Some((rt, id)) = (unsafe { here(h) }) else { return false };
     let Some(active) = (unsafe { idris_rt_reactor_activity().as_ref() }) else { return false };
     let Some(endpoint) = NonNull::new(active.endpoint.cast::<Progress>()) else { return false };
-    let Some(state) = acquire(rt) else { return false };
+    let Some((rt, id, state)) = (unsafe { enter(h) }) else { return false };
     let s = &state.scope;
     let Some(t) = s.running(token, id) else { return false };
     let task = unsafe { &mut *t };
@@ -644,35 +536,31 @@ pub unsafe extern "C" fn idris_rt_shard_join_children(h: *mut Shard, token: u64)
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idris_rt_shard_lend(h: *mut Shard, token: u64, bytes: u64) -> u64 {
-    let Some((rt, id)) = (unsafe { here(h) }) else { return 0 };
-    let Some(mut state) = acquire(rt) else { return 0 };
+    let Some((_, id, mut state)) = (unsafe { enter(h) }) else { return 0 };
     let s = &mut state.scope;
     let Some(t) = s.running(token, id) else { return 0 };
     if s.cancelling || bytes > s.available { return 0; }
     let Some(task) = NonNull::new(t) else { return 0 };
-    let Some((id, _)) = s.receipts.issue(|_| Some(Loan { task, bytes })) else { return 0 };
+    let Some((receipt, _)) = s.receipts.issue(|_| Some(Loan { task, bytes })) else { return 0 };
     s.available -= bytes;
     unsafe { (*t).loans += 1 };
-    id
+    receipt
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idris_rt_shard_repay(raw: *mut Runtime, receipt: u64) -> bool {
-    let Some(rt) = (unsafe { raw.as_ref() }) else { return false };
-    let Some(mut state) = acquire(rt) else { return false };
+    let Some((_, mut state)) = (unsafe { with_rt(raw) }) else { return false };
     let s = &mut state.scope;
     let Some(slot) = s.receipts.get(receipt) else { return false };
     let Some(loan) = (unsafe { (*slot).take() }) else { return false };
-    let t = loan.task.as_ptr();
     s.available += loan.bytes;
-    unsafe { (*t).loans -= 1 };
+    unsafe { (*loan.task.as_ptr()).loans -= 1 };
     true
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idris_rt_shard_abort(raw: *mut Runtime, epoch: u64) -> bool {
-    let Some(rt) = (unsafe { raw.as_ref() }) else { return false };
-    let Some(mut state) = acquire(rt) else { return false };
+    let Some((rt, mut state)) = (unsafe { with_rt(raw) }) else { return false };
     let s = &mut state.scope;
     if s.closed() || s.epoch != epoch || s.cancelling || s.leaves.count != 0 { return false; }
     s.cancelling = true;
@@ -690,8 +578,7 @@ pub unsafe extern "C" fn idris_rt_shard_abort(raw: *mut Runtime, epoch: u64) -> 
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idris_rt_shard_cancel_requested(h: *mut Shard, token: u64) -> bool {
-    let Some((rt, id)) = (unsafe { here(h) }) else { return false };
-    let Some(state) = acquire(rt) else { return false };
+    let Some((_, id, state)) = (unsafe { enter(h) }) else { return false };
     state.scope.cancelling && state.scope.running(token, id).is_some()
 }
 
@@ -725,26 +612,19 @@ pub unsafe extern "C" fn idris_rt_shard_publish(h: *mut Shard, token: u64, statu
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idris_rt_shard_result(raw: *mut Runtime, token: u64, status: *mut u32, result: *mut u64) -> bool {
-    let Some(rt) = (unsafe { raw.as_ref() }) else { return false };
-    let Some(state) = acquire(rt) else { return false };
+    let Some((_, state)) = (unsafe { with_rt(raw) }) else { return false };
     let Some(t) = state.scope.tasks.get(token) else { return false };
     let Phase::Published { status: code, result: value } = (unsafe { (*t).phase }) else { return false };
     if status.is_null() || result.is_null() { return false; }
-    unsafe {
-        status.write(code);
-        result.write(value);
-    }
+    unsafe { status.write(code); result.write(value); }
     true
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idris_rt_shard_release(h: *mut Shard, epoch: u64) -> bool {
-    let Some((rt, 0)) = (unsafe { here(h) }) else { return false };
-    let Some(mut state) = acquire(rt) else { return false };
+    let Some((_, 0, mut state)) = (unsafe { enter(h) }) else { return false };
     let s = &mut state.scope;
     if s.closed() || s.epoch != epoch || s.remaining != 0 { return false; }
-    // No task or loan is outstanding and all observers passed through this
-    // gate. Later notifications can carry only integer tickets.
     let retired = core::mem::take(s);
     drop(state);
     drop(retired);

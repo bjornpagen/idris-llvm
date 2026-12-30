@@ -1,14 +1,6 @@
 module Main
 
--- Every run-time export of Prelude.Uninhabited, each used:
--- uninhabited at each implementation the module provides (Void,
--- True = False and False = True), absurd and void, in the branches of
--- programs that no value takes, beside the branches that run; the
--- refutations of True = False and False = True kept in the No of a
--- decision; and implementations at a program's own empty types, one
--- declared and one built with MkUninhabited. The interface's constructor
--- is compile-time only. Each line is printed so that what it computes is
--- checked.
+-- Every run-time export of Prelude.Uninhabited (Void, True = False, False = True, Never, Stuck).
 
 import Prelude
 
@@ -17,13 +9,9 @@ spaced [] = ""
 spaced [s] = s
 spaced (s :: ss) = s ++ " " ++ spaced ss
 
--- A type with no constructors.
 data Never : Type where
+Uninhabited Never where uninhabited n impossible
 
-Uninhabited Never where
-  uninhabited n impossible
-
--- A record that holds a Void, so has no value either.
 record Stuck where
   constructor MkStuck
   stuck : Void
@@ -31,7 +19,6 @@ record Stuck where
 stuckUninhabited : Uninhabited Stuck
 stuckUninhabited = MkUninhabited stuck
 
--- Uninhabited Void through absurd, and void itself.
 fromVoid : Either Void Int -> Int
 fromVoid (Left v) = absurd v
 fromVoid (Right n) = n
@@ -44,8 +31,6 @@ viaUninhabited : Either Void Bool -> Bool
 viaUninhabited (Left v) = void (uninhabited v)
 viaUninhabited (Right b) = b
 
--- Bool's equality decided: True = False and False = True refuted by
--- their implementations, one through uninhabited, one through absurd.
 decBool : (a, b : Bool) -> Dec (a = b)
 decBool True True = Yes Refl
 decBool False False = Yes Refl
@@ -56,7 +41,6 @@ showDec : Dec p -> String
 showDec (Yes _) = "Yes"
 showDec (No _) = "No"
 
--- The program's own empty types in the branches no value takes.
 counted : List (Either Never Int) -> Int
 counted [] = 0
 counted (Left n :: _) = absurd n

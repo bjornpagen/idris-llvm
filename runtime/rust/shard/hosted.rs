@@ -3,7 +3,7 @@
 //! The host VM owns thread creation and joining. A foreign wait borrows
 //! only domain-owned storage, never a movable Scheme object.
 
-use super::{Hooks, Launch, Life, Request, Runtime, Shard, admission, idris_rt_shard_ready};
+use super::{Hooks, Launch, Life, Request, Runtime, Shard, admission, idris_rt_shard_ready, ordered};
 use core::ptr::null_mut;
 
 #[unsafe(no_mangle)]
@@ -13,11 +13,10 @@ pub extern "C" fn idris_rt_shard_host_abi() -> u64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn idris_rt_shard_host_open(workers: u32) -> *mut Runtime {
-    // No VM thread can attach until the host receives the admitted domain.
-    let request = Request { workers, ..Request::default() };
-    let Ok((rt, _)) = admission::start(request, Hooks::default(), Launch::Hosted) else { return null_mut() };
-    // If the owner cannot attach, retire the unpublished domain and its lease.
-    if unsafe { super::ordered::idris_rt_reactor_attach() } != 0 {
+    let Ok((rt, _)) = admission::start(Request { workers, ..Request::default() }, Hooks::default(), Launch::Hosted) else {
+        return null_mut();
+    };
+    if unsafe { ordered::idris_rt_reactor_attach() } != 0 {
         unsafe {
             super::require(idris_rt_shard_host_stop(rt));
             super::idris_rt_shard_shutdown(rt, None, null_mut());
@@ -25,9 +24,7 @@ pub extern "C" fn idris_rt_shard_host_open(workers: u32) -> *mut Runtime {
         return null_mut();
     }
     if workers > 1 {
-        unsafe extern "C" {
-            fn idris_rt_enter_multi();
-        }
+        unsafe extern "C" { fn idris_rt_enter_multi(); }
         unsafe { idris_rt_enter_multi() };
     }
     rt
@@ -59,13 +56,11 @@ pub unsafe extern "C" fn idris_rt_shard_host_attach(raw: *mut Runtime, id: u32) 
     #[cfg(target_vendor = "apple")]
     let ok = true;
     let handle = slot.handle.get();
-    let attached = ok && unsafe { super::ordered::idris_rt_reactor_attach() } == 0;
+    let attached = ok && unsafe { ordered::idris_rt_reactor_attach() } == 0;
     if unsafe { idris_rt_shard_ready(handle, attached) } {
         handle
     } else {
-        if attached {
-            unsafe { super::ordered::idris_rt_shard_detach() };
-        }
+        if attached { unsafe { ordered::idris_rt_shard_detach() }; }
         null_mut()
     }
 }
@@ -75,12 +70,9 @@ pub unsafe extern "C" fn idris_rt_shard_host_commit(raw: *mut Runtime) -> bool {
     let Some(rt) = (unsafe { raw.as_ref() }) else { return false };
     if !matches!(rt.launch, Launch::Hosted) || !rt.slot(0).here() { return false; }
     let state = rt.pool.0.lock();
-    // The sole participant starts running at open, but stop still revokes it.
     if rt.count == 1 { state.life == Life::Running } else { rt.commit(state) }
 }
 
-// Stop first, then wait for every Scheme thread to acknowledge exit under
-// the host root lock. Only after that barrier may shutdown reclaim storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idris_rt_shard_host_stop(raw: *mut Runtime) -> bool {
     let Some(rt) = (unsafe { raw.as_ref() }) else { return false };

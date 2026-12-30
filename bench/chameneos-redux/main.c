@@ -7,7 +7,7 @@
    can run wait in a run queue, the one at its head goes to the meeting
    place, and a pair that has met joins the back of the queue, the creature
    that was waiting first. Its output is byte for byte Main.idr's. */
-#include <stdio.h>
+#include "../common.h"
 
 enum colour { BLUE, RED, YELLOW };
 
@@ -85,13 +85,6 @@ static void game(long n, const enum colour *colours, int count) {
   }
   spell(total);
   printf("\n\n");
-}
-
-static long read_int(void) {
-  long n = 0;
-  int c;
-  while ((c = getchar()) >= '0' && c <= '9') n = n * 10 + (c - '0');
-  return n;
 }
 
 int main(void) {

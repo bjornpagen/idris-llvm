@@ -66,16 +66,11 @@ makeTree n t =
   if n <= 0 then t
   else let n1 = n - 1 in makeTree n1 (insert t n1 (n1 `mod` 10 == 0))
 
-readInt : IO Int
-readInt = go 0
-  where
-    go : Int -> IO Int
-    go acc = do
-      c <- getChar
-      if isDigit c then go (acc * 10 + cast (ord c - 48)) else pure acc
+readInt : Int -> IO Int
+readInt a = do c <- getChar; if isDigit c then readInt (a * 10 + cast (ord c - 48)) else pure a
 
 main : IO ()
 main = do
-  n <- readInt
+  n <- readInt 0
   let t = makeTree n Leaf
   printLn (fold (\_, v, r => if v then r + 1 else r) t 0)

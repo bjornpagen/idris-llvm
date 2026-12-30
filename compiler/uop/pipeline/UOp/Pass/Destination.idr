@@ -4,12 +4,10 @@
 ||| Its owner can move up a constructor chain before the next iteration.
 module UOp.Pass.Destination
 
-import Decidable.Equality
 import Data.Bits
 import Data.Fin
 import Data.List
 import Data.List1
-import Data.List.Quantifiers
 import Data.Maybe
 import Data.SortedMap as SM
 import Data.SortedSet as SS
@@ -17,7 +15,6 @@ import Linear.ST
 import UOp.Arena
 import UOp.Module
 import UOp.ExtSym
-import Concurrent.Parallel
 import UOp.Op
 import UOp.Types
 import UOp.Pass.Layout
@@ -76,8 +73,7 @@ transferred : Nat -> List FieldTransfer -> Maybe UOpId
 transferred i xs = map projectionId (find (\x => x.fieldIdx == i) xs)
 
 ||| Infer proven non-atom heap constructor tag for `xId` inside `rgnId` via
-||| callback lookups over either `STFnArena`, `BodyTx`, or `CheckedBody`,
-||| optionally resolving frame-transported `InstTag` scrutinees via `tagSubject`.
+||| callback lookups, optionally resolving frame-transported `InstTag` scrutinees.
 public export
 inferKnownTagWithTagST : LayoutTable ->
                          (UOpId -> ST s (Maybe UOpNode)) ->
@@ -93,8 +89,6 @@ inferKnownTagWithTagST layouts nodeAt tagSubject tyAt rgnAt maxSteps rgnId xId =
   cid <- knownCtorIdWithTagMapST si nodeAt tagSubject rgnAt maxSteps rgnId xId
   pure (cid >>= mkKnownTag layouts sid)
 
-||| Infer proven non-atom heap constructor tag for `xId` inside `rgnId` via
-||| callback lookups over either `STFnArena`, `BodyTx`, or `CheckedBody`.
 public export
 inferKnownTagWithST : LayoutTable ->
                       (UOpId -> ST s (Maybe UOpNode)) ->
@@ -125,8 +119,6 @@ record Handoff where
   constructor Handover
   resume      : Maybe (UOpId, UOpId)
   saved       : SM.SortedMap UOpId (UOpId, UOpId)
-  -- The worker receives the destination at the call, but its result comes
-  -- back through the sentinel slot. The call itself returns unit.
   wrapper     : Maybe (UOpId, UOpId)
   restored    : List UOpId
   exits       : Maybe (FnId, FnId)
@@ -144,15 +136,15 @@ Check = Either OwnershipError
 
 record Body where
   constructor InBody
-  layouts : LayoutTable
-  roots   : List1 FnId
-  graph   : FnGraph
-  scope   : Scope
-  nodes   : ById UOpId (UOpNode, Nat)
+  layouts    : LayoutTable
+  roots      : List1 FnId
+  graph      : FnGraph
+  scope      : Scope
+  nodes      : ById UOpId (UOpNode, Nat)
   regions    : ById RegionId RegionNode
   activeRgns : ById RegionId Bool
   callees    : Callees
-  handoff : Maybe Handoff
+  handoff    : Maybe Handoff
 
 instruction : Body -> UOpId -> Check (UOpNode, Nat)
 instruction b u = maybe (Left (ErrUnverifiedCredit u CFMissingDestinationInstr)) Right (atId u b.nodes)
@@ -163,25 +155,15 @@ openSpec (InstReuse s k (OpenReuse _ keep m)) =
   if prim__and_Bits64 keep m == 0 then Just (s, k, m) else Nothing
 openSpec _ = Nothing
 
-0 PermitFill : Scope -> Bool -> UOpId -> UOpId -> Type
-PermitFill s live cursor payload =
-  (live = True, current s = Just cursor, ordinary s [payload] = True)
-
-advanceFill : (0 s : Scope) -> (0 live : Bool) -> (cursor : UOpId) -> (payload : UOpId) ->
-              (0 ok : PermitFill s live cursor payload) -> Progress -> Check Progress
-advanceFill _ _ _ _ _ Clear = Right Filled
-advanceFill _ _ h val _ (Open cell next fields) =
-  if cell.nodeId == val then Right (Advanced next fields) else Left (ErrDoubleHoleFillStatic h)
-advanceFill _ _ h _ _ _ = Left (ErrDoubleHoleFillStatic h)
-
 fill : Scope -> Bool -> UOpId -> UOpId -> UOpId -> Progress -> Check Progress
-fill s False atNode h v state = Left (ErrUnverifiedCredit atNode CFInvalidDestinationUse)
-fill s True atNode h v state with (decEq (current s) (Just h))
-  _ | No _ = Left (ErrUnverifiedCredit atNode CFInvalidDestinationUse)
-  _ | Yes here with (ordinary s [v]) proof clean
-    _ | False = Left (ErrUnverifiedCredit atNode CFInvalidDestinationUse)
-    _ | True = advanceFill s True h v (Refl, here, clean) state
-
+fill s live atNode h v state =
+  if not live || current s /= Just h || not (ordinary s [v])
+    then Left (ErrUnverifiedCredit atNode CFInvalidDestinationUse)
+    else case state of
+      Clear => Right Filled
+      Open cell next fields =>
+        if cell.nodeId == v then Right (Advanced next fields) else Left (ErrDoubleHoleFillStatic h)
+      _ => Left (ErrDoubleHoleFillStatic h)
 
 step : Body -> Bool -> Progress -> UOpId -> Check Progress
 step b active state u = do
@@ -345,9 +327,6 @@ scopeOf roots lifted fg nodes regIdx = do
       Nothing => invalid
     _ => plainRoot
 
--- A transfer keeps the constructor's fields readable. A crash instead
--- consumes the current destination, never reading the unfilled field.
--- Only a split worker also carries a credit for its unfinished root.
 data Passage = Carries (SS.SortedSet UOpId) | AbortLocal UOpId | AbortWorker UOpId UOpId
 
 Payloads : Type
@@ -381,8 +360,6 @@ inspect layouts roots sigs lifted fg = do
       let bad = Left (ErrUnverifiedCredit rn.term CFIncompleteDestinationTransfer)
       False <- pure (anyList (\a => isHole a.argTy && current b.scope /= Just a.argId) rn.args)
         | True => bad
-      -- Only a Local entry header (already validated by scopeOf) may skip its body.
-      -- Every other region (Local loops, Entry/Worker roots, arms, joins) may declare only RgnJoin children.
       let skipLocal = case b.scope of
             Local _ _ _ => rn.rgnId == fg.root && not (null rn.decls)
             _ => False
@@ -399,89 +376,57 @@ inspect layouts roots sigs lifted fg = do
           (Clear, True, InstCrash _ _, Worker root h) => recordExit (AbortWorker root h)
           _ => held
 
-data NodeClass = Pending | Shallow | Plain
-
-classify : Ty -> Instruction -> NodeClass
-classify (THolePtr _) _ = Pending
-classify _ (InstCon _ _ (OpenFields _ _)) = Pending
-classify _ (InstReuse _ _ (OpenReuse _ _ _)) = Pending
-classify _ (InstHole _) = Pending
-classify _ (InstReset (TakeFields _ _)) = Shallow
-classify _ _ = Plain
-
-opens : NodeClass -> Bool
-opens Pending = True
-opens _ = False
-
-public export
-0 Ordinary : UOpNode -> Type
-Ordinary n = opens (classify n.ty n.instr) = False
-
 public export
 takesFields : UOpNode -> Bool
-takesFields n = case classify n.ty n.instr of
-  Shallow => True
+takesFields n = case n.instr of
+  InstReset (TakeFields _ _) => True
+  _ => False
+
+isPendingNode : UOpNode -> Bool
+isPendingNode n = isHole n.ty || case n.instr of
+  InstCon _ _ (OpenFields _ _) => True
+  InstReuse _ _ (OpenReuse _ _ _) => True
+  InstHole _ => True
   _ => False
 
 hasHoleBinder : FnGraph -> Bool
 hasHoleBinder g = isHole g.retTy || anyList (anyList (isHole . argTy) . args) g.regions
 
-0 NoDestination : FnGraph -> Type
-NoDestination g = (hasHoleBinder g = False, All (\n => Ordinary n) g.nodes)
-
 public export
 record PendingChecks (0 g : FnGraph) where
   constructor Surveyed
-  ordinaryRows : ErasedDec (All (\n => Ordinary n) g.nodes)
+  allOrdinary   : Bool
   shallowResets : List UOpNode
-  0 exactResets : filter Destination.takesFields g.nodes = shallowResets
 
 export
 pendingChecks : (g : FnGraph) -> PendingChecks g
-pendingChecks g = go g.nodes [] id id Refl
+pendingChecks g = go g.nodes True []
   where
-    go : (xs, acc : List UOpNode) ->
-         (0 build : All (\n => Ordinary n) xs -> All (\n => Ordinary n) g.nodes) ->
-         (0 skip : All (\n => Ordinary n) g.nodes -> All (\n => Ordinary n) xs) ->
-         (0 kept : filter Destination.takesFields g.nodes =
-                   reverseOnto (filter Destination.takesFields xs) acc) -> PendingChecks g
-    go [] acc build _ kept = Surveyed (EYes (build [])) (reverseOnto [] acc) kept
-    go (n :: rest) acc build skip kept with (classify n.ty n.instr) proof tag
-      _ | Pending =
-        Surveyed (ENo (\all => case skip all of yes :: _ => absurd (trans (sym (cong opens tag)) yes)))
-                 (reverseOnto (filter Destination.takesFields rest) acc) kept
-      _ | Shallow = go rest (n :: acc) (\tail => build (cong opens tag :: tail))
-                          (\all => case skip all of _ :: tail => tail) kept
-      _ | Plain = go rest acc (\tail => build (cong opens tag :: tail))
-                       (\all => case skip all of _ :: tail => tail) kept
+    go : List UOpNode -> Bool -> List UOpNode -> PendingChecks g
+    go [] ord acc = Surveyed ord (reverse acc)
+    go (n :: rest) ord acc =
+      go rest (ord && not (isPendingNode n)) (if takesFields n then n :: acc else acc)
 
-checkedRows : (g : FnGraph) -> ErasedDec (All (\n => Ordinary n) g.nodes) -> ErasedDec (NoDestination g)
-checkedRows g rows with (hasHoleBinder g)
-  _ | True = ENo (\e => absurd (fst e))
-  _ | False = case rows of
-    EYes yes => EYes (Refl, yes)
-    ENo bad => ENo (\e => bad (snd e))
+isNoDestination : FnGraph -> PendingChecks g -> Bool
+isNoDestination g facts = not (hasHoleBinder g) && facts.allOrdinary
 
--- Bind Destinations explicitly to (table, roots, sigs, lifted) so proofs
--- checked against a different LayoutTable or Handoff cannot be reused.
 export
 data Destinations : (0 table : LayoutTable) -> (0 roots : List1 FnId) ->
                     (0 sigs : Callees) -> (0 lifted : Maybe Handoff) -> (0 g : FnGraph) -> Type where
-  Closed  : {0 roots : List1 FnId} -> (0 none : NoDestination g) -> Destinations table roots sigs lifted g
-  Checked : {0 roots : List1 FnId} -> (held : Payloads) -> (0 ok : inspect table roots sigs lifted g = Right held) ->
-            Destinations table roots sigs lifted g
+  Closed  : {0 roots : List1 FnId} -> Destinations table roots sigs lifted g
+  Checked : {0 roots : List1 FnId} -> Payloads -> Destinations table roots sigs lifted g
 
 export
 anchored : {0 roots : List1 FnId} -> Destinations table roots sigs lifted g -> UOpNode -> UOpId -> Bool
-anchored (Closed _) _ _ = False
-anchored (Checked held _) t u = case SM.lookup t.nodeId held of
+anchored Closed _ _ = False
+anchored (Checked held) t u = case SM.lookup t.nodeId held of
   Just (Carries fields) => SS.contains u fields
   _ => False
 
 export
 abortCredits : {0 roots : List1 FnId} -> Destinations table roots sigs lifted g -> UOpId -> List UOpId
-abortCredits (Closed _) _ = []
-abortCredits (Checked held _) term = case SM.lookup term held of
+abortCredits Closed _ = []
+abortCredits (Checked held) term = case SM.lookup term held of
   Just (AbortLocal h) => [h]
   Just (AbortWorker root h) => [root, h]
   _ => []
@@ -490,38 +435,28 @@ export
 relocated : (table : LayoutTable) -> (roots : List1 FnId) -> (sigs : Callees) ->
             (row : Handoff) -> (g : FnGraph) -> PendingChecks g ->
             Either OwnershipError (Destinations table roots sigs (Just row) g)
-relocated table roots sigs row g facts with (checkedRows g facts.ordinaryRows)
-  _ | EYes evidence = Right (Closed evidence)
-  _ | ENo _ with (inspect table roots sigs (Just row) g) proof ok
-    _ | Left err = Left err
-    _ | Right held = Right (Checked held ok)
+relocated table roots sigs row g facts =
+  if isNoDestination g facts
+    then Right Closed
+    else map Checked (inspect table roots sigs (Just row) g)
 
 export
 initialRow : {0 table : LayoutTable} -> {0 roots : List1 FnId} -> {0 sigs : Callees} ->
              (g : FnGraph) -> (Destinations table roots sigs Nothing g -> Either OwnershipError ()) ->
              Either OwnershipError ()
-initialRow g check with (checkedRows g (pendingChecks g).ordinaryRows)
-  _ | ENo _ = Left (ErrOwnershipInFunction g.fnName (ErrUnverifiedEntry g.root CFDestinationsNeedLinkedCheck))
-  _ | EYes evidence = either (Left . ErrOwnershipInFunction g.fnName) Right (check (Closed evidence))
+initialRow g check =
+  if isNoDestination g (pendingChecks g)
+    then either (Left . ErrOwnershipInFunction g.fnName) Right (check Closed)
+    else Left (ErrOwnershipInFunction g.fnName (ErrUnverifiedEntry g.root CFDestinationsNeedLinkedCheck))
 
 export
 linkedRow : (layouts : LayoutTable) -> (roots : List1 FnId) -> (sigs : Callees) ->
             (g : FnGraph) -> PendingChecks g ->
             (Destinations layouts roots sigs Nothing g -> Either OwnershipError a) ->
             Either (String, OwnershipError) a
-linkedRow layouts roots sigs g facts check with (checkedRows g facts.ordinaryRows)
-  _ | EYes evidence = either (\e => Left (g.fnName, e)) Right (check (Closed evidence))
-  _ | ENo _ with (inspect layouts roots sigs Nothing g) proof ok
-    _ | Left err = Left (g.fnName, err)
-    _ | Right held = either (\e => Left (g.fnName, e)) Right (check (Checked held ok))
-
-public export
-0 initialPaid : (table : LayoutTable) -> (roots : List1 FnId) -> (sigs : Callees) ->
-                (g : FnGraph) -> (check : Destinations table roots sigs Nothing g -> Either OwnershipError ()) ->
-                initialRow {table} {roots} {sigs} g check = Right () ->
-                linkedRow table roots sigs g (pendingChecks g) check = Right ()
-initialPaid table roots sigs g check eq with (checkedRows g (pendingChecks g).ordinaryRows)
-  _ | ENo _ = absurd eq
-  _ | EYes evidence with (check (Closed evidence))
-    _ | Left _ = absurd eq
-    _ | Right () = Refl
+linkedRow layouts roots sigs g facts check =
+  if isNoDestination g facts
+    then either (\e => Left (g.fnName, e)) Right (check Closed)
+    else case inspect layouts roots sigs Nothing g of
+      Left err => Left (g.fnName, err)
+      Right held => either (\e => Left (g.fnName, e)) Right (check (Checked held))

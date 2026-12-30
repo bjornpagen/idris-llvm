@@ -15,317 +15,169 @@ import System.File.Handle
 
 %default total
 
-||| Little-endian uint64 decoder over 8 raw header-length bytes.
-decodeU64LE : (b0, b1, b2, b3, b4, b5, b6, b7 : Bits8) -> Nat
-decodeU64LE b0 b1 b2 b3 b4 b5 b6 b7 =
-  let u : Bits8 -> Integer
-      u x = cast x
-      v : Integer
-      v = u b0
-        + u b1 * 256
-        + u b2 * 65536
-        + u b3 * 16777216
-        + u b4 * 4294967296
-        + u b5 * 1099511627776
-        + u b6 * 281474976710656
-        + u b7 * 72057594037927936
-  in cast v
+readU64LE : Buffer -> IO Nat
+readU64LE buf =
+  cast <$> foldlM (\acc, i => (\x => acc * 256 + cast x) <$> getBits8 buf i) (the Integer 0) [7, 6, 5, 4, 3, 2, 1, 0]
 
 public export
 data JsonVal
-  = JNull
-  | JBool Bool
-  | JInt Integer
-  | JFloat String
-  | JStr String
-  | JArr (List JsonVal)
-  | JObj (List (String, JsonVal))
+  = JNull | JBool Bool | JInt Integer | JFloat String | JStr String
+  | JArr (List JsonVal) | JObj (List (String, JsonVal))
 
-public export
-data JsonError
-  = JsonUnexpectedChar Char
-  | JsonUnterminatedString
-  | JsonBadEscape Char
-  | JsonBadLiteral String
-  | JsonBadNumber String
-  | JsonUnexpectedToken String
-  | JsonUnexpectedEof
-  | JsonTrailingTokens
+data Tok = TLBrace | TRBrace | TLBrack | TRBrack | TColon | TComma | TStr String | TVal JsonVal
 
-public export
-Show JsonError where
-  show (JsonUnexpectedChar c)  = "JSON unexpected character: " ++ show c
-  show JsonUnterminatedString  = "JSON unterminated string literal"
-  show (JsonBadEscape c)       = "JSON invalid escape: \\" ++ singleton c
-  show (JsonBadLiteral s)      = "JSON invalid literal: " ++ s
-  show (JsonBadNumber s)       = "JSON invalid number: " ++ s
-  show (JsonUnexpectedToken s) = "JSON unexpected token: " ++ s
-  show JsonUnexpectedEof       = "JSON unexpected end of input"
-  show JsonTrailingTokens      = "JSON trailing tokens after root value"
+data Lex = Top | Str (SnocList Char) | Esc (SnocList Char)
+         | Uni (SnocList Char) Nat Int | Num (SnocList Char) | Id (SnocList Char)
 
-data JsonTok
-  = TokLBrace
-  | TokRBrace
-  | TokLBracket
-  | TokRBracket
-  | TokColon
-  | TokComma
-  | TokStr String
-  | TokInt Integer
-  | TokFloat String
-  | TokBool Bool
-  | TokNull
-
-showTok : JsonTok -> String
-showTok TokLBrace    = "{"
-showTok TokRBrace    = "}"
-showTok TokLBracket  = "["
-showTok TokRBracket  = "]"
-showTok TokColon     = ":"
-showTok TokComma     = ","
-showTok (TokStr s)   = show s
-showTok (TokInt i)   = show i
-showTok (TokFloat s) = s
-showTok (TokBool b)  = if b then "true" else "false"
-showTok TokNull      = "null"
-
-isJsonSpace : Char -> Bool
-isJsonSpace ' '  = True
-isJsonSpace '\n' = True
-isJsonSpace '\r' = True
-isJsonSpace '\t' = True
-isJsonSpace _    = False
-
-isAsciiDigit : Char -> Bool
-isAsciiDigit c = c >= '0' && c <= '9'
-
-digitVal : Char -> Integer
-digitVal c = cast (ord c - ord '0')
-
-hexVal : Char -> Int
-hexVal c =
-  if c >= '0' && c <= '9' then ord c - ord '0'
-  else if c >= 'a' && c <= 'f' then 10 + (ord c - ord 'a')
-  else 10 + (ord c - ord 'A')
-
-data UnicodeRem = U4 | U3 | U2 | U1
-
--- Single-pass lexer state machine: every transition consumes one character
--- from `List Char` (or finishes a delimiter-terminated number without
--- duplicating characters by dispatching the current character immediately).
-data LexMode
-  = ModeTop
-  | ModeStr (SnocList Char)
-  | ModeStrEsc (SnocList Char)
-  | ModeStrUnicode (SnocList Char) UnicodeRem Int
-  | ModeNum (SnocList Char)
-  | ModeIdent (SnocList Char)
-
--- Only exact integer tokens can become dimensions and offsets. Configuration
--- also contains decimal values which are consumed without rounding to Double.
-parseNumChars : List Char -> Either JsonError JsonTok
-parseNumChars cs =
-  let (sign, xs) = case cs of
-        '-' :: ds => (the Integer (-1), ds)
-        _ => (1, cs)
-      (whole, rest) = span isAsciiDigit xs
-      invalid = Left (JsonBadNumber (pack cs))
-      decimal = Right (TokFloat (pack cs))
+parseNum : List Char -> Either String JsonVal
+parseNum cs =
+  let (neg, ds0) = case cs of ('-' :: r) => (True, r); r => (False, r)
+      (whole, rest) = span isDigit ds0
+      bad = Left ("JSON invalid number: " ++ pack cs)
+      expOk : List Char -> Bool
+      expOk (e :: ds) = let ds' = case ds of ('+' :: r) => r; ('-' :: r) => r; r => ds
+                        in (e == 'e' || e == 'E') && not (null ds') && all isDigit ds'
+      expOk [] = False
   in case whole of
-       [] => invalid
-       '0' :: _ :: _ => invalid
+       [] => bad
+       '0' :: _ :: _ => bad
        _ => case rest of
-              [] => Right (TokInt (sign * foldl (\n, d => n * 10 + digitVal d) 0 whole))
-              '.' :: ds => let (frac, exp) = span isAsciiDigit ds
-                           in if not (null frac) && (null exp || exponent exp)
-                                then decimal else invalid
-              _ => if exponent rest then decimal else invalid
-  where
-    exponent : List Char -> Bool
-    exponent (e :: ds) =
-      let digits = case ds of
-            '+' :: xs => xs
-            '-' :: xs => xs
-            _ => ds
-      in (e == 'e' || e == 'E') && not (null digits) && all isAsciiDigit digits
-    exponent [] = False
+              [] => let n = foldl (\a, c => a * 10 + cast (ord c - 48)) (the Integer 0) whole
+                    in Right (JInt (if neg then negate n else n))
+              '.' :: ds => let (f, ex) = span isDigit ds
+                           in if not (null f) && (null ex || expOk ex)
+                                then Right (JFloat (pack cs)) else bad
+              _ => if expOk rest then Right (JFloat (pack cs)) else bad
 
-parseIdentChars : List Char -> Either JsonError JsonTok
-parseIdentChars cs =
-  case pack cs of
-    "true"  => Right (TokBool True)
-    "false" => Right (TokBool False)
-    "null"  => Right TokNull
-    other   => Left (JsonBadLiteral other)
+finishBuf : Lex -> Either String Tok
+finishBuf (Num b) = TVal <$> parseNum (b <>> [])
+finishBuf (Id b) = case pack (b <>> []) of
+  "true"  => Right (TVal (JBool True))
+  "false" => Right (TVal (JBool False))
+  "null"  => Right (TVal JNull)
+  s       => Left ("JSON invalid literal: " ++ s)
+finishBuf _ = Left "JSON unterminated token"
 
-stepTopChar : Char -> SnocList JsonTok -> Either JsonError (LexMode, SnocList JsonTok)
-stepTopChar c acc =
-  if isJsonSpace c then Right (ModeTop, acc)
+topChar : Char -> SnocList Tok -> Either String (Lex, SnocList Tok)
+topChar c acc =
+  if c == ' ' || c == '\n' || c == '\r' || c == '\t' then Right (Top, acc)
   else case c of
-    '{' => Right (ModeTop, acc :< TokLBrace)
-    '}' => Right (ModeTop, acc :< TokRBrace)
-    '[' => Right (ModeTop, acc :< TokLBracket)
-    ']' => Right (ModeTop, acc :< TokRBracket)
-    ':' => Right (ModeTop, acc :< TokColon)
-    ',' => Right (ModeTop, acc :< TokComma)
-    '"' => Right (ModeStr [<], acc)
-    '-' => Right (ModeNum ([<] :< '-'), acc)
-    _   =>
-      if isAsciiDigit c then Right (ModeNum ([<] :< c), acc)
-      else if isAlpha c then Right (ModeIdent ([<] :< c), acc)
-      else Left (JsonUnexpectedChar c)
+    '{' => Right (Top, acc :< TLBrace)
+    '}' => Right (Top, acc :< TRBrace)
+    '[' => Right (Top, acc :< TLBrack)
+    ']' => Right (Top, acc :< TRBrack)
+    ':' => Right (Top, acc :< TColon)
+    ',' => Right (Top, acc :< TComma)
+    '"' => Right (Str [<], acc)
+    '-' => Right (Num ([<] :< '-'), acc)
+    _   => if isDigit c then Right (Num ([<] :< c), acc)
+           else if isAlpha c then Right (Id ([<] :< c), acc)
+           else Left ("JSON unexpected character: " ++ show c)
 
-lexGo : LexMode -> SnocList JsonTok -> List Char -> Either JsonError (List JsonTok)
-lexGo ModeTop acc [] = Right (acc <>> [])
-lexGo (ModeStr _) _ [] = Left JsonUnterminatedString
-lexGo (ModeStrEsc _) _ [] = Left JsonUnterminatedString
-lexGo (ModeStrUnicode _ _ _) _ [] = Left JsonUnterminatedString
-lexGo (ModeNum buf) acc [] =
-  do tok <- parseNumChars (buf <>> [])
-     Right ((acc :< tok) <>> [])
-lexGo (ModeIdent buf) acc [] =
-  do tok <- parseIdentChars (buf <>> [])
-     Right ((acc :< tok) <>> [])
-lexGo ModeTop acc (c :: cs) =
-  do (next, out) <- stepTopChar c acc
-     lexGo next out cs
-lexGo (ModeStr buf) acc (c :: cs) =
-  case c of
-    '"'  => lexGo ModeTop (acc :< TokStr (pack (buf <>> []))) cs
-    '\\' => lexGo (ModeStrEsc buf) acc cs
-    _    => if ord c < 32 then Left (JsonUnexpectedChar c)
-                           else lexGo (ModeStr (buf :< c)) acc cs
-lexGo (ModeStrEsc buf) acc (c :: cs) =
-  case c of
-    '"'  => lexGo (ModeStr (buf :< '"')) acc cs
-    '\\' => lexGo (ModeStr (buf :< '\\')) acc cs
-    '/'  => lexGo (ModeStr (buf :< '/')) acc cs
-    'b'  => lexGo (ModeStr (buf :< '\b')) acc cs
-    'f'  => lexGo (ModeStr (buf :< '\f')) acc cs
-    'n'  => lexGo (ModeStr (buf :< '\n')) acc cs
-    'r'  => lexGo (ModeStr (buf :< '\r')) acc cs
-    't'  => lexGo (ModeStr (buf :< '\t')) acc cs
-    'u'  => lexGo (ModeStrUnicode buf U4 0) acc cs
-    _    => Left (JsonBadEscape c)
-lexGo (ModeStrUnicode buf rem code) acc (c :: cs) =
-  if not (isHexDigit c)
-    then Left (JsonBadEscape c)
-    else let nextCode = code * 16 + hexVal c
-         in case rem of
-              U4 => lexGo (ModeStrUnicode buf U3 nextCode) acc cs
-              U3 => lexGo (ModeStrUnicode buf U2 nextCode) acc cs
-              U2 => lexGo (ModeStrUnicode buf U1 nextCode) acc cs
-              U1 => if nextCode >= 55296 && nextCode <= 57343
-                      then Left (JsonBadEscape c)
-                      else lexGo (ModeStr (buf :< chr nextCode)) acc cs
-lexGo (ModeNum buf) acc (c :: cs) =
-  if isAsciiDigit c || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-'
-    then lexGo (ModeNum (buf :< c)) acc cs
-    else do tok <- parseNumChars (buf <>> [])
-            (next, out) <- stepTopChar c (acc :< tok)
-            lexGo next out cs
-lexGo (ModeIdent buf) acc (c :: cs) =
-  if isAlpha c
-    then lexGo (ModeIdent (buf :< c)) acc cs
-    else do tok <- parseIdentChars (buf <>> [])
-            (next, out) <- stepTopChar c (acc :< tok)
-            lexGo next out cs
+lexGo : Lex -> SnocList Tok -> List Char -> Either String (List Tok)
+lexGo Top acc [] = Right (acc <>> [])
+lexGo (Num b) acc [] = (\t => (acc :< t) <>> []) <$> finishBuf (Num b)
+lexGo (Id b) acc [] = (\t => (acc :< t) <>> []) <$> finishBuf (Id b)
+lexGo _ _ [] = Left "JSON unterminated string literal"
+lexGo Top acc (c :: cs) = topChar c acc >>= \(m, out) => lexGo m out cs
+lexGo (Str b) acc ('"' :: cs) = lexGo Top (acc :< TStr (pack (b <>> []))) cs
+lexGo (Str b) acc ('\\' :: cs) = lexGo (Esc b) acc cs
+lexGo (Str b) acc (c :: cs) =
+  if ord c < 32 then Left ("JSON unexpected character: " ++ show c) else lexGo (Str (b :< c)) acc cs
+lexGo (Esc b) acc (c :: cs) = case c of
+  '"'  => lexGo (Str (b :< '"')) acc cs
+  '\\' => lexGo (Str (b :< '\\')) acc cs
+  '/'  => lexGo (Str (b :< '/')) acc cs
+  'b'  => lexGo (Str (b :< '\b')) acc cs
+  'f'  => lexGo (Str (b :< '\f')) acc cs
+  'n'  => lexGo (Str (b :< '\n')) acc cs
+  'r'  => lexGo (Str (b :< '\r')) acc cs
+  't'  => lexGo (Str (b :< '\t')) acc cs
+  'u'  => lexGo (Uni b 3 0) acc cs
+  _    => Left ("JSON invalid escape: \\" ++ singleton c)
+lexGo (Uni b k code) acc (c :: cs) =
+  if not (isHexDigit c) then Left ("JSON invalid escape: " ++ singleton c)
+  else let h = if c <= '9' then ord c - 48 else if c <= 'F' then ord c - 55 else ord c - 87
+           n = code * 16 + h
+       in case k of
+            S j => lexGo (Uni b j n) acc cs
+            Z   => if n >= 55296 && n <= 57343 then Left ("JSON lone surrogate: " ++ singleton c)
+                   else lexGo (Str (b :< chr n)) acc cs
+lexGo (Num b) acc (c :: cs) =
+  if isDigit c || elem c ['.', 'e', 'E', '+', '-'] then lexGo (Num (b :< c)) acc cs
+  else do t <- finishBuf (Num b); (m, out) <- topChar c (acc :< t); lexGo m out cs
+lexGo (Id b) acc (c :: cs) =
+  if isAlpha c then lexGo (Id (b :< c)) acc cs
+  else do t <- finishBuf (Id b); (m, out) <- topChar c (acc :< t); lexGo m out cs
 
--- Explicit stack frames allow arbitrary nesting depth with strict structural
--- consumption of `List JsonTok` on every recursive transition.
-data ParseFrame
-  = InArr (SnocList JsonVal)
-  | InObjVal (SnocList (String, JsonVal)) String
+data Frame = InArr (SnocList JsonVal) | InObj (SnocList (String, JsonVal)) String
 
 mutual
-  expectVal : List ParseFrame -> List JsonTok -> Either JsonError JsonVal
-  expectVal _ [] = Left JsonUnexpectedEof
-  expectVal stk (TokNull :: ts) = afterVal stk JNull ts
-  expectVal stk (TokBool b :: ts) = afterVal stk (JBool b) ts
-  expectVal stk (TokInt i :: ts) = afterVal stk (JInt i) ts
-  expectVal stk (TokFloat s :: ts) = afterVal stk (JFloat s) ts
-  expectVal stk (TokStr s :: ts) = afterVal stk (JStr s) ts
-  expectVal stk (TokLBracket :: TokRBracket :: ts) = afterVal stk (JArr []) ts
-  expectVal stk (TokLBracket :: ts) = expectVal (InArr [<] :: stk) ts
-  expectVal stk (TokLBrace :: TokRBrace :: ts) = afterVal stk (JObj []) ts
-  expectVal stk (TokLBrace :: TokStr k :: TokColon :: ts) =
-    expectVal (InObjVal [<] k :: stk) ts
-  expectVal _ (tok :: _) = Left (JsonUnexpectedToken (showTok tok))
+  expectVal : List Frame -> List Tok -> Either String JsonVal
+  expectVal stk (TVal v :: ts) = afterVal stk v ts
+  expectVal stk (TStr s :: ts) = afterVal stk (JStr s) ts
+  expectVal stk (TLBrack :: TRBrack :: ts) = afterVal stk (JArr []) ts
+  expectVal stk (TLBrack :: ts) = expectVal (InArr [<] :: stk) ts
+  expectVal stk (TLBrace :: TRBrace :: ts) = afterVal stk (JObj []) ts
+  expectVal stk (TLBrace :: TStr k :: TColon :: ts) = expectVal (InObj [<] k :: stk) ts
+  expectVal _ [] = Left "JSON unexpected end of input"
+  expectVal _ (_ :: _) = Left "JSON unexpected token"
 
-  afterVal : List ParseFrame -> JsonVal -> List JsonTok -> Either JsonError JsonVal
-  afterVal [] val [] = Right val
-  afterVal [] _ (_ :: _) = Left JsonTrailingTokens
-  afterVal (InArr acc :: stk) val (TokComma :: ts) =
-    expectVal (InArr (acc :< val) :: stk) ts
-  afterVal (InArr acc :: stk) val (TokRBracket :: ts) =
-    afterVal stk (JArr ((acc :< val) <>> [])) ts
-  afterVal (InObjVal acc k :: stk) val (TokComma :: TokStr nextK :: TokColon :: ts) =
-    expectVal (InObjVal (acc :< (k, val)) nextK :: stk) ts
-  afterVal (InObjVal acc k :: stk) val (TokRBrace :: ts) =
-    afterVal stk (JObj ((acc :< (k, val)) <>> [])) ts
-  afterVal (_ :: _) _ [] = Left JsonUnexpectedEof
-  afterVal (_ :: _) _ (tok :: _) = Left (JsonUnexpectedToken (showTok tok))
+  afterVal : List Frame -> JsonVal -> List Tok -> Either String JsonVal
+  afterVal [] v [] = Right v
+  afterVal [] _ (_ :: _) = Left "JSON trailing tokens after root value"
+  afterVal (InArr a :: stk) v (TComma :: ts) = expectVal (InArr (a :< v) :: stk) ts
+  afterVal (InArr a :: stk) v (TRBrack :: ts) = afterVal stk (JArr ((a :< v) <>> [])) ts
+  afterVal (InObj a k :: stk) v (TComma :: TStr nk :: TColon :: ts) = expectVal (InObj (a :< (k, v)) nk :: stk) ts
+  afterVal (InObj a k :: stk) v (TRBrace :: ts) = afterVal stk (JObj ((a :< (k, v)) <>> [])) ts
+  afterVal (_ :: _) _ [] = Left "JSON unexpected end of input"
+  afterVal (_ :: _) _ (_ :: _) = Left "JSON unexpected token"
 
 public export
 data SafetensorsError
   = StFileError String FileError
   | StShortRead String Nat Nat
   | StInvalidHeaderSize String Nat
-  | StJsonError String JsonError
+  | StJsonError String String
   | StSchemaError String String
   | StUnknownDType String String
   | StByteSizeMismatch String Nat Nat
 
 public export
 Show SafetensorsError where
-  show (StFileError path err) =
-    "Safetensors I/O error (" ++ path ++ "): " ++ show err
-  show (StShortRead path got want) =
-    "Safetensors short read (" ++ path ++ "): got " ++ show got ++ " bytes, expected " ++ show want
-  show (StInvalidHeaderSize path n) =
-    "Safetensors invalid header size (" ++ path ++ "): " ++ show n ++ " bytes"
-  show (StJsonError ctx err) =
-    "Safetensors JSON error (" ++ ctx ++ "): " ++ show err
-  show (StSchemaError ctx msg) =
-    "Safetensors schema error (" ++ ctx ++ "): " ++ msg
-  show (StUnknownDType k dt) =
-    "Safetensors unsupported dtype for " ++ k ++ ": " ++ dt
-  show (StByteSizeMismatch k actual expected) =
-    "Tensor " ++ k ++ " ends at " ++ show actual ++ ", expected " ++ show expected
+  show (StFileError path err) = "Safetensors I/O error (" ++ path ++ "): " ++ show err
+  show (StShortRead path got want) = "Safetensors short read (" ++ path ++ "): got " ++ show got ++ " bytes, expected " ++ show want
+  show (StInvalidHeaderSize path n) = "Safetensors invalid header size (" ++ path ++ "): " ++ show n ++ " bytes"
+  show (StJsonError ctx err) = "Safetensors JSON error (" ++ ctx ++ "): " ++ err
+  show (StSchemaError ctx msg) = "Safetensors schema error (" ++ ctx ++ "): " ++ msg
+  show (StUnknownDType k dt) = "Safetensors unsupported dtype for " ++ k ++ ": " ++ dt
+  show (StByteSizeMismatch k actual expected) = "Tensor " ++ k ++ " ends at " ++ show actual ++ ", expected " ++ show expected
 
 public export
 data StDType = BF16 | F16 | F32 | F64 | I64 | I32 | U8
 
 public export
+dtypeInfo : StDType -> (String, Nat)
+dtypeInfo BF16 = ("BF16", 2)
+dtypeInfo F16  = ("F16",  2)
+dtypeInfo F32  = ("F32",  4)
+dtypeInfo F64  = ("F64",  8)
+dtypeInfo I64  = ("I64",  8)
+dtypeInfo I32  = ("I32",  4)
+dtypeInfo U8   = ("U8",   1)
+
+public export
 Eq StDType where
-  BF16             == BF16             = True
-  F16              == F16              = True
-  F32              == F32              = True
-  F64              == F64              = True
-  I64              == I64              = True
-  I32              == I32              = True
-  U8               == U8               = True
-  _                == _                = False
+  a == b = fst (dtypeInfo a) == fst (dtypeInfo b)
 
 public export
 dtypeBytes : StDType -> Nat
-dtypeBytes BF16             = 2
-dtypeBytes F16              = 2
-dtypeBytes F32              = 4
-dtypeBytes F64              = 8
-dtypeBytes I64              = 8
-dtypeBytes I32              = 4
-dtypeBytes U8               = 1
+dtypeBytes = snd . dtypeInfo
 
 parseDType : String -> String -> Either SafetensorsError StDType
-parseDType _ "BF16" = Right BF16
-parseDType _ "F16"  = Right F16
-parseDType _ "F32"  = Right F32
-parseDType _ "F64"  = Right F64
-parseDType _ "I64"  = Right I64
-parseDType _ "I32"  = Right I32
-parseDType _ "U8"   = Right U8
-parseDType k other  = Left (StUnknownDType k other)
+parseDType k s =
+  maybe (Left (StUnknownDType k s)) Right $
+    find ((== s) . fst . dtypeInfo) [BF16, F16, F32, F64, I64, I32, U8]
 
 public export
 record TensorMeta where
@@ -394,8 +246,7 @@ checkRanges off (tm :: rest) =
 
 parseObject : String -> String -> Either SafetensorsError (List (String, JsonVal))
 parseObject name raw =
-  let json = lexGo ModeTop [<] (unpack raw) >>= expectVal []
-  in either (Left . StJsonError name) (expectObj name) json
+  either (Left . StJsonError name) (expectObj name) (lexGo Top [<] (unpack raw) >>= expectVal [])
 
 header : String -> String -> Either SafetensorsError (List TensorMeta)
 header shard raw = do
@@ -427,10 +278,7 @@ readShardHeader dir shard =
   in withFile path Read (pure . StFileError path) $ \fh => do
        Right buf <- readExact path fh 8
          | Left err => pure (Left err)
-       len <- decodeU64LE <$> getBits8 buf 0 <*> getBits8 buf 1
-                          <*> getBits8 buf 2 <*> getBits8 buf 3
-                          <*> getBits8 buf 4 <*> getBits8 buf 5
-                          <*> getBits8 buf 6 <*> getBits8 buf 7
+       len <- readU64LE buf
        if len == 0 || len > maxHeaderBytes
          then pure (Left (StInvalidHeaderSize path len))
          else do

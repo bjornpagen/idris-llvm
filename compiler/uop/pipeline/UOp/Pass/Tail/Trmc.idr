@@ -15,7 +15,7 @@ import UOp.Op
 import UOp.Typed
 import UOp.Types
 import UOp.Pass.Destination
-import UOp.Pass.Inline.Graph
+import UOp.Pass.Graph
 import UOp.Pass.Layout
 import UOp.Pass.OptNotes
 import UOp.Pass.STTables

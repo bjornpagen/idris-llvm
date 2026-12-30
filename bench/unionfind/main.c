@@ -2,20 +2,12 @@
 // Copyright (c) 2026 Bjorn Pagen
 /* Union-find with path compression and union by rank, as Main.idr here
    (Lean's unionfind.lean), in C: the records are stored in the array. */
-#include <stdio.h>
-#include <stdlib.h>
+#include "../common.h"
 
 typedef struct { long find, rank; } NodeData;
 
 static NodeData *s;
 static long cap;
-
-static long read_int(void) {
-  long n = 0;
-  int c;
-  while ((c = getchar()) >= '0' && c <= '9') n = n * 10 + (c - '0');
-  return n;
-}
 
 static void fail(const char *e) {
   printf("Error : %s\n", e);

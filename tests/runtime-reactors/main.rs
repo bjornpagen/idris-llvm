@@ -23,29 +23,21 @@ static OTHER: Operation<usize> = Operation::new();
 
 struct DropRecord(Arc<AtomicUsize>);
 impl Drop for DropRecord {
-    fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
-    }
+    fn drop(&mut self) { self.0.fetch_add(1, Ordering::SeqCst); }
 }
 
 fn run(shard: usize, barrier: &Barrier) {
     let mut polls = 0;
     let (send, receive) = channel();
-    let mut target = unsafe { JOB.start(poll_fn(move |cx| {
-        polls += 1;
-        if polls == 1 {
-            send.send(cx.waker().clone()).unwrap();
-            Poll::Pending
-        } else {
-            Poll::Ready(shard)
-        }
-    })) }.unwrap();
+    let mut target = unsafe {
+        JOB.start(poll_fn(move |cx| {
+            polls += 1;
+            if polls == 1 { send.send(cx.waker().clone()).unwrap(); Poll::Pending } else { Poll::Ready(shard) }
+        }))
+    }.unwrap();
     let count = Arc::new(AtomicUsize::new(0));
     let seen = count.clone();
-    let mut idle = unsafe { JOB.start(poll_fn(move |_| {
-        seen.fetch_add(1, Ordering::SeqCst);
-        Poll::Pending
-    })) }.unwrap();
+    let mut idle = unsafe { JOB.start(poll_fn(move |_| { seen.fetch_add(1, Ordering::SeqCst); Poll::Pending })) }.unwrap();
     assert!(target.poll().unwrap().is_pending());
     assert!(idle.poll().unwrap().is_pending());
     let key = target.into_raw();
@@ -66,50 +58,34 @@ fn run(shard: usize, barrier: &Barrier) {
 
     let drops = Arc::new(AtomicUsize::new(0));
     let dropped = DropRecord(drops.clone());
-    let (tx,rx) = channel();
-    let pending = unsafe { JOB.start(poll_fn(move |_| {
-        let _ = &dropped;
-        tx.send(()).unwrap();
-        Poll::Pending
-    })) }.unwrap().into_raw();
-    let cancel = thread::spawn(move || {
-        rx.recv().unwrap();
-        JOB.request_cancel(pending).unwrap();
-    });
+    let (tx, rx) = channel();
+    let pending = unsafe {
+        JOB.start(poll_fn(move |_| { let _ = &dropped; tx.send(()).unwrap(); Poll::Pending }))
+    }.unwrap().into_raw();
+    let cancel = thread::spawn(move || { rx.recv().unwrap(); JOB.request_cancel(pending).unwrap(); });
     assert_eq!(JOB.ticket(pending).wait(), Ok(None));
     cancel.join().unwrap();
     assert_eq!(drops.load(Ordering::SeqCst), 1);
 
-    let mut children = Vec::new();
-    for i in 0..129 {
-        let timer = unsafe { JOB.start(async move {
-            sleep_ns(((i*53)%131 + 1) as u64 * 100_000).await.unwrap();
-            i
-        }) }.unwrap();
-        children.push((i, timer));
-    }
+    let children: Vec<_> = (0..129).map(|i| {
+        let t = unsafe {
+            JOB.start(async move { sleep_ns(((i * 53) % 131 + 1) as u64 * 100_000).await.unwrap(); i })
+        }.unwrap();
+        (i, t)
+    }).collect();
     let (read, mut write) = UnixStream::pair().unwrap();
     let mut socket = unsafe { Socket::from_fd(read.into_raw_fd()) }.unwrap();
-    let mut transfer = unsafe { JOB.start(async move {
-        let mut msg = [0];
-        assert_eq!(socket.recv(&mut msg).await.unwrap(), 1);
-        msg[0] as usize
-    }) }.unwrap();
+    let mut transfer = unsafe {
+        JOB.start(async move { let mut msg = [0]; assert_eq!(socket.recv(&mut msg).await.unwrap(), 1); msg[0] as usize })
+    }.unwrap();
     assert!(transfer.poll().unwrap().is_pending());
     write.write_all(&[123]).unwrap();
     assert_eq!(transfer.wait().unwrap(), Some(123));
     for (i, timer) in children.into_iter().rev() {
-        if i % 3 == 0 {
-            drop(timer);
-        } else {
-            assert_eq!(timer.wait().unwrap(), Some(i));
-        }
+        if i % 3 == 0 { drop(timer); } else { assert_eq!(timer.wait().unwrap(), Some(i)); }
     }
     let stranded = DropRecord(drops.clone());
-    let key = unsafe { JOB.start(async move {
-        let _hold = stranded;
-        0
-    }) }.unwrap().into_raw();
+    let key = unsafe { JOB.start(async move { let _hold = stranded; 0 }) }.unwrap().into_raw();
     unsafe { idris_rt_shard_detach() };
     assert!(JOB.request_cancel(key).is_err());
     assert_eq!(drops.load(Ordering::SeqCst), 2);
@@ -120,29 +96,25 @@ fn main() {
     for _ in 0..4 {
         let barrier = Barrier::new(8);
         thread::scope(|scope| {
-            let mut workers = Vec::new();
-            for id in 0..8 {
+            let workers: Vec<_> = (0..8).map(|id| {
                 let barrier = &barrier;
-                workers.push(scope.spawn(move || {
+                scope.spawn(move || {
                     assert_eq!(unsafe { idris_rt_reactor_attach() }, 0);
-                    let mut blocks = Vec::new();
-                    for size in 1..=2048 {
-                        unsafe {
-                            let ptr = idris_rt_allocate(size);
-                            ptr.write_bytes(93, size);
-                            blocks.push((ptr.expose_provenance(), size));
-                        }
-                    }
+                    let blocks: Vec<_> = (1..=2048).map(|size| unsafe {
+                        let ptr = idris_rt_allocate(size);
+                        ptr.write_bytes(93, size);
+                        (ptr.expose_provenance(), size)
+                    }).collect();
                     run(id, barrier);
                     blocks
-                }));
-            }
+                })
+            }).collect();
             assert_eq!(unsafe { idris_rt_reactor_attach() }, 0);
             for worker in workers {
                 for (address, size) in worker.join().unwrap() {
                     unsafe {
                         let ptr = std::ptr::with_exposed_provenance_mut::<u8>(address);
-                        assert_eq!(*ptr.add(size-1), 93);
+                        assert_eq!(*ptr.add(size - 1), 93);
                         idris_rt_release(ptr);
                     }
                 }

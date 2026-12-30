@@ -15,8 +15,4 @@ modules = Concurrent.Partition,
           Concurrent.Shard,
           Concurrent.Sharded,
           Concurrent.Abort,
-          Concurrent.Task,
-          Concurrent.Scope,
-          Concurrent.Permit,
-          Concurrent.Stream,
           Concurrent.Proof

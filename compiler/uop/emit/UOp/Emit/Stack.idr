@@ -16,7 +16,6 @@ import UOp.Arena
 import UOp.Bits
 import UOp.Contract
 import UOp.Emit.Error
-import UOp.Emit.Delivery
 import UOp.Emit.LLVM.Shard
 import Front
 import UOp.ExtSym
@@ -26,8 +25,7 @@ import UOp.Emit.LLVM.Release
 import UOp.Pass.Pipeline
 import UOp.Op
 import UOp.Pass.STTables
-import UOp.Pass.Inline.Graph
-import UOp.Pass.Inline.Util
+import UOp.Pass.Graph
 import UOp.Pass.Layout
 import UOp.Pass.Tail.Loop
 import UOp.Rust
@@ -70,7 +68,6 @@ data Image : (0 src : SourceGraph hw imports) -> (0 opts : LlvmEmitOptions) -> T
               (p : PipelineResult imports hw (subjectOf src)) ->
               (0 same : tp.hw = hw) ->
               (0 managed : Managed (hwBackend hw) src.product) ->
-              (0 permission : Permission src) ->
               (0 physical : machineOutput src.intent.artifact = True) ->
               (0 layoutTarget : hwTargetId (emissionLayouts p).target = hwTargetId hw) ->
               (0 layoutImage : (emissionLayouts p).image = src.product) ->
@@ -83,23 +80,22 @@ sealImage : {0 hw : HwTarget} -> (imports : RustRegistry) ->
             (p : PipelineResult imports hw (subjectOf src)) ->
             (0 same : tp.hw = hw) ->
             (0 managed : Managed (hwBackend hw) src.product) ->
-            (0 permission : Permission src) ->
             (0 physical : machineOutput src.intent.artifact = True) ->
             Either CompileError (Image src (llvmOptions src tp imports p))
-sealImage imports src tp p same managed permission physical =
+sealImage imports src tp p same managed physical =
   let 0 targetOk : (hwTargetId (emissionLayouts p).target = hwTargetId hw)
       targetOk = cong hwTargetId (emissionLayoutTarget p)
       0 imageOk : ((emissionLayouts p).image = src.product)
       imageOk = emissionLayoutImage p
   in case (decEq (hwBackend tp.hw) BackendWasm64, decEq src.intent.checked False) of
        (Yes _, No _)      => Left CheckedWasm
-       (Yes _, Yes isRel) => Right (Rendering p same managed permission physical targetOk imageOk (\_ => isRel))
-       (No notW, _)       => Right (Rendering p same managed permission physical targetOk imageOk
+       (Yes _, Yes isRel) => Right (Rendering p same managed physical targetOk imageOk (\_ => isRel))
+       (No notW, _)       => Right (Rendering p same managed physical targetOk imageOk
                                       (\isW => absurd (notW (trans (cong hwBackend same) isW))))
 
 export
 (.result) : {0 src : SourceGraph hw imports} -> Image src opts -> PipelineResult imports hw (subjectOf src)
-(.result) (Rendering result _ _ _ _ _ _ _) = result
+(.result) (Rendering result _ _ _ _ _ _) = result
 
 export
 (.redZoneBytes) : TargetProfile -> Nat

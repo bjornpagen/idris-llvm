@@ -8,54 +8,44 @@ export type Field = Named & { readonly type: Shape }
 type Constructor = Named & { readonly fields: readonly Field[] }
 export type Definition = Named & { readonly constructors: readonly [Constructor, ...Constructor[]] }
 export type Operation = Named & {
-  readonly id: number
-  readonly args: readonly Field[]
-  readonly result: Shape
-  readonly failure?: Shape
+  readonly id: number; readonly args: readonly Field[]; readonly result: Shape; readonly failure?: Shape
 }
 export type Contract = {
-  readonly module: string
-  readonly types: readonly Definition[]
-  readonly operations: readonly Operation[]
-  readonly dependencies: readonly string[]
+  readonly module: string; readonly types: readonly Definition[]
+  readonly operations: readonly Operation[]; readonly dependencies: readonly string[]
 }
 
 export class Unsupported extends Error {
   readonly span: Span | undefined
-  constructor(reason: string, at: Located) {
-    super(reason)
-    this.span = at.span
-  }
+  constructor(reason: string, at: Located) { super(reason); this.span = at.span }
 }
 
-export const isRecord = (d: Definition) =>
-  d.constructors.length === 1 && d.constructors[0].fields.length !== 0
+export const isRecord = (d: Definition) => d.constructors.length === 1 && d.constructors[0].fields.length !== 0
 
 function distinct<T extends Named>(xs: readonly T[], key: (x: T) => string | number = x => x.name) {
   const keys = new Set<string | number>()
   for (const item of xs) {
-    if (!item.name || keys.has(key(item))) throw new Unsupported(`Invalid or duplicate name or ID for ${item.name}`, item)
-    keys.add(key(item))
+    const k = key(item)
+    if (!item.name || keys.has(k)) throw new Unsupported(`Invalid or duplicate name or ID for ${item.name}`, item)
+    keys.add(k)
   }
   return xs
 }
 
-// Tags 13–15 carry child shapes or a qualified name. Bytes has its own tag
-// even though it shares a JS representation with List Bits8.
-const scalars: readonly (string | undefined)[] = [
-  "Unit", "Bool", "Int", "Int8", "Int16", "Int32", "Int64", "Bits8", "Bits16", "Bits32",
-  "Bits64", "Double", "String", undefined, undefined, undefined, "Bytes"
+// Tags 13-15 carry child shapes or a qualified name.
+export const scalars: readonly (readonly [string, string] | undefined)[] = [
+  ["Unit", "void"], ["Bool", "boolean"], ["Int", "bigint"], ["Int8", "number"],
+  ["Int16", "number"], ["Int32", "number"], ["Int64", "bigint"], ["Bits8", "number"],
+  ["Bits16", "number"], ["Bits32", "number"], ["Bits64", "bigint"], ["Double", "number"],
+  ["String", "string"], undefined, undefined, undefined, ["Bytes", "Uint8Array"]
 ]
-const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+export const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
 
 function reader(bytes: Uint8Array, format: string) {
   let i = 0
-  function invalid(reason: string): never { throw new Error(`${format} at byte ${i}: ${reason}`) }
-  function byte() { return bytes[i++] ?? invalid("truncated input") }
-  function flag() {
-    const n = byte()
-    return n === 0 || n === 1 ? n : invalid("invalid presence tag")
-  }
+  const invalid = (reason: string): never => { throw new Error(`${format} at byte ${i}: ${reason}`) }
+  const byte = () => bytes[i++] ?? invalid("truncated input")
+  const flag = () => { const n = byte(); return n === 0 || n === 1 ? n : invalid("invalid presence tag") }
   function u32() {
     let n = 0
     for (let shift = 0; ; shift += 7) {
@@ -81,8 +71,7 @@ function reader(bytes: Uint8Array, format: string) {
   return { invalid, byte, flag, u32, text, list, pos: () => i }
 }
 
-// Keep canonical bytes for the digest. Cutting editor-only spans at their
-// actual parse boundaries avoids a second, potentially divergent serializer.
+// Keep canonical bytes for the digest by slicing out editor-only spans.
 function decode(bytes: Uint8Array, expected: 0 | 1) {
   const { byte, flag, u32, text, list, invalid, pos } = reader(bytes, "IDRC")
   function location(): Located {
@@ -103,10 +92,7 @@ function decode(bytes: Uint8Array, expected: 0 | 1) {
   if (kind !== expected) invalid("unexpected product kind")
   const release = new Uint8Array(bytes.length)
   let from = 0, used = 0
-  function keep() {
-    release.set(bytes.subarray(from, pos()), used)
-    used += pos() - from
-  }
+  const keep = () => { release.set(bytes.subarray(from, pos()), used); used += pos() - from }
   function named(): Named {
     const name = text()
     if (kind === 0) return { name }
@@ -121,10 +107,9 @@ function decode(bytes: Uint8Array, expected: 0 | 1) {
     if (tag === 14) return { maybe: shape() }
     if (tag === 15) {
       const ref = text()
-      if (!ref.includes(".")) invalid("unqualified type reference")
-      return ref
+      return ref.includes(".") ? ref : invalid("unqualified type reference")
     }
-    return scalars[tag] ?? invalid("unsupported shape")
+    return scalars[tag]?.[0] ?? invalid("unsupported shape")
   }
   const fields = () => distinct(list(() => ({ ...named(), type: shape() })))
   function operation(): Operation {
@@ -136,14 +121,12 @@ function decode(bytes: Uint8Array, expected: 0 | 1) {
     const [first, ...more] = distinct(list(() => ({ ...named(), fields: fields() })))
     if (!first) return invalid("empty public data type")
     const def: Definition = { ...d, constructors: [first, ...more] }
-    for (const ctor of def.constructors) {
+    for (const ctor of def.constructors)
       if (!isRecord(def) && ctor.fields.some(f => f.name === "_tag"))
         throw new Unsupported(`${d.name}.${ctor.name} reserves _tag for its constructor`, ctor)
-    }
     return def
   }
-  const module = text()
-  const operations = distinct(list(operation))
+  const module = text(), operations = distinct(list(operation))
   if (!module || !operations.length) invalid("empty interface")
   distinct(operations, op => op.id)
   const types = distinct(list(definition))
@@ -154,7 +137,7 @@ function decode(bytes: Uint8Array, expected: 0 | 1) {
   return { contract: { module, operations, types, dependencies }, release: release.subarray(0, used) }
 }
 
-export function editor(bytes: Uint8Array) { return decode(bytes, 1) }
+export const editor = (bytes: Uint8Array) => decode(bytes, 1)
 
 function oneSection(module: WebAssembly.Module, name: string) {
   const [data, extra] = WebAssembly.Module.customSections(module, name)
@@ -167,15 +150,13 @@ export function section(module: WebAssembly.Module) {
   const bytes = new Uint8Array(oneSection(module, "target_features"))
   const { byte, list, text, pos, invalid } = reader(bytes, "target_features")
   const features = new Map(list(() => {
-    const flag = byte()
-    if (flag !== 43 && flag !== 45) invalid("invalid feature flag")
-    return [text(), flag === 43] as const
+    const f = byte()
+    if (f !== 43 && f !== 45) invalid("invalid feature flag")
+    return [text(), f === 43] as const
   }))
   if (pos() !== bytes.length) invalid("trailing data")
   if (!features.get("memory64") || !features.get("simd128")) invalid("expected +memory64 and +simd128")
   return oneSection(module, "idris2ts")
 }
 
-export function parseSection(bytes: ArrayBuffer) {
-  return decode(new Uint8Array(bytes), 0).contract
-}
+export const parseSection = (bytes: ArrayBuffer) => decode(new Uint8Array(bytes), 0).contract

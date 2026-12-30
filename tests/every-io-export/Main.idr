@@ -1,11 +1,6 @@
 module Main
 
--- Every run-time export of Prelude.IO the compiler admits, each
--- used: console input and output, in IO and in a monad of the
--- program's own through its HasIO, running a primitive action, and
--- reading a string the runtime holds (prim__getString, which base's getEnv
--- reads a variable's value with), each result printed so that what it
--- computes is checked.
+-- Every run-time export of Prelude.IO (IO, HasIO, primIO, prim__getString via getEnv).
 
 import Prelude
 import System
@@ -14,20 +9,13 @@ record App a where
   constructor MkApp
   runApp : IO a
 
-Functor App where
-  map f (MkApp io) = MkApp (map f io)
-
+Functor App where map f (MkApp io) = MkApp (map f io)
 Applicative App where
   pure x = MkApp (pure x)
   MkApp f <*> MkApp x = MkApp (f <*> x)
+Monad App where MkApp x >>= k = MkApp (x >>= \a => runApp (k a))
+HasIO App where liftIO = MkApp
 
-Monad App where
-  MkApp x >>= k = MkApp (x >>= \a => runApp (k a))
-
-HasIO App where
-  liftIO = MkApp
-
--- The console through App's HasIO.
 greet : App Int
 greet = do
   putStr "app: "

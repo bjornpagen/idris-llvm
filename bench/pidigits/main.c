@@ -3,15 +3,8 @@
 /* pidigits on one core, as Main.idr here: Gibbons's spigot on GMP
    integers, ten digits to a line. It follows the game's gcc #1, single-
    threaded on GMP. */
+#include "../common.h"
 #include <gmp.h>
-#include <stdio.h>
-
-static long read_int(void) {
-  long n = 0;
-  int c;
-  while ((c = getchar()) >= '0' && c <= '9') n = n * 10 + (c - '0');
-  return n;
-}
 
 int main(void) {
   long total = read_int(), i = 0;

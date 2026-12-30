@@ -62,13 +62,12 @@ decode gam kept entry = either id snd <$> readBinding gam kept entry
 initSize : Int
 initSize = 10000
 
-initCtxtS : Ref Interned Idents -> TimeTracer -> Int -> ContextWorld -> Core Context
-initCtxtS ids work s w
+initCtxtS : Ref Interned Idents -> TimeTracer -> Int -> Core Context
+initCtxtS ids work s
     = do aref <- coreLift (Array.World.new s)
          resolving <- coreLift (Array.World.new 64)
          unimporting <- coreLift (newIORef noneUnimported)
          next <- coreLift (newIORef 0)
-         nextRev <- coreLift (newIORef 0)
          pure $ MkContext
             { firstEntry = 0
             , nextEntry = next
@@ -86,17 +85,12 @@ initCtxtS ids work s w
             , unimported = unimporting
             , reachedVerdicts = empty
             , unimportedOverrides = empty
-            , unimportedRevs = empty
             , program = empty
             , holders = empty
-            , readLog = Nothing
-            , world = w
-            , nextWriteRev = nextRev
-            , slotRevs = empty
             }
 
-initCtxt : Ref Interned Idents -> TimeTracer -> ContextWorld -> Core Context
-initCtxt ids work w = initCtxtS ids work initSize w
+initCtxt : Ref Interned Idents -> TimeTracer -> Core Context
+initCtxt ids work = initCtxtS ids work initSize
 
 addPossible : PossibleName ->
               UserNameMap (List PossibleName) -> UserNameMap (List PossibleName)
@@ -159,36 +153,13 @@ getPosition n ctxt = case getNameID n ctxt of
 -- If we're not at the top level, add it to the staging area.
 -- Either way the position is defined from here on: its name is its
 -- definition's.
-||| Revision of the last semantic write to slot `idx` in `ctxt` (`0` if untouched).
-export
-slotRevision : Int -> Context -> Int
-slotRevision idx ctxt = fromMaybe 0 (IntMap.lookup idx ctxt.slotRevs)
-
-export
-unimportedRevision : Name -> Context -> Int
-unimportedRevision n ctxt = fromMaybe 0 (NameMap.lookup n ctxt.unimportedRevs)
-
-defRevision : Name -> Context -> Int
-defRevision n ctxt = case getNameID n ctxt of
-  Just idx => slotRevision idx ctxt
-  Nothing => unimportedRevision n ctxt
-
-freshWriteRev : Context -> Core Int
-freshWriteRev ctxt = do
-  rev <- coreLift (readIORef ctxt.nextWriteRev)
-  let rev' = rev + 1
-  coreLift (writeIORef ctxt.nextWriteRev rev')
-  pure rev'
-
 addEntry : Name -> ContextEntry -> Context -> Core (Int, Context)
 addEntry n entry ctxt_in
     = do (idx, ctxt) <- getPosition n ctxt_in
-         rev <- freshWriteRev ctxt
-         let revs' = IntMap.insert idx rev ctxt.slotRevs
          if branchDepth ctxt == 0
             then do setEntry ctxt idx entry
-                    pure (idx, { slotRevs := revs' } ctxt)
-            else pure (idx, { staging $= insert idx entry, slotRevs := revs' } ctxt)
+                    pure (idx, ctxt)
+            else pure (idx, { staging $= insert idx entry } ctxt)
 
 returnDef : LookupScope -> GlobalDef -> Maybe GlobalDef
 returnDef ReturnsEvery def = Just def
@@ -246,31 +217,6 @@ addCtxt n val ctxt
 shownAt : LookupScope -> Int -> Context -> ContextEntry -> Core (Maybe GlobalDef)
 shownAt scope idx ctxt entry = returnDef scope <$> decode ctxt (KeepsDecodedAt idx) entry
 
-recordQuery : Context -> QueryRead -> Core ()
-recordQuery ctxt q = case ctxt.readLog of
-  Nothing  => pure ()
-  Just ref => coreLift (modifyIORef ref { reads $= (:< q) })
-
-recordMiss : Context -> Name -> Core (Maybe a)
-recordMiss ctxt n = do
-  recordQuery ctxt (ReadDefMiss n)
-  pure Nothing
-
-bindingOrigin : Either GlobalDef LoadedDef -> (Maybe ModuleIdent, Maybe Digest, GlobalDef)
-bindingOrigin (Left gd) = (Nothing, Nothing, gd)
-bindingOrigin (Right ((m, k), gd)) = (Just m, Just k, gd)
-
-recordDefRead : LookupScope -> Context -> Either GlobalDef LoadedDef -> Int -> Core (Maybe GlobalDef)
-recordDefRead scope ctxt b rev = do
-  let (owner, dig, gd) = bindingOrigin b
-  case returnDef scope gd of
-    Just shown => do
-      recordQuery ctxt (ReadDefHit shown.fullname owner dig (collapseDefault shown.visibility) rev)
-      pure (Just shown)
-    Nothing => do
-      recordQuery ctxt (ReadDefExcluded scope gd.fullname owner dig (collapseDefault gd.visibility) rev)
-      pure Nothing
-
 rawDefById : LookupScope -> Int -> Context -> Core (Maybe GlobalDef)
 rawDefById scope idx ctxt
     = do Just entry <- entryById idx ctxt | Nothing => pure Nothing
@@ -279,13 +225,7 @@ rawDefById scope idx ctxt
 -- The definition at a position, of those `scope` shows, so that a caller
 -- overrides `lookupReturns` without copying the context.
 lookupCtxtExactByIdWith : LookupScope -> Int -> Context -> Core (Maybe GlobalDef)
-lookupCtxtExactByIdWith scope idx ctxt
-    = do Just entry <- entryById idx ctxt
-           | Nothing => do
-               nm <- maybe (Resolved idx) (\case ClaimedFor n => n; HoldsEntry _ => Resolved idx) <$> slotAt ctxt idx
-               recordMiss ctxt nm
-         b <- readBinding ctxt (KeepsDecodedAt idx) entry
-         recordDefRead scope ctxt b (slotRevision idx ctxt)
+lookupCtxtExactByIdWith = rawDefById
 
 export
 lookupCtxtExactById : Int -> Context -> Core (Maybe GlobalDef)
@@ -302,7 +242,7 @@ lookupContextEntry n ctxt
 export
 lookupCtxtExactI : Name -> Context -> Core (Maybe (Int, GlobalDef))
 lookupCtxtExactI n ctxt
-    = do Just idx <- pure (getNameID n ctxt) | Nothing => recordMiss ctxt n
+    = do Just idx <- pure (getNameID n ctxt) | Nothing => pure Nothing
          map (idx,) <$> lookupCtxtExactById idx ctxt
 
 -- A full name the context does not resolve may be a definition of a module
@@ -382,20 +322,13 @@ lookupBinding n ctx = do
   let verdict = case n of
                      Resolved _ => Nothing
                      _ => lookup n ctx.reachedVerdicts
-  Just (entry, _) <- lookupBindingOf ctx n
-    | Nothing => recordMiss ctx n
+  Just (entry, _) <- lookupBindingOf ctx n | Nothing => pure Nothing
   let entry' = applyVerdict verdict entry
-      (owner, dig, gd') = bindingOrigin entry'
-      actual = gd'.fullname
+      actual = (either id snd entry').fullname
       matches = case n of
         Resolved i => NameMap.lookup actual ctx.resolvedAs == Just i
         _ => actual == n
-  if matches
-    then do
-      let rev = defRevision actual ctx
-      recordQuery ctx (ReadDefHit actual owner dig (collapseDefault gd'.visibility) rev)
-      pure (Just (map HeldHere entry'))
-    else recordMiss ctx n
+  pure (if matches then Just (map HeldHere entry') else Nothing)
 
 export
 lookupCtxtExactWith : LookupScope -> Name -> Context -> Core (Maybe GlobalDef)
@@ -403,9 +336,8 @@ lookupCtxtExactWith scope n ctxt
     = case getNameID n ctxt of
            Just idx => lookupCtxtExactByIdWith scope idx ctxt
            Nothing => do
-             Just b <- lookupUnimportedBinding n ctxt | Nothing => recordMiss ctxt n
-             let b' = applyVerdict (lookup n ctxt.reachedVerdicts) b
-             recordDefRead scope ctxt b' (unimportedRevision n ctxt)
+             Just b <- lookupUnimportedBinding n ctxt | Nothing => pure Nothing
+             pure (returnDef scope (either id snd (applyVerdict (lookup n ctxt.reachedVerdicts) b)))
 
 export
 lookupCtxtExact : Name -> Context -> Core (Maybe GlobalDef)
@@ -456,11 +388,7 @@ lookupCtxtName' which n ctxt
            Nothing => do Just (i, res) <- lookupCtxtExactI n ctxt
                               | Nothing => pure []
                          pure [(n, i, res)]
-           Just _ =>
-              do res <- resolveNameSet which ctxt.lookupReturns n ctxt
-                 recordQuery ctxt (ReadNameSet which ctxt.lookupReturns n
-                                     (map (\(fn, i, gd) => (fn, collapseDefault gd.visibility, slotRevision i ctxt)) res))
-                 pure res
+           Just _ => resolveNameSet which ctxt.lookupReturns n ctxt
 
 ||| Look up a name in the context, ignoring names hidden by `%hide`.
 export
@@ -1130,26 +1058,6 @@ record ModuleFile where
 export
 data Files : Type where
 
--- A general Error can close over the same mutable module table. Only the
--- inputs of an installed-interface failure belong in a replayable read.
-public export
-data InterfaceFailure
-  = MissingInterface FC ModuleIdent
-  | InterfaceConflict FC String
-  | InterfaceFile String FileError
-  | InterfaceTTC TTCErrorMsg
-  | InterfaceInternal String
-
-public export
-data SnapshotRead
-  = SawLocal ModuleIdent String Digest
-  | UnreadableLocal String FileError
-  | ShadowedLocal ModuleIdent String Digest
-  | AbsentLocal ModuleIdent
-  | AmbiguousLocal ModuleIdent (List String)
-  | SawPackage ModuleIdent Found Digest
-  | RejectedPackage ModuleIdent (Maybe InterfaceFailure)
-
 ||| What the session found of the modules' TTC files, each found once and
 ||| kept by every context the session makes (a module's, a reload's, a
 ||| branch's): each module's number, given where the session first finds
@@ -1174,11 +1082,6 @@ record ModuleFiles where
   -- The key of each module this snapshot verified or made, or `Nothing`
   -- until it has. All it imports have the keys its file records.
   settled : IntMap (Maybe Digest)
-  snapshotReads : Maybe (List SnapshotRead)
-
-export
-sawInput : Ref Files ModuleFiles -> SnapshotRead -> Core ()
-sawInput files read = update Files @{files} { snapshotReads $= map (read ::) }
 
 ||| Register a verified `CheckedTTC` image under `files` and mint its sealed
 ||| `CheckedFile`. Sole constructor of `CheckedFile` in the compiler.
@@ -1250,8 +1153,7 @@ data Ctxt : Type where
 ||| what the session found of the modules' files, and of the work it did.
 initDefsWith : Ref Interned Idents -> Ref Files ModuleFiles -> TimeTracer -> Core Defs
 initDefsWith ids files work
-    = do w <- coreLift freshContextWorld
-         gam <- initCtxt ids work w
+    = do gam <- initCtxt ids work
          opts <- defaults
          pure $ MkDefs
            { gamma = gam
@@ -1282,7 +1184,7 @@ export
 initDefs : {default TracerOff tracer : TimeTracer} -> Core Defs
 initDefs {tracer} = do
   ids <- newRef Interned !(coreLift seededSession)
-  files <- newRef Files (MkModuleFiles empty 0 empty empty empty empty [] empty Nothing)
+  files <- newRef Files (MkModuleFiles empty 0 empty empty empty empty [] empty)
   initDefsWith ids files tracer
 
 ||| A module's number in the session: the one it was given when the session
@@ -1486,20 +1388,13 @@ bindingOf ctxt fc n
 writeUpdatedBinding : {auto c : Ref Ctxt Defs} -> Name -> Either GlobalDef LoadedDef -> Bool -> Core ()
 writeUpdatedBinding n binding True = ignore $ writeEntry n (Decoded binding)
 writeUpdatedBinding n binding False
-    = do defs <- get Ctxt
-         rev <- freshWriteRev defs.gamma
-         put Ctxt ({ gamma $= { unimportedOverrides $= NameMap.insert n binding
-                              , unimportedRevs $= NameMap.insert n rev } } defs)
+    = update Ctxt { gamma->unimportedOverrides $= NameMap.insert n binding }
 
-||| Record a termination verdict for an unimported definition rollback-safely,
-||| minting a fresh non-recycled revision so cached reads invalidate cleanly.
+||| Record a termination verdict for an unimported definition rollback-safely.
 export
 recordReachedVerdict : {auto c : Ref Ctxt Defs} -> Name -> Terminating -> Core ()
 recordReachedVerdict n tot
-    = do defs <- get Ctxt
-         rev <- freshWriteRev defs.gamma
-         put Ctxt ({ gamma $= { reachedVerdicts $= NameMap.insert n tot
-                              , unimportedRevs $= NameMap.insert n rev } } defs)
+    = update Ctxt { gamma->reachedVerdicts $= NameMap.insert n tot }
 
 export
 updateDef : {auto c : Ref Ctxt Defs} ->
@@ -1815,79 +1710,10 @@ addLocalHint hintn_in
     = do hintn <- toResolvedNames hintn_in
          update Ctxt { localHints $= insert hintn () }
 
-||| Run an action with a fresh read ledger, restoring any previous ledger on
-||| both success and failure, and replaying captured reads into any enclosing
-||| ledger so nested/memoized hits contribute every read they skipped.
-withReadLog : {auto c : Ref Ctxt Defs} -> (Defs -> Core a) -> Core (a, List QueryRead)
-withReadLog act = do
-  defs0 <- get Ctxt
-  let prev = defs0.gamma.readLog
-  ref <- coreLift (newIORef (MkReadLedger [<]))
-  let defsActive = { gamma->readLog := Just ref } defs0
-  put Ctxt defsActive
-  res <- catch (Right <$> act defsActive) (\e => pure (Left e))
-  update Ctxt { gamma->readLog := prev }
-  captured <- (<>> []) . (.reads) <$> coreLift (readIORef ref)
-  whenJust prev $ \outer =>
-    coreLift (modifyIORef outer { reads $= (<>< captured) })
-  case res of
-    Left err => throw err
-    Right x  => pure (x, captured)
-
-observeHints : Context -> List (Name, Bool) -> Core (List ObservedHint)
-observeHints gam [] = pure []
-observeHints gam ((nm, fl) :: rest) = do
-  fn <- full gam nm
-  let rev = defRevision fn gam
-  (MkObservedHint fn fl (isHidden fn gam) rev ::) <$> observeHints gam rest
-
-recordHints : Defs -> List (Name, Bool) -> (List ObservedHint -> QueryRead) -> Core ()
-recordHints defs hs mk = when (isJust defs.gamma.readLog) $ do
-  obs <- observeHints ({ readLog := Nothing } defs.gamma) hs
-  recordQuery defs.gamma (mk obs)
-
-||| Query namespace visibility while recording the positive or negative read.
+||| Check visibility in the active namespace search context.
 export
-queryVisibleNS : Context -> Namespace -> Core Bool
-queryVisibleNS ctxt ns = do
-  let vis = isJust (SortedMap.lookup ns ctxt.visibleNS)
-  recordQuery ctxt (ReadVisibleNS ns vis)
-  pure vis
-
-||| Query type hints for a resolved target name while recording portable hint observations.
-export
-queryTypeHints : Defs -> Name -> Core (List (Name, Bool))
-queryTypeHints defs target = do
-  let hs = fromMaybe [] (NameMap.lookup target (typeHints defs))
-  recordHints defs hs (ReadTypeHints target)
-  pure hs
-
-||| Query auto hints while recording portable hint observations.
-export
-queryAutoHints : Defs -> Core (List (Name, Bool))
-queryAutoHints defs = do
-  let hs = NameMap.toList (autoHints defs)
-  recordHints defs hs ReadAutoHints
-  pure hs
-
-||| Query open hints while recording portable hint observations.
-export
-queryOpenHints : Defs -> Core (List (Name, ()))
-queryOpenHints defs = do
-  let hs = NameMap.toList (openHints defs)
-  recordHints defs (map (\(n, ()) => (n, True)) hs) ReadOpenHints
-  pure hs
-
-||| Query local hints while recording portable hint observations.
-export
-queryLocalHints : Defs -> Core (List (Name, ()))
-queryLocalHints defs = do
-  let hs = NameMap.toList (localHints defs)
-  recordHints defs (map (\(n, ()) => (n, True)) hs) ReadLocalHints
-  pure hs
-
-visOutcomeOf : Defs -> FC -> GlobalDef -> (Maybe Error, VisibilityOutcome)
-visOutcomeOf defs fc def = case def.fullname of
+checkVisibility : Defs -> FC -> GlobalDef -> Maybe Error
+checkVisibility defs fc def = case def.fullname of
   n@(NS ns x) =>
     let encloses = \p => isParentOf p ns
         imported = \p => isJust (SortedMap.lookup p defs.gamma.visibleNS)
@@ -1895,160 +1721,14 @@ visOutcomeOf defs fc def = case def.fullname of
           (BlockOf _, CaseBlock {}) => ns == defs.ownNS
           (BlockOf _, WithBlock {}) => ns == defs.ownNS
           _ => False
-    in if here then (Nothing, VisAllowed)
+    in if here then Nothing
        else if maybe False encloses (outermost defs.currentNS)
             || holdsForSome encloses defs.nestedNS || holdsForSome imported (parentsOf ns)
          then if visibleInAny (defs.currentNS :: defs.nestedNS) n (collapseDefault def.visibility)
-                then (Nothing, VisAllowed)
-                else (Just (InvisibleName fc n Nothing), VisInvisible Nothing)
-         else (Just (InvisibleName fc n (Just ns)), VisInvisible (Just ns))
-  _ => (Nothing, VisAllowed)
-
-||| Check visibility in the active namespace search context and record the
-||| exact outcome (`VisAllowed` vs `VisInvisible`) when read logging is active.
-export
-checkVisibility : Defs -> FC -> GlobalDef -> Core (Maybe Error)
-checkVisibility defs fc def = do
-  let (err, out) = visOutcomeOf defs fc def
-  recordQuery defs.gamma (ReadVisibility defs.currentNS defs.nestedNS defs.ownNS def.fullname out)
-  pure err
-
-||| Validate a list of recorded positive/negative reads against a candidate `Defs`
-||| snapshot (never mutating any active read log). Order is preserved because
-||| `possibles` and hint lists affect ambiguity blame and `AllowAmbig` resolution.
-export
-validateGroupReads : Defs -> List QueryRead -> Core (Either String ())
-validateGroupReads defs qs = checkAll ({ gamma->readLog := Nothing } defs) qs
-  where
-    checkBinding : Defs -> String -> Maybe LookupScope -> Name ->
-                   Maybe ModuleIdent -> Maybe Digest -> Visibility -> Int -> Core (Either String ())
-    checkBinding d kind mScope n owner dig vis rev = do
-      Just entry <- lookupBinding n d.gamma
-        | Nothing => pure (Left (kind ++ " read invalidated: " ++ show n ++ " is missing"))
-      let (curOwner, curDig, curGd) = bindingOrigin (either Left (Right . fileEntry) entry)
-          scopeOk = maybe True (\sc => isNothing (returnDef sc curGd)) mScope
-      if scopeOk && curOwner == owner && curDig == dig && collapseDefault curGd.visibility == vis && defRevision n d.gamma == rev
-        then pure (Right ())
-        else pure (Left (kind ++ " read invalidated: " ++ show n ++ " changed origin/digest/visibility/revision"))
-
-    checkHints : Defs -> String -> List (Name, Bool) -> List ObservedHint -> Core (Either String ())
-    checkHints d label hs expected = do
-      cur <- observeHints d.gamma hs
-      pure (if cur == expected then Right () else Left (label ++ " hint read invalidated"))
-
-    checkOne : Defs -> QueryRead -> Core (Either String ())
-    checkOne d (ReadDefMiss n) = do
-      Nothing <- lookupCtxtExactWith ReturnsEvery n d.gamma
-        | Just _ => pure (Left ("negative read invalidated: " ++ show n ++ " is now defined"))
-      pure (Right ())
-    checkOne d (ReadDefHit n owner dig vis rev) =
-      checkBinding d "positive" Nothing n owner dig vis rev
-    checkOne d (ReadDefExcluded scope n owner dig vis rev) =
-      checkBinding d "excluded" (Just scope) n owner dig vis rev
-    checkOne d (ReadNameSet which scope qn expected) = do
-      cur <- resolveNameSet which scope qn d.gamma
-      let cur' = map (\(fn, i, gd) => (fn, collapseDefault gd.visibility, slotRevision i d.gamma)) cur
-      pure (if cur' == expected then Right () else Left ("overload set read invalidated for " ++ show qn))
-    checkOne d (ReadVisibleNS ns expected) =
-      pure (if isJust (SortedMap.lookup ns d.gamma.visibleNS) == expected then Right () else Left ("visibility read invalidated for namespace " ++ show ns))
-    checkOne d (ReadVisibility cns nns ons nm expected) =
-      if d.currentNS /= cns || d.nestedNS /= nns || d.ownNS /= ons
-        then pure (Left ("namespace search context changed for visibility read of " ++ show nm))
-        else do
-          Just gd <- lookupCtxtExactWith ReturnsEvery nm d.gamma
-            | Nothing => pure (Left ("visibility read invalidated: " ++ show nm ++ " is missing"))
-          pure (if snd (visOutcomeOf d EmptyFC gd) == expected then Right () else Left ("visibility read invalidated for " ++ show nm))
-    checkOne d (ReadTypeHints ty expected) = checkHints d ("type " ++ show ty) (fromMaybe [] (NameMap.lookup ty d.typeHints)) expected
-    checkOne d (ReadAutoHints expected) = checkHints d "auto" (NameMap.toList d.autoHints) expected
-    checkOne d (ReadOpenHints expected) = checkHints d "open" (map (\(n, ()) => (n, True)) (NameMap.toList d.openHints)) expected
-    checkOne d (ReadLocalHints expected) = checkHints d "local" (map (\(n, ()) => (n, True)) (NameMap.toList d.localHints)) expected
-
-    checkAll : Defs -> List QueryRead -> Core (Either String ())
-    checkAll _ [] = pure (Right ())
-    checkAll d (q :: rest) = do
-      Right () <- checkOne d q | Left err => pure (Left err)
-      checkAll d rest
-
-||| Test whether two `ContextWorld` handles denote the exact same initialized context.
-export
-sameContextWorld : ContextWorld -> ContextWorld -> Core Bool
-sameContextWorld w₁ w₂ = coreLift (fromPrim (sameContextWorldPrim w₁ w₂))
-
-||| Sealed witness binding a target metavariable ID to its owning `ContextWorld`
-||| and the exact slot revision observed at capture time.
-export
-data TargetWitness : Type where
-  MkTargetWitness : (world : ContextWorld) -> (targetId : Int) -> (slotRev : Int) -> TargetWitness
-
-export
-witnessTargetId : TargetWitness -> Int
-witnessTargetId (MkTargetWitness _ tid _) = tid
-
-||| Capture a world- and revision-bound witness for `tid` alongside its current `GlobalDef`.
-export
-captureTarget : Int -> Context -> Core (Maybe (TargetWitness, GlobalDef))
-captureTarget tid ctxt = do
-  Just gd <- rawDefById (lookupReturns ctxt) tid ctxt | Nothing => pure Nothing
-  pure (Just (MkTargetWitness ctxt.world tid (slotRevision tid ctxt), gd))
-
-||| Re-verify that `TargetWitness` still names the same slot revision in the same
-||| `ContextWorld` before returning its live `GlobalDef`.
-export
-verifyTarget : TargetWitness -> Context -> Core (Either String GlobalDef)
-verifyTarget (MkTargetWitness w tid rev) ctxt = do
-  True <- sameContextWorld w ctxt.world
-    | False => pure (Left ("Cross-world target witness rejected for meta " ++ show tid))
-  if slotRevision tid ctxt /= rev
-    then pure (Left ("Stale target revision for meta " ++ show tid))
-    else do
-      Just gd <- rawDefById (lookupReturns ctxt) tid ctxt
-        | Nothing => pure (Left ("Target metavariable not found: " ++ show tid))
-      pure (Right gd)
-
-||| Sealed capability pairing an exact `QueryRead` ledger with the `ContextWorld`
-||| against which those positive and negative reads were recorded.
-export
-data ReadCertificate : Type where
-  MkReadCert : (world : ContextWorld) -> (reads : List QueryRead) -> ReadCertificate
-
-export
-certWorld : ReadCertificate -> ContextWorld
-certWorld (MkReadCert w _) = w
-
-export
-certReads : ReadCertificate -> List QueryRead
-certReads (MkReadCert _ qs) = qs
-
-||| Execute `act` under a fresh read ledger and seal the observed reads against
-||| the active `ContextWorld`.
-export
-withReadCert : {auto c : Ref Ctxt Defs} -> (Defs -> Core a) -> Core (a, ReadCertificate)
-withReadCert act = do
-  w <- (.gamma.world) <$> get Ctxt
-  (res, qs) <- withReadLog act
-  pure (res, MkReadCert w qs)
-
-||| Combine certificates only when every certificate belongs to the same `ContextWorld`.
-export
-mergeReadCerts : List ReadCertificate -> Core (Either String ReadCertificate)
-mergeReadCerts [] = pure (Left "Cannot merge empty read certificate list")
-mergeReadCerts (MkReadCert w₀ rs₀ :: rest) = go w₀ ([<] <>< rs₀) rest
-  where
-    go : ContextWorld -> SnocList QueryRead -> List ReadCertificate -> Core (Either String ReadCertificate)
-    go w acc [] = pure (Right (MkReadCert w (acc <>> [])))
-    go w acc (MkReadCert w' rs :: more) = do
-      True <- sameContextWorld w w'
-        | False => pure (Left "Cannot merge read certificates from different context worlds")
-      go w (acc <>< rs) more
-
-||| Validate that a `ReadCertificate` belongs to `defs.gamma.world` and that
-||| every recorded positive and negative read (including slot revisions) still holds.
-export
-validateReadCert : Defs -> ReadCertificate -> Core (Either String ())
-validateReadCert defs (MkReadCert w qs) = do
-  True <- sameContextWorld w defs.gamma.world
-    | False => pure (Left "Cross-world read certificate rejected")
-  validateGroupReads defs qs
+                then Nothing
+                else Just (InvisibleName fc n Nothing)
+         else Just (InvisibleName fc n (Just ns))
+  _ => Nothing
 
 -- Set the default namespace for new definitions
 export

@@ -16,26 +16,26 @@ import FuzzUOp.Oracle
 %default total
 
 pairs : List (PipeFeat, PipeFeat)
-pairs = [(HitDivConstNeg, HitZeroLeaks), (HitDivConstIntMin, HitZeroLeaks),
-         (HitReusePair, HitDropSpec), (HitReusePair, HitZeroLeaks),
-         (HitTrmcLoop, HitZeroLeaks), (HitArrayFuse, HitZeroLeaks),
-         (HitSoAUnbox, HitArrayFuse), (HitDefuncLambda, HitZeroLeaks),
-         (HitAegraphElim, HitZeroLeaks)]
+pairs = [ (hitDivConstNeg, hitZeroLeaks), (hitDivConstIntMin, hitZeroLeaks)
+        , (hitReusePair, hitDropSpec), (hitReusePair, hitZeroLeaks)
+        , (hitTrmcLoop, hitZeroLeaks), (hitArrayFuse, hitZeroLeaks)
+        , (hitSoAUnbox, hitArrayFuse), (hitDefuncLambda, hitZeroLeaks)
+        , (hitAegraphElim, hitZeroLeaks) ]
 
 pipelineSituations : List (Situation PipeFeat)
-pipelineSituations = map Single (allFiniteList PipeFeat) ++ [Pair a b | (a,b) <- pairs]
+pipelineSituations = map Single (allFiniteList PipeFeat) ++ [Pair a b | (a, b) <- pairs]
 
 wireSituations : List (Situation WireFeat)
 wireSituations = map Single (allFiniteList WireFeat) ++
-  [Pair a WFWireEvalParity | a <- [WFReduceNode, WFShuffleNode, WFSyncNode, WFVecPacked4F8, WFLop3Prmt]]
+  [Pair a wfWireEvalParity | a <- [wfReduceNode, wfShuffleNode, wfSyncNode, wfVecPacked4F8, wfLop3Prmt]]
 
 export
 checkFuzzProgram : FuzzProgram -> Either String (List (Situation PipeFeat))
 checkFuzzProgram fp = do
   traverse_ checkDevicePlan fp.devicePlan
   checked <- checkPipeline fp
-  let fs = if isJust fp.devicePlan then HitDevicePlan :: checked else checked
-  Right (map Single fs ++ [Pair a b | (a,b) <- pairs, elem a fs, elem b fs])
+  let fs = if isJust fp.devicePlan then hitDevicePlan :: checked else checked
+  Right (map Single fs ++ [Pair a b | (a, b) <- pairs, elem a fs, elem b fs])
 
 pipeline : String -> Steered PipeFeat FuzzProgram -> List ReplayToken -> Budget -> NamedProperty
 pipeline label space kept budget = named ("uop-pipeline-" ++ label) $ explore $
@@ -48,13 +48,10 @@ export
 pureProperties : List NamedProperty
 pureProperties =
   [ pipeline "core" fuzzProgramCoreSpace [] (MkBudget 50 70 (Just 450) (Bounded 250))
-  -- An escaping view used to cause a store through an immutable array.
   , regression "arrayview" fuzzProgramArrayViewSpace
       (MkReplayToken "0.0.0.0.0.0.1.0.0.0.3.1.3.1.0.0.1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.1.0.0.0.0.0.0.0.0.0.0.0.0.1")
-  -- Counting a promoted cell as a dynamic allocation reports a false leak.
   , regression "static" fuzzProgramStaticSpace
       (MkReplayToken "b.0.0.0.0.0.3.0.1.1.1.0.1.2.0.0.0.0.0.0.0.4.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.1.0.0.0.0.7.0.0.0.0.0.0.0.0.0.1.0.0.0.0.0.0.0.0.0")
-  -- The ownership pass can schedule a heap-valued select on the spine.
   , regression "where-heap" fuzzProgramWhereHeapSpace
       (MkReplayToken "0.0.0.0.0.0.1.0.0.0.0.1.1.0.1.0.0.0.0.0.0.0.0.1.0.0.0.0.0.0.0.0.0.0.0.5.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.1.0.0.0.0.1.0.0.0.3.0.0.1.0.0.0.0.0.0.1.0")
   , named "uop-wire-codec" $ explore $ MkExploreSpec wireCaseSpace wireSituations

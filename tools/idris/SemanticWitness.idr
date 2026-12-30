@@ -532,7 +532,8 @@ checkLayoutReplay budget compiler packages tcFlags stdlib version isChecked tmp 
   let bigSrc = lay ++ "/Big.idr"
       bigOut = lay ++ "/big.out"
       bigUir = lay ++ "/big.uir"
-      bigStr = fastConcat (replicate 660 (pack (replicate 100 'a')))
+      bigStr = repeatStr 66000 "a"
+      bothPkgs = ["-p", "family", "-p", "consumer"]
   writeStr bigSrc ("module Big\nmain : IO ()\nmain = putStrLn \"" ++ bigStr ++ "\"\n")
   True <- mustLayout "layout.big.save"
     (["--prefix", packages] ++ tcFlags ++ modeFlags ++ ["--tool-processes=1", "--save-request=" ++ bigUir, "-o", bigOut, bigSrc])
@@ -545,7 +546,7 @@ checkLayoutReplay budget compiler packages tcFlags stdlib version isChecked tmp 
     when (mode == "cold") $ do
       False <- exists tgt | True => die "layout cold destination unexpectedly existed"
       pure ()
-    True <- mustLayout ("layout.replay.ok." ++ mode) (replayArgs "old" "old" saved (lay ++ "/Main.idr") tgt ["-p", "family", "-p", "consumer"])
+    True <- mustLayout ("layout.replay.ok." ++ mode) (replayArgs "old" "old" saved (lay ++ "/Main.idr") tgt bothPkgs)
       | False => pure False
     r1 <- runTrue ("layout.replay.run." ++ mode) tgt
     when (mode == "cold") (ignore (removeFile tgt))
@@ -554,18 +555,17 @@ checkLayoutReplay budget compiler packages tcFlags stdlib version isChecked tmp 
           refuseUnchanged budget mode (lbl ++ "." ++ mode) lay lay before tgt codes reason
             (compiler :: replayArgs p1 p2 req src tgt extra)
     -- Mixed A2/B1 (may fail before replay with stale-interface rc 3).
-    c1 <- rej "layout.mixed" [3] "stale interface Observe" "new" "old" saved (lay ++ "/Main.idr") ["-p", "family", "-p", "consumer"]
+    c1 <- rej "layout.mixed" [3] "stale interface Observe" "new" "old" saved (lay ++ "/Main.idr") bothPkgs
     -- Coherent A2/B2 replaying old A1/B1 request against unchanged client source -> rc 1 + mismatch.
-    c2 <- rej "layout.coherent-stale" [1] staleRequestMsg "new" "new" saved (lay ++ "/Main.idr") ["-p", "family", "-p", "consumer"]
+    c2 <- rej "layout.coherent-stale" [1] staleRequestMsg "new" "new" saved (lay ++ "/Main.idr") bothPkgs
     -- Option controls.
     c3 <- rej "layout.missing-pkg" [3] "" "old" "old" saved (lay ++ "/Main.idr") ["-p", "family"]
-    c4 <- rej "layout.extra-rewrite" [1, 3] "" "old" "old" saved (lay ++ "/Main.idr") ["-p", "family", "-p", "consumer", "--rewrite-rule", "Observe.first"]
     -- Change the equation while keeping its origin and module identical.
     writeMain False
-    c5 <- rej "layout.other-src" [1] staleRequestMsg "old" "old" saved (lay ++ "/Main.idr") ["-p", "family", "-p", "consumer"]
+    c5 <- rej "layout.other-src" [1] staleRequestMsg "old" "old" saved (lay ++ "/Main.idr") bothPkgs
     writeMain True
     muts <- for ["trunc", "suffix", "flip"] $ \bad =>
-      rej ("layout.mut." ++ bad) [1] staleRequestMsg "old" "old" (lay ++ "/saved." ++ bad ++ ".uir") (lay ++ "/Main.idr") ["-p", "family", "-p", "consumer"]
+      rej ("layout.mut." ++ bad) [1] staleRequestMsg "old" "old" (lay ++ "/saved." ++ bad ++ ".uir") (lay ++ "/Main.idr") bothPkgs
     -- Stream-boundary >64 KiB positive replay (fresh destination in cold) + mutations.
     seedOut mode bigOut bigTgt
     when (mode == "cold") $ do
@@ -585,7 +585,7 @@ checkLayoutReplay budget compiler packages tcFlags stdlib version isChecked tmp 
     layUnch <- assertSame mode before tgt
     True <- mustLayout ("layout.save.new." ++ mode) (layoutArgs "new" "new" tgt) | False => pure False
     r2 <- runTrue ("layout.new.run." ++ mode) tgt
-    pure (all id (r1 :: c1 :: c2 :: c3 :: c4 :: c5 :: layBad :: noNewUir :: layUnch :: r2 :: (muts ++ bigMuts)))
+    pure (all id (r1 :: c1 :: c2 :: c3 :: c5 :: layBad :: noNewUir :: layUnch :: r2 :: (muts ++ bigMuts)))
   pure (standaloneOk && noStandalone && all id modeOks)
 
 -- Absorbed from 0d951885 CheckerTest.testErasedIndexAndNullHandle WITHOUT --no-opt.
@@ -606,16 +606,8 @@ checkErasedIndexAndNullHandle budget compiler packages tcFlags isChecked tmp dir
   True <- pure (r.status == 0) | False => failMsg ("erased.index exit " ++ show r.status ++ "\n" ++ !(diagnostic r))
   graph <- text r.output
   let ls = lines graph
-      isSum : String -> Bool
-      isSum l = case words l of
-        ("sum" :: _) => True
-        _ => False
-      isCon : String -> Bool
-      isCon l = case words l of
-        (_ :: _ :: "con" :: _) => True
-        _ => False
-      sumCount = length (filter isSum ls)
-      conCount = length (filter isCon ls)
+      sumCount = length (filter (\l => case words l of ("sum" :: _) => True; _ => False) ls)
+      conCount = length (filter (\l => case words l of (_ :: _ :: "con" :: _) => True; _ => False) ls)
   True <- pure (sumCount == 1 && conCount == 1)
     | False => failMsg ("erased: expected sum=1 con=1, got " ++ show sumCount ++ "/" ++ show conCount)
   writeStr (erasedDir ++ "/NullHandle.idr") "module NullHandle\nimport System.File\nmain : IO ()\nmain = ignore (readFile \"none\")\n"

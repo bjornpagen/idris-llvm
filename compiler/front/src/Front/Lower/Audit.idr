@@ -282,16 +282,13 @@ transportSite fc gd args env = go gd.type args
 export
 noteTransport : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                 (m : CallDest) -> FC -> GlobalDef -> List (Term vars) -> LocalEnv vars ->
-                (res : CallOut m) ->
-                Core (Either FrontErr (Subset (CallOut m) (\out => ExitPreserved m out res)))
+                CallOut m -> Core (CallOut m)
 noteTransport DestExpr fc gd args env (u, b) = do
-  Just (Transport loc) <- transportSite fc gd args env | _ => ok (Element (u, b) ())
-  ok (Element (u, remember (Transport loc) u b) ())
+  Just (Transport loc) <- transportSite fc gd args env | _ => pure (u, b)
+  pure (u, remember (Transport loc) u b)
 noteTransport DestTail fc gd args env (YieldValue u, b) = do
-  Just (Transport loc) <- transportSite fc gd args env | _ => ok (Element (YieldValue u, b) Refl)
-  let b' = if returnsFromFn b then rememberResult (ReturnedTransport loc) b else remember (Transport loc) u b
-  ok (Element (YieldValue u, b') Refl)
+  Just (Transport loc) <- transportSite fc gd args env | _ => pure (YieldValue u, b)
+  pure (YieldValue u, if returnsFromFn b then rememberResult (ReturnedTransport loc) b else remember (Transport loc) u b)
 noteTransport DestTail fc gd args env (exit, b) = do
-  Just (Transport loc) <- transportSite fc gd args env | _ => ok (Element (exit, b) Refl)
-  let b' = if returnsFromFn b then rememberResult (ReturnedTransport loc) b else b
-  ok (Element (exit, b') Refl)
+  Just (Transport loc) <- transportSite fc gd args env | _ => pure (exit, b)
+  pure (exit, if returnsFromFn b then rememberResult (ReturnedTransport loc) b else b)

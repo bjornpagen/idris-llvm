@@ -115,71 +115,36 @@ repeatFasta alu out k n pos =
         let k'' = if k' >= aluLen then k' - aluLen else k'
         repeatFasta alu out k'' (n - m) (pos + m + 1)
 
-genLineIub : Buffer -> Int -> Int -> Int -> IO Int
-genLineIub out s pos rem =
+genLine : (Double -> Bits8) -> Buffer -> Int -> Int -> Int -> IO Int
+genLine pick out s pos rem =
   if rem <= 0 then pure s
   else do
     let s' = (s * 3877 + 29573) `mod` 139968
-    setBits8 out pos (pickIub (cast s' / 139968.0))
-    genLineIub out s' (pos + 1) (rem - 1)
+    setBits8 out pos (pick (cast s' / 139968.0))
+    genLine pick out s' (pos + 1) (rem - 1)
 
-genLineHomo : Buffer -> Int -> Int -> Int -> IO Int
-genLineHomo out s pos rem =
-  if rem <= 0 then pure s
+randomSeq : (Double -> Bits8) -> Buffer -> Int -> Int -> Int -> IO Int
+randomSeq pick out seed n pos =
+  if n <= 0 then flushOut out pos *> pure seed
+  else if pos + 61 > bufCap then flushOut out pos *> randomSeq pick out seed n 0
   else do
-    let s' = (s * 3877 + 29573) `mod` 139968
-    setBits8 out pos (pickHomo (cast s' / 139968.0))
-    genLineHomo out s' (pos + 1) (rem - 1)
+    let m = min n lineLen
+    seed' <- genLine pick out seed pos m
+    setBits8 out (pos + m) 10
+    randomSeq pick out seed' (n - m) (pos + m + 1)
 
-randomIub : Buffer -> Int -> Int -> Int -> IO Int
-randomIub out seed n pos =
-  if n <= 0
-    then do
-      flushOut out pos
-      pure seed
-    else if pos + 61 > bufCap
-      then do
-        flushOut out pos
-        randomIub out seed n 0
-      else do
-        let m = if n < lineLen then n else lineLen
-        seed' <- genLineIub out seed pos m
-        setBits8 out (pos + m) 10
-        randomIub out seed' (n - m) (pos + m + 1)
-
-randomHomo : Buffer -> Int -> Int -> Int -> IO Int
-randomHomo out seed n pos =
-  if n <= 0
-    then do
-      flushOut out pos
-      pure seed
-    else if pos + 61 > bufCap
-      then do
-        flushOut out pos
-        randomHomo out seed n 0
-      else do
-        let m = if n < lineLen then n else lineLen
-        seed' <- genLineHomo out seed pos m
-        setBits8 out (pos + m) 10
-        randomHomo out seed' (n - m) (pos + m + 1)
-
-readInt : IO Int
-readInt = go 0
-  where
-    go : Int -> IO Int
-    go acc = do
-      c <- getChar
-      if isDigit c then go (acc * 10 + cast (ord c - 48)) else pure acc
+readInt : Int -> IO Int
+readInt a = do c <- getChar; if isDigit c then readInt (a * 10 + cast (ord c - 48)) else pure a
 
 main : IO ()
 main = do
-  n <- readInt
+  n <- readInt 0
   alu <- buildAlu
   out <- alloc bufCap
   putStrLn ">ONE Homo sapiens alu"
   repeatFasta alu out 0 (n * 2) 0
   putStrLn ">TWO IUB ambiguity codes"
-  s <- randomIub out 42 (n * 3) 0
+  s <- randomSeq pickIub out 42 (n * 3) 0
   putStrLn ">THREE Homo sapiens frequency"
-  _ <- randomHomo out s (n * 5) 0
+  _ <- randomSeq pickHomo out s (n * 5) 0
   pure ()

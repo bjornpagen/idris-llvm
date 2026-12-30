@@ -5,9 +5,8 @@
    cells in place and free the ones they drop: what full reuse achieves.
    Appending to a chain is a loop (what tail recursion modulo cons makes of
    it); folding and evaluating recurse as deep as the chain is long. */
+#include "../common.h"
 #include <pthread.h>
-#include <stdio.h>
-#include <stdlib.h>
 
 enum { VAR, VAL, ADD, MUL };
 
@@ -16,13 +15,6 @@ typedef struct E {
   long v;               /* VAR, VAL */
   struct E *a, *b;      /* ADD, MUL */
 } E;
-
-static long read_int(void) {
-  long n = 0;
-  int c;
-  while ((c = getchar()) >= '0' && c <= '9') n = n * 10 + (c - '0');
-  return n;
-}
 
 static E *mk(int tag, long v, E *a, E *b) {
   E *e = malloc(sizeof *e);

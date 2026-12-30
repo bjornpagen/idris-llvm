@@ -7,29 +7,21 @@
 ||| recipes together, unless it runs in isolation.
 module Front.Builder.Region
 
-import Core.Binary.Prims
 import Core.Case.CaseTree
 import Core.Context
 import Core.TT.Stored
-import Core.TTC
 import Data.Buffer
-import Data.DPair
 import Data.List
-import Data.List.Elem
 import Data.List.HasLength
-import Data.List.Quantifiers
 import Data.Maybe
 import Data.Nat
 import Decidable.Equality
 import Front.Diag
 import Front.Lower.Env
 import Front.Lower.Premise
-import Hash.KT128
-import Hash.KT128.Raw
 import Idris.Snapshot
 import Libraries.Data.List.SizeOf
 import Libraries.Data.NatSet
-import Libraries.Utils.Binary
 import Data.SortedMap
 import Libraries.Data.IntMap
 import UOp.Arena
@@ -38,13 +30,11 @@ import UOp.Op
 import UOp.Proofs.Alu
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 import Front.Builder.Signature
 import Front.Builder.Literal
 import Front.Builder.Sequence
 import Front.Builder.Service
 import Front.Builder.Sums
-import Front.Builder.Transport
 
 %default total
 
@@ -152,195 +142,6 @@ checkCrossing gd decl actuals family cert dir = do
       _ | Just x = pure (Just (Structural decl n family spec dir x chosen))
       _ | Nothing = pure Nothing
 
--- Use the checker’s own binder, locale and full-name tables. One arena
--- shares the actuals (including erased ones), refinements and captures.
-valueWriter : {auto b : BinCursor} -> {auto sp : Spelling} -> LocalVal -> Freeze (Core ())
-valueWriter VErased = pure (tag 4)
-valueWriter (VRuntime u ty) = pure (tag 5 >> putNatural u.ordinal >> toBuf (encodeTy ty))
-valueWriter (VStatic t) = (\i => tag 6 >> writePos i) <$> freeze t
-valueWriter (VRefined u ty t) = (\i => tag 7 >> putNatural u.ordinal >> toBuf (encodeTy ty) >> writePos i) <$> freeze t
-valueWriter (VStaticCap t caps) = (\i => tag 8 >> writePos i >> toBuf (encodeList (encodePair encodeId encodeTy) caps)) <$> freeze t
-
-scopeWriter : {auto b : BinCursor} -> {auto sp : Spelling} -> LocalEnv vs -> Freeze (Core ())
-scopeWriter LNil = pure (tag 0)
-scopeWriter (LIndex x xs) = (\next => do tag 1; putNatural x.varIdx; next) <$> scopeWriter xs
-scopeWriter (LWitness pairs xs) = do
-  ps <- traverse (\(l,r) => [| MkPair (freeze l) (freeze r) |]) pairs
-  next <- scopeWriter xs
-  pure $ do tag 2; putNatural (length ps); for_ ps (\(l,r) => writePos l >> writePos r); next
-scopeWriter (LTerm t v xs) = [| (\i, here, next => tag 3 >> writePos i >> here >> next) (freeze t) (valueWriter v) (scopeWriter xs) |]
-scopeWriter (LCons v xs) = [| (\here, next => here >> next) (valueWriter v) (scopeWriter xs) |]
-
--- The digest only binds replay to this independently checked application.
--- It can never issue a conversion or select its operand.
-application : {auto c : Ref Ctxt Defs} -> Maybe Name -> FC -> List Name ->
-              LocalEnv vs -> List (Term vs) -> Core Digest
-application owner fc names env args = do
-  buf <- initBinaryS 256
-  sp <- initSpelling
-  toBuf !(traverseOpt toFullNames owner)
-  toBuf fc
-  toBuf !(traverse toFullNames names)
-  let (arena,(roots,writeScope)) = frozenArena [| MkPair (traverse freeze args) (scopeWriter env) |]
-  writeArena (!(get Ctxt)).gamma arena
-  putNatural (length roots)
-  traverse_ writePos roots
-  writeScope
-  putTables sp
-  putSpellings sp
-  image <- freezeBinary buf
-  Just bytes <- coreLift (slice image.buf 0 image.used) | Nothing => throw (InternalError "invalid application extent")
-  coreLift (hashRawSlices [bytes])
-
-export
-data CarrierOutcome : Type where
-  Kept : (origin : OccurrenceOrigin) ->
-         {0 actuals : List (Term vs)} -> {0 bindings : LocalEnv vs} ->
-         (0 license : Crossing w gd actuals) -> CarrierOutcome
-
--- The prefix ends at the reserved ordinal. Its operand starts immediately
--- after it, even when both select the same value or tail terminator.
-data UseSpan : (0 lo, hi : Nat) -> Type where
-  NoUses : UseSpan i i
-  NestedUse : (i : Nat) -> UseSpan lo i -> CarrierOutcome -> UseSpan firstNested hi ->
-              (0 adjacent : firstNested = S i) -> UseSpan lo hi
-
-data Reservations : Type where
-  Span : (lo, hi : Nat) -> UseSpan lo hi -> Reservations
-
-orderedUses : UseSpan lo hi -> List CarrierOutcome -> List CarrierOutcome
-orderedUses NoUses rest = rest
-orderedUses (NestedUse _ prior site nested _) rest =
-  orderedUses prior (site :: orderedUses nested rest)
-
-export
-carrierOrigin : CarrierOutcome -> OccurrenceOrigin
-carrierOrigin (Kept orig _) = orig
-
-export
-relocateCarrier : FnId -> CarrierOutcome -> CarrierOutcome
-relocateCarrier f (Kept orig {actuals} {bindings} lic) =
-  Kept ({ occFn := f } orig) {actuals} {bindings} lic
-
-export
-carrierBytes : CarrierOutcome -> List Bits8
-carrierBytes (Kept orig _) =
-  let subj = orig.occSubject
-  in encodeId orig.occFn ++ encodeId orig.occRegion ++
-     encodeNat orig.occOrdinal ++ encodeNat orig.occDepth ++ encodeLoc orig.occLoc ++
-     digest subj.subjProducer ++ digest subj.subjFamily ++ digest subj.subjSubstitution ++
-     [order subj.subjOrder, cast (operandIndex subj.subjDirection),
-      case orig.occDest of DestExpr => 0; DestTail => 1] ++
-     encodeTy subj.subjTy ++ encOcc orig.occKind
-  where
-    encOcc : OccurrenceKind -> List Bits8
-    encOcc (OccFormal dr u) = 0 :: encodeId dr ++ encodeId u
-    encOcc (OccNode dr u Nothing) = 1 :: encodeId dr ++ encodeId u ++ [0]
-    encOcc (OccNode dr u (Just fidx)) = 1 :: encodeId dr ++ encodeId u ++ (1 :: encodeNat fidx)
-    encOcc (OccTailExit dr u) = 2 :: encodeId dr ++ encodeId u
-    order : ConsOrder 4 -> Bits8
-    order BeforeType = 0
-    order BeforeHead = 1
-    order BeforeTail = 2
-    digest : Digest -> List Bits8
-    digest d = let (a,b,c,e) = toWordsLE d in concatMap encodeBits64LE [a,b,c,e]
-
-export
-allValidUses : FnGraph -> List CarrierOutcome -> Bool
-allValidUses graph = all (validOccurrence graph . carrierOrigin)
-
-rebindOutcomeKind : OccurrenceKind -> CarrierOutcome -> CarrierOutcome
-rebindOutcomeKind k (Kept orig {actuals} {bindings} lic) =
-  Kept ({ occKind := k } orig) {actuals} {bindings} lic
-||| Check and transport every licensed `CarrierOutcome` across one changed
-||| function body in strict source order (preserving erased `Crossing` licenses).
-export
-transportBodyOutcomes : (before, after : FnGraph) -> List CarrierOutcome ->
-                        List (OccurrenceOrigin, UseFate) -> Either TransportError (List CarrierOutcome)
-transportBodyOutcomes = transportWith carrierOrigin rebindOutcomeKind
-
-relocateOutcomesGo : (FnId -> Either WireError FnId) -> (before, after : FnGraph) ->
-                     List OriginSiteKey -> List CarrierOutcome -> Either TransportError (List CarrierOutcome)
-relocateOutcomesGo _ _ _ _ [] = Right []
-relocateOutcomesGo place before after seen (u :: us) =
-  let orig = carrierOrigin u
-      key = originSiteKey orig
-  in case elem key seen of
-    True => Left (ErrDuplicateOrigin orig)
-    False => case validOccurrence before orig of
-      False => Left (ErrInvalidBefore orig)
-      True => case siteRelocated place before after orig.occKind of
-        False => Left (ErrNotSurvived orig)
-        True =>
-          let u' = relocateCarrier after.fnId u
-              orig' = carrierOrigin u'
-          in case validOccurrence after orig' of
-            False => Left (ErrInvalidAfter orig')
-            True => case relocateOutcomesGo place before after (key :: seen) us of
-              Left err => Left err
-              Right rest => Right (u' :: rest)
-
-||| Relocate licensed `CarrierOutcome`s across a function-ID numbering pass,
-||| checking exact site identity (with `directCall`s rewritten via `place`).
-export
-relocateBodyOutcomes : (FnId -> Either WireError FnId) -> (before, after : FnGraph) ->
-                       List CarrierOutcome -> Either TransportError (List CarrierOutcome)
-relocateBodyOutcomes place before after usesBefore =
-  case place before.fnId of
-    Right f =>
-      if f == after.fnId
-        then relocateOutcomesGo place before after [] usesBefore
-        else Left (ErrWrongFn before.fnId after.fnId)
-    Left _ => Left (ErrWrongFn before.fnId after.fnId)
-
-||| Sealed evidence carrying licensed `CarrierOutcome`s across body identity,
-||| function-ID relocation, single-step checked edits, and sequential composition.
-||| Constructors are private: every transition must be produced by an authorized
-||| editor below.
-export
-data CarriedUses : (0 before, after : FnGraph) ->
-                   (0 usesBefore, usesAfter : List CarrierOutcome) -> Type where
-  UsesUnchanged : (0 same : replacement = priorGraph) ->
-                  CarriedUses priorGraph replacement uses uses
-  UsesRelocated : (0 place : FnId -> Either WireError FnId) ->
-                  (0 exact : relocateBodyOutcomes place priorGraph replacement usesBefore = Right usesAfter) ->
-                  CarriedUses priorGraph replacement usesBefore usesAfter
-  UsesEdited    : (0 fates : List (OccurrenceOrigin, UseFate)) ->
-                  (0 exact : transportBodyOutcomes priorGraph replacement usesBefore fates = Right usesAfter) ->
-                  CarriedUses priorGraph replacement usesBefore usesAfter
-  UsesChained   : CarriedUses f g u0 u1 -> CarriedUses g h u1 u2 ->
-                  CarriedUses f h u0 u2
-
-export
-0 chainCarried : CarriedUses f g u0 u1 -> CarriedUses g h u1 u2 -> CarriedUses f h u0 u2
-chainCarried = UsesChained
-
-authorizeBodyEdit : (before, after : FnGraph) -> (usesBefore : List CarrierOutcome) ->
-                    (fates : List (OccurrenceOrigin, UseFate)) ->
-                    Either TransportError (u1 : List CarrierOutcome ** CarriedUses before after usesBefore u1)
-authorizeBodyEdit before after usesBefore fates with (transportBodyOutcomes before after usesBefore fates) proof eq
-  _ | Left err = Left err
-  _ | Right u1 = Right (u1 ** UsesEdited fates eq)
-
-export
-relocateBodyEdit : (place : FnId -> Either WireError FnId) -> (before, after : FnGraph) ->
-                   (usesBefore : List CarrierOutcome) ->
-                   Either TransportError (u1 : List CarrierOutcome ** CarriedUses before after usesBefore u1)
-relocateBodyEdit place before after usesBefore with (relocateBodyOutcomes place before after usesBefore) proof eq
-  _ | Left err = Left err
-  _ | Right u1 = Right (u1 ** UsesRelocated place eq)
-
-||| Single-pass node-annotation authorization: reuses the already-built `after`
-||| graph instead of allocating a second `{ nodes $= map adjust } before` copy.
-export
-authorizeAnnotatedEdit : (before, after : FnGraph) -> (usesBefore : List CarrierOutcome) ->
-                         Either TransportError (u1 : List CarrierOutcome ** CarriedUses before after usesBefore u1)
-authorizeAnnotatedEdit before after usesBefore =
-  let fates = map (\u => let o = carrierOrigin u
-                         in (o, if sitePreserved before after o.occKind then UseSurvived else UseReplaced o.occKind))
-                  usesBefore
-  in authorizeBodyEdit before after usesBefore fates
-
 data RegionBody = Arm | LambdaBody ClosHandle (List UOpId) | MemoBody Ty (List UOpId) | ArrayBody UOpId
 
 bodyKind : RegionBody -> RegionKind
@@ -362,7 +163,6 @@ record FnBuilder where
   current         : OpenRegion
   parents         : Parents
   origins         : List (UOpId, Origin)
-  uses            : Reservations
 
 -- What the next node to be emitted will be called.
 nextId : FnBuilder -> UOpId
@@ -398,7 +198,7 @@ initFnBuilder : FnInfo -> (List UOpId, FnBuilder)
 initFnBuilder info =
   let (rid, rgns) = allot emptyBound
       (root, next) = openRegion rid info.retTy info.paramTys emptyBound SortedMap.empty SortedMap.empty
-  in (map argId root.args, MkFnBuilder info next rgns [] [] root AtRoot [] (Span 0 0 NoUses))
+  in (map argId root.args, MkFnBuilder info next rgns [] [] root AtRoot [])
 
 binding : FnBuilder -> UOpId -> Maybe LocalDef
 binding b uid = SortedMap.lookup uid b.current.bindings
@@ -516,54 +316,8 @@ liftCallOut DestExpr r      = r
 liftCallOut DestTail (u, b) = (YieldValue u, b)
 
 public export
-0 ExitPreserved : (m : CallDest) -> CallOut m -> CallOut m -> Type
-ExitPreserved DestExpr _ _   = ()
-ExitPreserved DestTail r1 r2 = Builtin.fst r1 = Builtin.fst r2
-
-public export
 selected : {0 args : List (Term vs)} -> Crossing w gd args -> Term vs
 selected (Structural _ _ _ _ _ x _) = x
-
-public export
-reserve : FnBuilder -> FnBuilder
-reserve b = let Span _ i _ = b.uses in { uses := Span (S i) (S i) NoUses } b
-
-keepUse : (args : List (Term vs)) -> Crossing w gd args ->
-          FC -> LocalEnv vs -> Ty -> FnBuilder -> Digest ->
-          OccurrenceKind -> FnBuilder -> Either FrontErr FnBuilder
-keepUse args permit@(Structural decl _ _ rep dir _ _) fc env ty b key occ out = do
-  let Span lo i prior = b.uses
-      loc = fcToLoc fc
-  True <- pure (builderFn b == builderFn out && builderRegionId b == builderRegionId out)
-    | False => Left (badOperand loc "carrier left its lexical region")
-  let Span start hi nested = out.uses
-  Yes adjacent <- pure (decNat start (S i))
-    | No _ => Left (badOperand loc "carrier returned a different reservation")
-  let orig = MkOccurrenceOrigin (builderFn b) (builderRegionId b) i (envSize env).size loc
-                                (MkCarrierSubject (producerKey decl) rep.familyKey key rep.sourceCons.order dir ty)
-                                (case occ of OccTailExit _ _ => DestTail; _ => DestExpr) occ
-      site = Kept orig {actuals=args} {bindings=env} permit
-  Right ({ uses := Span lo hi (NestedUse i prior site nested adjacent) } out)
-
-discharge : (m : CallDest) -> (args : List (Term vs)) -> Crossing w gd args ->
-            FC -> LocalEnv vs -> Ty -> FnBuilder -> Digest -> (result : CallOut m) ->
-            Either FrontErr (Subset (CallOut m) (\out => ExitPreserved m out result))
-discharge DestExpr args permit fc env ty b key (u, out) = do
-  let loc = fcToLoc fc
-  atSite loc (checkOperands out [u] [ty] "carrier")
-  occ <- case binding out u of
-           Just (Input defRgn arg) =>
-             if arg.argTy == ty then Right (OccFormal defRgn u)
-             else Left (badOperand loc "carrier formal type mismatch")
-           Just (Defined nd) =>
-             if nd.ty == ty then Right (OccNode nd.home u (nodeFieldSlot nd.instr))
-             else Left (badOperand loc "carrier node type mismatch")
-           Nothing => Left (badOperand loc "carrier operand is not bound in its region")
-  out' <- keepUse args permit fc env ty b key occ out
-  Right (Element (u, out') ())
-discharge DestTail args permit fc env ty b key (exit, out) = do
-  out' <- keepUse args permit fc env ty b key (OccTailExit (builderRegionId out) (nextId out)) out
-  Right (Element (exit, out') Refl)
 
 public export
 data LowerTarget = TargetReturn Ty | TargetIOReturn Ty
@@ -572,15 +326,6 @@ public export
 targetTy : LowerTarget -> Ty
 targetTy (TargetReturn t) = t
 targetTy (TargetIOReturn t) = t
-
-||| Action mode tied directly to the function's lowered return type so an
-||| ordinary value declaration can never claim `execIO = True`.
-public export
-data ActionMode : (execIO : Bool) -> (rawRet : Ty) -> (bodyTarget : LowerTarget) -> Type where
-  ValueMode  : ActionMode False ty (TargetReturn ty)
-  ExecIOMode : (h : ClosHandle) ->
-               (0 unitBinder : h.closBinder = RuntimeBinder TUnit Owned) ->
-               ActionMode True (TClosure h.closId) (TargetIOReturn h.retTy)
 
 checkedCall : FnBuilder -> FnInfo -> List UOpId -> Ty -> CallKind -> Either RegionError ()
 checkedCall b info ids ret kind = do
@@ -643,48 +388,29 @@ finishSubRegion term = do
   (Arm, rid, b) <- close term | _ => Left (ErrBinding "expected switch arm")
   pure (rid, b)
 
--- A nested operand may finish a region, but only a complete function owns
--- the prefix starting at zero. Release the builder's scope tables here.
-completeBody : RegionEnd -> Either RegionError (FnGraph, Sites, List CarrierOutcome)
+completeBody : RegionEnd -> Either RegionError (FnGraph, Sites)
 completeBody (exit, b) = do
   AtRoot <- pure b.parents | InSub {} => Left (ErrFinishWithOpenSub b.current.rgnId)
-  Span Z _ uses <- pure b.uses | Span (S _) _ _ => Left (ErrBinding "unfinished carrier reservation")
   nd <- terminal exit b
   let root = b.current
       sealed = seal root Nothing RgnFnBody nd.nodeId
       graph = MkFnGraph b.self.fnId b.self.mangledName root.result root.rgnId
                 (reverse (nd :: b.nodesRev)) (sealed :: reverse b.finishedRgnsRev)
       sites = foldl (\acc, (u, site) => (graph.fnId, u, site) :: acc) [] b.origins
-      outcomes = orderedUses uses []
-  Right (graph, sites, outcomes)
+  Right (graph, sites)
 
-export
-data BuiltBody : Type where
-  Finalized : (0 end : RegionEnd) -> (graph : FnGraph) -> (sites : Sites) -> (uses : List CarrierOutcome) ->
-              (0 exact : completeBody end = Right (graph, sites, uses)) ->
-              (0 validUses : allValidUses graph uses = True) ->
-              BuiltBody
+public export
+record BuiltBody where
+  constructor MkBuiltBody
+  bodyGraph : FnGraph
+  bodySites : Sites
 
-export bodyGraph : BuiltBody -> FnGraph
-bodyGraph (Finalized _ graph _ _ _ _) = graph
 export bodyInfo : BuiltBody -> FnInfo
-bodyInfo b = let g = bodyGraph b in MkFnInfo g.fnId g.fnName g.params g.retTy
-export bodySites : BuiltBody -> Sites
-bodySites (Finalized _ _ sites _ _ _) = sites
-export bodyUses : BuiltBody -> List CarrierOutcome
-bodyUses (Finalized _ _ _ uses _ _) = uses
+bodyInfo b = let g = b.bodyGraph in MkFnInfo g.fnId g.fnName g.params g.retTy
 
 export
 finishRoot : RegionEnd -> Either RegionError BuiltBody
-finishRoot end with (completeBody end) proof exact
-  _ | Left err = Left err
-  _ | Right (graph, sites, outcomes) with (allValidUses graph outcomes) proof ok
-    _ | True  = Right (Finalized end graph sites outcomes exact ok)
-    _ | False = Left (ErrBinding "carrier occurrence missing from finalized graph")
-
-export
-finishRootProof : (end : RegionEnd) -> Either RegionError (Subset BuiltBody (\b => finishRoot end = Right b))
-finishRootProof end = checkE (finishRoot end)
+finishRoot end = uncurry MkBuiltBody <$> completeBody end
 
 define : UOpNode -> OpenRegion -> FnBuilder -> (UOpId, FnBuilder)
 define nd scope b =
@@ -731,59 +457,6 @@ emitArrayRepeat loc el extent value b = do
 export
 emitConst : ConstVal -> FnBuilder -> (UOpId, FnBuilder)
 emitConst cv = emitPure (PKConst (normConstVal cv)) -- as the wire spells it
-
-export
-emitConstProof : (cv : ConstVal) -> (b0 : FnBuilder) ->
-                 Subset (UOpId, FnBuilder) (\p => emitConst cv b0 = p)
-emitConstProof cv b0 = Element (emitConst cv b0) Refl
-
-||| Constant emitted on live `FnBuilder` `b0`, carrying its erased
-||| `ConstLowering` and exact `emitConst` equality. Constructor is private so
-||| callers cannot substitute a mismatched constant, operand, or builder.
-export
-data LoweredConst : (0 cst : Constant) -> (0 b0 : FnBuilder) -> Type where
-  MkLoweredConst : {0 cst : Constant} -> {0 b0 : FnBuilder} ->
-                   (val : ConstVal) -> (uid : UOpId) -> (next : FnBuilder) ->
-                   (0 law : ConstLowering cst val) ->
-                   (0 emitted : emitConst val b0 = (uid, next)) ->
-                   LoweredConst cst b0
-
-export
-(.constVal) : LoweredConst cst b0 -> ConstVal
-(.constVal) (MkLoweredConst v _ _ _ _) = v
-
-export
-(.constUid) : LoweredConst cst b0 -> UOpId
-(.constUid) (MkLoweredConst _ u _ _ _) = u
-
-export
-(.constBuilder) : LoweredConst cst b0 -> FnBuilder
-(.constBuilder) (MkLoweredConst _ _ b _ _) = b
-
-export
-0 (.constLaw) : (lc : LoweredConst cst b0) -> ConstLowering cst lc.constVal
-(.constLaw) (MkLoweredConst _ _ _ law _) = law
-
-export
-0 (.constEmitted) : (lc : LoweredConst cst b0) -> emitConst lc.constVal b0 = (lc.constUid, lc.constBuilder)
-(.constEmitted) (MkLoweredConst _ _ _ _ em) = em
-
-export
-emitLoweredConst : {0 cst : Constant} -> (cv : ConstVal) -> (0 law : ConstLowering cst cv) ->
-                   (b0 : FnBuilder) -> LoweredConst cst b0
-emitLoweredConst cv law b0 with (emitConst cv b0) proof eq
-  _ | (u, b1) = MkLoweredConst cv u b1 law eq
-
-||| Emit any non-`Double` checked constant with its canonical `ConstLowering`.
-||| Returns `Nothing` only for `Db _` (which requires `encodeDoubleBits`).
-export
-emitStaticConst : (cst : Constant) -> (b0 : FnBuilder) -> Maybe (LoweredConst cst b0)
-emitStaticConst WorldVal b0 = Just (emitLoweredConst CUnit LowerWorldConst b0)
-emitStaticConst (PrT pt) b0 = Just (emitLoweredConst CUnit (LowerPrimTypeConst {pt}) b0)
-emitStaticConst (Db _)   _  = Nothing
-emitStaticConst cst      b0 with (constToNormUOp cst) proof eq
-  _ | Just cv = Just (emitLoweredConst cv (LowerPrimConst eq) b0)
-  _ | Nothing = Nothing
 
 export
 emitBuilder : FnBuilder -> (UOpId, FnBuilder)
@@ -897,14 +570,7 @@ emitWhere loc c t f b = do
       IsTrue _ => emitStmt InstWhere ty [c,t,f] b
       IsFalse scalar => emitPure (PKWhere ty c t f {scalar}) b
 
-||| Sealed proof that unsigned operand `raw` is strictly below `below` in
-||| builder state `b`. Private constructor prevents forging a tighter bound
-||| without a dominating `< below` guard or exact source `TFin`/`TInt Unsigned`.
-export
-data FinBound : (0 b : FnBuilder) -> (0 raw : UOpId) -> (0 below : Integer) -> Type where
-  MkFinBound : FinBound b raw below
-
-||| Unwrapped unsigned scalar bundled with its exact static upper bound proof.
+||| Unwrapped unsigned scalar bundled with its exact static upper bound.
 public export
 record FinVal where
   constructor MkFinVal
@@ -912,24 +578,6 @@ record FinVal where
   fvWidth   : Width
   fvBound   : Integer
   fvBuilder : FnBuilder
-  0 fvProof : FinBound fvBuilder fvRaw fvBound
-
-||| Builder-tied nonzero bounded unsigned scalar.
-||| Private constructor guarantees `raw`, `w`, `bound`, and `b` ALL originate
-||| from the SAME `FnBuilder` after either a dominating `guardFinNonZero` or the
-||| nonzero successor branch of `emitFinZeroSuccSwitch`.
-||| Prevents combining `FinBound` from one builder/function with a nonzero proof
-||| from another builder/function sharing a numeric `UOpId`.
-export
-data FinNonZeroVal : Type where
-  MkFinNonZeroVal : (raw : UOpId) -> (w : Width) -> (bound : Integer) ->
-                    (b : FnBuilder) ->
-                    (0 bounded : FinBound b raw bound) ->
-                    FinNonZeroVal
-
-export
-finNonZeroBuilder : FinNonZeroVal -> FnBuilder
-finNonZeroBuilder (MkFinNonZeroVal _ _ _ b _) = b
 
 ||| Extract unsigned raw bits and exact upper bound (`cast b` for canonical
 ||| `TFin b`, `pow2Width w` for `TInt w Unsigned`).
@@ -939,17 +587,17 @@ emitFinUnwrap loc u (TFin b) b0 =
   if not (isValidFinBound b)
     then Left (badOperand loc ("non-canonical Fin bound " ++ show b))
     else let w = finBoundWidth b
-         in map (\(v, b1) => MkFinVal v w (cast b) b1 MkFinBound)
+         in map (\(v, b1) => MkFinVal v w (cast b) b1)
                 (emitCast loc CastBitcast (TInt w Unsigned) u b0)
 emitFinUnwrap _ u (TInt w Unsigned) b0 =
-  Right (MkFinVal u w (pow2Width w) b0 MkFinBound)
+  Right (MkFinVal u w (pow2Width w) b0)
 emitFinUnwrap loc _ ty _ =
   Left (refuseAt RefType loc ("expected bounded unsigned Fin scalar, got " ++ show ty) "internal Fin scalar unwrap")
 
-||| Unconditionally emit a dominating unsigned `< bnd` guard and issue `FinBound`.
+||| Unconditionally emit a dominating unsigned `< bnd` guard.
 export
 guardFinBelow : Loc -> (raw : UOpId) -> (bnd : Integer) -> (b0 : FnBuilder) ->
-                Either FrontErr (b1 : FnBuilder ** FinBound b1 raw bnd)
+                Either FrontErr FnBuilder
 guardFinBelow loc raw bnd b0 = do
   TInt w Unsigned <- operandTy loc b0 raw | t => Left (badOperand loc ("expected raw Fin bits, got " ++ show t))
   let (lim, b1) = emitConst (CBits w Unsigned bnd) b0
@@ -958,23 +606,17 @@ guardFinBelow loc raw bnd b0 = do
   (fits, b4) <- emitPrimAlu loc AluULt TBool [raw, lim] b3
   (flag, b5) <- emitWhere loc fits one zero b4
   (_, b6) <- emitGuardVal GuardNonZero CrashPremiseFalse loc flag [] b5
-  Right (b6 ** MkFinBound)
+  Right b6
 
-||| Narrow a proved `FinBound b0 raw below` to `min below bnd`, omitting the
-||| runtime guard ONLY when `below <= bnd`.
+||| Narrow `below` to `min below bnd`, omitting the runtime guard only when `below <= bnd`.
 export
-emitBelow : Loc -> (raw : UOpId) -> (below : Integer) -> (b0 : FnBuilder) ->
-            (0 prf : FinBound b0 raw below) -> (bnd : Integer) ->
-            Either FrontErr (b1 : FnBuilder ** FinBound b1 raw (min below bnd))
-emitBelow loc raw below b0 _ bnd =
-  if below <= bnd then Right (b0 ** MkFinBound)
-  else do
-    (b1 ** _) <- guardFinBelow loc raw bnd b0
-    Right (b1 ** MkFinBound)
+emitBelow : Loc -> (raw : UOpId) -> (below : Integer) -> (b0 : FnBuilder) -> (bnd : Integer) ->
+            Either FrontErr FnBuilder
+emitBelow loc raw below b0 bnd =
+  if below <= bnd then Right b0 else guardFinBelow loc raw bnd b0
 
-emitFinWrapChecked : Loc -> (raw : UOpId) -> (bnd : Integer) -> (b1 : FnBuilder) ->
-                     (0 prf : FinBound b1 raw bnd) -> (ty : Ty) -> Either FrontErr (UOpId, FnBuilder)
-emitFinWrapChecked loc raw _ b1 _ ty =
+emitFinWrapChecked : Loc -> (raw : UOpId) -> (b1 : FnBuilder) -> (ty : Ty) -> Either FrontErr (UOpId, FnBuilder)
+emitFinWrapChecked loc raw b1 ty =
   case ty of
     TFin b => do
       (bits, b2) <- emitIntConvert loc (finBoundWidth b) Unsigned raw b1
@@ -983,16 +625,15 @@ emitFinWrapChecked loc raw _ b1 _ ty =
     TInt v _ => emitIntConvert loc v Unsigned raw b1
     _ => Right (emitConst CUnit b1)
 
-||| The sole constructor of a bounded `Fin` whose bound LLVM trusts. Requires
-||| an unforgeable `FinBound` proof; narrows with a dominating guard whenever
-||| `below > dstBnd` and emits zero guard when `below <= dstBnd`.
+||| The sole constructor of a bounded `Fin` whose bound LLVM trusts. Narrows
+||| with a dominating guard whenever `below > dstBnd`.
 export
 emitFinWrap : Loc -> (raw : UOpId) -> (below : Integer) -> (b0 : FnBuilder) ->
-              (0 prf : FinBound b0 raw below) -> (ty : Ty) -> Either FrontErr (UOpId, FnBuilder)
-emitFinWrap loc raw below b0 prf ty = do
+              (ty : Ty) -> Either FrontErr (UOpId, FnBuilder)
+emitFinWrap loc raw below b0 ty = do
   Just bnd <- pure (tyFinBound ty) | Nothing => Left (badOperand loc ("expected bounded Fin destination, got " ++ show ty))
-  (b1 ** prf') <- emitBelow loc raw below b0 prf bnd
-  emitFinWrapChecked loc raw (min below bnd) b1 prf' ty
+  b1 <- emitBelow loc raw below b0 bnd
+  emitFinWrapChecked loc raw b1 ty
 
 ||| Construct `FS` on a bounded `Fin`/`TInt Unsigned`, guarding overflow when
 ||| `predBound + 1` exceeds the destination width.
@@ -1007,81 +648,45 @@ emitFinSucc loc xU predTy dstTy b0 = do
   (sumU, b3) <- emitPrimAlu loc AluAdd (TInt w Unsigned) [wid, one] b2
   let nextBnd = fv.fvBound + 1
   if nextBnd <= pow2Width w
-    then emitFinWrap loc sumU nextBnd b3 MkFinBound dstTy
+    then emitFinWrap loc sumU nextBnd b3 dstTy
     else do
       Just dstBnd <- pure (tyFinBound dstTy) | Nothing => Left (badOperand loc ("expected bounded Fin destination, got " ++ show dstTy))
-      (b4 ** prf) <- guardFinBelow loc sumU dstBnd b3
-      emitFinWrapChecked loc sumU dstBnd b4 prf dstTy
+      b4 <- guardFinBelow loc sumU dstBnd b3
+      emitFinWrapChecked loc sumU b4 dstTy
 
-export total
-finishSubProofB : (end : RegionEnd) -> Either FrontErr (Subset (RegionId, FnBuilder) (\p => finishSubRegion end = Right p))
-finishSubProofB end = mapFst (ErrInternal (builderFnName (snd end)) . Misbuilt . show) (checkE (finishSubRegion end))
-
-||| Proof tying a `Fin` zero/successor branch directly to the exact `emitConst`,
-||| `emitPrimAlu AluEq`, zero and successor arm derivations, and `finishSubRegion` calls.
-public export
-data FinSwitchProof : (0 loc : Loc) -> (0 fv : FinVal) ->
-                      (0 pZ : FnBuilder -> RegionEnd -> Type) ->
-                      (0 pS : FinNonZeroVal -> RegionEnd -> Type) ->
-                      (0 end : RegionEnd) -> Type where
-  MkFinSwitchProof : {0 loc : Loc} -> {0 fv : FinVal} ->
-                     {0 pZ : FnBuilder -> RegionEnd -> Type} ->
-                     {0 pS : FinNonZeroVal -> RegionEnd -> Type} ->
-                     {0 zU, isZ : UOpId} -> {0 b1, b2, b3, b4 : FnBuilder} ->
-                     {0 zeroEnd, succEnd : RegionEnd} -> {0 zRgn, sRgn : RegionId} ->
-                     {0 nz : FinNonZeroVal} ->
-                     (0 zEm : emitConst (CBits fv.fvWidth Unsigned 0) fv.fvBuilder = (zU, b1)) ->
-                     (0 eqOk : emitPrimAlu loc AluEq TBool [fv.fvRaw, zU] b1 = Right (isZ, b2)) ->
-                     (0 zeroOk : pZ (enterArm b2) zeroEnd) ->
-                     (0 zClose : finishSubRegion zeroEnd = Right (zRgn, b3)) ->
-                     (0 nzBuilder : finNonZeroBuilder nz = enterArm b3) ->
-                     (0 succOk : pS nz succEnd) ->
-                     (0 sClose : finishSubRegion succEnd = Right (sRgn, b4)) ->
-                     FinSwitchProof loc fv pZ pS (BranchOn isZ [(1, zRgn)] sRgn, b4)
-
-||| Branch on `fv.fvRaw == 0`: grants a builder-tied `FinNonZeroVal` ONLY inside
-||| the successor arm (never in the zero arm), reusing the exact same test.
+||| Branch on `fv.fvRaw == 0`, invoking `onSucc` with the nonzero successor builder.
 export
 emitFinZeroSuccSwitch : Monad eff =>
-  {0 pZ : FnBuilder -> RegionEnd -> Type} ->
-  {0 pS : FinNonZeroVal -> RegionEnd -> Type} ->
   (loc : Loc) -> (fv : FinVal) ->
-  (onZero : (bZ : FnBuilder) -> eff (Either FrontErr (Subset RegionEnd (\e => pZ bZ e)))) ->
-  (onSucc : (nz : FinNonZeroVal) -> eff (Either FrontErr (Subset RegionEnd (\e => pS nz e)))) ->
-  eff (Either FrontErr (Subset RegionEnd (\e => FinSwitchProof loc fv pZ pS e)))
+  (onZero : FnBuilder -> eff (Either FrontErr RegionEnd)) ->
+  (onSucc : FnBuilder -> eff (Either FrontErr RegionEnd)) ->
+  eff (Either FrontErr RegionEnd)
 emitFinZeroSuccSwitch loc fv onZero onSucc =
-  case emitConstProof (CBits fv.fvWidth Unsigned 0) fv.fvBuilder of
-    Element (zU, b1) zEm =>
-      case checkE (emitPrimAlu loc AluEq TBool [fv.fvRaw, zU] b1) of
+  let (zU, b1) = emitConst (CBits fv.fvWidth Unsigned 0) fv.fvBuilder in
+  case emitPrimAlu loc AluEq TBool [fv.fvRaw, zU] b1 of
+    Left err => pure (Left err)
+    Right (isZ, b2) => do
+      Right zeroEnd <- onZero (enterArm b2) | Left err => pure (Left err)
+      case mapFst (ErrInternal (builderFnName (snd zeroEnd)) . Misbuilt . show) (finishSubRegion zeroEnd) of
         Left err => pure (Left err)
-        Right (Element (isZ, b2) eqOk) => do
-          Right (Element zeroEnd zeroOk) <- onZero (enterArm b2)
-            | Left err => pure (Left err)
-          case finishSubProofB zeroEnd of
+        Right (zRgn, b3) => do
+          Right succEnd <- onSucc (enterArm b3) | Left err => pure (Left err)
+          case mapFst (ErrInternal (builderFnName (snd succEnd)) . Misbuilt . show) (finishSubRegion succEnd) of
             Left err => pure (Left err)
-            Right (Element (zRgn, b3) zClose) => do
-              Right (Element succEnd succOk) <- onSucc (MkFinNonZeroVal fv.fvRaw fv.fvWidth fv.fvBound (enterArm b3) MkFinBound)
-                | Left err => pure (Left err)
-              case finishSubProofB succEnd of
-                Left err => pure (Left err)
-                Right (Element (sRgn, b4) sClose) =>
-                  pure (Right (Element (BranchOn isZ [(1, zRgn)] sRgn, b4)
-                    (MkFinSwitchProof zEm eqOk zeroOk zClose Refl succOk sClose)))
+            Right (sRgn, b4) => pure (Right (BranchOn isZ [(1, zRgn)] sRgn, b4))
 
-||| Sole predecessor constructor for a proved nonzero `Fin` scalar.
-||| Takes a single builder-tied `FinNonZeroVal` (no separate `FinBound` / `raw` / `FnBuilder`
-||| arguments to mix across functions), returning `CUnit` when `predTy = TUnit`
+||| Predecessor for a nonzero `Fin` scalar, returning `CUnit` when `predTy = TUnit`
 ||| and rejecting bounds `<= 1`.
 export
-emitFinPred : Loc -> FinNonZeroVal -> (predTy : Ty) -> Either FrontErr (UOpId, FnBuilder)
-emitFinPred _ (MkFinNonZeroVal _ _ _ b0 _) TUnit = Right (emitConst CUnit b0)
-emitFinPred loc (MkFinNonZeroVal raw w srcBnd b0 _) predTy =
-  if srcBnd <= 1
-    then Left (badOperand loc ("Fin predecessor requires bound > 1, got " ++ show srcBnd))
+emitFinPred : Loc -> FinVal -> (b0 : FnBuilder) -> (predTy : Ty) -> Either FrontErr (UOpId, FnBuilder)
+emitFinPred _ _ b0 TUnit = Right (emitConst CUnit b0)
+emitFinPred loc fv b0 predTy =
+  if fv.fvBound <= 1
+    then Left (badOperand loc ("Fin predecessor requires bound > 1, got " ++ show fv.fvBound))
     else do
-      let (oneU, b1) = emitConst (CBits w Unsigned 1) b0
-      (subU, b2) <- emitPrimAlu loc AluSub (TInt w Unsigned) [raw, oneU] b1
-      emitFinWrap loc subU (srcBnd - 1) b2 MkFinBound predTy
+      let (oneU, b1) = emitConst (CBits fv.fvWidth Unsigned 1) b0
+      (subU, b2) <- emitPrimAlu loc AluSub (TInt fv.fvWidth Unsigned) [fv.fvRaw, oneU] b1
+      emitFinWrap loc subU (fv.fvBound - 1) b2 predTy
 
 checkCell : Loc -> CtorInfo -> UOpId -> FnBuilder -> Either FrontErr ()
 checkCell loc ci cell b = do
@@ -1268,32 +873,6 @@ emitMemoForce loc thunk b = do
   let (u, next) = emitStmt (InstMemoForce loc) ty [thunk] b
   pure (u, ty, next)
 
-public export
-data CrossedOut : (m : CallDest) -> (0 p : CallOut m -> Type) -> (0 out : CallOut m) -> Type where
-  MkCrossedOut : {0 inner : CallOut dest} -> (0 innerOk : p inner) ->
-                 (0 kept : ExitPreserved dest out inner) -> CrossedOut dest p out
-
-||| Lower a checked carrier-crossing application directly using a single
-||| unified ordinary/tail path — zero detached shadow tree.
-export
-lowerCrossing : {auto c : Ref Ctxt Defs} -> (m : CallDest) ->
-                {0 p : FnBuilder -> CallOut m -> Type} ->
-                (args : List (Term vs)) -> (law : Crossing w gd args) ->
-                (owner : Maybe Name) -> (fc : FC) -> (env : LocalEnv vs) -> (tgtTy : Ty) ->
-                (b : FnBuilder) ->
-                ((b1 : FnBuilder) -> Core (Either FrontErr (Subset (CallOut m) (\r => p b1 r)))) ->
-                Core (Either FrontErr (Subset (CallOut m) (\out => CrossedOut m (p (reserve b)) out)))
-lowerCrossing m args law owner fc env tgtTy b lower = do
-  key <- application owner fc (symbols law) env args
-  Right (Element result innerOk) <- lower (reserve b)
-    | Left err => pure (Left err)
-  pure $ map (\(Element out kept) => Element out (MkCrossedOut innerOk kept))
-             (discharge m args law fc env tgtTy b key result)
-  where
-    symbols : Crossing w gd actuals -> List Name
-    symbols (Structural _ fn fam rep _ _ _) =
-      [fn,fam,rep.eliminator,rep.sourceNil,rep.sourceCons.ctorName,rep.carrier.carrierNil,rep.carrier.carrierCons.ctorName]
-
 export
 coerceFinDirect : (loc : Loc) -> (u : UOpId) -> (actTy, expTy : Ty) ->
                   (plan : DirectFin) -> (b0 : FnBuilder) ->
@@ -1302,10 +881,10 @@ coerceFinDirect _   u _     _     FCKeep             b0 = Right (u, b0)
 coerceFinDirect _   _ _     _     (FCUnitZeroLit cv) b0 = Right (emitConst cv b0)
 coerceFinDirect loc u actTy expTy (FCFinBounded bnd) b0 = do
   fv <- emitFinUnwrap loc u actTy b0
-  (b2 ** prf) <- emitBelow loc fv.fvRaw fv.fvBound fv.fvBuilder fv.fvProof bnd
+  b2 <- emitBelow loc fv.fvRaw fv.fvBound fv.fvBuilder bnd
   if expTy == TBig
     then emitCast loc CastNumWiden TBig fv.fvRaw b2
-    else emitFinWrapChecked loc fv.fvRaw (min fv.fvBound bnd) b2 prf expTy
+    else emitFinWrapChecked loc fv.fvRaw b2 expTy
 
 ||| Total check for `Front.Builder` emitters used by `buildSynthRecipe` and
 ||| `Accounted.DerivedSynth`.
@@ -1359,7 +938,7 @@ narrowBelowB loc x (Just below) ty b0 = do
       (raw, b3) <- emitCast loc CastNumNarrow (TInt W64 Unsigned) x b2
       Right (raw, natural, under, b3)
   (fits, b2) <- emitWhere loc natural under natural b1
-  Right (fits, \b => case ty of TBig => Right (x, b); TUnit => Right (emitConst CUnit b); _ => emitFinWrap loc raw below b MkFinBound ty, b2)
+  Right (fits, \b => case ty of TBig => Right (x, b); TUnit => Right (emitConst CUnit b); _ => emitFinWrap loc raw below b ty, b2)
 
 liveBelowB : Loc -> UOpId -> UOpId -> Ty -> FnBuilder -> FinChoiceB
 liveBelowB loc n x ty b = do
@@ -1411,5 +990,5 @@ emitStrengthenFin loc none some x src dst bound b =
       let (limit, b1) = emitConst (CBits fv.fvWidth Unsigned lim) fv.fvBuilder
       (ok, b2) <- emitPrimAlu loc AluULt TBool [fv.fvRaw, limit] b1
       let value = if dst == TBig then emitCast loc CastNumWiden TBig fv.fvRaw
-                  else \ba => emitFinWrap loc fv.fvRaw lim ba MkFinBound dst
+                  else \ba => emitFinWrap loc fv.fvRaw lim ba dst
       branchFin loc (OptionalFin none some) (Right (ok, value, b2))

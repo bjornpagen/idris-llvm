@@ -54,7 +54,7 @@ fail() {
 # read; one the tree no longer carries is, since what it wrote is not
 # known.
 patched() {
-  patched_got=$(sed -n 's/.*"patches"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$2" 2> /dev/null | head -n 1)
+  patched_got=$(stamp_value "$2" patches)
   patched_source=$(step_source "$1") || fail "no patched step $1"
   patched_project=${patched_source%% *}
   patched_want=$(patch_stamp "$1") || fail "cannot read upstream/*/$patched_project.patch"
@@ -70,30 +70,9 @@ patched() {
     fail "Local $1 was not built with the patches upstream/*/$patched_project.patch carry now; rerun tools/bootstrap.sh $1"
 }
 
-# stamp_value FILE KEY: a string of a provenance stamp.
-stamp_value() {
-  sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p" "$1" 2> /dev/null | head -n 1
-}
-
-# lock_field TOOL KEY: a string of toolchain.lock.json (schema 4 only).
+# stamp_value, stamp_field, and lock_get live in tools/toolchain.sh.
 lock_field() {
-  schema=$(sed -n 's/^[[:space:]]*"schema_version"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$lock")
-  case $schema in
-    4) ;;
-    *) fail "Unsupported toolchain lock schema (expected 4)" ;;
-  esac
-  awk -v tool="$1" -v key="$2" '
-    /^[ \t]*"[^"]*"[ \t]*:[ \t]*\{/ { split($0, parts, "\""); object = parts[2]; next }
-    /^[ \t]*\}/ { object = ""; next }
-    object == tool {
-      line = $0
-      if (match(line, "^[ \t]*\"" key "\"[ \t]*:[ \t]*\"")) {
-        value = substr(line, RLENGTH + 1)
-        sub(/".*$/, "", value)
-        print value
-        exit
-      }
-    }' "$lock"
+  lock_get "$1" "$2" || true
 }
 
 # The Idris checkout is the staged gitlink, unmodified; sets $revision.
@@ -130,7 +109,7 @@ check() {
         fail "Local Idris 2 was built on another Chez Scheme than the pinned one; rerun tools/bootstrap.sh idris"
       ;;
     llvm)
-      prefix=${llvm_bin%/bin}
+      prefix=$llvm_prefix
       [ -f "$prefix/provenance.json" ] ||
         fail "Build the pinned LLVM tools with tools/bootstrap.sh llvm first"
       [ "$(stamp_field "$prefix" llvm_revision)" = "$(lock_field llvm revision)" ] ||

@@ -27,19 +27,16 @@ export function fixture(t) {
   cpSync(join(import.meta.dirname, "modules"), join(dir, "src"), { recursive: true })
   cpSync(join(root, "tests/wasm-library/Admit.idr"), join(dir, "src/Admit.idr"))
   mkdirSync(join(dir, "node_modules/@idris-llvm"), { recursive: true })
-  const installed = join(dir, "node_modules/@idris-llvm/idris2ts")
-  for (const file of ["dist", "package.json"]) cpSync(join(pkg, file), join(installed, file), { recursive: true })
-  for (const dep of ["effect", "typescript"]) {
+  for (const file of ["dist", "package.json"])
+    cpSync(join(pkg, file), join(dir, "node_modules/@idris-llvm/idris2ts", file), { recursive: true })
+  for (const dep of ["effect", "typescript"])
     cpSync(realpathSync(join(pkg, "node_modules", dep)), join(dir, "node_modules", dep), { recursive: true })
-  }
   writeFileSync(join(dir, "package.json"), JSON.stringify({ type: "module" }))
   const mapper = { package: "@idris-llvm/idris2ts", extensions: [".idr"],
     options: { compilerRoot: root, sourceDir: "src", packages: ["idris-array"] } }
   const config = {
-    compilerOptions: {
-      module: "nodenext", strict: true, target: "esnext", skipLibCheck: true, noEmit: true,
-      exactOptionalPropertyTypes: true, noUncheckedIndexedAccess: true, verbatimModuleSyntax: true
-    },
+    compilerOptions: { module: "nodenext", strict: true, target: "esnext", skipLibCheck: true, noEmit: true,
+      exactOptionalPropertyTypes: true, noUncheckedIndexedAccess: true, verbatimModuleSyntax: true },
     contentMappers: [mapper], files: ["src/call.ts"]
   }
   writeFileSync(join(dir, "tsconfig.json"), JSON.stringify(config))
@@ -53,6 +50,5 @@ export function fixture(t) {
 
 export function build(dir) {
   run(dir, tsc, ["--runExternalCode", "-p", "tsconfig.emit.json"])
-  run(dir, process.execPath, [join(pkg, "dist/publish.js"), "build", "src", "dist",
-    "-p", "idris-array", "src/Measure.idr", "src/Echo.idr", "src/Admit.idr", "src/Counters.idr", "src/Bytes.idr"])
+  run(dir, process.execPath, [join(pkg, "dist/publish.js"), "build", "src", "dist", "-p", "idris-array", "src/Lib.idr", "src/Admit.idr"])
 }

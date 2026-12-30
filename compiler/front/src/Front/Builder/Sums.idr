@@ -5,9 +5,7 @@ module Front.Builder.Sums
 
 import Core.Context
 import Core.Name.Ident
-import Data.DPair
 import Data.List
-import Data.List.Elem
 import Data.List.Quantifiers
 import Data.Maybe
 import Data.Nat
@@ -154,42 +152,22 @@ public export total
 projTag : CtorProjection source -> Nat
 projTag (Project _ _ tag _) = tag
 
-public export
-data PlacedCtor : (0 info : SumInfo) -> (0 src : Name) -> (0 ci : CtorInfo) -> Type where
-  PlacedDirect    : (0 inSum : Elem ci layout.ctors) ->
-                    (0 sameSum : ci.ctorSum = layout.sumId) ->
-                    (0 sameName : (ci.ctorName == source) = True) ->
-                    PlacedCtor layout source ci
-  PlacedProjected : (0 proj : CtorProjection source) ->
-                    (0 inSum : Elem ci layout.ctors) ->
-                    (0 sameSum : ci.ctorSum = layout.sumId) ->
-                    (0 sameTag : ci.ctorId = projTag proj) ->
-                    PlacedCtor layout source ci
-
-total
-getAtElem : (n : Nat) -> (xs : List a) -> Maybe (x : a ** Elem x xs)
-getAtElem _     []        = Nothing
-getAtElem Z     (x :: _)  = Just (x ** Here)
-getAtElem (S k) (_ :: xs) = map (\(y ** el) => (y ** There el)) (getAtElem k xs)
-
 ||| A certified source must fit exactly the tag and payload of the selected sum.
 export total
-placeCtorProof : (info : SumInfo) -> (src : Name) -> Maybe (CtorProjection src) ->
-                 Maybe (Subset (CtorInfo, Name, List Bool) (\r => PlacedCtor info src (Builtin.fst r)))
-placeCtorProof info src Nothing = do
-  (ci ** (inSum, sameName)) <- findElem (\c => c.ctorName == src) info.ctors
-  case decEq ci.ctorSum info.sumId of
-    Yes sameSum => Just (Element (ci, src, ci.erasedPos) (PlacedDirect inSum sameSum sameName))
-    No _ => Nothing
-placeCtorProof info src (Just proj@(Project _ name tag mask)) = do
+placeCtor : (info : SumInfo) -> (src : Name) -> Maybe (CtorProjection src) ->
+            Maybe (CtorInfo, Name, List Bool)
+placeCtor info src Nothing = do
+  ci <- find (\c => c.ctorName == src) info.ctors
+  guard (ci.ctorSum == info.sumId)
+  Just (ci, src, ci.erasedPos)
+placeCtor info src (Just proj@(Project _ name tag mask)) = do
   guard (isExactListName info.tyName)
-  (ci ** inSum) <- getAtElem tag info.ctors
+  ci <- getAt tag info.ctors
   let layout = if tag == 0 then [True] else [True, False, False]
   guard (ci.ctorName == name && ci.erasedPos == layout &&
-         ci.arity == length layout && S (length ci.fieldTys) == ci.arity)
-  case (decEq ci.ctorSum info.sumId, decEq ci.ctorId (projTag proj)) of
-    (Yes sameSum, Yes sameId) => Just (Element (ci, src, mask) (PlacedProjected proj inSum sameSum sameId))
-    _ => Nothing
+         ci.arity == length layout && S (length ci.fieldTys) == ci.arity &&
+         ci.ctorSum == info.sumId && ci.ctorId == projTag proj)
+  Just (ci, src, mask)
 
 ||| Single authoritative sum-layout registry indexed by `CheckedWorld`.
 ||| Constructor `MkSumRegistry` is private: every nominal, union, and poly sum

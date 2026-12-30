@@ -4,11 +4,9 @@
 //! Native `idris-llvm` sealed descriptor emitter, LLVM 24 binary bitcode verifier,
 //! and frame inspector for generated leaf functions.
 
-use r2i_cargo::AdapterBuild;
+use r2i_cargo::{AdapterBuild, run_checked};
 use r2i_contract::native::imports;
-use r2i_contract::{
-    HostKind, NativeDescriptor, Refusal, RefusalReason, WrapperVerifyReport,
-};
+use r2i_contract::{HostKind, NativeDescriptor, Refusal, RefusalReason, WrapperVerifyReport};
 use r2i_rust::{generate_adapter, generate_native_staticlib_crate};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -32,7 +30,8 @@ pub fn build_native_artifacts(
     let bc_dir = native_dir.join("bitcode");
     let cargo_target = native_dir.join("cargo-target");
 
-    std::fs::create_dir_all(&bc_dir).map_err(io_fail)?;
+    let io_fail = RefusalReason::BuildFailed.io("hosts/native", "check staging permissions and LLVM tool paths");
+    std::fs::create_dir_all(&bc_dir).map_err(&io_fail)?;
     let leaf = generate_adapter(build, HostKind::NativeIdrisLlvm, &leaf_dir)?;
     let top = generate_native_staticlib_crate(build, &leaf, &static_dir)?;
 
@@ -45,16 +44,18 @@ pub fn build_native_artifacts(
         .arg(static_dir.join("Cargo.toml"))
         .arg("--target-dir")
         .arg(&cargo_target)
-        .arg("-Zbuild-std=core")
-        .arg("-Zbuild-std-features=")
-        .arg("--lib")
-        .arg("--offline")
-        .arg("--message-format=json-render-diagnostics")
-        .arg("--release")
-        .arg("--")
-        .arg("-Clto=fat")
-        .arg("-Clinker-plugin-lto")
-        .arg("-Zllvm-module-flag=ThinLTO:u32:1:override");
+        .args([
+            "-Zbuild-std=core",
+            "-Zbuild-std-features=",
+            "--lib",
+            "--offline",
+            "--message-format=json-render-diagnostics",
+            "--release",
+            "--",
+            "-Clto=fat",
+            "-Clinker-plugin-lto",
+            "-Zllvm-module-flag=ThinLTO:u32:1:override",
+        ]);
     let report = build.compile(&mut command, &leaf, &leaf_dir, &cargo_target)?;
 
     let archive_name = format!("lib{}.a", top);
@@ -101,20 +102,20 @@ pub fn build_native_artifacts(
         )
     })?;
     std::fs::write(native_dir.join("native-descriptors.json"), descriptors_json)
-        .map_err(io_fail)?;
+        .map_err(&io_fail)?;
     std::fs::write(
         native_dir.join("imports.r2i"),
         imports(contract, &archive_name, &descriptors, reactor, &stack_facts),
     )
-    .map_err(io_fail)?;
+    .map_err(&io_fail)?;
     r2i_idris::generate_runtime_package(
         contract,
         &descriptors,
         r2i_contract::HostKind::NativeIdrisLlvm,
     )
     .write_to(&native_dir)
-    .map_err(io_fail)?;
-    std::fs::remove_dir_all(cargo_target).map_err(io_fail)?;
+    .map_err(&io_fail)?;
+    std::fs::remove_dir_all(cargo_target).map_err(&io_fail)?;
     Ok(Provider { report, descriptors, archive: staged_archive })
 }
 
@@ -127,21 +128,16 @@ fn compose(
     bc: &Path,
     stem: &str,
 ) -> Result<(), Refusal> {
-    let fail = |why| {
-        Refusal::new(
-            "cannot isolate the native Rust import unit",
-            input.display().to_string(),
+    let io_fail = RefusalReason::BuildFailed.io("hosts/native", "check staging permissions and LLVM tool paths");
+    let call = |cmd: &mut Command| -> Result<Vec<u8>, Refusal> {
+        Ok(run_checked(
+            cmd,
             RefusalReason::BuildFailed,
-            why,
-        )
-    };
-    let call = |cmd: &mut Command| {
-        let out = cmd.output().map_err(io_fail)?;
-        if out.status.success() {
-            Ok(out.stdout)
-        } else {
-            Err(fail(String::from_utf8_lossy(&out.stderr).into_owned()))
-        }
+            "cannot isolate the native Rust import unit",
+            &input.display().to_string(),
+            "check LLVM bitcode tools and staticlib output",
+        )?
+        .stdout)
     };
     let ar = llvm.join("llvm-ar");
     let list = call(Command::new(&ar).arg("t").arg(input))?;
@@ -149,11 +145,15 @@ fn compose(
     let prefix = format!("{stem}-");
     let mut members = list.lines().filter(|s| s.starts_with(&prefix) && s.ends_with(".o"));
     let (Some(root), None) = (members.next(), members.next()) else {
-        return Err(fail("expected one staticlib codegen unit".to_owned()));
+        return RefusalReason::BuildFailed.err(
+            "cannot isolate the native Rust import unit",
+            &input.display().to_string(),
+            "expected one staticlib codegen unit",
+        );
     };
     let unit = input.with_extension("bc");
     std::fs::write(&unit, call(Command::new(&ar).arg("p").arg(input).arg(root))?)
-        .map_err(io_fail)?;
+        .map_err(&io_fail)?;
 
     // After Rust LTO, panicking core operations reach a private forwarding
     // chain. Inline the pinned Rust shims so every failure reaches the same
@@ -175,13 +175,4 @@ fn compose(
     call(opt.arg(unit).arg("-o").arg(bc))?;
     call(Command::new(ar).arg("rcsD").arg(archive).arg(bc))?;
     Ok(())
-}
-
-fn io_fail(e: std::io::Error) -> Refusal {
-    Refusal::new(
-        format!("filesystem error during native artifact generation: {e}"),
-        "hosts/native",
-        RefusalReason::BuildFailed,
-        "check staging permissions and LLVM tool paths",
-    )
 }

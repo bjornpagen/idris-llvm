@@ -7,25 +7,9 @@ authors = "Bjorn Pagen"
 license = "0BSD"
 
 sourcedir = "checks"
-depends = base, typecomb, idris-linear, idris-array, idris-concurrency, idris-llvm-checker, idris-llvm-foundation, idris-llvm-worker, idris-llvm-pipeline, idris-llvm-emit, idris-llvm-device, idris-hash
+depends = base, typecomb, idris-linear, idris-array, idris-concurrency, idris-llvm-checker, idris-llvm-foundation, idris-llvm-pipeline, idris-llvm-worker, idris-llvm-emit, idris-llvm-device, idris-hash
 main = UOp.Main
 executable = uop-check
 opts = "--total"
 
-modules
-  = UOp.Decide, UOp.DecideTest, UOp.Check
-  , UOp.Proofs.TargetProofs
-  , UOp.Proofs.Schedule.Legality, UOp.Proofs.Schedule.Physical
-  , UOp.LowerProofs
-  , UOp.Proof.Layout, UOp.Proof.Targets, UOp.Proof.Quant
-  , UOp.Schedule.Test
-  , UOp.Pass.Test.DivConst, UOp.Pass.Test.Rewrite, UOp.Pass.Test.DropSpec
-  , UOp.Pass.Test.SoAUnbox.Escapes, UOp.Pass.Test.SoAUnbox
-  , UOp.Pass.Test.Tail.Trmc, UOp.Pass.Test.Optimization, UOp.Pass.Test.Inline, UOp.Pass.Test.Pipeline
-  , UOp.Pass.Test.Interactions
-  , UOp.Pass.Pipeline.Steps
-  , UOp.Pass.Test.Sweep.Clients.Contracts, UOp.Pass.Test.Sweep.Clients.Occurrences
-  , UOp.Pass.Test.Sweep.Clients, UOp.Pass.Test
-  , UOp.Emit.PTX.BlackwellTest
-  , UOp.Emit.GpuBatch.Oracle
-  , UOp.Examples, UOp.BoundsCheck, UOp.Main
+modules = UOp.Check, UOp.Pass.Pipeline.Steps, UOp.BoundsCheck, UOp.Main

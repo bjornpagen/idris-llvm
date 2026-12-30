@@ -82,7 +82,7 @@ collectLocalSources (f :: fs) acc
     = do log "import.file" 30 $ "Attempting to read " ++ f
          Right ok <- coreLift $ openFile f Read
                | Left FileNotFound => collectLocalSources fs acc
-               | Left err => sawInput (!(get Ctxt)).files (UnreadableLocal f err) *> throw (FileErr f err)
+               | Left err => throw (FileErr f err)
          coreLift $ closeFile ok
          collectLocalSources fs (f :: acc)
 
@@ -142,7 +142,6 @@ projectSourceFor loc importer ns
            [] => pure Nothing
            [only] => pure (Just only)
            (a :: b :: more) => do
-             sawInput (!(get Ctxt)).files (AmbiguousLocal ns (a :: b :: more))
              let by = maybe "" (\imp => ", imported by " ++ show imp) importer
              throw (GenericMsg loc ("ambiguous local module " ++ show ns ++ by ++
                                     ": competing source files " ++

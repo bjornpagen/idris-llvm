@@ -46,29 +46,25 @@ zipVectList (_ :: xs) (y :: ys) = (y ::) <$> zipVectList xs ys
 zipVectList _         _         = Nothing
 
 public export
-lowerConstant : FC -> (cst : Constant) -> (b0 : FnBuilder) -> LowerM (LoweredConst cst b0)
+lowerConstant : FC -> Constant -> FnBuilder -> LowerM (UOpId, FnBuilder)
 lowerConstant _ (Db d) b0 = do
   st <- get LSt
-  Element bits bitsOk <- coreLift (encodeDoubleBits st.scratchBuf d)
-  ok (emitLoweredConst (CF64 bits) (LowerDoubleConst bitsOk) b0)
-lowerConstant _ cst b0 = case emitStaticConst cst b0 of
-  Just res => ok res
-  Nothing  => failE (ErrInternal (builderFnName b0) Misfit)
-
-public export
-lowerExprListProof : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> (lenv : LocalEnv vars) ->
-                     (items : List (Term vars, Ty)) -> (b0 : FnBuilder) ->
-                     LowerM {world} (Subset (List UOpId, FnBuilder) (\out => ExprListEnd world lenv items b0 out))
-lowerExprListProof _ _ _ [] b = ok (Element ([], b) ExprListNil)
-lowerExprListProof cb fc lenv ((t, ty) :: rs) b0 =
-  bindL (cb.lowerExprP fc lenv t ty b0) $ \(Element (u, b1) hdOk) =>
-  bindL (lowerExprListProof cb fc lenv rs b1) $ \(Element (us, b2) tlOk) =>
-    ok (Element (u :: us, b2) (ExprListCons hdOk tlOk))
+  bits <- coreLift (encodeDoubleBits st.scratchBuf d)
+  ok (emitConst (CF64 bits) b0)
+lowerConstant _ WorldVal b0 = ok (emitConst CUnit b0)
+lowerConstant _ (PrT _) b0 = ok (emitConst CUnit b0)
+lowerConstant _ cst b0 = case constToNormUOp cst of
+  Just cv => ok (emitConst cv b0)
+  Nothing => failE (ErrInternal (builderFnName b0) Misfit)
 
 public export
 lowerExprListH : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> List (Term vars, Ty) ->
                  FnBuilder -> LowerM {world} (List UOpId, FnBuilder)
-lowerExprListH cb fc lenv items b0 = map (\(Element out _) => out) <$> lowerExprListProof cb fc lenv items b0
+lowerExprListH _ _ _ [] b = ok ([], b)
+lowerExprListH cb fc lenv ((t, ty) :: rs) b0 =
+  bindL (lowerExprU cb fc lenv t ty b0) $ \(u, b1) =>
+  bindL (lowerExprListH cb fc lenv rs b1) $ \(us, b2) =>
+    ok (u :: us, b2)
 
 total
 lowerExprVect : {0 n : Nat} -> (Term vs -> Ty -> FnBuilder -> Core (Either FrontErr (UOpId, FnBuilder))) ->

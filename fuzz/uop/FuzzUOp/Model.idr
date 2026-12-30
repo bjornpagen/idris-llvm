@@ -5,11 +5,11 @@ module FuzzUOp.Model
 
 import Data.Fin
 import Data.List
+import Data.Vect
 import Test.Search
 import UOp.Arena
 import UOp.Bits
 import UOp.Op
-import UOp.Schedule.Apply
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
@@ -17,403 +17,127 @@ import UOp.Types
 %default total
 
 ------------------------------------------------------------------------------
--- 1. Closed Finite Swarm Knobs (12 orthogonal compiler-stress axes)
+-- Generic Tagged Vocabulary
 ------------------------------------------------------------------------------
 
 public export
-data SwarmKnob
-  = KArithCancel
-  | KDivConst
-  | KHwBitOps
-  | KFpFma
-  | KAdtReuse
-  | KClosures
-  | KTrmcLoops
-  | KFrameCycles
-  | KArrayFuse
-  | KSoAUnbox
-  | KZoneGuards
-  | KDevicePlan
+record Tag (0 tag : Type) (n : Nat) where
+  constructor MkTag
+  idx : Fin n
 
 public export
-Show SwarmKnob where
-  show KArithCancel = "arith-cancel"
-  show KDivConst    = "divconst"
-  show KHwBitOps    = "hw-bitops"
-  show KFpFma       = "fp-fma"
-  show KAdtReuse    = "adt-reuse"
-  show KClosures    = "closures"
-  show KTrmcLoops   = "trmc-loops"
-  show KFrameCycles = "frame-cycles"
-  show KArrayFuse   = "array-fuse"
-  show KSoAUnbox    = "soa-unbox"
-  show KZoneGuards  = "zone-guards"
-  show KDevicePlan  = "device-plan"
+{0 tag : Type} -> {0 n : Nat} -> Eq (Tag tag n) where
+  a == b = a.idx == b.idx
 
 public export
-Finite SwarmKnob where
-  count = 12
-  toFin KArithCancel = FZ
-  toFin KDivConst    = FS FZ
-  toFin KHwBitOps    = FS (FS FZ)
-  toFin KFpFma       = FS (FS (FS FZ))
-  toFin KAdtReuse    = FS (FS (FS (FS FZ)))
-  toFin KClosures    = FS (FS (FS (FS (FS FZ))))
-  toFin KTrmcLoops   = FS (FS (FS (FS (FS (FS FZ)))))
-  toFin KFrameCycles = FS (FS (FS (FS (FS (FS (FS FZ))))))
-  toFin KArrayFuse   = FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))
-  toFin KSoAUnbox    = FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))
-  toFin KZoneGuards  = FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))
-  toFin KDevicePlan  = FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))
-  fromFin FZ                                                = KArithCancel
-  fromFin (FS FZ)                                           = KDivConst
-  fromFin (FS (FS FZ))                                      = KHwBitOps
-  fromFin (FS (FS (FS FZ)))                                 = KFpFma
-  fromFin (FS (FS (FS (FS FZ))))                            = KAdtReuse
-  fromFin (FS (FS (FS (FS (FS FZ)))))                       = KClosures
-  fromFin (FS (FS (FS (FS (FS (FS FZ))))))                  = KTrmcLoops
-  fromFin (FS (FS (FS (FS (FS (FS (FS FZ)))))))             = KFrameCycles
-  fromFin (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))        = KArrayFuse
-  fromFin (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))   = KSoAUnbox
-  fromFin (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))) = KZoneGuards
-  fromFin (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))) = KDevicePlan
-  toFrom KArithCancel = Refl
-  toFrom KDivConst    = Refl
-  toFrom KHwBitOps    = Refl
-  toFrom KFpFma       = Refl
-  toFrom KAdtReuse    = Refl
-  toFrom KClosures    = Refl
-  toFrom KTrmcLoops   = Refl
-  toFrom KFrameCycles = Refl
-  toFrom KArrayFuse   = Refl
-  toFrom KSoAUnbox    = Refl
-  toFrom KZoneGuards  = Refl
-  toFrom KDevicePlan  = Refl
-  fromTo FZ                                                = Refl
-  fromTo (FS FZ)                                           = Refl
-  fromTo (FS (FS FZ))                                      = Refl
-  fromTo (FS (FS (FS FZ)))                                 = Refl
-  fromTo (FS (FS (FS (FS FZ))))                            = Refl
-  fromTo (FS (FS (FS (FS (FS FZ)))))                       = Refl
-  fromTo (FS (FS (FS (FS (FS (FS FZ))))))                  = Refl
-  fromTo (FS (FS (FS (FS (FS (FS (FS FZ)))))))             = Refl
-  fromTo (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))        = Refl
-  fromTo (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))   = Refl
-  fromTo (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))) = Refl
-  fromTo (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))) = Refl
-
-public export
-Eq SwarmKnob where
-  a == b = finiteEq a b
+{0 tag : Type} -> {n : Nat} -> Finite (Tag tag n) where
+  count = n
+  toFin = (.idx)
+  fromFin = MkTag
+  toFrom (MkTag _) = Refl
+  fromTo _ = Refl
 
 ------------------------------------------------------------------------------
--- 2. Closed Finite Pipeline Feature Vocabulary (18 pass & IR situations)
+-- 1. Swarm Knobs (12 orthogonal compiler-stress axes)
 ------------------------------------------------------------------------------
 
-public export
-data PipeFeat
-  = HitAegraphElim
-  | HitDivConstNeg
-  | HitDivConstPow2
-  | HitDivConstOdd
-  | HitDivConstIntMin
-  | HitHwBitOps
-  | HitFpStrictFma
-  | HitDefuncLambda
-  | HitZoneGuardElim
-  | HitReusePair
-  | HitDropSpec
-  | HitTrmcLoop
-  | HitSelfOrAccumLoop
-  | HitFrameCycle
-  | HitArrayFuse
-  | HitSoAUnbox
-  | HitDevicePlan
-  | HitZeroLeaks
+public export data KnobTag : Type where
+public export SwarmKnob : Type; SwarmKnob = Tag KnobTag 12
 
 public export
-Show PipeFeat where
-  show HitAegraphElim     = "aegraph-elim"
-  show HitDivConstNeg     = "divconst-neg"
-  show HitDivConstPow2    = "divconst-pow2"
-  show HitDivConstOdd     = "divconst-odd"
-  show HitDivConstIntMin  = "divconst-intmin"
-  show HitHwBitOps        = "hw-bitops"
-  show HitFpStrictFma     = "fp-strict-fma"
-  show HitDefuncLambda    = "defunc-lambda"
-  show HitZoneGuardElim   = "zone-guard-elim"
-  show HitReusePair       = "reuse-pair"
-  show HitDropSpec        = "dropspec-expand"
-  show HitTrmcLoop        = "trmc-loop"
-  show HitSelfOrAccumLoop = "self-or-accum-loop"
-  show HitFrameCycle      = "frame-cycle"
-  show HitArrayFuse       = "array-fuse"
-  show HitSoAUnbox        = "soa-unbox"
-  show HitDevicePlan      = "device-plan"
-  show HitZeroLeaks       = "zero-leaks"
+Show (Tag KnobTag 12) where
+  show (MkTag i) = index i
+    [ "arith-cancel", "divconst", "hw-bitops", "fp-fma", "adt-reuse", "closures"
+    , "trmc-loops", "frame-cycles", "array-fuse", "soa-unbox", "zone-guards", "device-plan" ]
 
 public export
-Finite PipeFeat where
-  count = 18
-  toFin HitAegraphElim     = FZ
-  toFin HitDivConstNeg     = FS FZ
-  toFin HitDivConstPow2    = FS (FS FZ)
-  toFin HitDivConstOdd     = FS (FS (FS FZ))
-  toFin HitDivConstIntMin  = FS (FS (FS (FS FZ)))
-  toFin HitHwBitOps        = FS (FS (FS (FS (FS FZ))))
-  toFin HitFpStrictFma     = FS (FS (FS (FS (FS (FS FZ)))))
-  toFin HitDefuncLambda    = FS (FS (FS (FS (FS (FS (FS FZ))))))
-  toFin HitZoneGuardElim   = FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))
-  toFin HitReusePair       = FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))
-  toFin HitDropSpec        = FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))
-  toFin HitTrmcLoop        = FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))
-  toFin HitSelfOrAccumLoop = FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))))
-  toFin HitFrameCycle      = FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))))
-  toFin HitArrayFuse       = FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))))))
-  toFin HitSoAUnbox        = FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))))))
-  toFin HitDevicePlan      = FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))))))))
-  toFin HitZeroLeaks       = FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))))))))
-  fromFin FZ                                                                          = HitAegraphElim
-  fromFin (FS FZ)                                                                     = HitDivConstNeg
-  fromFin (FS (FS FZ))                                                                = HitDivConstPow2
-  fromFin (FS (FS (FS FZ)))                                                           = HitDivConstOdd
-  fromFin (FS (FS (FS (FS FZ))))                                                      = HitDivConstIntMin
-  fromFin (FS (FS (FS (FS (FS FZ)))))                                                 = HitHwBitOps
-  fromFin (FS (FS (FS (FS (FS (FS FZ))))))                                            = HitFpStrictFma
-  fromFin (FS (FS (FS (FS (FS (FS (FS FZ)))))))                                       = HitDefuncLambda
-  fromFin (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))                                  = HitZoneGuardElim
-  fromFin (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))                             = HitReusePair
-  fromFin (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))                        = HitDropSpec
-  fromFin (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))))                   = HitTrmcLoop
-  fromFin (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))))              = HitSelfOrAccumLoop
-  fromFin (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))))))         = HitFrameCycle
-  fromFin (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))))))    = HitArrayFuse
-  fromFin (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))))))) = HitSoAUnbox
-  fromFin (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))))))))) = HitDevicePlan
-  fromFin (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))))))))) = HitZeroLeaks
-  toFrom HitAegraphElim     = Refl
-  toFrom HitDivConstNeg     = Refl
-  toFrom HitDivConstPow2    = Refl
-  toFrom HitDivConstOdd     = Refl
-  toFrom HitDivConstIntMin  = Refl
-  toFrom HitHwBitOps        = Refl
-  toFrom HitFpStrictFma     = Refl
-  toFrom HitDefuncLambda    = Refl
-  toFrom HitZoneGuardElim   = Refl
-  toFrom HitReusePair       = Refl
-  toFrom HitDropSpec        = Refl
-  toFrom HitTrmcLoop        = Refl
-  toFrom HitSelfOrAccumLoop = Refl
-  toFrom HitFrameCycle      = Refl
-  toFrom HitArrayFuse       = Refl
-  toFrom HitSoAUnbox        = Refl
-  toFrom HitDevicePlan      = Refl
-  toFrom HitZeroLeaks       = Refl
-  fromTo FZ                                                                          = Refl
-  fromTo (FS FZ)                                                                     = Refl
-  fromTo (FS (FS FZ))                                                                = Refl
-  fromTo (FS (FS (FS FZ)))                                                           = Refl
-  fromTo (FS (FS (FS (FS FZ))))                                                      = Refl
-  fromTo (FS (FS (FS (FS (FS FZ)))))                                                 = Refl
-  fromTo (FS (FS (FS (FS (FS (FS FZ))))))                                            = Refl
-  fromTo (FS (FS (FS (FS (FS (FS (FS FZ)))))))                                       = Refl
-  fromTo (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))                                  = Refl
-  fromTo (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))                             = Refl
-  fromTo (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))                        = Refl
-  fromTo (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))))                   = Refl
-  fromTo (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))))              = Refl
-  fromTo (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))))))         = Refl
-  fromTo (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))))))    = Refl
-  fromTo (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))))))) = Refl
-  fromTo (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))))))))) = Refl
-  fromTo (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))))))))) = Refl
-
-public export
-Eq PipeFeat where
-  a == b = finiteEq a b
+kArithCancel, kDivConst, kHwBitOps, kFpFma, kAdtReuse, kClosures,
+  kTrmcLoops, kFrameCycles, kArrayFuse, kSoAUnbox, kZoneGuards, kDevicePlan : SwarmKnob
+kArithCancel = MkTag 0; kDivConst = MkTag 1; kHwBitOps = MkTag 2; kFpFma = MkTag 3
+kAdtReuse = MkTag 4; kClosures = MkTag 5; kTrmcLoops = MkTag 6; kFrameCycles = MkTag 7
+kArrayFuse = MkTag 8; kSoAUnbox = MkTag 9; kZoneGuards = MkTag 10; kDevicePlan = MkTag 11
 
 ------------------------------------------------------------------------------
--- 3. Wire and codec observations
+-- 2. Pipeline Features (18 pass & IR situations)
 ------------------------------------------------------------------------------
 
-public export
-data WireFeat
-  = WFGroup1Scalar
-  | WFGroup2Control
-  | WFGroup3AdtClos
-  | WFGroup4ArraysMem
-  | WFGroup5PerceusFrame
-  | WFGroup6ExtCall
-  | WFReduceNode
-  | WFShuffleNode
-  | WFSyncNode
-  | WFLop3Prmt
-  | WFVecPacked4F8
-  | WFWireEvalParity
+public export data PipeTag : Type where
+public export PipeFeat : Type; PipeFeat = Tag PipeTag 18
 
 public export
-Show WireFeat where
-  show WFGroup1Scalar       = "wire-g1-scalar"
-  show WFGroup2Control      = "wire-g2-control"
-  show WFGroup3AdtClos      = "wire-g3-adt-clos"
-  show WFGroup4ArraysMem    = "wire-g4-arrays-mem"
-  show WFGroup5PerceusFrame = "wire-g5-perceus-frame"
-  show WFGroup6ExtCall      = "wire-g6-extcall"
-  show WFReduceNode         = "wire-reduce"
-  show WFShuffleNode        = "wire-shuffle"
-  show WFSyncNode           = "wire-sync"
-  show WFLop3Prmt           = "wire-lop3-prmt"
-  show WFVecPacked4F8       = "wire-vec-p4-f8"
-  show WFWireEvalParity     = "wire-eval-parity"
+Show (Tag PipeTag 18) where
+  show (MkTag i) = index i
+    [ "aegraph-elim", "divconst-neg", "divconst-pow2", "divconst-odd", "divconst-intmin"
+    , "hw-bitops", "fp-strict-fma", "defunc-lambda", "zone-guard-elim", "reuse-pair"
+    , "dropspec-expand", "trmc-loop", "self-or-accum-loop", "frame-cycle", "array-fuse"
+    , "soa-unbox", "device-plan", "zero-leaks" ]
 
 public export
-Finite WireFeat where
-  count = 12
-  toFin WFGroup1Scalar       = FZ
-  toFin WFGroup2Control      = FS FZ
-  toFin WFGroup3AdtClos      = FS (FS FZ)
-  toFin WFGroup4ArraysMem    = FS (FS (FS FZ))
-  toFin WFGroup5PerceusFrame = FS (FS (FS (FS FZ)))
-  toFin WFGroup6ExtCall      = FS (FS (FS (FS (FS FZ))))
-  toFin WFReduceNode         = FS (FS (FS (FS (FS (FS FZ)))))
-  toFin WFShuffleNode        = FS (FS (FS (FS (FS (FS (FS FZ))))))
-  toFin WFSyncNode           = FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))
-  toFin WFLop3Prmt           = FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))
-  toFin WFVecPacked4F8       = FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))
-  toFin WFWireEvalParity     = FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))
-  fromFin FZ                                                = WFGroup1Scalar
-  fromFin (FS FZ)                                           = WFGroup2Control
-  fromFin (FS (FS FZ))                                      = WFGroup3AdtClos
-  fromFin (FS (FS (FS FZ)))                                 = WFGroup4ArraysMem
-  fromFin (FS (FS (FS (FS FZ))))                            = WFGroup5PerceusFrame
-  fromFin (FS (FS (FS (FS (FS FZ)))))                       = WFGroup6ExtCall
-  fromFin (FS (FS (FS (FS (FS (FS FZ))))))                  = WFReduceNode
-  fromFin (FS (FS (FS (FS (FS (FS (FS FZ)))))))             = WFShuffleNode
-  fromFin (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))        = WFSyncNode
-  fromFin (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))   = WFLop3Prmt
-  fromFin (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))) = WFVecPacked4F8
-  fromFin (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))) = WFWireEvalParity
-  toFrom WFGroup1Scalar       = Refl
-  toFrom WFGroup2Control      = Refl
-  toFrom WFGroup3AdtClos      = Refl
-  toFrom WFGroup4ArraysMem    = Refl
-  toFrom WFGroup5PerceusFrame = Refl
-  toFrom WFGroup6ExtCall      = Refl
-  toFrom WFReduceNode         = Refl
-  toFrom WFShuffleNode        = Refl
-  toFrom WFSyncNode           = Refl
-  toFrom WFLop3Prmt           = Refl
-  toFrom WFVecPacked4F8       = Refl
-  toFrom WFWireEvalParity     = Refl
-  fromTo FZ                                                = Refl
-  fromTo (FS FZ)                                           = Refl
-  fromTo (FS (FS FZ))                                      = Refl
-  fromTo (FS (FS (FS FZ)))                                 = Refl
-  fromTo (FS (FS (FS (FS FZ))))                            = Refl
-  fromTo (FS (FS (FS (FS (FS FZ)))))                       = Refl
-  fromTo (FS (FS (FS (FS (FS (FS FZ))))))                  = Refl
-  fromTo (FS (FS (FS (FS (FS (FS (FS FZ)))))))             = Refl
-  fromTo (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))        = Refl
-  fromTo (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))   = Refl
-  fromTo (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))) = Refl
-  fromTo (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))) = Refl
-
-public export
-Eq WireFeat where
-  a == b = finiteEq a b
+hitAegraphElim, hitDivConstNeg, hitDivConstPow2, hitDivConstOdd, hitDivConstIntMin,
+  hitHwBitOps, hitFpStrictFma, hitDefuncLambda, hitZoneGuardElim, hitReusePair,
+  hitDropSpec, hitTrmcLoop, hitSelfOrAccumLoop, hitFrameCycle, hitArrayFuse,
+  hitSoAUnbox, hitDevicePlan, hitZeroLeaks : PipeFeat
+hitAegraphElim = MkTag 0; hitDivConstNeg = MkTag 1; hitDivConstPow2 = MkTag 2
+hitDivConstOdd = MkTag 3; hitDivConstIntMin = MkTag 4; hitHwBitOps = MkTag 5
+hitFpStrictFma = MkTag 6; hitDefuncLambda = MkTag 7; hitZoneGuardElim = MkTag 8
+hitReusePair = MkTag 9; hitDropSpec = MkTag 10; hitTrmcLoop = MkTag 11
+hitSelfOrAccumLoop = MkTag 12; hitFrameCycle = MkTag 13; hitArrayFuse = MkTag 14
+hitSoAUnbox = MkTag 15; hitDevicePlan = MkTag 16; hitZeroLeaks = MkTag 17
 
 ------------------------------------------------------------------------------
--- 4. Closed Finite Native Differential Feature Vocabulary (8 native targets)
+-- 3. Wire and Codec Observations (12 situations)
 ------------------------------------------------------------------------------
 
-public export
-data NativeFeat
-  = NFDivConstScalar
-  | NFHwBitOps
-  | NFAdtReuseDrop
-  | NFClosureDefunc
-  | NFTrmcAndLoops
-  | NFArrayFuseRange
-  | NFSoAUnbox
-  | NFFrameCycle
+public export data WireTag : Type where
+public export WireFeat : Type; WireFeat = Tag WireTag 12
 
 public export
-Show NativeFeat where
-  show NFDivConstScalar = "nat-divconst-scalar"
-  show NFHwBitOps       = "nat-hw-bitops"
-  show NFAdtReuseDrop   = "nat-adt-reuse-drop"
-  show NFClosureDefunc  = "nat-closure-defunc"
-  show NFTrmcAndLoops   = "nat-trmc-loops"
-  show NFArrayFuseRange = "nat-array-fuse"
-  show NFSoAUnbox       = "nat-soa-unbox"
-  show NFFrameCycle     = "nat-frame-cycle"
+Show (Tag WireTag 12) where
+  show (MkTag i) = index i
+    [ "wire-g1-scalar", "wire-g2-control", "wire-g3-adt-clos", "wire-g4-arrays-mem"
+    , "wire-g5-perceus-frame", "wire-g6-extcall", "wire-reduce", "wire-shuffle"
+    , "wire-sync", "wire-lop3-prmt", "wire-vec-p4-f8", "wire-eval-parity" ]
 
 public export
-Finite NativeFeat where
-  count = 8
-  toFin NFDivConstScalar = FZ
-  toFin NFHwBitOps       = FS FZ
-  toFin NFAdtReuseDrop   = FS (FS FZ)
-  toFin NFClosureDefunc  = FS (FS (FS FZ))
-  toFin NFTrmcAndLoops   = FS (FS (FS (FS FZ)))
-  toFin NFArrayFuseRange = FS (FS (FS (FS (FS FZ))))
-  toFin NFSoAUnbox       = FS (FS (FS (FS (FS (FS FZ)))))
-  toFin NFFrameCycle     = FS (FS (FS (FS (FS (FS (FS FZ))))))
-  fromFin FZ                               = NFDivConstScalar
-  fromFin (FS FZ)                          = NFHwBitOps
-  fromFin (FS (FS FZ))                     = NFAdtReuseDrop
-  fromFin (FS (FS (FS FZ)))                = NFClosureDefunc
-  fromFin (FS (FS (FS (FS FZ))))           = NFTrmcAndLoops
-  fromFin (FS (FS (FS (FS (FS FZ)))))      = NFArrayFuseRange
-  fromFin (FS (FS (FS (FS (FS (FS FZ)))))) = NFSoAUnbox
-  fromFin (FS (FS (FS (FS (FS (FS (FS FZ))))))) = NFFrameCycle
-  toFrom NFDivConstScalar = Refl
-  toFrom NFHwBitOps       = Refl
-  toFrom NFAdtReuseDrop   = Refl
-  toFrom NFClosureDefunc  = Refl
-  toFrom NFTrmcAndLoops   = Refl
-  toFrom NFArrayFuseRange = Refl
-  toFrom NFSoAUnbox       = Refl
-  toFrom NFFrameCycle     = Refl
-  fromTo FZ                               = Refl
-  fromTo (FS FZ)                          = Refl
-  fromTo (FS (FS FZ))                     = Refl
-  fromTo (FS (FS (FS FZ)))                = Refl
-  fromTo (FS (FS (FS (FS FZ))))           = Refl
-  fromTo (FS (FS (FS (FS (FS FZ)))))      = Refl
-  fromTo (FS (FS (FS (FS (FS (FS FZ)))))) = Refl
-  fromTo (FS (FS (FS (FS (FS (FS (FS FZ))))))) = Refl
-
-public export
-Eq NativeFeat where
-  a == b = finiteEq a b
+wfGroup1Scalar, wfGroup2Control, wfGroup3AdtClos, wfGroup4ArraysMem,
+  wfGroup5PerceusFrame, wfGroup6ExtCall, wfReduceNode, wfShuffleNode,
+  wfSyncNode, wfLop3Prmt, wfVecPacked4F8, wfWireEvalParity : WireFeat
+wfGroup1Scalar = MkTag 0; wfGroup2Control = MkTag 1; wfGroup3AdtClos = MkTag 2
+wfGroup4ArraysMem = MkTag 3; wfGroup5PerceusFrame = MkTag 4; wfGroup6ExtCall = MkTag 5
+wfReduceNode = MkTag 6; wfShuffleNode = MkTag 7; wfSyncNode = MkTag 8
+wfLop3Prmt = MkTag 9; wfVecPacked4F8 = MkTag 10; wfWireEvalParity = MkTag 11
 
 ------------------------------------------------------------------------------
--- 5. Shared scalar and sum types
+-- 4. Native Differential Features (8 targets)
+------------------------------------------------------------------------------
+
+public export data NativeTag : Type where
+public export NativeFeat : Type; NativeFeat = Tag NativeTag 8
+
+public export
+Show (Tag NativeTag 8) where
+  show (MkTag i) = index i
+    [ "nat-divconst-scalar", "nat-hw-bitops", "nat-adt-reuse-drop", "nat-closure-defunc"
+    , "nat-trmc-loops", "nat-array-fuse", "nat-soa-unbox", "nat-frame-cycle" ]
+
+public export
+nfDivConstScalar, nfHwBitOps, nfAdtReuseDrop, nfClosureDefunc,
+  nfTrmcAndLoops, nfArrayFuseRange, nfSoAUnbox, nfFrameCycle : NativeFeat
+nfDivConstScalar = MkTag 0; nfHwBitOps = MkTag 1; nfAdtReuseDrop = MkTag 2; nfClosureDefunc = MkTag 3
+nfTrmcAndLoops = MkTag 4; nfArrayFuseRange = MkTag 5; nfSoAUnbox = MkTag 6; nfFrameCycle = MkTag 7
+
+------------------------------------------------------------------------------
+-- 5. Shared Scalar and Sum Types
 ------------------------------------------------------------------------------
 
 public export i64Ty, u64Ty, i32Ty, u32Ty, i16Ty, u16Ty, i8Ty, u8Ty : Ty
-i64Ty = TInt W64 Signed
-u64Ty = TInt W64 Unsigned
-i32Ty = TInt W32 Signed
-u32Ty = TInt W32 Unsigned
-i16Ty = TInt W16 Signed
-u16Ty = TInt W16 Unsigned
-i8Ty  = TInt W8 Signed
-u8Ty  = TInt W8 Unsigned
+i64Ty = TInt W64 Signed; u64Ty = TInt W64 Unsigned
+i32Ty = TInt W32 Signed; u32Ty = TInt W32 Unsigned
+i16Ty = TInt W16 Signed; u16Ty = TInt W16 Unsigned
+i8Ty  = TInt W8 Signed;  u8Ty  = TInt W8 Unsigned
 
-||| Shared canonical sum types used across generated modules:
-||| - `sum#1` (`listTy`): `Nil | Cons(i64, List)` (tests niche/atom + TRMC + Reuse)
-||| - `sum#2` (`boxTy`):  `MkBox(i64)` (nested heap cell for `DropSpec` & `ExpandReuse`)
-||| - `sum#3` (`treeTy`): `Leaf(i64) | Node(Tree, Box, Tree)` (multi-branch TRMC + nested drop)
-||| - `sum#4` (`pairTy`): `MkPair(i64, i64)` (flat single-ctor scalar product for `SoAUnbox`)
-||| - `sum#5` (`optTy`):  `None | SomeA(i64, Box) | SomeB(i64, Box)` (cross-ctor same-size FBIP reuse!)
 public export listTy, boxTy, treeTy, pairTy, optTy : Ty
-listTy = TSum 1
-boxTy  = TSum 2
-treeTy = TSum 3
-pairTy = TSum 4
-optTy  = TSum 5
+listTy = TSum 1; boxTy = TSum 2; treeTy = TSum 3; pairTy = TSum 4; optTy = TSum 5
 
 public export
 fuzzSums : List (Nat, List (List Ty))
@@ -422,49 +146,37 @@ fuzzSums =
   , (2, [[i64Ty]])
   , (3, [[i64Ty], [treeTy, boxTy, treeTy]])
   , (4, [[i64Ty, i64Ty]])
-  , (5, [[], [i64Ty, boxTy], [i64Ty, boxTy]])
-  ]
+  , (5, [[], [i64Ty, boxTy], [i64Ty, boxTy]]) ]
 
 public export
 locFuzz : Loc
 locFuzz = MkLoc "fuzz-uop" 3 7
 
 ------------------------------------------------------------------------------
--- 6. Generated Test-Case Wrappers (carrying intent metadata for diagnostics)
+-- 6. Generated Test-Case Wrappers
 ------------------------------------------------------------------------------
 
 public export
 data DivCorner
-  = DCNegOne
-  | DCNegPow2
-  | DCNegOdd
-  | DCNegEvenNonPow2
-  | DCPosPow2
-  | DCPosOdd
-  | DCPosEvenNonPow2
-  | DCIntMin
+  = DCNegOne | DCNegPow2 | DCNegOdd | DCNegEvenNonPow2
+  | DCPosPow2 | DCPosOdd | DCPosEvenNonPow2 | DCIntMin
 
 public export
 Show DivCorner where
-  show DCNegOne         = "neg-one"
-  show DCNegPow2        = "neg-pow2"
-  show DCNegOdd         = "neg-odd"
-  show DCNegEvenNonPow2 = "neg-even-nonpow2"
-  show DCPosPow2        = "pos-pow2"
-  show DCPosOdd         = "pos-odd"
-  show DCPosEvenNonPow2 = "pos-even-nonpow2"
-  show DCIntMin         = "int-min"
+  show DCNegOne = "neg-one"; show DCNegPow2 = "neg-pow2"; show DCNegOdd = "neg-odd"
+  show DCNegEvenNonPow2 = "neg-even-nonpow2"; show DCPosPow2 = "pos-pow2"
+  show DCPosOdd = "pos-odd"; show DCPosEvenNonPow2 = "pos-even-nonpow2"; show DCIntMin = "int-min"
 
 public export
 record FuzzProgram where
   constructor MkFuzzProgram
-  summary     : String
-  mod         : UIRModule
-  fpFn        : Maybe FnGraph
-  devicePlan  : Maybe (GpuProfileId, KernelSource, UIRModule)
-  divCorners  : List DivCorner
-  usesBitOps  : Bool
-  expectFrame : Bool
+  summary      : String
+  mod          : UIRModule
+  fpFn         : Maybe FnGraph
+  devicePlan   : Maybe (GpuProfileId, KernelSource, UIRModule)
+  divCorners   : List DivCorner
+  usesBitOps   : Bool
+  expectFrame  : Bool
   expectStatic : Bool
 
 public export
@@ -474,8 +186,8 @@ Show FuzzProgram where
 public export
 record WireCase where
   constructor MkWireCase
-  wSummary   : String
-  wMod       : UIRModule
+  wSummary : String
+  wMod     : UIRModule
 
 public export
 Show WireCase where
@@ -490,4 +202,4 @@ record NativeCase where
 
 public export
 Show NativeCase where
-  show (MkNativeCase s m _) = s ++ " (fns=" ++ show (length m.fns) ++ ")"
+  show (MkNativeCase s _ _) = s

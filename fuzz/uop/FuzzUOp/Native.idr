@@ -15,10 +15,6 @@ import FuzzUOp.Oracle
 
 %default total
 
-flipHead : List Bits8 -> List Bits8
-flipHead [] = [1]
-flipHead (b :: bs) = (b + 1) :: bs
-
 checkWire : (List Bits8 -> List Bits8) -> NativeCase -> Either String ()
 checkWire mutate nc = do
   (m, _) <- context "number" (numbered nc.nMod)
@@ -34,17 +30,14 @@ checkWire mutate nc = do
   unless (replayed == m) (Left "wire changed the numbered graph")
 
 pairs : List (NativeFeat, NativeFeat)
-pairs = [(NFDivConstScalar, NFAdtReuseDrop), (NFTrmcAndLoops, NFArrayFuseRange)]
+pairs = [(nfDivConstScalar, nfAdtReuseDrop), (nfTrmcAndLoops, nfArrayFuseRange)]
 
-||| Check physical middle-end agreement, wire round-trip, and request-envelope
-||| refusal for raw module bytes without accepting standalone saved requests.
 export
 nativeProperty : NamedProperty
 nativeProperty = named "uop-native-wire-refusal" $ explore $ MkExploreSpec (steered genNativeCase)
-  (map Single (allFiniteList NativeFeat) ++ [Pair a b | (a,b) <- pairs])
-  (\nc => do
-    checkWire id nc
-    Right (map Single nc.nFeats ++ [Pair a b | (a,b) <- pairs, elem a nc.nFeats, elem b nc.nFeats]))
+  (map Single (allFiniteList NativeFeat) ++ [Pair a b | (a, b) <- pairs])
+  (\nc => checkWire id nc >> Right (map Single nc.nFeats ++ [Pair a b | (a, b) <- pairs, elem a nc.nFeats, elem b nc.nFeats]))
   show []
-  [MkKill "native-wire-corrupt" "Flip the first byte of the encoded module" (checkWire flipHead)]
+  [MkKill "native-wire-corrupt" "Flip the first byte of the encoded module"
+    (checkWire (\case [] => [1]; b :: bs => (b + 1) :: bs))]
   (MkBudget 4 12 (Just 10) (Bounded 60))

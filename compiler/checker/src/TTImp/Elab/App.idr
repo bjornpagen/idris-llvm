@@ -44,7 +44,7 @@ getNameType elabMode rigc env fc x
               do defs <- get Ctxt
                  [(pname, i, def)] <- lookupCtxtName x (gamma defs)
                       | ns => ambiguousName fc x (map fst ns)
-                 whenJust !(checkVisibility defs fc def) throw
+                 whenJust (checkVisibility defs fc def) throw
                  when (not $ onLHS elabMode) $
                    checkDeprecation fc def
                  rigSafe (multiplicity def) rigc
@@ -84,7 +84,7 @@ getVarType elabMode rigc nest env fc x
                              tm = nestedTerm app fc nt in
                              do let ty = ndef.type
                                 let gty = GlueClosed env (getArgs tm) ty
-                                whenJust !(checkVisibility defs fc ndef) throw
+                                whenJust (checkVisibility defs fc ndef) throw
                                 logGlue "elab" 5 ("Type of " ++ show n') gty
                                 logTerm "elab" 5 ("Expands to") tm
                                 pure (tm, gty)

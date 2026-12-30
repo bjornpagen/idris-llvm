@@ -80,38 +80,47 @@ decidePhaseLe PhPostMemory b           = fromMemory b
 decidePhaseLe PhPostTRMC   b           = fromTRMC b
 decidePhaseLe PhPostFrames b           = fromFrames b
 
-||| Non-empty phase window `[minPh, maxPh]` with ordering proved by construction.
+||| Non-empty phase window `[minPh, maxPh]` with ordering and upper-bound
+||| endpoints proved by construction so phase monotonicity never enumerates ops.
 public export
 record PhaseWindow where
   constructor MkPhaseWindow
   minPh   : Phase
   maxPh   : Phase
   0 valid : PhaseLe minPh maxPh
+  0 endOk : Either (maxPh = PhPreDefunc) (Either (maxPh = PhPostArrays) (maxPh = PhPostFrames))
 
 public export
 winAll : PhaseWindow
 winAll = MkPhaseWindow PhPreDefunc PhPostFrames
   (PhStep StepDefunc (PhStep StepArrays (PhStep StepMemory (PhStep StepTRMC (PhStep StepFrames PhRefl)))))
+  (Right (Right Refl))
 
 public export
 winPreDefunc : PhaseWindow
-winPreDefunc = MkPhaseWindow PhPreDefunc PhPreDefunc PhRefl
+winPreDefunc = MkPhaseWindow PhPreDefunc PhPreDefunc PhRefl (Left Refl)
 
 public export
 winPreMemory : PhaseWindow
-winPreMemory = MkPhaseWindow PhPreDefunc PhPostArrays (PhStep StepDefunc (PhStep StepArrays PhRefl))
+winPreMemory = MkPhaseWindow PhPreDefunc PhPostArrays
+  (PhStep StepDefunc (PhStep StepArrays PhRefl))
+  (Right (Left Refl))
 
 public export
 winPostMemory : PhaseWindow
-winPostMemory = MkPhaseWindow PhPostMemory PhPostFrames (PhStep StepTRMC (PhStep StepFrames PhRefl))
+winPostMemory = MkPhaseWindow PhPostMemory PhPostFrames
+  (PhStep StepTRMC (PhStep StepFrames PhRefl))
+  (Right (Right Refl))
 
 public export
 winPostTRMC : PhaseWindow
-winPostTRMC = MkPhaseWindow PhPostTRMC PhPostFrames (PhStep StepFrames PhRefl)
+winPostTRMC = MkPhaseWindow PhPostTRMC PhPostFrames
+  (PhStep StepFrames PhRefl)
+  (Right (Right Refl))
 
 public export
 winPostFrames : PhaseWindow
-winPostFrames = MkPhaseWindow PhPostFrames PhPostFrames PhRefl
+winPostFrames = MkPhaseWindow PhPostFrames PhPostFrames PhRefl (Right (Right Refl))
 
 ||| Earliest pipeline phase admitting each `AllocKind` (`AllocCaf` starts at `PhPostArrays`).
 public export

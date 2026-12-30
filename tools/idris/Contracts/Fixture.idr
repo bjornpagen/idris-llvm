@@ -4,6 +4,7 @@ module Contracts.Fixture
 
 import Contracts.Check
 import Contracts.Process
+import Data.Buffer
 import Data.List1
 import Data.Maybe
 import Data.String
@@ -11,6 +12,7 @@ import Language.JSON
 import Manifest
 import System
 import System.Directory
+import System.File.Buffer
 
 %default covering
 
@@ -64,20 +66,37 @@ libraries budget tools dir tmp = do
       Right more <- install lib version fs | Left e => pure (Left e)
       pure (Right (["--package-path", pfx ++ version] ++ flags ++ more))
 
-runCases : Tools -> Budget -> String -> List (String, String) -> IO Outcome
+writeBytes : String -> List Bits8 -> IO (Either String ())
+writeBytes path bs = do
+  let n = cast (length bs)
+  Just buf <- newBuffer n | Nothing => pure (Left ("cannot allocate stdin buffer for " ++ path))
+  let fill : Int -> List Bits8 -> IO ()
+      fill _ [] = pure ()
+      fill i (b :: rest) = do setBits8 buf i b; fill (i + 1) rest
+  fill 0 bs
+  Right () <- writeBufferToFile path buf n
+    | Left (err, _) => pure (Left (path ++ ": " ++ show err))
+  pure (Right ())
+
+runCases : Tools -> Budget -> String -> List CaseSpec -> IO Outcome
 runCases tools budget tmp [] = pure (Passed "")
-runCases tools budget tmp ((name, dir) :: cases) = do
-  let label = "case " ++ name
-  input <- firstExists [dir ++ "/stdin"]
+runCases tools budget tmp (spec :: cases) = do
+  let label = "case " ++ spec.name
+  Right input <- case spec.input of
+    Just rawBytes => do
+      let p = tmp ++ "/stdin"
+      Right () <- writeBytes p rawBytes | Left err => pure (Left (Failed (label ++ ": " ++ err)))
+      pure (Right p)
+    Nothing => pure (Right (fromMaybe "/dev/null" spec.inputFile))
+    | Left e => pure e
   -- A relational oracle gets the actual compiler, flags and private executable.
   -- Its exit, output and deadline obey exactly the ordinary case contract.
-  let oracle = dir ++ "/verify"
-  args <- if !(exists oracle) then pure (["sh", oracle, tools.compiler] ++ tools.flags)
-                              else pure [tmp ++ "/prog"]
-  Right res <- invoke budget label tmp (fromMaybe "/dev/null" input)
-               (tmp ++ "/out") (tmp ++ "/err") args
+  let args = case spec.verify of
+        Just oracle => ["sh", oracle, tools.compiler] ++ tools.flags
+        Nothing => [tmp ++ "/prog"]
+  Right res <- invoke budget label tmp input (tmp ++ "/out") (tmp ++ "/err") args
     | Left e => pure e
-  Nothing <- checkCase dir res | Just msg => pure (Failed (label ++ ": " ++ msg))
+  Nothing <- checkSpec spec res | Just msg => pure (Failed (label ++ ": " ++ msg))
   runCases tools budget tmp cases
 
 -- Exit 3 without a declared refusal stays visible in the summary.

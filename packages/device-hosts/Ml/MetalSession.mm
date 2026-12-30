@@ -3,8 +3,10 @@
 // Resident Apple Metal host runtime implementation.
 #include "MetalSession.h"
 
+#include <libproc.h>
 #include <mach/mach.h>
 #include <mach/task_info.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cassert>
@@ -103,23 +105,79 @@ struct CachedPipeline {
   std::string compiler_warnings;
 };
 
+std::expected<id<MTLBuffer>, PlanError> allocateSharedBuffer(
+    id<MTLDevice> dev, uint64_t bytes, uint64_t alignment,
+    const std::string& where, const DeviceInfo& device_info) {
+  const uint64_t alloc_len = std::max<uint64_t>(bytes, 16u);
+  if (alloc_len > device_info.max_buffer_length)
+    return fail("buffer size " + std::to_string(alloc_len) +
+                    " exceeds device maxBufferLength=" +
+                    std::to_string(device_info.max_buffer_length),
+                where, ErrorRule::AllocationFailed,
+                "shard or partition allocations within device maxBufferLength");
+  id<MTLBuffer> buf = [dev newBufferWithLength:static_cast<NSUInteger>(alloc_len)
+                                          options:MTLResourceStorageModeShared];
+  if (!buf)
+    return fail("Metal newBufferWithLength failed (OOM) for " +
+                    std::to_string(alloc_len) + " bytes",
+                where, ErrorRule::AllocationFailed,
+                "reduce working set below recommendedMaxWorkingSetSize");
+  if (!buf.gpuAddress || buf.gpuAddress % alignment != 0u)
+    return fail("Metal buffer does not satisfy the declared alignment",
+                where, ErrorRule::InvalidAlignment,
+                "Use a supported backing alignment");
+  return buf;
+}
+
 }  // namespace
 
 PhysFootprintSample sampleProcessPhysFootprint() {
+  uint64_t cur = 0;
+  uint64_t peak = 0;
   task_vm_info_data_t vm{};
   mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
   if (task_info(mach_task_self(), TASK_VM_INFO,
                 reinterpret_cast<task_info_t>(&vm), &count) == KERN_SUCCESS) {
-    const uint64_t cur = static_cast<uint64_t>(vm.phys_footprint);
-    uint64_t peak = cur;
+    cur = static_cast<uint64_t>(vm.phys_footprint);
+    peak = cur;
 #ifdef TASK_VM_INFO_REV2_COUNT
     if (count >= TASK_VM_INFO_REV2_COUNT) {
       peak = std::max(cur, static_cast<uint64_t>(vm.ledger_phys_footprint_peak));
     }
 #endif
-    return PhysFootprintSample{cur, peak};
   }
-  return {};
+  rusage_info_v4 ru{};
+  if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4,
+                      reinterpret_cast<rusage_info_t*>(&ru)) == 0) {
+    if (cur == 0u) cur = static_cast<uint64_t>(ru.ri_phys_footprint);
+    peak = std::max(peak, static_cast<uint64_t>(ru.ri_lifetime_max_phys_footprint));
+  }
+  return PhysFootprintSample{cur, peak};
+}
+
+struct RingBuffers::Impl {
+  id<MTLDevice> device = nil;
+  uint64_t elem_bytes = 0;
+  std::vector<id<MTLBuffer>> buffers;
+};
+
+RingBuffers::RingBuffers(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+RingBuffers::~RingBuffers() = default;
+RingBuffers::RingBuffers(RingBuffers&&) noexcept = default;
+RingBuffers& RingBuffers::operator=(RingBuffers&&) noexcept = default;
+
+size_t RingBuffers::count() const { return impl_ ? impl_->buffers.size() : 0u; }
+
+std::span<uint8_t> RingBuffers::at(size_t index) {
+  if (!impl_ || index >= impl_->buffers.size()) return {};
+  return {static_cast<uint8_t*>([impl_->buffers[index] contents]),
+          static_cast<size_t>(impl_->elem_bytes)};
+}
+
+std::span<const uint8_t> RingBuffers::at(size_t index) const {
+  if (!impl_ || index >= impl_->buffers.size()) return {};
+  return {static_cast<const uint8_t*>([impl_->buffers[index] contents]),
+          static_cast<size_t>(impl_->elem_bytes)};
 }
 
 struct MetalSession::Impl {
@@ -136,7 +194,7 @@ struct MetalSession::Impl {
   DeviceInfo device_info;
   std::optional<PlanError> fault;
 
-  std::expected<CallMetrics, PlanError> setFault(
+  std::expected<void, PlanError> setFaultVoid(
       std::string what, std::string where, std::string guidance) {
     fault = PlanError{std::move(what), std::move(where), ErrorRule::CommandBufferFailed, std::move(guidance)};
     return std::unexpected(*fault);
@@ -170,18 +228,9 @@ struct MetalSession::Impl {
       const uint64_t alloc_len = bufferLength(pb);
       const std::string where = "phys_buf[" + std::to_string(i) + "](" +
                                 plan.allocations()[pb.member_allocs.front()].id + ")";
-      if (alloc_len > device_info.max_buffer_length)
-        return fail("buffer size " + std::to_string(alloc_len) +
-                        " exceeds device maxBufferLength=" + std::to_string(device_info.max_buffer_length),
-                    where, ErrorRule::AllocationFailed, "shard or partition allocations within device maxBufferLength");
-      id<MTLBuffer> buf = [device newBufferWithLength:static_cast<NSUInteger>(alloc_len)
-                                              options:MTLResourceStorageModeShared];
-      if (!buf)
-        return fail("Metal newBufferWithLength failed (OOM) for " + std::to_string(alloc_len) + " bytes",
-                    where, ErrorRule::AllocationFailed, "reduce working set below recommendedMaxWorkingSetSize");
-      if (!buf.gpuAddress || buf.gpuAddress % pb.alignment != 0u)
-        return fail("Metal buffer does not satisfy the declared alignment",
-                    where, ErrorRule::InvalidAlignment, "Use a supported backing alignment");
+      auto buf_res = allocateSharedBuffer(device, pb.byte_size, pb.alignment, where, device_info);
+      if (!buf_res) return std::unexpected(buf_res.error());
+      id<MTLBuffer> buf = *buf_res;
       ++made;
       total_bytes += alloc_len;
       if (device_info.recommended_max_working_set_bytes &&
@@ -376,6 +425,70 @@ struct MetalSession::Impl {
       scratch = bytes;
     }
     [enc dispatchThreadgroups:grid(launch) threadsPerThreadgroup:block(launch)];
+  }
+
+  void encodePlan(id<MTLComputeCommandEncoder> enc,
+                  const std::vector<KernelDispatch>& dispatches,
+                  Buffers buffers, CallMetrics& metrics) const {
+    uint64_t bound_dynamic_scratch = 0;
+    for (KernelIdx kidx = 0; kidx < plan.kernels().size(); ++kidx) {
+      const auto* launch = std::get_if<LaunchDispatch>(&dispatches[kidx]);
+      if (!launch) {
+        ++metrics.kernels_skipped_empty;
+        continue;
+      }
+      if (metrics.kernel_dispatches && !plan.kernels()[kidx].depends_on.empty())
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+      encode(enc, kidx, buffers, *launch, bound_dynamic_scratch);
+      ++metrics.kernel_dispatches;
+    }
+  }
+
+  template <class EncodeFn>
+  std::expected<void, PlanError> submitBatch(
+      CallMetrics& metrics, bool require_gpu_timestamps, EncodeFn&& encode_fn) {
+    @autoreleasepool {
+      const auto t0 = Clock::now();
+      id<MTLCommandBuffer> cb = [queue commandBuffer];
+      id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+      if (!enc)
+        return setFaultVoid(
+            cb ? "Metal computeCommandEncoder returned nil"
+               : "Metal commandBuffer allocation returned nil",
+            "MetalSession::execute", "verify the queue and command buffer");
+
+      encode_fn(enc);
+      [enc endEncoding];
+      [cb commit];
+      ++metrics.command_buffers_submitted;
+      [cb waitUntilCompleted];
+      ++metrics.cpu_waits;
+      metrics.host_wall_ms = elapsed(t0);
+
+      if (cb.status != MTLCommandBufferStatusCompleted) {
+        std::string msg = "MTLCommandBuffer failed with status=" +
+                          std::to_string(static_cast<int>(cb.status));
+        if (cb.error) msg += " (" + nsErrText(cb.error, "") + ")";
+        return setFaultVoid(std::move(msg), "plan." + plan.name(),
+                            "discard the session and inspect GPU fault and buffer bounds");
+      }
+
+      const double gpu_start = cb.GPUStartTime;
+      const double gpu_end = cb.GPUEndTime;
+      if (gpu_start > 0.0 && gpu_end > gpu_start) {
+        metrics.gpu_start_s = gpu_start;
+        metrics.gpu_end_s = gpu_end;
+        metrics.gpu_completed_ms = (gpu_end - gpu_start) * 1000.0;
+      }
+      if (require_gpu_timestamps && metrics.kernel_dispatches &&
+          (!(metrics.gpu_completed_ms > 0) || !std::isfinite(metrics.gpu_completed_ms)))
+        return setFaultVoid("completed dispatch has no valid GPU timestamps",
+                            "MetalSession::execute",
+                            "refused before copying outputs; discard this session");
+      if (metrics.kernel_dispatches)
+        metrics.dispatch_ordinal = next_dispatch_ordinal++;
+      return {};
+    }
   }
 };
 
@@ -624,55 +737,10 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
         return std::holds_alternative<LaunchDispatch>(d); })) {
     metrics.kernels_skipped_empty = impl_->plan.kernels().size();
   } else {
-    @autoreleasepool {
-      id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
-      id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-      if (!enc)
-        return impl_->setFault(
-            cb ? "Metal computeCommandEncoder returned nil" : "Metal commandBuffer allocation returned nil",
-            "MetalSession::execute", "verify the queue and command buffer");
-
-      uint64_t bound_dynamic_scratch = 0;
-      for (KernelIdx kidx = 0; kidx < impl_->plan.kernels().size(); ++kidx) {
-        const auto* launch =
-            std::get_if<LaunchDispatch>(&resolved->per_topo_kernel[kidx]);
-        if (!launch) {
-          ++metrics.kernels_skipped_empty;
-          continue;
-        }
-
-        if (metrics.kernel_dispatches && !plan().kernels()[kidx].depends_on.empty())
-          [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        impl_->encode(enc, kidx, impl_->phys_buffers, *launch, bound_dynamic_scratch);
-        ++metrics.kernel_dispatches;
-      }
-
-      [enc endEncoding];
-      [cb commit];
-      ++metrics.command_buffers_submitted;
-      [cb waitUntilCompleted];
-      ++metrics.cpu_waits;
-
-      if (cb.status != MTLCommandBufferStatusCompleted) {
-        std::string msg = "MTLCommandBuffer failed with status=" + std::to_string(static_cast<int>(cb.status));
-        if (cb.error) msg += " (" + nsErrText(cb.error, "") + ")";
-        return impl_->setFault(std::move(msg), "plan." + impl_->plan.name(),
-                               "discard the session and inspect GPU fault and buffer bounds");
-      }
-
-      const double gpu_start = cb.GPUStartTime;
-      const double gpu_end = cb.GPUEndTime;
-      if (gpu_start > 0.0 && gpu_end > gpu_start) {
-        metrics.gpu_start_s = gpu_start;
-        metrics.gpu_end_s = gpu_end;
-        metrics.gpu_completed_ms = (gpu_end - gpu_start) * 1000.0;
-      }
-      if (metrics.kernel_dispatches && (!(metrics.gpu_completed_ms > 0) || !std::isfinite(metrics.gpu_completed_ms)))
-        return impl_->setFault("completed dispatch has no valid GPU timestamps", "MetalSession::execute",
-                               "refused before copying outputs; discard this session");
-      if (metrics.kernel_dispatches)
-        metrics.dispatch_ordinal = impl_->next_dispatch_ordinal++;
-    }
+    auto r = impl_->submitBatch(metrics, true, [&](id<MTLComputeCommandEncoder> enc) {
+      impl_->encodePlan(enc, resolved->per_topo_kernel, impl_->phys_buffers, metrics);
+    });
+    if (!r) return std::unexpected(r.error());
   }
 
   // 7. Copy requested caller outputs only after completion and timestamp checks succeed.
@@ -686,6 +754,149 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
   metrics.d2h_ms = elapsed(d2h0);
 
   return completed(metrics, wall0);
+}
+
+std::span<uint8_t> MetalSession::residentBuffer(AllocIdx alloc_idx) {
+  if (!impl_ || !impl_->resident_buffers_allocated ||
+      alloc_idx >= impl_->plan.allocations().size()) return {};
+  const AllocSpec& a = impl_->plan.allocations()[alloc_idx];
+  if (a.role == BufferRole::ReadOnlyWeight) return {};
+  const ResolvedAlloc& ra = impl_->plan.resolvedAllocs()[alloc_idx];
+  return {static_cast<uint8_t*>([impl_->phys_buffers[ra.phys_buf_idx] contents]) +
+              ra.phys_byte_offset,
+          static_cast<size_t>(a.byte_size)};
+}
+
+std::span<const uint8_t> MetalSession::residentBuffer(AllocIdx alloc_idx) const {
+  if (!impl_ || !impl_->resident_buffers_allocated ||
+      alloc_idx >= impl_->plan.allocations().size()) return {};
+  const AllocSpec& a = impl_->plan.allocations()[alloc_idx];
+  const ResolvedAlloc& ra = impl_->plan.resolvedAllocs()[alloc_idx];
+  return {static_cast<const uint8_t*>([impl_->phys_buffers[ra.phys_buf_idx] contents]) +
+              ra.phys_byte_offset,
+          static_cast<size_t>(a.byte_size)};
+}
+
+std::expected<CallMetrics, PlanError> MetalSession::executeResident(
+    std::optional<ExtentValues> extents) {
+  if (impl_->fault) return std::unexpected(*impl_->fault);
+  CallMetrics metrics;
+  const ExtentValues ev = extents ? *extents : ExtentValues::forPlan(impl_->plan);
+  const auto resolved = resolvePlanDispatches(impl_->plan, ev);
+  if (!resolved) return std::unexpected(resolved.error());
+  if (auto p = impl_->ensurePrepared(metrics); !p) return std::unexpected(p.error());
+  const auto& allocs = impl_->plan.allocations();
+  for (AllocIdx i = 0; i < allocs.size(); ++i) {
+    if (allocs[i].role == BufferRole::CallerInput && impl_->plan.hasIndexLaw(i) &&
+        !impl_->plan.validPayload(i, residentBuffer(i))) {
+      return fail("invalid indirect indices", allocs[i].id,
+                  ErrorRule::InvalidLayout, "supply checked indices");
+    }
+  }
+  if (std::ranges::none_of(resolved->per_topo_kernel, [](const auto& d) {
+        return std::holds_alternative<LaunchDispatch>(d); })) {
+    metrics.kernels_skipped_empty = impl_->plan.kernels().size();
+  } else {
+    auto r = impl_->submitBatch(metrics, false, [&](id<MTLComputeCommandEncoder> enc) {
+      impl_->encodePlan(enc, resolved->per_topo_kernel, impl_->phys_buffers, metrics);
+    });
+    if (!r) return std::unexpected(r.error());
+  }
+  const auto fp = sampleProcessPhysFootprint();
+  metrics.phys_footprint_bytes = fp.current_bytes;
+  metrics.phys_footprint_peak_bytes = fp.lifetime_peak_bytes;
+  return metrics;
+}
+
+std::expected<RingBuffers, PlanError> MetalSession::allocateBuffers(
+    AllocIdx alloc_idx, size_t count) const {
+  if (impl_->fault) return std::unexpected(*impl_->fault);
+  if (alloc_idx >= impl_->plan.allocations().size() || count == 0u)
+    return fail("invalid allocation index or zero buffer count",
+                "MetalSession::allocateBuffers", ErrorRule::UnknownReference,
+                "supply a valid AllocIdx and count >= 1");
+  const AllocSpec& a = impl_->plan.allocations()[alloc_idx];
+  const ResolvedAlloc& ra = impl_->plan.resolvedAllocs()[alloc_idx];
+  if (ra.is_alias)
+    return fail("cannot allocate pool from alias allocation",
+                "alloc." + a.id, ErrorRule::InvalidLayout,
+                "allocate from a non-aliased root allocation");
+  const uint64_t align = std::max<uint64_t>(
+      a.alignment, impl_->plan.physicalBuffers()[ra.phys_buf_idx].alignment);
+  auto ring = std::make_unique<RingBuffers::Impl>();
+  ring->device = impl_->device;
+  ring->elem_bytes = a.byte_size;
+  ring->buffers.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    auto buf = allocateSharedBuffer(
+        impl_->device, a.byte_size, align,
+        "ring[" + std::to_string(i) + "](" + a.id + ")", impl_->device_info);
+    if (!buf) return std::unexpected(buf.error());
+    ring->buffers.push_back(*buf);
+  }
+  return RingBuffers(std::move(ring));
+}
+
+std::expected<CallMetrics, PlanError> MetalSession::executeRing(
+    AllocIdx ring_alloc, const RingBuffers& ring, size_t rotation,
+    AllocIdx output_alloc, const RingBuffers& outputs, size_t output_idx) {
+  if (impl_->fault) return std::unexpected(*impl_->fault);
+  CallMetrics metrics;
+  if (auto p = impl_->ensurePrepared(metrics); !p) return std::unexpected(p.error());
+  const auto& allocs = impl_->plan.allocations();
+  const auto& ras = impl_->plan.resolvedAllocs();
+  if (impl_->plan.kernels().size() != 1u)
+    return fail("executeRing requires a single-kernel plan",
+                "MetalSession::executeRing", ErrorRule::InvalidLayout,
+                "use execute() for multi-kernel plans");
+  if (ring_alloc >= allocs.size() || output_alloc >= allocs.size() || ring_alloc == output_alloc)
+    return fail("invalid ring or output allocation index",
+                "MetalSession::executeRing", ErrorRule::UnknownReference,
+                "supply distinct valid AllocIdx values");
+  const ResolvedAlloc& ra_ring = ras[ring_alloc];
+  const ResolvedAlloc& ra_out = ras[output_alloc];
+  if (ra_ring.is_alias || ra_out.is_alias || ra_ring.phys_buf_idx == ra_out.phys_buf_idx)
+    return fail("ring and output allocations must be distinct physical roots",
+                "MetalSession::executeRing", ErrorRule::InvalidLayout,
+                "use non-aliased root allocations");
+  if (!ring.impl_ || ring.impl_->device != impl_->device || ring.impl_->buffers.empty() ||
+      ring.impl_->elem_bytes != allocs[ring_alloc].byte_size ||
+      !outputs.impl_ || outputs.impl_->device != impl_->device ||
+      output_idx >= outputs.impl_->buffers.size() ||
+      outputs.impl_->elem_bytes != allocs[output_alloc].byte_size)
+    return fail("ring or output buffer pool does not match allocation",
+                "MetalSession::executeRing", ErrorRule::CallerBufferMismatch,
+                "allocate RingBuffers via MetalSession::allocateBuffers");
+  if (allocs[ring_alloc].role == BufferRole::ReadOnlyWeight ||
+      allocs[output_alloc].role != BufferRole::CallerOutput)
+    return fail("invalid allocation roles for ring execution",
+                "MetalSession::executeRing", ErrorRule::ReadOnlyWriteViolation,
+                "bind ring to CallerInput and output to CallerOutput");
+
+  const auto resolved = resolvePlanDispatches(
+      impl_->plan, ExtentValues::forPlan(impl_->plan));
+  if (!resolved) return std::unexpected(resolved.error());
+  const auto* launch = std::get_if<LaunchDispatch>(&resolved->per_topo_kernel.front());
+  if (!launch) {
+    metrics.kernels_skipped_empty = 1u;
+  } else {
+    std::vector<id<MTLBuffer>> bufs = impl_->phys_buffers;
+    bufs[ra_out.phys_buf_idx] = outputs.impl_->buffers[output_idx];
+    const size_t n = ring.impl_->buffers.size();
+    auto r = impl_->submitBatch(metrics, false, [&](id<MTLComputeCommandEncoder> enc) {
+      uint64_t bound_dynamic_scratch = 0;
+      for (size_t layer = 0; layer < n; ++layer) {
+        bufs[ra_ring.phys_buf_idx] = ring.impl_->buffers[(layer + rotation) % n];
+        impl_->encode(enc, 0, bufs, *launch, bound_dynamic_scratch);
+        ++metrics.kernel_dispatches;
+      }
+    });
+    if (!r) return std::unexpected(r.error());
+  }
+  const auto fp = sampleProcessPhysFootprint();
+  metrics.phys_footprint_bytes = fp.current_bytes;
+  metrics.phys_footprint_peak_bytes = fp.lifetime_peak_bytes;
+  return metrics;
 }
 
 uint64_t MetalSession::cachedPipelineCount() const {

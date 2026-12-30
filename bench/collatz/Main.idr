@@ -17,15 +17,10 @@ longest n i best at =
   else let s = steps i 0 in
        if s > best then longest n (i + 1) s i else longest n (i + 1) best at
 
-readInt : IO Int
-readInt = go 0
-  where
-    go : Int -> IO Int
-    go acc = do
-      c <- getChar
-      if isDigit c then go (acc * 10 + cast (ord c - 48)) else pure acc
+readInt : Int -> IO Int
+readInt a = do c <- getChar; if isDigit c then readInt (a * 10 + cast (ord c - 48)) else pure a
 
 main : IO ()
 main = do
-  n <- readInt
+  n <- readInt 0
   printLn (longest n 1 0 1)

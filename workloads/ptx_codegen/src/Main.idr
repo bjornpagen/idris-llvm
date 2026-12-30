@@ -56,8 +56,7 @@ checkCase constructed incoming tier wc = do
             && binding.gridRule == launchGridRules spec.launch && binding.staticSharedBytes == spec.staticBill.staticSharedBytes
             && binding.optInDynamicSharedBytes == spec.staticBill.dynamicSharedBytes && binding.tmemCols == spec.staticBill.tmemCols
             && binding.requiresNoFmad == not spec.usesTensorMma) (Left "binding disagrees with selected plan")
-    let contract = checkPtxContract tier wc.expectation spec r.ptxSource
-    case failedItems contract of
+    case filter (not . (.passed)) (checkPtxContract tier wc.expectation spec r.ptxSource) of
       [] => Right ()
       fs => Left (joinBy ", " (map (\f => f.label ++ " " ++ f.detail) fs))
 

@@ -123,9 +123,6 @@ dispatch req = do
   let body = substr 1 (length result) result
   pure $ if isPrefixOf "+" result then Right body else Left (Reported (trim body))
 
-public export
-data TraceMode = Untraced | Traced
-
 ||| Compact numeric subprocess receipt returned by the traced `D`/`T` job
 ||| protocols (zero `argv` or label echo).
 public export

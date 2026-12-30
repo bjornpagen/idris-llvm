@@ -88,119 +88,102 @@ emitLoadM kernel nd indent st0 = do
   iNm <- lookupVarM ready ix
   Right (bindVar nd.nodeId v (emitLine indent ("const " ++ mslType nd.ty ++ " " ++ v ++ " = " ++ bNm ++ "[" ++ iNm ++ "];") ready))
 
-emitStmtM : GpuArtifact p -> UOpNode -> (Nat, MetalControl) -> MetalState ->
-            Either MetalFault (StmtAction MetalState (Nat, MetalControl))
-emitStmtM kernel nd (indent, _) ready = do
+metalCodegenOps : GpuArtifact p -> GpuCodegenOps MetalFault MetalState (Nat, MetalControl) String
+metalCodegenOps kernel =
   let spec = artifactSpec kernel
-      st = if nd.ty == TUnit then bindVar nd.nodeId "0u" ready else ready
-      done = Right . StmtDone
-      bind = \rhs => let v = "v" ++ show nd.nodeId
-                     in bindVar nd.nodeId v (emitLine indent ("const " ++ mslType nd.ty ++ " " ++ v ++ " = " ++ rhs ++ ";") st)
-  if gpuExpression nd then StmtDone <$> emitExpressionM kernel indent nd st else case nd.instr of
-    InstAlloc _ => do b <- mapFst MetalDevice (scratchAt spec nd.nodeId); StmtDone <$> allocateScratch b indent st
-    InstSync FenceThread => done st
-    InstSync ArriveWarp => done (emitLine indent "simdgroup_barrier(mem_flags::mem_threadgroup);" st)
-    InstSync ArriveCta => done (emitLine indent "threadgroup_barrier(mem_flags::mem_threadgroup);" st)
-    InstSync scope => Left (MetalFence nd.nodeId scope)
-    InstShuffle sm => do
-      let [valId, laneId] = nd.src | _ => Left (metalArity nd)
-      lNm <- lookupVarM st laneId
-      vNm <- lookupVarM st valId
-      let k = "uint(" ++ lNm ++ ")"
-          src = case sm of
-            ShflXor  => "simd_lane ^ " ++ k
-            ShflDown => "simd_lane + " ++ k ++ " < 32u ? simd_lane + " ++ k ++ " : simd_lane"
-            ShflUp   => "simd_lane >= " ++ k ++ " ? simd_lane - " ++ k ++ " : simd_lane"
-            _ => k
-      done (bind ("simd_shuffle(" ++ vNm ++ ", ushort(" ++ src ++ "))"))
-    InstLoad => StmtDone <$> emitLoadM kernel nd indent st
-    InstStore => do
-      let [buf, ix, val] = nd.src | _ => Left (metalArity nd)
-      bNm <- lookupVarM st buf
-      iNm <- lookupVarM st ix
-      vNm <- lookupVarM st val
-      done (emitLine indent (bNm ++ "[" ++ iNm ++ "] = " ++ vNm ++ ";") st)
-    InstRange {} => do
-      (binding, ext, body, p0) <- mapFst MetalDevice (plannedRange spec nd)
-      eNm <- lookupVarM st ext
-      let iv = "v" ++ show p0
-          st1 = emitLines indent (rangeHeader spec binding iv eNm) (bindVar p0 iv st)
-      Right (StmtBody st1 body (S indent, Control (RangeExit body) []) (emitLine indent "}"))
-    InstReduce {} => do
-      (red, p0) <- mapFst MetalDevice (plannedReduction spec nd)
-      seed <- lookupVarM st red.seed
-      n <- lookupVarM st red.extent
-      let av = "v" ++ show nd.nodeId
-          iv = "v" ++ show p0
-          decl = mslType red.accTy ++ " " ++ av ++ " = "
-          start = bindVar p0 iv st
-      case dotLoads (indexKernel spec) red of
-        Just (x,y) => do
-          let hdr = decl ++ "::idris_dot(" ++ seed ++ ", " ++ n ++ ", [&](long " ++ iv ++ ") {"
-          a <- emitLoadM kernel x (S indent) (emitLine indent hdr start)
-          b <- emitLoadM kernel y (S indent) a
-          xNm <- lookupVarM b x.nodeId
-          yNm <- lookupVarM b y.nodeId
-          let pair = "return float2(" ++ xNm ++ ", " ++ yNm ++ ");"
-              res = emitLine indent "});" (emitLine (S indent) pair ({callsDot := True} b))
-          done (bindVar nd.nodeId av ({varMap := st.varMap} res))
-        Nothing => do
-          let hdr = (decl ++ seed ++ ";") :: rangeHeader spec (BindSeqLoop False) iv n
-          Right (StmtBody (emitLines indent hdr start) red.bodyId (S indent, Control (ReduceExit red av) [])
-            (\body => bindVar nd.nodeId av ({varMap := st.varMap} (emitLine indent "}" body))))
-    _ => Left (MetalDevice (UnsupportedOp nd.nodeId nd.op))
-
-emitTermM : GpuArtifact p -> RegionNode -> UOpNode -> (Nat, MetalControl) -> MetalState ->
-            Either MetalFault (TermAction MetalState (Nat, MetalControl))
-emitTermM kernel rn term (indent, control) st =
-  let ig = indexKernel (artifactSpec kernel)
-      done = Right . TermDone
-      route = \rid => emitLine indent ("dest_r = " ++ show rid ++ "ul;")
-      finish = \rid, s => if null control.loops && null s.pendingJoins then s else route rid s
-  in case term.instr of
-    InstReturn =>
-      case control.exitTo of
-        KernelExit => case (ig.hasImplicitOut, term.src) of
-          (False, _) => done (emitLine indent "return;" st)
-          (True, [rv]) => do
-            rvNm <- lookupVarM st rv
-            let cond = if usesGrid2 (artifactSpec kernel) then "(gid2.x == 0u && gid2.y == 0u)" else "(gid == 0u)"
-            done (emitLines indent ["if " ++ cond ++ " { out_result[0] = " ++ rvNm ++ "; }", "return;"] st)
-          _ => Left (MetalKernelResult term.nodeId (length term.src))
-        RangeExit rid => done (finish rid st)
-        ReduceExit red rAcc => do
-          let [v] = term.src | _ => Left (MetalReduceResult term.nodeId (length term.src))
-          vNm <- lookupVarM st v
-          done (finish red.bodyId (emitLine indent (rAcc ++ " = " ++ mslCombine red.step rAcc vNm ++ ";") st))
-    InstSwitch arms defR => do
-      let [sc] = term.src | _ => Left (metalArity term)
-      scNm <- lookupVarM st sc
-      let opened = emitLine indent ("switch (" ++ scNm ++ ") {") st
-          armB = \(tgt, keys) =>
-            (emitLine indent "{" . emitLines indent (map (\key => "case " ++ show key ++ ":") keys),
-             tgt, (S indent, control), emitLine indent "} break;")
-          defB = (emitLine indent "default: {", defR, (S indent, control), emitLines indent ["} break;", "}"])
-      Right (TermBranch opened (map armB (gpuArms arms defR) ++ [defB]) id)
-    InstJump dest => do
-      edge <- mapFst MetalDevice (gpuJump ig rn control.loops st.pendingJoins dest term.src)
-      copied <- copyJumpArgsM indent edge.moves st
-      case edge.transfer of
-        EnterLoop =>
-          Right (TermBranch (emitLine indent "do {" copied)
-            [(id, dest, (S indent, {loops := dest :: control.loops} control),
-              emitLine indent ("} while (dest_r == " ++ show dest ++ "ul);"))] id)
-        _ => done (route dest copied)
-    _ => Left (MetalDevice (UnsupportedOp term.nodeId term.op))
+      ig = indexKernel spec
+      route : Nat -> RegionId -> MetalState -> MetalState
+      route ind rid = emitLine ind ("dest_r = " ++ show rid ++ "ul;")
+      finish : Nat -> MetalControl -> RegionId -> MetalState -> MetalState
+      finish ind ctrl rid s = if null ctrl.loops && null s.pendingJoins then s else route ind rid s
+  in MkGpuCodegenOps MetalDevice (\(_, ctrl) => ctrl.loops) (.pendingJoins)
+       (\u => bindVar u "0u")
+       (\nd, (ind, _) => emitExpressionM kernel ind nd)
+       (\b, (ind, _) => allocateScratch b ind)
+       (\uid, scope, (ind, _), st => case scope of
+          ArriveWarp => Right (emitLine ind "simdgroup_barrier(mem_flags::mem_threadgroup);" st)
+          ArriveCta  => Right (emitLine ind "threadgroup_barrier(mem_flags::mem_threadgroup);" st)
+          _          => Left (MetalFence uid scope))
+       (\nd, sm, valId, laneId, (ind, _), st => do
+          lNm <- lookupVarM st laneId
+          vNm <- lookupVarM st valId
+          let k = "uint(" ++ lNm ++ ")"
+              src = case sm of
+                ShflXor  => "simd_lane ^ " ++ k
+                ShflDown => "simd_lane + " ++ k ++ " < 32u ? simd_lane + " ++ k ++ " : simd_lane"
+                ShflUp   => "simd_lane >= " ++ k ++ " ? simd_lane - " ++ k ++ " : simd_lane"
+                _        => k
+              v = "v" ++ show nd.nodeId
+          Right (bindVar nd.nodeId v (emitLine ind ("const " ++ mslType nd.ty ++ " " ++ v ++ " = simd_shuffle(" ++ vNm ++ ", ushort(" ++ src ++ "));") st)))
+       (\nd, _, _, (ind, _) => emitLoadM kernel nd ind)
+       (\_, buf, ix, val, (ind, _), st => do
+          bNm <- lookupVarM st buf; iNm <- lookupVarM st ix; vNm <- lookupVarM st val
+          Right (emitLine ind (bNm ++ "[" ++ iNm ++ "] = " ++ vNm ++ ";") st))
+       (\_, binding, ext, body, p0, (ind, _), st => do
+          eNm <- lookupVarM st ext
+          let iv = "v" ++ show p0
+              st1 = emitLines ind (rangeHeader spec binding iv eNm) (bindVar p0 iv st)
+          Right (StmtBody st1 body (S ind, Control (RangeExit body) []) (emitLine ind "}")))
+       (\nd, red, p0, (ind, _), st => do
+          seed <- lookupVarM st red.seed
+          n <- lookupVarM st red.extent
+          let av = "v" ++ show nd.nodeId
+              iv = "v" ++ show p0
+              decl = mslType red.accTy ++ " " ++ av ++ " = "
+              start = bindVar p0 iv st
+          case dotLoads ig red of
+            Just (x, y) => do
+              let hdr = decl ++ "::idris_dot(" ++ seed ++ ", " ++ n ++ ", [&](long " ++ iv ++ ") {"
+              a <- emitLoadM kernel x (S ind) (emitLine ind hdr start)
+              b <- emitLoadM kernel y (S ind) a
+              xNm <- lookupVarM b x.nodeId; yNm <- lookupVarM b y.nodeId
+              let res = emitLine ind "});" (emitLine (S ind) ("return float2(" ++ xNm ++ ", " ++ yNm ++ ");") ({callsDot := True} b))
+              Right (StmtDone (bindVar nd.nodeId av ({varMap := st.varMap} res)))
+            Nothing => do
+              let hdr = (decl ++ seed ++ ";") :: rangeHeader spec (BindSeqLoop False) iv n
+              Right (StmtBody (emitLines ind hdr start) red.bodyId (S ind, Control (ReduceExit red av) [])
+                (\body => bindVar nd.nodeId av ({varMap := st.varMap} (emitLine ind "}" body)))))
+       (\_, term, (ind, ctrl), st => case ctrl.exitTo of
+          KernelExit => case (ig.hasImplicitOut, term.src) of
+            (False, _) => Right (TermDone (emitLine ind "return;" st))
+            (True, [rv]) => do
+              rvNm <- lookupVarM st rv
+              let cond = if usesGrid2 spec then "(gid2.x == 0u && gid2.y == 0u)" else "(gid == 0u)"
+              Right (TermDone (emitLines ind ["if " ++ cond ++ " { out_result[0] = " ++ rvNm ++ "; }", "return;"] st))
+            _ => Left (MetalKernelResult term.nodeId (length term.src))
+          RangeExit rid => Right (TermDone (finish ind ctrl rid st))
+          ReduceExit red rAcc => do
+            let [v] = term.src | _ => Left (MetalReduceResult term.nodeId (length term.src))
+            vNm <- lookupVarM st v
+            Right (TermDone (finish ind ctrl red.bodyId (emitLine ind (rAcc ++ " = " ++ mslCombine red.step rAcc vNm ++ ";") st))))
+       (\_, sc, grouped, defR, (ind, ctrl), st => do
+          scNm <- lookupVarM st sc
+          let opened = emitLine ind ("switch (" ++ scNm ++ ") {") st
+              armB = \(tgt, keys) =>
+                (emitLine ind "{" . emitLines ind (map (\key => "case " ++ show key ++ ":") keys),
+                 tgt, (S ind, ctrl), emitLine ind "} break;")
+              defB = (emitLine ind "default: {", defR, (S ind, ctrl), emitLines ind ["} break;", "}"])
+          Right (TermBranch opened (map armB grouped ++ [defB]) id))
+       (\dest, edge, (ind, ctrl), st => do
+          copied <- copyJumpArgsM ind edge.moves st
+          case edge.transfer of
+            EnterLoop =>
+              Right (TermBranch (emitLine ind "do {" copied)
+                [(id, dest, (S ind, {loops := dest :: ctrl.loops} ctrl),
+                  emitLine ind ("} while (dest_r == " ++ show dest ++ "ul);"))] id)
+            _ => Right (TermDone (route ind dest copied)))
 
 metalRegionOps : GpuArtifact p -> GpuRegionOps MetalFault MetalState (Nat, MetalControl) String
-metalRegionOps kernel = MkGpuRegionOps
-  MetalDevice (.varMap) (\m, s => { varMap := m } s) (.pendingJoins) (\js, s => { pendingJoins := js } s)
-  (\ids, (ind, _) => demandM kernel ind ids)
-  (\r, (ind, _) => declareM r ind)
-  (emitStmtM kernel) (emitTermM kernel)
-  (\(ind, ctrl) => (S ind, ctrl))
-  (\jid, (ind, _) => emitLine ind ("} if (dest_r == " ++ show jid ++ "ul) {"))
-  (\(ind, _) => emitLine ind "}")
+metalRegionOps kernel =
+  let cg = metalCodegenOps kernel
+  in MkGpuRegionOps
+       MetalDevice (.varMap) (\m, s => { varMap := m } s) (.pendingJoins) (\js, s => { pendingJoins := js } s)
+       (\ids, (ind, _) => demandM kernel ind ids)
+       (\r, (ind, _) => declareM r ind)
+       (lowerGpuStmt cg kernel) (lowerGpuTerm cg kernel)
+       (\(ind, ctrl) => (S ind, ctrl))
+       (\jid, (ind, _) => emitLine ind ("} if (dest_r == " ++ show jid ++ "ul) {"))
+       (\(ind, _) => emitLine ind "}")
 
 record MetalUnit where
   constructor Rendered

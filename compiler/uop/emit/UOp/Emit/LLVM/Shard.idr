@@ -25,7 +25,6 @@ import UOp.Emit.LLVM.Release
 import UOp.Op
 import UOp.Pass.Layout
 import UOp.Pass.STTables
-import UOp.Proofs.Emit.LLVM.Shard
 import UOp.Types
 
 %hide Prelude.(>>)
@@ -233,6 +232,20 @@ record FnRow where
 
 fnRow : SortedSet FnId -> FnGraph -> FnRow
 fnRow rootSet g = MkFnRow (S (length g.regions) + length g.nodes) (isPinnedFn rootSet g) (fnDirectCallees g)
+
+0 twice : Nat -> Nat
+twice Z     = Z
+twice (S k) = S (S (twice k))
+
+0 stkW : List (a, Bool) -> Nat
+stkW []                 = Z
+stkW ((_, False) :: xs) = S (S (stkW xs))
+stkW ((_, True)  :: xs) = S (stkW xs)
+
+0 eqMarkOne : (r, w : Nat) -> twice r + S (S w) = twice (S r) + w
+eqMarkOne r w =
+  rewrite sym (plusSuccRightSucc (twice r) (S w)) in
+  rewrite sym (plusSuccRightSucc (twice r) w) in Refl
 
 markAll : Bound Functions -> STSet FnId s -> (rem : Nat) -> (stk : List (FnId, Bool)) ->
           List FnId -> ST s (Either ShardError (Subset (Nat, List (FnId, Bool))

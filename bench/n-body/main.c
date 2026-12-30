@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-#include <stdio.h>
-static long readInt(void) { long n = 0; int c; while ((c = getchar()) >= '0' && c <= '9') n = n * 10 + (c - '0'); return n; }
+#include "../common.h"
 #include <math.h>
 /* n-body on one core, the same algorithm as Main.idr here, with mutable
    arrays. It follows the game's gcc #1 (Christoph Bauer), the symplectic
@@ -22,7 +21,7 @@ static double energy(void) {
   for (int i = 0; i < 5; i++) for (int j = i + 1; j < 5; j++) { double dx = bs[i].x - bs[j].x, dy = bs[i].y - bs[j].y, dz = bs[i].z - bs[j].z; e -= bs[i].m * bs[j].m / sqrt(dx * dx + dy * dy + dz * dz); }
   return e; }
 int main(void) {
-  long n = readInt();
+  long n = read_int();
   double px = 0, py = 0, pz = 0;
   for (int i = 0; i < 5; i++) { px += bs[i].vx * bs[i].m; py += bs[i].vy * bs[i].m; pz += bs[i].vz * bs[i].m; }
   bs[0].vx = -px / SM; bs[0].vy = -py / SM; bs[0].vz = -pz / SM;

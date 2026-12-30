@@ -1,17 +1,6 @@
 module Main
 
--- Every run-time export of Prelude.Show, each used: show and
--- showPrec at every Show implementation the module provides, at each
--- precedence where it matters (a negative number is bracketed from
--- PrefixMinus on, a constructor application at App, a pair and a list
--- never); the escapes Show Char and Show String write, with the \& that
--- keeps an escape from running into what follows; the constructors of
--- Prec, precCon and Prec's Eq and Ord; showParens, showCon and showArg in
--- implementations of a program's own types, one defining showPrec only
--- (show is the default), one show only (showPrec is the default), one
--- built with MkShow. Show Void is used where a Void cannot arrive. The
--- interface's constructor is compile-time only. Each line is printed so
--- that what it computes is checked.
+-- Every run-time export of Prelude.Show across prelude types, Prec values, escapes, and user types.
 
 import Prelude
 
@@ -23,21 +12,15 @@ spaced (s :: ss) = s ++ " " ++ spaced ss
 line : String -> List String -> IO ()
 line label xs = putStrLn (label ++ ": " ++ spaced xs)
 
--- A value shown at Open, Equal, Dollar, Backtick, a user operator's
--- precedence, PrefixMinus and App.
 precs : List Prec
 precs = [Open, Equal, Dollar, Backtick, User 6, PrefixMinus, App]
 
 atEach : Show a => a -> List String
 atEach x = map (\d => showPrec d x) precs
 
--- A number and its negation, shown with show and at each precedence.
 signed : (Show a, Neg a) => a -> List String
 signed x = show x :: show (negate x) :: atEach x ++ atEach (negate x)
 
--- An expression with an infix operator of its own (at User 6, left
--- associative) and a prefix constructor: showPrec only, so show is the
--- default, showPrec Open.
 data Expr = Lit Int | Add Expr Expr | Neg Expr
 
 Show Expr where
@@ -45,29 +28,22 @@ Show Expr where
   showPrec d (Add a b) = showParens (d >= User 6) (showPrec (User 6) a ++ " + " ++ showPrec (User 7) b)
   showPrec d (Neg e) = showCon d "Neg" (showArg e)
 
--- A record shown with show only, so showPrec is the default, show.
 record Point where
   constructor MkPoint
-  px : Int
-  py : Int
+  px, py : Int
 
-Show Point where
-  show p = "<" ++ show (px p) ++ "," ++ show (py p) ++ ">"
+Show Point where show p = "<" ++ show (px p) ++ "," ++ show (py p) ++ ">"
 
--- A wrapper whose implementation is MkShow's record of both methods.
 data Celsius = MkCelsius Double
 
 celsiusShow : Show Celsius
 celsiusShow = MkShow (\(MkCelsius t) => show t ++ "C") (\d, (MkCelsius t) => showCon d "MkCelsius" (showArg t))
 
--- An index that DPair's Show needs at each value of its first component.
 data Tag : Nat -> Type where
   MkTag : (n : Nat) -> Tag n
 
-Show (Tag n) where
-  showPrec d (MkTag k) = showCon d "MkTag" (showArg k)
+Show (Tag n) where showPrec d (MkTag k) = showCon d "MkTag" (showArg k)
 
--- Show Void, reached only in a branch no value takes.
 noVoid : Either Void Int -> String
 noVoid = either show show
 
@@ -75,8 +51,8 @@ main : IO ()
 main = do
   line "Int" (signed (the Int 42) ++ [show (the Int 9223372036854775807), show (the Int (-9223372036854775808))])
   line "Integer" (signed (the Integer 123456789012345678901234567890))
-  line "Integer at 2^62" [ show (the Integer 4611686018427387904), show (the Integer (-4611686018427387905))
-                         , showPrec App (the Integer (-4611686018427387904)), showPrec App (the Integer 4611686018427387903) ]
+  line "Integer at 2^62" [show (the Integer 4611686018427387904), show (the Integer (-4611686018427387905)),
+                          showPrec App (the Integer (-4611686018427387904)), showPrec App (the Integer 4611686018427387903)]
   line "Int8" (signed (the Int8 127) ++ [show (the Int8 (-128))])
   line "Int16" (signed (the Int16 32767) ++ [show (the Int16 (-32768))])
   line "Int32" (signed (the Int32 2147483647) ++ [show (the Int32 (-2147483648))])
@@ -85,14 +61,14 @@ main = do
   line "Bits16" (show (the Bits16 65535) :: atEach (the Bits16 7))
   line "Bits32" (show (the Bits32 4294967295) :: atEach (the Bits32 7))
   line "Bits64" (show (the Bits64 18446744073709551615) :: atEach (the Bits64 7))
-  line "Double" (signed (the Double 2.5) ++ [show (the Double 0.1), show (the Double 1.0e100), show (the Double 0.0)]
-                 ++ [ show (the Double (-0.0)), showPrec App (the Double (-0.0)), show (the Double (1.0 / 0.0))
-                    , showPrec App (the Double (-1.0 / 0.0)), showPrec App (the Double (0.0 / 0.0)) ])
+  line "Double" (signed (the Double 2.5) ++ [show (the Double 0.1), show (the Double 1.0e100), show (the Double 0.0),
+                 show (the Double (-0.0)), showPrec App (the Double (-0.0)), show (the Double (1.0 / 0.0)),
+                 showPrec App (the Double (-1.0 / 0.0)), showPrec App (the Double (0.0 / 0.0))])
   line "Nat" (show (the Nat 0) :: atEach (the Nat 12345678901234567890))
   line "Char" (map show ['a', '\'', '"', '\\', '\a', '\b', '\f', '\n', '\r', '\t', '\v', '\SO', '\DEL', '\0', '\ESC', '\US', ' ', '~', '\128', '\233', '\1234'] ++ atEach 'x')
-  line "String" [ show "plain", show "quote \" and 'tick'", show "tab\tnewline\nbackslash\\"
-                , show (pack ['\SO', 'H']), show (pack ['\SO', 'I']), show (pack ['\233', '1']), show (pack ['\233', 'a'])
-                , show (pack ['\0', '1', '\DEL']), show "", showPrec App "s" ]
+  line "String" [show "plain", show "quote \" and 'tick'", show "tab\tnewline\nbackslash\\",
+                 show (pack ['\SO', 'H']), show (pack ['\SO', 'I']), show (pack ['\233', '1']), show (pack ['\233', 'a']),
+                 show (pack ['\0', '1', '\DEL']), show "", showPrec App "s"]
   line "Bool" (show True :: show False :: atEach True)
   line "Unit" (show () :: atEach ())
   line "Ordering" (map show [LT, EQ, GT] ++ atEach LT)

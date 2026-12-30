@@ -12,8 +12,7 @@ import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
 import public UOp.Pass.Defunc.Graph
-import public UOp.Pass.Defunc.Types
-import UOp.Pass.Inline.Util
+import UOp.Pass.Graph
 import UOp.Pass.Layout
 import UOp.Pass.Borrow
 import UOp.Pass.STTables

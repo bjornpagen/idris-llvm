@@ -76,13 +76,8 @@ myLen (Node _ _ _ _ _ :: xs) r = myLen xs (r + 1)
 myLen (_ :: xs) r = myLen xs r
 myLen [] r = r
 
-readInt : IO Int
-readInt = go 0
-  where
-    go : Int -> IO Int
-    go acc = do
-      c <- getChar
-      if isDigit c then go (acc * 10 + cast (ord c - 48)) else pure acc
+readInt : Int -> IO Int
+readInt a = do c <- getChar; if isDigit c then readInt (a * 10 + cast (ord c - 48)) else pure a
 
 -- The number of True values in the first tree of the list.
 countFirst : List Tree -> Int
@@ -91,6 +86,6 @@ countFirst [] = 0
 
 main : IO ()
 main = do
-  n <- readInt
+  n <- readInt 0
   let trees = makeTree 5 n
   putStrLn (show (myLen trees 0) ++ " " ++ show (countFirst trees))

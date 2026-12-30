@@ -1,82 +1,41 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
 
-//! Static descriptions refer to the compiler's concrete constructor layouts.
-//! All dynamic data are call-local. Use an explicit traversal stack so neither
-//! an input list nor a recursive data type consumes the native stack.
-
 use super::{EXHAUSTED, INVALID, Phase, Str, context, idris_wasm_text, idris_wasm_word};
 use crate::memory::buffer::Buffer;
 use alloc::vec::Vec;
-use core::{
-    alloc::{GlobalAlloc, Layout},
-    mem, ptr, slice,
-};
+use core::{alloc::{GlobalAlloc, Layout}, mem, ptr, slice};
 
 struct Region;
 
 #[global_allocator]
 static REGION: Region = Region;
 
-// Only temporary vectors use this allocator. They share the same lifetime
-// as the decoded cells and output buffer.
 unsafe impl GlobalAlloc for Region {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         assert!(layout.align() <= 8);
         context(|c| c.reserve(layout.size())).unwrap_or(0) as *mut u8
     }
-
     unsafe fn dealloc(&self, _: *mut u8, _: Layout) {}
 }
 
-// The emitter owns all three arrays. Offsets name physical slots, while
-// their order in the array is source order, independent of field packing.
 #[repr(C)]
-struct Shape {
-    kind: usize, // record, optional, sequence, tagged
-    immediate_limit: usize,
-    count: usize,
-    ctors: *const Ctor,
-}
-
+struct Shape { kind: usize, immediate_limit: usize, count: usize, ctors: *const Ctor }
 #[repr(C)]
-struct Ctor {
-    size: usize,
-    count: usize,
-    fields: *const Field,
-}
-
+struct Ctor { size: usize, count: usize, fields: *const Field }
 #[repr(C)]
-struct Field {
-    offset: usize,
-    width: usize,
-    kind: usize, // word, boolean, string, sum, buffer
-    shape: *const Shape,
-}
+struct Field { offset: usize, width: usize, kind: usize, shape: *const Shape }
 
 impl Shape {
     fn ctor(&self, tag: usize) -> Result<&Ctor, u32> {
-        if tag >= self.count {
-            return Err(INVALID);
-        }
-        Ok(unsafe { &*self.ctors.add(tag) })
+        if tag >= self.count { Err(INVALID) } else { Ok(unsafe { &*self.ctors.add(tag) }) }
     }
-
     fn tag(&self, value: usize) -> usize {
-        if value < self.immediate_limit {
-            value
-        } else {
-            unsafe { *((value as *const u32).add(1)) as usize }
-        }
+        if value < self.immediate_limit { value } else { unsafe { *((value as *const u32).add(1)) as usize } }
     }
 }
 
-struct Slot<'a> {
-    field: &'a Field,
-    addr: *mut u8,
-    // Only list tails carry a count. The first cell reads the prefix.
-    remaining: Option<u32>,
-}
+struct Slot<'a> { field: &'a Field, addr: *mut u8, remaining: Option<u32> }
 
 impl Slot<'_> {
     fn read(&self) -> usize {
@@ -84,11 +43,8 @@ impl Slot<'_> {
         unsafe { ptr::copy_nonoverlapping(self.addr, bytes.as_mut_ptr(), self.field.width) };
         usize::from_le_bytes(bytes)
     }
-
     fn write(&self, word: usize) {
-        unsafe {
-            ptr::copy_nonoverlapping(word.to_le_bytes().as_ptr(), self.addr, self.field.width)
-        }
+        unsafe { ptr::copy_nonoverlapping(word.to_le_bytes().as_ptr(), self.addr, self.field.width) }
     }
 }
 
@@ -98,8 +54,6 @@ fn extend(output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), u32> {
     Ok(())
 }
 
-// A list is one count followed by head values. Its tail pointer and the
-// two constructors are entirely private to the module.
 fn list_len(shape: &Shape, mut cell: usize) -> Result<u32, u32> {
     let tail = unsafe { &*shape.ctor(1)?.fields.add(1) };
     let mut n = 0u32;
@@ -111,45 +65,25 @@ fn list_len(shape: &Shape, mut cell: usize) -> Result<u32, u32> {
 }
 
 fn walk<const READ: bool>(root: &Shape, value: &mut usize, out: &mut Vec<u8>) -> Result<(), u32> {
-    let field = Field {
-        offset: 0,
-        width: 8,
-        kind: 3,
-        shape: root,
-    };
+    let field = Field { offset: 0, width: 8, kind: 3, shape: root };
     let mut pending = Vec::new();
     pending.try_reserve(1).map_err(|_| EXHAUSTED)?;
-    pending.push(Slot {
-        field: &field,
-        addr: ptr::from_mut(value).cast(),
-        remaining: None,
-    });
+    pending.push(Slot { field: &field, addr: ptr::from_mut(value).cast(), remaining: None });
     while let Some(slot) = pending.pop() {
-        if READ && let Phase::Failed(code) = context(|c| c.phase) {
-            return Err(code);
-        }
+        if READ && let Phase::Failed(code) = context(|c| c.phase) { return Err(code); }
         let word = if READ { 0 } else { slot.read() };
         match slot.field.kind {
             0 | 1 => {
                 let bytes = slot.field.width;
                 if READ {
-                    let bits = if slot.field.kind == 1 {
-                        1
-                    } else {
-                        8 * bytes as u32
-                    };
-                    slot.write(idris_wasm_word(bits) as usize);
+                    slot.write(idris_wasm_word(if slot.field.kind == 1 { 1 } else { 8 * bytes as u32 }) as usize);
                 } else {
                     extend(out, &word.to_le_bytes()[..bytes])?;
                 }
             }
             2 | 4 => {
                 if READ {
-                    slot.write(if slot.field.kind == 2 {
-                        idris_wasm_text() as usize
-                    } else {
-                        super::idris_wasm_buffer() as usize
-                    });
+                    slot.write(if slot.field.kind == 2 { idris_wasm_text() as usize } else { super::idris_wasm_buffer() as usize });
                 } else {
                     let bytes = if slot.field.kind == 2 {
                         let s = word as *const Str;
@@ -157,12 +91,7 @@ fn walk<const READ: bool>(root: &Shape, value: &mut usize, out: &mut Vec<u8>) ->
                     } else {
                         unsafe { Buffer::payload(word as *const Buffer) }
                     };
-                    extend(
-                        out,
-                        &u32::try_from(bytes.len())
-                            .map_err(|_| EXHAUSTED)?
-                            .to_le_bytes(),
-                    )?;
+                    extend(out, &u32::try_from(bytes.len()).map_err(|_| EXHAUSTED)?.to_le_bytes())?;
                     extend(out, bytes)?;
                 }
             }
@@ -170,26 +99,14 @@ fn walk<const READ: bool>(root: &Shape, value: &mut usize, out: &mut Vec<u8>) ->
                 let shape = unsafe { &*slot.field.shape };
                 let mut remaining = None;
                 let tag = if shape.kind == 2 {
-                    let n = if let Some(n) = slot.remaining {
-                        n
-                    } else if READ {
-                        idris_wasm_word(32) as u32
-                    } else {
-                        let n = list_len(shape, word)?;
-                        extend(out, &n.to_le_bytes())?;
-                        n
-                    };
+                    let n = if let Some(n) = slot.remaining { n }
+                    else if READ { idris_wasm_word(32) as u32 }
+                    else { let n = list_len(shape, word)?; extend(out, &n.to_le_bytes())?; n };
                     remaining = n.checked_sub(1);
                     usize::from(n != 0)
                 } else {
-                    let bytes = match shape.kind {
-                        0 => 0,
-                        1 => 1,
-                        _ => 4,
-                    };
-                    if READ {
-                        idris_wasm_word(bytes * 8) as usize
-                    } else {
+                    let bytes = match shape.kind { 0 => 0, 1 => 1, _ => 4 };
+                    if READ { idris_wasm_word(bytes * 8) as usize } else {
                         let tag = shape.tag(word);
                         extend(out, &tag.to_le_bytes()[..bytes as usize])?;
                         tag
@@ -197,9 +114,7 @@ fn walk<const READ: bool>(root: &Shape, value: &mut usize, out: &mut Vec<u8>) ->
                 };
                 let ctor = shape.ctor(tag)?;
                 let base = if READ {
-                    let cell = if ctor.size == 0 {
-                        tag
-                    } else {
+                    let cell = if ctor.size == 0 { tag } else {
                         let cell = context(|c| c.cell(ctor.size)).ok_or(EXHAUSTED)?;
                         unsafe { (cell as *mut usize).write(1 | (tag << 32)) };
                         cell
@@ -213,8 +128,7 @@ fn walk<const READ: bool>(root: &Shape, value: &mut usize, out: &mut Vec<u8>) ->
                 for i in (0..ctor.count).rev() {
                     let field = unsafe { &*ctor.fields.add(i) };
                     pending.push(Slot {
-                        field,
-                        addr: (base + field.offset) as *mut u8,
+                        field, addr: (base + field.offset) as *mut u8,
                         remaining: if i == 1 { remaining } else { None },
                     });
                 }
@@ -239,12 +153,7 @@ extern "C" fn idris_wasm_write_variant(shape: &Shape, mut value: usize) -> u32 {
     match walk::<false>(shape, &mut value, &mut bytes) {
         Err(code) => code,
         Ok(()) => {
-            context(|c| {
-                c.phase = Phase::Output {
-                    at: bytes.as_ptr() as usize,
-                    count: bytes.len(),
-                }
-            });
+            context(|c| c.phase = Phase::Output { at: bytes.as_ptr() as usize, count: bytes.len() });
             mem::forget(bytes);
             0
         }

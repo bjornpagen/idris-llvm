@@ -15,7 +15,7 @@ import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Body
 import UOp.Pass.Dce
-import UOp.Pass.Inline.Graph
+import UOp.Pass.Graph
 import UOp.Pass.Rewrite.Body
 import UOp.Pass.Tail.Loop
 import UOp.TargetProofs

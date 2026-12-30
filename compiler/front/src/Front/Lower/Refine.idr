@@ -137,22 +137,16 @@ resolveBindings env edges fields = gather (rows fields) (rows (edges ++ map (\(i
 ||| Resolve a source data constructor against a lowered `SumInfo`, mapping
 ||| certified sequence constructors onto their verified `List` carrier constructors.
 public export
-resolveSumCtorProof : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                      FC -> (sinfo : SumInfo) -> (fullC : Name) ->
-                      Core (Either FrontErr (Maybe (Subset (CtorInfo, Name, List Bool) (\r => PlacedCtor sinfo fullC (Builtin.fst r)))))
-resolveSumCtorProof fc sinfo fullC = case placeCtorProof sinfo fullC Nothing of
+resolveSumCtor : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
+                 FC -> SumInfo -> Name -> Core (Either FrontErr (Maybe (CtorInfo, Name, List Bool)))
+resolveSumCtor fc sinfo fullC = case placeCtor sinfo fullC Nothing of
   Just match => ok (Just match)
   Nothing => case !(lookupSequenceCtor fullC) of
     Left rej => failE (refuseSequenceRep fc rej)
     Right Nothing => ok Nothing
-    Right use => case placeCtorProof sinfo fullC use of
+    Right use => case placeCtor sinfo fullC use of
       Just placed => ok (Just placed)
       Nothing => failE (refuseSequenceRep fc (RejMissingCarrier fullC))
-
-public export
-resolveSumCtor : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                 FC -> SumInfo -> Name -> Core (Either FrontErr (Maybe (CtorInfo, Name, List Bool)))
-resolveSumCtor fc sinfo fullC = map (map (\(Element r _) => r)) <$> resolveSumCtorProof fc sinfo fullC
 
 -- Keep sole/tag-checked payload selection in Front.Builder (single source of truth).
 

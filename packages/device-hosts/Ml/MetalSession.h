@@ -96,6 +96,27 @@ struct CallInputs {
   std::vector<BufferDownload> caller_outputs;
 };
 
+// Pooled shared Metal buffers owned by a session for ring rotation or
+// retained per-step outputs.
+class RingBuffers {
+ public:
+  ~RingBuffers();
+  RingBuffers(RingBuffers&&) noexcept;
+  RingBuffers& operator=(RingBuffers&&) noexcept;
+  RingBuffers(const RingBuffers&) = delete;
+  RingBuffers& operator=(const RingBuffers&) = delete;
+
+  size_t count() const;
+  std::span<uint8_t> at(size_t index);
+  std::span<const uint8_t> at(size_t index) const;
+
+ private:
+  friend class MetalSession;
+  struct Impl;
+  explicit RingBuffers(std::unique_ptr<Impl> impl);
+  std::unique_ptr<Impl> impl_;
+};
+
 // Resident Metal execution session for one ValidatedPlan.
 // Owns resident MTLBuffers (allocated once, shared across AliasOf views and
 // DAG-disjoint scratch pools) and compiled pipeline cache (compiled once per
@@ -123,6 +144,28 @@ class MetalSession {
   // uncached pipelines; subsequent calls reuse buffers and pipelines with zero
   // re-allocation, zero re-compilation, and zero weight re-transfer.
   std::expected<CallMetrics, PlanError> execute(const CallInputs& inputs);
+
+  // Direct access to resident buffers once prepare() has succeeded.
+  // Mutable access refuses ReadOnlyWeight allocations.
+  std::span<uint8_t> residentBuffer(AllocIdx alloc_idx);
+  std::span<const uint8_t> residentBuffer(AllocIdx alloc_idx) const;
+
+  // Execute the plan once against already-populated resident buffers (zero
+  // H2D/D2H copies and zero output poisoning). host_wall_ms measures only
+  // command buffer submission through completion.
+  std::expected<CallMetrics, PlanError> executeResident(
+      std::optional<ExtentValues> extents = std::nullopt);
+
+  // Allocate `count` shared Metal buffers sized and aligned for `alloc_idx`.
+  std::expected<RingBuffers, PlanError> allocateBuffers(
+      AllocIdx alloc_idx, size_t count) const;
+
+  // Execute a single-kernel plan `ring.count()` times in one command buffer,
+  // rotating `ring[(layer + rotation) % ring.count()]` into `ring_alloc` and
+  // binding `outputs[output_idx]` into `output_alloc`.
+  std::expected<CallMetrics, PlanError> executeRing(
+      AllocIdx ring_alloc, const RingBuffers& ring, size_t rotation,
+      AllocIdx output_alloc, const RingBuffers& outputs, size_t output_idx);
 
 #ifdef __OBJC__
   // Caller retains the shared buffers and keeps input data stable through

@@ -10,7 +10,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 pins=$root/tools/verify-pins.sh
 
 lock_field() {
-  "$pins" lock "$1" "$2" 2> /dev/null
+  lock_get "$1" "$2" 2> /dev/null || :
 }
 
 # problem CHECK: the error of a verify-pins check, without `error: `.
@@ -102,8 +102,8 @@ for prefix in "$host_prefix" "$checkout_prefix"; do
   done
   echo "${prefix#"$root"/}:${packages:- no packages installed}"
 done
-if [ -f "${llvm_bin%/bin}/provenance.json" ]; then
-  echo "Local LLVM tools: built at $(stamp_field "${llvm_bin%/bin}" llvm_revision)"
+if [ -f "$llvm_prefix/provenance.json" ]; then
+  echo "Local LLVM tools: built at $(stamp_field "$llvm_prefix" llvm_revision)"
   for tool in clang ld.lld opt llc llvm-nm FileCheck \
               not count; do
     case $tool in

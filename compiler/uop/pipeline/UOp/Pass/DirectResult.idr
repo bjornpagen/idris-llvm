@@ -237,7 +237,7 @@ data DirectReturns : (0 src : PassInput hw imports) -> (0 calls : PromotedCalls 
                      (beforeEvidence calls plan.foldSynth)
                      (demandProgram plan.selected)
                      ok
-                     (map (.step) plan.transfers) = Right ()) ->
+                     (map {f=List} (\(MkVerifiedTransfer s) => s) plan.transfers) = Right ()) ->
     DirectReturns src calls plan.selected
 
 export
@@ -281,7 +281,7 @@ certifyRoute calls plan exact ok
           (beforeEvidence calls plan.foldSynth)
           (demandProgram plan.selected)
           ok
-          (map (.step) plan.transfers)) proof cert
+          (map {f=List} (\(MkVerifiedTransfer s) => s) plan.transfers)) proof cert
   _ | Left err = Left err
   _ | Right () = Right (plan.selected ** Routed plan plan.obligations Refl exact ok cert)
 

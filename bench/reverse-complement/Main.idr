@@ -55,22 +55,19 @@ buildComp = do
         fill t (i + 1)
 
 readAll : IO (Buffer, Int)
-readAll = do
-  buf <- alloc 1048576
-  go buf 1048576 0
+readAll = go !(alloc 1048576) 1048576 0
   where
     go : Buffer -> Int -> Int -> IO (Buffer, Int)
     go buf cap len = do
       Right n <- readBufferData stdin buf len (cap - len)
         | Left _ => pure (buf, len)
       let len' = len + n
-      if n == 0 || len' < cap
-        then pure (buf, len')
-        else do
-          let cap' = cap * 2
-          bigger <- alloc cap'
-          copyData buf 0 len' bigger 0
-          go bigger cap' len'
+      if n == 0 || len' < cap then pure (buf, len')
+      else do
+        let cap' = cap * 2
+        bigger <- alloc cap'
+        copyData buf 0 len' bigger 0
+        go bigger cap' len'
 
 rev : Buffer -> Int -> Int -> IO ()
 rev buf i j =

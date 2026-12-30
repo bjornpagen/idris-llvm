@@ -12,31 +12,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
 pub enum Entry {
-    Digest,
-    Direct,
-    Start,
-    Poll,
-    Wait,
-    Request,
-    Cancel,
-    Close,
+    Digest = 0,
+    Direct = 1,
+    Start = 2,
+    Poll = 3,
+    Wait = 4,
+    Request = 5,
+    Cancel = 6,
+    Close = 7,
 }
 
 impl Entry {
-    fn tag(self) -> u8 {
-        match self {
-            Self::Digest => 0,
-            Self::Direct => 1,
-            Self::Start => 2,
-            Self::Poll => 3,
-            Self::Wait => 4,
-            Self::Request => 5,
-            Self::Cancel => 6,
-            Self::Close => 7,
-        }
-    }
-
     fn suffix(self) -> &'static str {
         match self {
             Self::Digest | Self::Direct => "",
@@ -201,12 +189,11 @@ impl SealedContract {
         let mut names = std::collections::BTreeSet::new();
         for call in self.chez_calls() {
             if !names.insert(call.idris.clone()) {
-                return Err(Refusal::new(
+                return RefusalReason::InvalidIdentifier.err(
                     format!("multiple generated bindings for {}", call.idris),
                     &self.module,
-                    RefusalReason::InvalidIdentifier,
                     "choose a distinct import name, including generated owner and result methods",
-                ));
+                );
             }
         }
         Ok(())
@@ -239,11 +226,10 @@ impl SealedContract {
     }
 }
 
-fn mismatch(symbol: &str, what: &str) -> Refusal {
-    Refusal::new(
+fn mismatch<T>(symbol: &str, what: &str) -> Result<T, Refusal> {
+    RefusalReason::AbiMismatch.err(
         what,
         symbol,
-        RefusalReason::AbiMismatch,
         "regenerate the adapter with the pinned compiler and its matching transport",
     )
 }
@@ -255,7 +241,7 @@ impl WrapperVerifyReport {
         let mut exports = BTreeMap::new();
         for w in &self.wrappers {
             if exports.insert(w.symbol_name.as_str(), &w.abi).is_some() {
-                return Err(mismatch(&w.symbol_name, "duplicate wrapper definition"));
+                return mismatch(&w.symbol_name, "duplicate wrapper definition");
             }
         }
         Ok(Wrappers(exports))
@@ -296,7 +282,7 @@ impl Wrappers<'_> {
     pub fn finish(self) -> Result<(), Refusal> {
         match self.0.first_key_value() {
             None => Ok(()),
-            Some((symbol, _)) => Err(mismatch(symbol, "unexpected wrapper definition")),
+            Some((symbol, _)) => mismatch(symbol, "unexpected wrapper definition"),
         }
     }
 
@@ -305,25 +291,25 @@ impl Wrappers<'_> {
         call: &Leaf,
     ) -> Result<(Vec<Transport<NativeScalar>>, Output<NativeScalar>), Refusal> {
         let symbol = &call.symbol;
-        let abi = self
-            .0
-            .remove(symbol.as_str())
-            .ok_or_else(|| mismatch(symbol, "missing wrapper definition"))?;
+        let Some(abi) = self.0.remove(symbol.as_str()) else {
+            return mismatch(symbol, "missing wrapper definition");
+        };
         if !abi.fixed_c || abi.can_unwind || abi.fixed_count != abi.args.len() {
-            return Err(mismatch(symbol, "wrapper must use a fixed non-unwinding C ABI"));
+            return mismatch(symbol, "wrapper must use a fixed non-unwinding C ABI");
         }
         let mut args = abi.args.iter();
-        let inputs = call
+        let Some(inputs) = call
             .args
             .iter()
             .map(|a| a.measure(&mut args))
             .collect::<Option<Vec<_>>>()
             .filter(|_| args.len() == 0)
-            .ok_or_else(|| mismatch(symbol, "wrapper operands disagree with the contract"))?;
-        let output = call
-            .result
-            .measure(&abi.ret)
-            .ok_or_else(|| mismatch(symbol, "wrapper result disagrees with the contract"))?;
+        else {
+            return mismatch(symbol, "wrapper operands disagree with the contract");
+        };
+        let Some(output) = call.result.measure(&abi.ret) else {
+            return mismatch(symbol, "wrapper result disagrees with the contract");
+        };
         Ok((inputs, output))
     }
 
@@ -343,13 +329,13 @@ impl Wrappers<'_> {
                 Scalar(pass) => Ok(NativeOperand::Copy(pass)),
                 Buffer => Ok(NativeOperand::BorrowedSlice),
                 Receipt => Ok(NativeOperand::Receipt),
-                _ => Err(mismatch(&op.symbol, "operand requires a Chez owner")),
+                _ => mismatch(&op.symbol, "operand requires a Chez owner"),
             })
             .collect::<Result<_, _>>()?;
         let result = match ret {
             Output::Unit => NativeResult::Unit,
             Output::Scalar(pass) => NativeResult::Scalar(pass),
-            _ => return Err(mismatch(&op.symbol, "result requires a Chez owner")),
+            _ => return mismatch(&op.symbol, "result requires a Chez owner"),
         };
         Ok((operands, result))
     }
@@ -460,7 +446,7 @@ pub fn imports(
     nat(&mut out, rows.len());
     for row in rows {
         text(&mut out, &row.idris_name);
-        out.push(row.entry.tag());
+        out.push(row.entry as u8);
         out.push(match row.result {
             NativeResult::Unit => 0,
             NativeResult::Scalar(s) => s.tag(),

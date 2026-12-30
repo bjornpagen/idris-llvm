@@ -14,7 +14,7 @@ import UOp.ExtSym
 import UOp.Op
 import UOp.Types
 import UOp.Pass.Layout
-import UOp.Pass.Inline.Graph
+import UOp.Pass.Graph
 import UOp.Pass.STTables
 
 %hide Prelude.(>>)
@@ -128,7 +128,7 @@ buildFnIndexST layouts fg = do
   ok0 <- newSTTable nCap; vc0 <- newSTTable nCap; pr0 <- newSTBitSet nCap
   forEachST fg.nodes (\nd => do
     insertST defs nd.nodeId (Result nd)
-    modifyST byRgn nd.home (\cur => Just (nd :: fromMaybe [] cur))
+    consNatMap byRgn nd.home nd
     whenST (isTrackedLayoutTy nd.ty layouts && not (isImmortalVal nd)) $ do
       setBitST trkNI nd.nodeId
       -- Loads take a credit at execution. A projected value has no
@@ -153,7 +153,7 @@ buildFnIndexST layouts fg = do
         insertST ok0 arg.argId (if arg.argMode == Borrow then VOBorrowed else VOOwned)))
   forEachST (reverse fg.regions) (\rn =>
     unlessST (isIsolatedKind rn.kind) $
-      whenJustST rn.parent (\p => modifyST sCh p (\cur => Just (rn.rgnId :: fromMaybe [] cur))))
+      whenJustST rn.parent (\p => consNatMap sCh p rn.rgnId))
   promotedRef <- newSTRef False
   let index = MkFnIndexST defs rTbl byRgn sCh trkNI ok0 vc0 pr0 nCap rCap rCnt promotedRef
   secureLoansST layouts index fg
@@ -399,7 +399,7 @@ promoteFieldsInScopeST idx scopeRgns candidates scopeSet callMoves beyond promSe
       forTargetsST nd (consNatMap rgnOutTgts r)
       whenST (nd.op == OpCall) (setBitST rgnHasCall nd.home)
       whenJustST (reusableCon nd) (\(sid, ctor) => do
-        modifyST rgnConSums nd.home (\cur => Just (sid :: fromMaybe [] cur))
+        consNatMap rgnConSums nd.home sid
         -- A descendant rebuilding a record from its own fields can reuse
         -- that record even when the surrounding container has a different type.
         forEachST nd.src (\u => do

@@ -244,66 +244,63 @@ foldSTArray : (acc -> Nat -> a -> acc) -> acc -> STArray s n a -> ST s acc
 foldSTArray f z (MkSTArray len slots) = MkST (\st =>
   MkSTRes (unsafePerformIO (fromPrim (foldSlots f slots 0 0 len z))) st)
 
+readAtST : ArrayData a -> Int -> ST s a
+readAtST slots i = MkST (\st => MkSTRes (unsafePerformIO (fromPrim (prim__arrayGet slots i))) st)
+
+writeAtST : ArrayData a -> Int -> a -> ST s ()
+writeAtST slots i v = MkST (\st =>
+  seqUnit (unsafePerformIO (fromPrim (\w => let MkIORes _ w1 = prim__arraySet slots i v w in MkIORes (the Int 0) w1))) st)
+
+modifyAtST : ArrayData a -> Int -> (a -> a) -> ST s ()
+modifyAtST slots i f = MkST (\st =>
+  seqUnit (unsafePerformIO (fromPrim (\w =>
+    let MkIORes x w1 = prim__arrayGet slots i w
+        MkIORes _ w2 = prim__arraySet slots i (f x) w1
+    in MkIORes (the Int 0) w2))) st)
+
 ||| Read slot `i`, proven in bounds by erased witness `ok`.
 export
 readSTArray : STArray s n a -> (i : Nat) -> {auto 0 ok : LT i n} -> ST s a
-readSTArray (MkSTArray _ slots) i = MkST (\st =>
-  MkSTRes (unsafePerformIO (fromPrim (prim__arrayGet slots (cast i)))) st)
+readSTArray (MkSTArray _ slots) i = readAtST slots (cast i)
 
 ||| Write `v` into slot `i`, proven in bounds by erased witness `ok`.
 export
 writeSTArray : STArray s n a -> (i : Nat) -> {auto 0 ok : LT i n} -> a -> ST s ()
-writeSTArray (MkSTArray _ slots) i v = MkST (\st =>
-  seqUnit (unsafePerformIO (fromPrim (\w => let MkIORes _ w1 = prim__arraySet slots (cast i) v w in MkIORes (the Int 0) w1))) st)
+writeSTArray (MkSTArray _ slots) i = writeAtST slots (cast i)
 
 ||| Read slot `i` indexed by `Fin n`.
 export
 readSTArrayFin : STArray s n a -> Fin n -> ST s a
-readSTArrayFin (MkSTArray _ slots) i = MkST (\st =>
-  MkSTRes (unsafePerformIO (fromPrim (prim__arrayGet slots (cast (finToNat i))))) st)
+readSTArrayFin (MkSTArray _ slots) i = readAtST slots (cast (finToNat i))
 
 ||| Write `v` into slot `i` indexed by `Fin n`.
 export
 writeSTArrayFin : STArray s n a -> Fin n -> a -> ST s ()
-writeSTArrayFin (MkSTArray _ slots) i v = MkST (\st =>
-  seqUnit (unsafePerformIO (fromPrim (\w => let MkIORes _ w1 = prim__arraySet slots (cast (finToNat i)) v w in MkIORes (the Int 0) w1))) st)
+writeSTArrayFin (MkSTArray _ slots) i = writeAtST slots (cast (finToNat i))
 
 ||| Bounds-checked read for dynamic `Nat` indices.
 export
 readSTArrayNat : STArray s n a -> Nat -> ST s (Maybe a)
-readSTArrayNat (MkSTArray len slots) i = MkST (\st =>
-  if i < len
-    then MkSTRes (Just (unsafePerformIO (fromPrim (prim__arrayGet slots (cast i))))) st
-    else MkSTRes Nothing st)
+readSTArrayNat (MkSTArray len slots) i =
+  if i < len then map Just (readAtST slots (cast i)) else pureST Nothing
 
 ||| Bounds-checked write for dynamic `Nat` indices; out-of-range writes are
 ||| ignored.
 export
 writeSTArrayNat : STArray s n a -> Nat -> a -> ST s ()
-writeSTArrayNat (MkSTArray len slots) i v = MkST (\st =>
-  if i < len
-    then seqUnit (unsafePerformIO (fromPrim (\w => let MkIORes _ w1 = prim__arraySet slots (cast i) v w in MkIORes (the Int 0) w1))) st
-    else MkSTRes () st)
+writeSTArrayNat (MkSTArray len slots) i v =
+  if i < len then writeAtST slots (cast i) v else pureST ()
 
 ||| Update slot `i` in place with `f`, proven in bounds by erased witness `ok`.
 export
 modifySTArray : STArray s n a -> (i : Nat) -> {auto 0 ok : LT i n} -> (a -> a) -> ST s ()
-modifySTArray (MkSTArray _ slots) i f = MkST (\st =>
-  seqUnit (unsafePerformIO (fromPrim (\w =>
-    let MkIORes x w1 = prim__arrayGet slots (cast i) w
-        MkIORes _ w2 = prim__arraySet slots (cast i) (f x) w1
-    in MkIORes (the Int 0) w2))) st)
+modifySTArray (MkSTArray _ slots) i = modifyAtST slots (cast i)
 
 ||| Bounds-checked in-place update for dynamic `Nat` indices.
 export
 modifySTArrayNat : STArray s n a -> Nat -> (a -> a) -> ST s ()
-modifySTArrayNat (MkSTArray len slots) i f = MkST (\st =>
-  if i < len
-    then seqUnit (unsafePerformIO (fromPrim (\w =>
-           let MkIORes x w1 = prim__arrayGet slots (cast i) w
-               MkIORes _ w2 = prim__arraySet slots (cast i) (f x) w1
-           in MkIORes (the Int 0) w2))) st
-    else MkSTRes () st)
+modifySTArrayNat (MkSTArray len slots) i f =
+  if i < len then modifyAtST slots (cast i) f else pureST ()
 
 ||| Swap slots `i` and `j` in place, total even when `i == j`.
 export
@@ -798,31 +795,29 @@ bitSetCap : STBitSet s -> Nat
 bitSetCap (MkSTBitSet nBits _ _) = nBits
 
 ||| Set bit `b` in O(1); out-of-range indices are ignored.
+%inline
+bitSlot : Nat -> (Int, Bits64)
+bitSlot b = let bw = cast {to = Bits64} b in (cast (prim__shr_Bits64 bw 6), prim__shl_Bits64 1 (prim__and_Bits64 bw 63))
+
 export
 setBitST : STBitSet s -> Nat -> ST s ()
 setBitST (MkSTBitSet nBits _ words) b = MkST (\st =>
-  if b < nBits
-    then let bw = cast {to = Bits64} b
-         in seqUnit (unsafePerformIO (fromPrim (setBitPrim words (cast (prim__shr_Bits64 bw 6)) (prim__shl_Bits64 1 (prim__and_Bits64 bw 63))))) st
-    else MkSTRes () st)
+  if b < nBits then let (wi, m) = bitSlot b in seqUnit (unsafePerformIO (fromPrim (setBitPrim words wi m))) st
+  else MkSTRes () st)
 
 ||| Clear bit `b` in O(1); out-of-range indices are ignored.
 export
 clearBitST : STBitSet s -> Nat -> ST s ()
 clearBitST (MkSTBitSet nBits _ words) b = MkST (\st =>
-  if b < nBits
-    then let bw = cast {to = Bits64} b
-         in seqUnit (unsafePerformIO (fromPrim (clearBitPrim words (cast (prim__shr_Bits64 bw 6)) (prim__shl_Bits64 1 (prim__and_Bits64 bw 63))))) st
-    else MkSTRes () st)
+  if b < nBits then let (wi, m) = bitSlot b in seqUnit (unsafePerformIO (fromPrim (clearBitPrim words wi m))) st
+  else MkSTRes () st)
 
 ||| Test bit `b` in O(1); out-of-range indices return `False`.
 export
 testBitST : STBitSet s -> Nat -> ST s Bool
 testBitST (MkSTBitSet nBits _ words) b = MkST (\st =>
-  if b < nBits
-    then let bw = cast {to = Bits64} b
-         in MkSTRes (unsafePerformIO (fromPrim (testBitPrim words (cast (prim__shr_Bits64 bw 6)) (prim__shl_Bits64 1 (prim__and_Bits64 bw 63))))) st
-    else MkSTRes False st)
+  if b < nBits then let (wi, m) = bitSlot b in MkSTRes (unsafePerformIO (fromPrim (testBitPrim words wi m))) st
+  else MkSTRes False st)
 
 ||| Compute `dst := dst | src` word-by-word in place, masking any bits beyond
 ||| `dst`'s capacity so trailing high bits remain zero.

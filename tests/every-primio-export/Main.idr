@@ -1,22 +1,13 @@
 module Main
 
--- Every run-time export of PrimIO the compiler admits and user code may
--- write, each used: IO's and PrimIO's pure and bind, the
--- conversions between them and a primitive action's result, and the
--- pointers, which are the runtime's handles: the null one, and standard
--- input's, which is not null. Each result is printed so that what it
--- computes is checked.
+-- Every run-time export of PrimIO (io_pure/bind, prim__io_pure/bind, toPrim/fromPrim, pointer casts).
 
 import Prelude
 import System.File
 
--- A primitive action of the program's own, threading the world it is
--- given.
 counted : Int -> PrimIO Int
 counted n w = MkIORes (n * 2) w
 
--- Whether a handle is null, asked of the handle and of a typed pointer
--- cast from it and forgotten again: a cast is the handle itself.
 nullity : AnyPtr -> (Int, Int)
 nullity h =
   let p : Ptr Int = prim__castPtr h

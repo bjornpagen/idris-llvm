@@ -24,7 +24,7 @@ import UOp.Pass.Carrier
 import UOp.Pass.Layout
 import UOp.Pass.OptNotes
 import UOp.Pass.ExpandReuse
-import UOp.Pass.Inline.Graph
+import UOp.Pass.Graph
 import UOp.Pass.STTables
 import public UOp.Pass.Tail.Loop
 import UOp.Pass.Tail.Trmc
@@ -850,21 +850,19 @@ runTailPassWithNotes cfg layouts mod1 = runST (\s => do
           pure $ case extra of
             [] => Right ([] ** DeltaNil)
             _  => Right (reverse extra ** DeltaAdd)
-        walk (f :: fs) = case !(tailGate f) of
-          Reuse _ => do
-            Right (ys ** tl) <- walk fs | Left err => pure (Left err)
-            pure (Right (f :: ys ** DeltaKeep tl))
-          Run edge => do
-            mEdited <- lower f edge
-            case mEdited of
-              Nothing => do
+        walk (f :: fs) = do
+          mEdited <- case !(tailGate f) of
+            Reuse _ => pure Nothing
+            Run edge => lower f edge
+          case mEdited of
+            Nothing => do
+              Right (ys ** tl) <- walk fs | Left err => pure (Left err)
+              pure (Right (f :: ys ** DeltaKeep tl))
+            Just g => case sameSignatureDec g f of
+              No _ => pure (Left (ErrInFunction f.fnName (ErrBadRootRegion g.root)))
+              Yes _ => do
                 Right (ys ** tl) <- walk fs | Left err => pure (Left err)
-                pure (Right (f :: ys ** DeltaKeep tl))
-              Just g => case sameSignatureDec g f of
-                No _ => pure (Left (ErrInFunction f.fnName (ErrBadRootRegion g.root)))
-                Yes _ => do
-                  Right (ys ** tl) <- walk fs | Left err => pure (Left err)
-                  pure (Right (g :: ys ** DeltaReplace tl))
+                pure (Right (g :: ys ** DeltaReplace tl))
     Right (outFns ** delta) <- walk mod1.fns | Left err => pure (Left err)
     end <- readSTRef next
     pure (Right (MkTailOutput end outFns delta, !(readSTRef stats), !(readOptNotesST noteLog))))

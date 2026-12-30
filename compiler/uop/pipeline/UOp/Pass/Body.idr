@@ -45,20 +45,19 @@ planned : (job : Maybe a) -> Verdict (job = Nothing) a
 planned Nothing = Reuse Refl
 planned (Just work) = Run work
 
--- A retained row proves why it can skip the residual check. A replaced row
--- must carry a closed lawful derivation (`BodyLaw ph f g`) over the exact
--- old and new bodies — never signature equality alone. Raw constructors private.
+-- A retained row skips the residual check. A replaced row goes into `pending`
+-- so `checkRevision` verifies it against the module.
 export
-data BodyAction : (0 ph : Phase) -> (0 stable : FnGraph -> Type) -> (0 input : FnGraph) -> Type where
-  Preserve : (0 ok : stable f) -> BodyAction ph stable f
-  Replace  : (g : FnGraph) -> (0 law : BodyLaw ph f g) -> BodyAction ph stable f
+data BodyAction : Type where
+  Preserve : BodyAction
+  Replace  : (g : FnGraph) -> BodyAction
 
 export
-preserveBody : (0 ok : stable f) -> BodyAction ph stable f
+preserveBody : BodyAction
 preserveBody = Preserve
 
 export
-replaceBody : (g : FnGraph) -> (0 law : BodyLaw ph f g) -> BodyAction ph stable f
+replaceBody : (g : FnGraph) -> BodyAction
 replaceBody = Replace
 
 export
@@ -70,55 +69,50 @@ sameSignatureDec : (a, b : FnGraph) -> Dec (graphSignature a = graphSignature b)
 sameSignatureDec a b = decEqFnSig (graphSignature a) (graphSignature b)
 
 ||| Sole checked body walker: edits every verified body inside a `LinkedProof`
-||| directly, preserving unchanged rows without re-checking them and requiring
-||| a `BodyLaw ph` for every replacement. Result aligns directly with `m.fns`.
+||| directly, preserving unchanged rows without re-checking them. Result aligns
+||| directly with `m.fns`.
 export
 editCheckedBodies : {0 ph : Phase} -> {0 imports : RustRegistry} -> {0 m : UIRModule} ->
-                    {0 err : Type} -> {0 stable : FnGraph -> Type} ->
+                    {0 err : Type} ->
                     (lp : LinkedProof ph imports m) ->
                     ((cb : CheckedBody ph (linkedDeclarations lp)) ->
-                       ST s (Either err (BodyAction ph stable (checkedGraph cb)))) ->
-                    ST s (Either err (BodyRevision ph stable m.fns))
+                       ST s (Either err BodyAction)) ->
+                    ST s (Either err (BodyRevision m.fns))
 editCheckedBodies lp visit =
-  replace {p = \fs => ST s (Either err (BodyRevision ph stable fs))} (linkedBodiesGraphs lp)
-      (walk (linkedBodies lp) [] [] (\_, _, rest => rest))
+  replace {p = \fs => ST s (Either err (BodyRevision fs))} (linkedBodiesGraphs lp)
+      (walk (linkedBodies lp))
   where
-    walk : (cbs : List (CheckedBody ph (linkedDeclarations lp))) -> (out, todo : List FnGraph) ->
-           (resume : (xs, ys : List FnGraph) -> BodyEdits ph stable (map UOp.Arena.Body.checkedGraph cbs) xs ys ->
-             BodyEdits ph stable (map UOp.Arena.Body.checkedGraph (linkedBodies lp)) (reverseOnto xs out) (reverseOnto ys todo)) ->
-           ST s (Either err (BodyRevision ph stable (map UOp.Arena.Body.checkedGraph (linkedBodies lp))))
-    walk [] out todo resume =
-      pure (Right (sealRevision (reverse out) (reverse todo) (resume [] [] emptyEdits)))
-    walk (cb :: cbs) out todo resume = do
+    walk : (cbs : List (CheckedBody ph (linkedDeclarations lp))) ->
+           ST s (Either err (BodyRevision (map UOp.Arena.Body.checkedGraph cbs)))
+    walk [] = pure (Right (Revised [] [] DeltaNil))
+    walk (cb :: cbs) = do
       Right action <- visit cb | Left e => pure (Left e)
-      case action of
-        Preserve ok => walk cbs (checkedGraph cb :: out) todo
-          (\xs, ys, rest => resume (checkedGraph cb :: xs) ys (retainEdit ok rest))
-        Replace g law => walk cbs (g :: out) (g :: todo)
-          (\xs, ys, rest => resume (g :: xs) (g :: ys) (replaceEdit law rest))
+      Right (Revised ys todo d) <- walk cbs | Left e => pure (Left e)
+      pure $ Right $ case action of
+        Preserve  => Revised (checkedGraph cb :: ys) todo (DeltaKeep d)
+        Replace g => Revised (g :: ys) (g :: todo) (DeltaReplace d)
 
-||| Sole shared batched add-zero editor for CPU rewrites (05) and GPU
-||| proposals (08), reporting exact input-edge visit and body-rebuild metrics
-||| separately from output node count. Untouched bodies (`[]`) are retained
-||| without re-check or graph copy; touched bodies validate all requests in
-||| O(k) against `cb`, apply ONE graph replacement per touched body, and
-||| sparse-verify via `checkRevision`.
+||| Sole shared batched add-zero editor for CPU rewrites and GPU proposals,
+||| reporting exact input-edge visit and body-rebuild metrics separately from
+||| output node count. Untouched bodies (`[]`) are retained without re-check
+||| or graph copy; touched bodies validate all requests against `cb`, apply
+||| ONE graph replacement per touched body, and sparse-verify via `checkRevision`.
 export
 editAddZeroBatchMeasured :
   {0 imports : RustRegistry} ->
   (ph : Phase) -> (m : UIRModule) -> (lp : LinkedProof ph imports m) ->
   (requestsFor : CheckedBody ph (linkedDeclarations lp) -> List AddZeroRequest) ->
-  Either VerifyError (rev : BodyRevision ph (\_ => ()) m.fns ** (LinkedProof ph imports (revisedModule m rev), BatchEditMetrics))
+  Either VerifyError (rev : BodyRevision m.fns ** (LinkedProof ph imports (revisedModule m rev), BatchEditMetrics))
 editAddZeroBatchMeasured ph m lp requestsFor = do
   (rev, metrics) <- runST $ \s => do
     mRef <- newSTRef {s} emptyBatchMetrics
     res <- editCheckedBodies {s} lp (\cb => case requestsFor cb of
-      [] => pure (Right (preserveBody ()))
+      [] => pure (Right preserveBody)
       reqs => case admitAddZeroBatchMeasured cb reqs of
         Left err => pure (Left (ErrInFunction (checkedGraph cb).fnName err))
         Right measured => do
           modifySTRef mRef (addBatchMetrics measured.metrics)
-          pure (Right (replaceBody measured.edit.after measured.edit.law)))
+          pure (Right (replaceBody measured.after)))
     case res of
       Left err => pure (Left err)
       Right rev => do
@@ -127,14 +121,14 @@ editAddZeroBatchMeasured ph m lp requestsFor = do
   lp' <- checkRevision ph imports m lp rev
   Right (rev ** (lp', metrics))
 
-||| Sole shared batched add-zero editor for CPU rewrites (05) and GPU
-||| proposals (08). Delegates directly to `editAddZeroBatchMeasured`.
+||| Sole shared batched add-zero editor for CPU rewrites and GPU proposals.
+||| Delegates directly to `editAddZeroBatchMeasured`.
 export
 editAddZeroBatch :
   {0 imports : RustRegistry} ->
   (ph : Phase) -> (m : UIRModule) -> (lp : LinkedProof ph imports m) ->
   (requestsFor : CheckedBody ph (linkedDeclarations lp) -> List AddZeroRequest) ->
-  Either VerifyError (rev : BodyRevision ph (\_ => ()) m.fns ** LinkedProof ph imports (revisedModule m rev))
+  Either VerifyError (rev : BodyRevision m.fns ** LinkedProof ph imports (revisedModule m rev))
 editAddZeroBatch ph m lp requestsFor = do
   (rev ** (lp', _)) <- editAddZeroBatchMeasured ph m lp requestsFor
   Right (rev ** lp')

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
 
-use super::{Hooks, Runtime, Launch, Start, batch::Locality, open};
+use super::{Hooks, Launch, Runtime, Start, batch::Locality, open};
 use core::{num::NonZeroU32, ptr::null_mut};
 
 #[repr(C)]
@@ -84,37 +84,33 @@ impl Plan {
         Locality::floating(self.count.get())
     }
 
-    fn discover(request: Request) -> Result<Self, Admission> {
+    fn build(request: Request, tool: bool) -> Result<Self, Admission> {
         let count = request.workers;
         let Some(width) = NonZeroU32::new(count) else {
             return Err(Admission { refusal: 4, ..Admission::default() });
         };
-        if request.reserved != 0 {
+        if !tool && request.reserved != 0 {
             return Err(Admission { requested: count, refusal: 12, ..Admission::default() });
         }
         let capacity = Capacity::measure();
         let mut report = Admission { requested: count, ..capacity.report };
         #[cfg(target_os = "linux")]
-        let placement = capacity.placement.filter(|_| request.placement == 0);
+        let placement = capacity.placement.filter(|_| !tool && request.placement == 0);
         report.refusal = match request.placement {
             0 if count > report.physical => 2,
-            #[cfg(target_vendor = "apple")]
-            0 if count > report.available => 3,
-            0 if report.period_us != 0 && count > report.available => 3,
-            0 | 1 if count < request.minimum => 4,
+            0 if (cfg!(target_vendor = "apple") || report.period_us != 0) && count > report.available => 3,
+            0 | 1 if !tool && count < request.minimum => 4,
             #[cfg(target_os = "linux")]
-            0 if count > 1 && placement.is_none() => 5,
+            0 if !tool && count > 1 && placement.is_none() => 5,
             0 | 1 => 0,
             _ => 1,
         };
         if report.refusal != 0 {
             return Err(report);
         }
-        // Darwin scheduling is advisory. Linux advertises a bound placement
-        // only after every affinity call and worker startup has succeeded.
-        report.placement = request.placement;
+        report.placement = if tool { 2 } else { request.placement };
         #[cfg(target_os = "linux")]
-        if request.placement == 0 && placement.is_none() {
+        if !tool && request.placement == 0 && placement.is_none() {
             report.placement = 2;
         }
         Ok(Self {
@@ -122,31 +118,6 @@ impl Plan {
             report,
             #[cfg(target_os = "linux")]
             placement,
-        })
-    }
-
-    fn discover_tool(workers: u32) -> Result<Self, Admission> {
-        let Some(width) = NonZeroU32::new(workers) else {
-            return Err(Admission { refusal: 4, ..Admission::default() });
-        };
-        let capacity = Capacity::measure();
-        let mut report = Admission { requested: workers, ..capacity.report };
-        report.refusal = if workers > report.physical {
-            2
-        } else if (cfg!(target_vendor = "apple") || report.period_us != 0) && workers > report.available {
-            3
-        } else {
-            0
-        };
-        if report.refusal != 0 {
-            return Err(report);
-        }
-        report.placement = 2;
-        Ok(Self {
-            count: width,
-            report,
-            #[cfg(target_os = "linux")]
-            placement: None,
         })
     }
 
@@ -158,7 +129,7 @@ impl Plan {
 
 /// Check a grant without starting any workers or changing caller affinity.
 pub fn budget(request: Request) -> Result<u32, Admission> {
-    Plan::discover(request).map(|p| p.count.get())
+    Plan::build(request, false).map(|p| p.count.get())
 }
 
 #[unsafe(no_mangle)]
@@ -166,7 +137,7 @@ pub extern "C" fn idris_rt_tool_budget(workers: u32) -> Admission {
     if workers == 0 {
         return Capacity::measure().report;
     }
-    match Plan::discover_tool(workers) {
+    match Plan::build(Request { workers, ..Request::default() }, true) {
         Ok(plan) => Admission { admitted: plan.count.get(), ..plan.report },
         Err(report) => report,
     }
@@ -178,7 +149,7 @@ pub extern "C" fn idris_rt_shard_physical_count() -> u32 {
 }
 
 pub(super) fn start(request: Request, hooks: Hooks, launch: Launch) -> Result<(*mut Runtime, Admission), Admission> {
-    let mut plan = Plan::discover(request)?;
+    let mut plan = Plan::build(request, false)?;
     plan.report.refusal = 6;
     let rt = open(&mut plan, hooks, launch).ok_or(plan.report)?;
     plan.report.refusal = 0;
@@ -187,7 +158,6 @@ pub(super) fn start(request: Request, hooks: Hooks, launch: Launch) -> Result<(*
 }
 
 unsafe fn expose(request: *const Request, hooks: *const Hooks, report: *mut Admission, launch: Option<Launch>) -> *mut Runtime {
-    // A missing native entry must never select a batch.
     let (rt, response) = match launch {
         Some(mode) => start(unsafe { request.as_ref() }.copied().unwrap_or_default(),
                             unsafe { hooks.as_ref() }.copied().unwrap_or_default(), mode),
@@ -209,8 +179,6 @@ pub unsafe extern "C" fn idris_rt_shard_domain(request: *const Request, hooks: *
     unsafe { expose(request, hooks, report, entry.map(Launch::Native)) }
 }
 
-// An embedding caller can dispatch from different threads. Its participation
-// does not grant the runtime authority to bind the calling process to a CPU.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idris_rt_shard_open(workers: u32, hooks: *const Hooks) -> *mut Runtime {
     let request = Request { workers, placement: 1, ..Request::default() };

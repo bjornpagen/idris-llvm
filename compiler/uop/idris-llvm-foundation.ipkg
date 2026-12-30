@@ -17,7 +17,7 @@ modules
   , UOp.Proofs.Alu, UOp.Id
   , UOp.Id.Numbered
   , UOp.Switch, UOp.HashName, UOp.SumIndex
-  , UOp.Arena.Node, UOp.Arena.Graph, UOp.Arena.Builder, UOp.Arena.Lower
+  , UOp.Arena.Node, UOp.Arena.Graph, UOp.Arena.Builder
   , UOp.Arena.Error, UOp.Arena.Index, UOp.Arena.Declare, UOp.Arena.Scope, UOp.Arena.Phase
   , UOp.Arena.Typing, UOp.Arena.Body, UOp.Arena.Edit, UOp.Arena, UOp.Value, UOp.Digits, UOp.Wire, UOp.Contract, UOp.Rust
   , UOp.Props, UOp.Target, UOp.TargetProofs

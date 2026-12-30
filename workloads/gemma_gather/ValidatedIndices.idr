@@ -94,17 +94,6 @@ export
 thaw : (1 snap : FrozenIndices rows n) -> MutableIndices n
 thaw (MkFrozenIndices n buf) = MkMutableIndices n buf
 
-||| Read one entry from a validated snapshot without releasing the proof.
-export
-readFrozenIndex :
-  (1 snap : FrozenIndices rows n) ->
-  Int ->
-  ((1 _ : FrozenIndices rows n) -> Bits32 -> IO a) ->
-  IO a
-readFrozenIndex (MkFrozenIndices n buf) idx k = do
-  v <- primIO (prim__arrayGet buf idx)
-  k (MkFrozenIndices n buf) v
-
 ||| Borrow a scoped, rank-2 read-only view (`ReadOnlyIndices s rows n`) of the
 ||| validated index buffer for kernel execution while retaining linear ownership
 ||| of `FrozenIndices`. Raw mutable `ArrayData Bits32` is never exposed.
@@ -117,16 +106,6 @@ withFrozenReadOnly :
 withFrozenReadOnly (MkFrozenIndices n buf) useRO k = do
   res <- useRO () (MkReadOnlyIndices buf) n (cast n)
   k (MkFrozenIndices n buf) res
-
-||| Release linear ownership of a mutable index buffer at scope end.
-export
-discardMutable : (1 raw : MutableIndices n) -> IO ()
-discardMutable (MkMutableIndices _ _) = pure ()
-
-||| Release linear ownership of a validated index snapshot at scope end.
-export
-discardFrozen : (1 snap : FrozenIndices rows n) -> IO ()
-discardFrozen (MkFrozenIndices _ _) = pure ()
 
 ||| Release linear ownership of a mutable index buffer and run `next`.
 export
@@ -144,14 +123,4 @@ tapMutable : (1 raw : MutableIndices n) -> IO () -> ((1 _ : MutableIndices n) ->
 tapMutable (MkMutableIndices n buf) act k = do
   act
   k (MkMutableIndices n buf)
-
-||| Release a linear mutable buffer and a linear frozen snapshot together.
-export
-discardMutableAndFrozen : (1 raw : MutableIndices n) -> (1 snap : FrozenIndices rows m) -> IO ()
-discardMutableAndFrozen (MkMutableIndices _ _) (MkFrozenIndices _ _) = pure ()
-
-||| Consume a linear frozen snapshot and a linear mutable buffer, returning `v`.
-export
-finishLinear : (1 snap : FrozenIndices rows n) -> (1 raw : MutableIndices m) -> a -> IO a
-finishLinear (MkFrozenIndices _ _) (MkMutableIndices _ _) v = pure v
 

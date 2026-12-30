@@ -7,8 +7,8 @@ IDRIS_LLVM_ROOT=$(cd "$(dirname "$0")/../.." && pwd -P)
 packages=$(echo "${IDRIS_LLVM_DEVICE_PREFIX:?run ./dev devices}"/idris2-*)
 cd "$work"
 cp "$here/Main.idr" "$here/Kernels.idr" "$here/MetalPolicy.idr" .
-step_limit=180 checker_idris --total -p idris-concurrency -p idris-llvm-foundation -p idris-llvm-worker \
-  -p idris-llvm-pipeline -p idris-llvm-emit -p idris-llvm-device -p idris-array-device \
+step_limit=180 checker_idris --total -p idris-concurrency -p idris-llvm-foundation -p idris-llvm-pipeline \
+  -p idris-llvm-worker -p idris-llvm-emit -p idris-llvm-device -p idris-array-device \
   --build-dir "$work/ttc" --output-dir "$work" -o emit Kernels.idr
 cp "$IDRIS_LLVM_HOSTED/exec/idris-llvm_app/libidris2_support.dylib" emit_app/
 IDRIS_LLVM_CHECKER_PREFIX="$checkout_prefix" "$timeout_cmd" 60 ./emit > launches

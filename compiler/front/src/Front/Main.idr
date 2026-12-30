@@ -25,6 +25,7 @@ import Front.Lower
 import Front.Lower.Audit
 import Front.Lower.Call
 import Front.Lower.State
+import Front.Prims.Hooks
 import Idris.Error
 import Idris.Snapshot
 import Idris.Package

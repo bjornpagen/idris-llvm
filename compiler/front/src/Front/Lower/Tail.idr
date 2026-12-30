@@ -507,32 +507,6 @@ emitFusedBind fc h lenv k firstLV b1 runK = do
       bindEnv = LCons firstLV (LCons kLV LNil)
   enterUnitAction fc h (NatSet.insert 0 (NatSet.insert 1 NatSet.empty)) bindEnv b1 runK
 
-0 ExecOut : CheckedWorld -> {0 vs : Scope} -> LocalEnv vs -> Term vs -> Ty -> FnBuilder -> CallDest -> Type
-ExecOut _ _ _ _ _ DestExpr = (UOpId, FnBuilder)
-ExecOut w env tm innerTy b0 DestTail = Subset RegionEnd (\e => TailEnd w env tm (TargetIOReturn innerTy) b0 e)
-
-liftExecTail : {0 w : CheckedWorld} -> {0 vs1, vs2 : Scope} ->
-               {0 env1 : LocalEnv vs1} -> {0 env2 : LocalEnv vs2} ->
-               {0 tm1 : Term vs1} -> {0 tm2 : Term vs2} ->
-               {0 innerTy : Ty} -> {0 b1, b2 : FnBuilder} ->
-               (m : CallDest) ->
-               (0 f : {0 e : RegionEnd} -> (0 inner : TailEnd w env1 tm1 (TargetIOReturn innerTy) b1 e) ->
-                                           TailEnd w env2 tm2 (TargetIOReturn innerTy) b2 e) ->
-               Either FrontErr (ExecOut w env1 tm1 innerTy b1 m) ->
-               Either FrontErr (ExecOut w env2 tm2 innerTy b2 m)
-liftExecTail DestExpr _ r = r
-liftExecTail DestTail f (Left err) = Left err
-liftExecTail DestTail f (Right (Element end p)) = Right (Element end (f p))
-
-chooseExecDest : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} ->
-                 {0 tm : Term vs} -> {0 innerTy : Ty} -> {0 b0 : FnBuilder} ->
-                 (m : CallDest) ->
-                 Core (Either FrontErr (UOpId, FnBuilder)) ->
-                 Core (Either FrontErr (Subset RegionEnd (\e => TailEnd w env tm (TargetIOReturn innerTy) b0 e))) ->
-                 Core (Either FrontErr (ExecOut w env tm innerTy b0 m))
-chooseExecDest DestExpr onExpr _      = onExpr
-chooseExecDest DestTail _      onTail = onTail
-
 mutual
   prepLazyBranch : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> (lenv : LocalEnv vars) -> (tm : Term vars) ->
                    (tgt : LowerTarget) -> (b0 : FnBuilder) -> LowerM {world} (LazyBranch vars, FnBuilder)
@@ -551,7 +525,7 @@ mutual
   runLazyBranch : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> (lenv : LocalEnv vars) ->
                   (br : LazyBranch vars) -> (tgt : LowerTarget) -> (b0 : FnBuilder) -> LowerM {world} RegionEnd
   runLazyBranch cb fc lenv (LBDelayed body) tgt b0 =
-    map (map (\(Element end _) => end)) (lowerTailProof cb fc lenv body tgt b0)
+    Front.Lower.Tail.lowerTail cb fc lenv body tgt b0
   runLazyBranch _ fc _ (LBEager mUid (Just h)) _ b0 = do
     st <- get LSt
     bindL (pure (emitMemoForce (crashLoc st fc) mUid b0)) $ \(fUid, _, b1) =>
@@ -569,180 +543,145 @@ mutual
       let (wU, b2) = emitConst CUnit b1
       in map (liftCallOut m) <$> emitApplyHandleM loc h actU [wU] b2
 
-  lowerExecFallback : {0 world : CheckedWorld} -> (m : CallDest) -> LowerCallbacks world -> FC -> (lenv : LocalEnv vars) ->
-                      (tm : Term vars) -> (innerTy : Ty) -> (b0 : FnBuilder) ->
-                      LowerM {world} (ExecOut world lenv tm innerTy b0 m)
-  lowerExecFallback DestExpr cb fc lenv tm innerTy b0 =
-    runActionClos DestExpr fc innerTy (\ty => lowerExprU cb fc lenv tm ty b0)
-  lowerExecFallback DestTail cb fc lenv tm innerTy b0 =
-    bindL (ensureClosHandle (RuntimeBinder TUnit Owned) innerTy) $ \h =>
-    bindL (lowerExprProof cb fc lenv tm (TClosure h.closId) b0) $ \(Element (actU, b1) actOk) =>
-      case emitConstProof CUnit b1 of
-        Element (wU, b2) wEm =>
-          bindL (pure (emitApplyHandleProof fc h actU [wU] b2)) $ \(Element (resU, b3) appOk) =>
-            ok (Element (YieldValue resU, b3) (TailExecFallback actOk wEm appOk))
+  lowerExecFallback : {0 world : CheckedWorld} -> (m : CallDest) -> LowerCallbacks world -> FC -> LocalEnv vars ->
+                      Term vars -> Ty -> FnBuilder -> LowerM {world} (CallOut m)
+  lowerExecFallback m cb fc lenv tm innerTy b0 =
+    runActionClos m fc innerTy (\ty => lowerExprU cb fc lenv tm ty b0)
 
-  lowerExecForceNonDelay : {0 world : CheckedWorld} -> (m : CallDest) -> LowerCallbacks world -> FC -> (lenv : LocalEnv vars) ->
-                           (tfc : FC) -> (r : LazyReason) -> (inner : Term vars) -> (innerTy : Ty) -> (b0 : FnBuilder) ->
-                           LowerM {world} (ExecOut world lenv (TForce tfc r inner) innerTy b0 m)
+  lowerExecForceNonDelay : {0 world : CheckedWorld} -> (m : CallDest) -> LowerCallbacks world -> FC -> LocalEnv vars ->
+                           FC -> LazyReason -> Term vars -> Ty -> FnBuilder -> LowerM {world} (CallOut m)
   lowerExecForceNonDelay m cb fc lenv tfc r (Local lfc lr idx p) innerTy b0 =
     let forceFallback = lowerExecFallback m cb fc lenv (TForce tfc r (Local lfc lr idx p)) innerTy b0 in
     case lookupLocal idx lenv p of
       VStatic sTm => case unwrapDelayedArg sTm of
         Nothing => forceFallback
-        Just body => liftExecTail m TailForce <$> lowerExecMode m cb fc lenv (weakenClosed lenv body) innerTy b0
+        Just body => lowerExecMode m cb fc lenv (weakenClosed lenv body) innerTy b0
       VStaticCap capTm capVals =>
         peelCapLams lenv (weakenClosed lenv capTm) capVals [] $ \extEnv, bodyTm, _ =>
           case unwrapDelayedArg bodyTm of
             Nothing => forceFallback
-            Just body => liftExecTail m TailForce <$> lowerExecMode m cb fc extEnv body innerTy b0
+            Just body => lowerExecMode m cb fc extEnv body innerTy b0
       _ => forceFallback
   lowerExecForceNonDelay m cb fc lenv tfc r inner innerTy b0 =
     lowerExecFallback m cb fc lenv (TForce tfc r inner) innerTy b0
 
-  lowerExecMode : {0 world : CheckedWorld} -> (m : CallDest) -> LowerCallbacks world -> FC -> (lenv : LocalEnv vars) ->
-                  (tm : Term vars) -> (innerTy : Ty) -> (b0 : FnBuilder) ->
-                  LowerM {world} (ExecOut world lenv tm innerTy b0 m)
+  lowerExecMode : {0 world : CheckedWorld} -> (m : CallDest) -> LowerCallbacks world -> FC -> LocalEnv vars ->
+                  Term vars -> Ty -> FnBuilder -> LowerM {world} (CallOut m)
   lowerExecMode m cb fc lenv (Bind _ x (Let _ rig val ty) sc) innerTy b0 =
     bindL (deferBindLet cb fc lenv rig val ty sc b0) $ \(lv, b1) =>
-      liftExecTail m TailBind <$> lowerExecMode m cb fc (LCons {x} lv lenv) sc innerTy b1
+      lowerExecMode m cb fc (LCons {x} lv lenv) sc innerTy b1
   lowerExecMode m cb fc lenv (Bind _ x (PLet _ rig val ty) sc) innerTy b0 =
     bindL (deferBindLet cb fc lenv rig val ty sc b0) $ \(lv, b1) =>
-      liftExecTail m TailBind <$> lowerExecMode m cb fc (LCons {x} lv lenv) sc innerTy b1
+      lowerExecMode m cb fc (LCons {x} lv lenv) sc innerTy b1
   lowerExecMode m cb fc lenv (Bind _ x (Lam {}) sc) innerTy b0 =
     let (wU, b1) = emitConst CUnit b0 in do
       bodyTm <- fromMaybe sc <$> matchPureReceiptReturn (AtCall (LCons {x} (VRuntime wU TUnit) lenv)) sc
-      chooseExecDest m
-        (lowerExprU cb fc (LCons {x} (VRuntime wU TUnit) lenv) bodyTm innerTy b1)
-        (bindL (lowerTailProof cb fc (LCons {x} (VRuntime wU TUnit) lenv) bodyTm (TargetReturn innerTy) b1) $ \(Element end bodyOk) =>
-          ok (Element end (TailBind bodyOk)))
+      case m of
+        DestExpr => lowerExprU cb fc (LCons {x} (VRuntime wU TUnit) lenv) bodyTm innerTy b1
+        DestTail => Front.Lower.Tail.lowerTail cb fc (LCons {x} (VRuntime wU TUnit) lenv) bodyTm (TargetReturn innerTy) b1
   lowerExecMode m cb fc lenv (TForce tfc r inner) innerTy b0 =
     case unwrapDelayedArg inner of
-      Just body => liftExecTail m TailForce <$> lowerExecMode m cb fc lenv body innerTy b0
+      Just body => lowerExecMode m cb fc lenv body innerTy b0
       Nothing   => lowerExecForceNonDelay m cb fc lenv tfc r inner innerTy b0
   lowerExecMode m cb fc lenv (As _ _ _ pat) innerTy b0 =
-    liftExecTail m TailAs <$> lowerExecMode m cb fc lenv pat innerTy b0
+    lowerExecMode m cb fc lenv pat innerTy b0
   lowerExecMode DestTail _ fc _ (Erased _ Impossible) _ b0 = do
-    st <- get LSt; ok (Element (CrashAt CrashPremiseFalse (crashLoc st fc), b0) (TailImpossible (crashLoc st fc)))
+    st <- get LSt; ok (CrashAt CrashPremiseFalse (crashLoc st fc), b0)
   lowerExecMode m cb fc lenv tm innerTy b0 =
-    case unwindAppProof tm of
-      Element (Bind bfc x (Lam lfc rig info domTy) sc, a :: as) unwound =>
+    case unwindApp tm of
+      (Bind _ x (Lam _ rig _ domTy) sc, a :: as) =>
         bindL (deferBindLet cb fc lenv rig a domTy (foldl (\acc, z => App fc acc z) sc (map weaken as)) b0) $ \(lv, b1) =>
-          liftExecTail m (TailUnwound Refl unwound) <$>
-            lowerExecMode m cb fc (LCons {x} lv lenv) (foldl (\acc, z => App fc acc z) sc (map weaken as)) innerTy b1
-      Element (Local lfc lr idx p, args) unwound =>
+          lowerExecMode m cb fc (LCons {x} lv lenv) (foldl (\acc, z => App fc acc z) sc (map weaken as)) innerTy b1
+      (Local _ _ idx p, args) =>
         case lookupLocal idx lenv p of
           VStatic sTm =>
             let (sh, shArgs) = unwindApp sTm
-            in liftExecTail m (TailUnwound Refl unwound) <$>
-                 lowerExecMode m cb fc lenv (foldl (\acc, z => App fc acc z) (weakenClosed lenv sh) (map (weakenClosed lenv) shArgs ++ args)) innerTy b0
+            in lowerExecMode m cb fc lenv (foldl (\acc, z => App fc acc z) (weakenClosed lenv sh) (map (weakenClosed lenv) shArgs ++ args)) innerTy b0
           VStaticCap capTm capVals =>
             peelCapLams lenv (weakenClosed lenv capTm) capVals args $ \extEnv, bodyTm, wArgs =>
-              liftExecTail m (TailUnwound Refl unwound) <$>
-                lowerExecMode m cb fc extEnv (foldl (\acc, z => App fc acc z) bodyTm wArgs) innerTy b0
-          _ => lowerExecFallback m cb fc lenv tm innerTy b0
-      Element (Ref _ (DataCon _ _) _, _) unwound =>
+              lowerExecMode m cb fc extEnv (foldl (\acc, z => App fc acc z) bodyTm wArgs) innerTy b0
+          _ => fallback
+      (Ref _ (DataCon _ _) _, _) =>
         peelIOWrapper False (AtCall lenv) tm >>= maybe fallback (\fnTm =>
-          liftExecTail m (TailUnwound Refl unwound) <$> lowerExecMode m cb fc lenv fnTm innerTy b0)
-      Element (Ref rfc Func fn, args) unwound => do
+          lowerExecMode m cb fc lenv fnTm innerTy b0)
+      (Ref rfc Func fn, args) => do
         st0 <- get LSt; fullN <- toFullNames fn
         let callFc = pickCallFc st0 fc rfc
         Just binding <- resolveCall st0 fullN | Nothing => fallback
         case binding of
-          Left (_ ** Crash) =>
-            chooseExecDest m
-              (lowerExecFallback DestExpr cb fc lenv tm innerTy b0)
-              (bindL (lowerCrashTailProof cb callFc lenv args {retTy = innerTy} b0) $ \(Element end crashOk) =>
-                ok (Element end (TailExecCrash unwound crashOk)))
+          Left (_ ** Crash) => case m of
+            DestExpr => lowerExecFallback DestExpr cb fc lenv tm innerTy b0
+            DestTail => lowerCrashTail cb callFc lenv args b0
           Left _ => fallback
           Right call => case knownCall call of
             Just (FnControl ctrl) => case ctrl of
               CtrlFromPrim => case args of
-                [_, fnTm] => liftExecTail m (TailUnwound Refl unwound) <$> lowerExecMode m cb callFc lenv fnTm innerTy b0
+                [_, fnTm] => lowerExecMode m cb callFc lenv fnTm innerTy b0
                 _ => fallback
               CtrlToPrim => case args of
-                [_, fnTm] => liftExecTail m (TailUnwound Refl unwound) <$> lowerExecMode m cb callFc lenv fnTm innerTy b0
+                [_, fnTm] => lowerExecMode m cb callFc lenv fnTm innerTy b0
                 _ => fallback
               CtrlIOPure => case args of
-                [_, xTm] =>
-                  chooseExecDest m
-                    (lowerExprU cb callFc lenv xTm innerTy b0)
-                    (bindL (lowerTailProof cb callFc lenv xTm (TargetReturn innerTy) b0) $ \(Element end innerOk) =>
-                      ok (Element end (TailUnwound Refl unwound innerOk)))
+                [_, xTm] => case m of
+                  DestExpr => lowerExprU cb callFc lenv xTm innerTy b0
+                  DestTail => Front.Lower.Tail.lowerTail cb callFc lenv xTm (TargetReturn innerTy) b0
                 _ => fallback
               CtrlIOBind => case args of
-                [t0, t1, act, k] => bindThen unwound False callFc (resultOf fullN [t0, t1]) act k
+                [t0, t1, act, k] => bindThen False callFc (resultOf fullN [t0, t1]) act k
                 _ => fallback
               CtrlIOMap => case args of
-                [t0, t1, fTm, actTm] => bindThen unwound True callFc (resultOf fullN [t0, t1, fTm]) actTm fTm
+                [t0, t1, fTm, actTm] => bindThen True callFc (resultOf fullN [t0, t1, fTm]) actTm fTm
                 _ => fallback
               CtrlIfThenElse => case args of
-                [tyTm, condTm, tTm, fTm] => execIf callFc condTm tTm fTm unwound
+                [_, condTm, tTm, fTm] => execIf callFc condTm tTm fTm
                 _ => fallback
               CtrlEither => case args of
-                [t0, t1, t2, f, g, e] => lowerTwoCtorMode m True unwound cb callFc fullN [t0, t1, t2, f, g] f g e lenv innerTy b0 fallback
+                [t0, t1, t2, f, g, e] => lowerTwoCtorMode m True cb callFc fullN [t0, t1, t2, f, g] f g e lenv innerTy b0 fallback
                 _ => fallback
               CtrlMaybe => case args of
-                [t0, t1, n, j, mTm] => lowerTwoCtorMode m False unwound cb callFc fullN [t0, t1, n, j] n j mTm lenv innerTy b0 fallback
+                [t0, t1, n, j, mTm] => lowerTwoCtorMode m False cb callFc fullN [t0, t1, n, j] n j mTm lenv innerTy b0 fallback
                 _ => fallback
               _ => fallback
             Just (FnHook hook) =>
               if isDirectPrimIOHook hook
-                then runHook unwound callFc call args lenv
+                then runHook callFc call args lenv
                 else fallback
             Just _ => fallback
             Nothing => do
               False <- checksPayload fullN call.callee | True => fallback
-              dispatchExecDef unwound callFc call call.callee.definition
-      Element _ _ => fallback
+              dispatchExecDef callFc call args call.callee.definition
+      _ => fallback
     where
-      fallback : Core (Either FrontErr (ExecOut world lenv tm innerTy b0 m))
+      fallback : Core (Either FrontErr (CallOut m))
       fallback = lowerExecFallback m cb fc lenv tm innerTy b0
 
-      wrapExecYield : {0 rfc : FC} -> {0 fn : Name} -> {0 wArgs : List (Term vars)} -> {0 gd : GlobalDef} ->
-                      (0 unwound : unwindApp tm = (Ref rfc Func fn, wArgs)) -> (decl : Declaration world gd) ->
-                      Core (Either FrontErr (UOpId, FnBuilder)) ->
-                      Core (Either FrontErr (ExecOut world lenv tm innerTy b0 m))
-      wrapExecYield unwound decl act =
-        chooseExecDest m act
-          (bindL act $ \(outU, b1) =>
-            ok (Element (YieldValue outU, b1) (TailFuncCall {decl} unwound (FuncTailYield Refl))))
-
-      execViaPartitioned : {0 rfc : FC} -> {0 fn : Name} -> {0 pArgs : List (Term vars)} ->
-                           (0 unwound : unwindApp tm = (Ref rfc Func fn, pArgs)) ->
-                           FC -> SourceCall world -> List (Term vars) -> List (Term vars) ->
-                           Params -> List RtArg -> Core (Either FrontErr (ExecOut world lenv tm innerTy b0 m))
-      execute : {0 rfc : FC} -> {0 fn : Name} -> {0 eArgs : List (Term vars)} ->
-                (0 unwound : unwindApp tm = (Ref rfc Func fn, eArgs)) ->
-                FC -> (call : SourceCall world) -> List (Term vars) -> FnInfo -> List RtArg ->
-                Core (Either FrontErr (ExecOut world lenv tm innerTy b0 m))
-      bindThen : {0 rfc : FC} -> {0 fn : Name} -> {0 bArgs : List (Term vars)} ->
-                 (0 unwound : unwindApp tm = (Ref rfc Func fn, bArgs)) ->
-                 (isPure : Bool) -> FC -> Core (Maybe ClosedTerm) -> Term vars -> Term vars ->
-                 Core (Either FrontErr (ExecOut world lenv tm innerTy b0 m))
-      dispatchExecDef : {0 rfc : FC} -> {0 fn : Name} -> {dArgs : List (Term vars)} ->
-                        (0 unwound : unwindApp tm = (Ref rfc Func fn, dArgs)) ->
-                        FC -> (call : SourceCall world) -> Def ->
-                        Core (Either FrontErr (ExecOut world lenv tm innerTy b0 m))
-      dispatchExecDef unwound callFc call (ExternDef ar) =
+      execViaPartitioned : FC -> SourceCall world -> List (Term vars) -> List (Term vars) ->
+                           Params -> List RtArg -> Core (Either FrontErr (CallOut m))
+      execute : FC -> SourceCall world -> List (Term vars) -> FnInfo -> List RtArg ->
+                Core (Either FrontErr (CallOut m))
+      bindThen : Bool -> FC -> Core (Maybe ClosedTerm) -> Term vars -> Term vars ->
+                 Core (Either FrontErr (CallOut m))
+      dispatchExecDef : FC -> SourceCall world -> List (Term vars) -> Def ->
+                        Core (Either FrontErr (CallOut m))
+      dispatchExecDef callFc call dArgs (ExternDef ar) =
         let actuals = if ar == S (length dArgs) then dArgs ++ [PrimVal callFc WorldVal] else dArgs
-        in wrapExecYield unwound call.origin (lowerForeign cb callFc call actuals lenv innerTy b0)
-      dispatchExecDef unwound callFc call (ForeignDef _ _) =
-        wrapExecYield unwound call.origin (lowerForeign cb callFc call (dArgs ++ [PrimVal callFc WorldVal]) lenv innerTy b0)
-      dispatchExecDef unwound callFc call (PMDef meta pmArgs body) = do
+        in map (liftCallOut m) <$> lowerForeign cb callFc call actuals lenv innerTy b0
+      dispatchExecDef callFc call dArgs (ForeignDef _ _) =
+        map (liftCallOut m) <$> lowerForeign cb callFc call (dArgs ++ [PrimVal callFc WorldVal]) lenv innerTy b0
+      dispatchExecDef callFc call dArgs (PMDef _ pmArgs body) = do
         let gdef = call.callee
             fullN = declarationName call.origin
         case !(peelIOUnwrapFn (AtCall lenv) fullN dArgs) of
-          Just actTm => liftExecTail m (TailUnwound Refl unwound) <$> lowerExecMode m cb callFc lenv actTm innerTy b0
+          Just actTm => lowerExecMode m cb callFc lenv actTm innerTy b0
           Nothing => case !(matchExecBind fullN gdef lenv dArgs) of
-            Just (aClosed, act, k) => bindThen unwound False callFc (pure (Just aClosed)) act k
+            Just (aClosed, act, k) => bindThen False callFc (pure (Just aClosed)) act k
             Nothing =>
               let ar = length pmArgs in
               if length dArgs == ar then
                   let callNormal = bindL (partitionCallArgs {target=Just gdef} callFc ar gdef dArgs lenv) $ \(params, rtTerms) =>
                                      if !(isUnitStateAction params.result)
-                                       then bindL (cb.cbEnsureFnIO callFc call params lenv dArgs) $ \fnInfo => execute unwound callFc call dArgs fnInfo rtTerms
-                                       else execViaPartitioned unwound callFc call dArgs [] params rtTerms
+                                       then bindL (cb.cbEnsureFnIO callFc call params lenv dArgs) $ \fnInfo => execute callFc call dArgs fnInfo rtTerms
+                                       else execViaPartitioned callFc call dArgs [] params rtTerms
                   in tryUnfoldInlineIO cb callFc lenv fullN gdef pmArgs body dArgs b0 callNormal
                        (\ib => do
                           Just retT <- map restOf <$> typePast False gdef.type dArgs lenv | Nothing => pure Nothing
@@ -752,60 +691,46 @@ mutual
                           canUnfold <- if isJust mFirstOk || facts.inertFormation then pure True else isExecBranchBody ib
                           pure (if canUnfold then Just mFirstOk else Nothing))
                        (\finalEnv, rhsTm, b1 => withInlineCallSite callFc gdef $
-                          chooseExecDest m
-                            (lowerExecMode DestExpr cb callFc finalEnv rhsTm innerTy b1)
-                            (bindL (lowerExecMode DestTail cb callFc finalEnv rhsTm innerTy b1) $ \(Element end innerOk) =>
-                              ok (Element end (TailFuncCall {decl = call.origin} unwound (FuncTailStep innerOk Refl)))))
-              else if S (length dArgs) == ar then
-                chooseExecDest m
-                  (lowerExprU cb callFc lenv (App callFc tm (PrimVal callFc WorldVal)) innerTy b0)
-                  (bindL (lowerTailProof cb callFc lenv (App callFc tm (PrimVal callFc WorldVal)) (TargetReturn innerTy) b0) $ \(Element end innerOk) =>
-                    ok (Element end (TailUnwound Refl unwound innerOk)))
+                          lowerExecMode m cb callFc finalEnv rhsTm innerTy b1)
+              else if S (length dArgs) == ar then case m of
+                DestExpr => lowerExprU cb callFc lenv (App callFc tm (PrimVal callFc WorldVal)) innerTy b0
+                DestTail => Front.Lower.Tail.lowerTail cb callFc lenv (App callFc tm (PrimVal callFc WorldVal)) (TargetReturn innerTy) b0
               else if length dArgs > ar then
                 let (callArgs, extraArgs) = splitAt ar dArgs in
                 bindL (partitionCallArgs callFc ar gdef callArgs lenv) $ \(params, rtTerms) =>
                   case !(unfoldStaticBind callFc gdef rtTerms callArgs extraArgs lenv) of
                     Just nextTm => withInlineCallSite callFc gdef $
-                      liftExecTail m (TailUnwound Refl unwound) <$> lowerExecMode m cb callFc lenv nextTm innerTy b0
-                    Nothing => execViaPartitioned unwound callFc call callArgs extraArgs params rtTerms
+                      lowerExecMode m cb callFc lenv nextTm innerTy b0
+                    Nothing => execViaPartitioned callFc call callArgs extraArgs params rtTerms
               else fallback
       dispatchExecDef _ _ _ _ = fallback
 
-      runHook : {0 ws : Scope} -> {0 rfc : FC} -> {0 fn : Name} -> {0 hArgs : List (Term vars)} ->
-                (0 unwound : unwindApp tm = (Ref rfc Func fn, hArgs)) ->
-                FC -> SourceCall world -> List (Term ws) -> LocalEnv ws ->
-                Core (Either FrontErr (ExecOut world lenv tm innerTy b0 m))
-      runHook unwound loc call args env =
-        wrapExecYield unwound call.origin (lowerHook cb loc call (args ++ [PrimVal loc WorldVal]) env innerTy b0)
+      runHook : {0 ws : Scope} -> FC -> SourceCall world -> List (Term ws) -> LocalEnv ws ->
+                Core (Either FrontErr (CallOut m))
+      runHook loc call args env =
+        map (liftCallOut m) <$> lowerHook cb loc call (args ++ [PrimVal loc WorldVal]) env innerTy b0
 
-      execViaPartitioned unwound loc call callArgs extraArgs params rtTerms =
-        wrapExecYield unwound call.origin
-          (runActionClos DestExpr loc innerTy (\ty => lowerPartitionedPm cb loc call callArgs extraArgs params rtTerms lenv ty b0))
+      execViaPartitioned loc call callArgs extraArgs params rtTerms =
+        map (liftCallOut m) <$>
+          runActionClos DestExpr loc innerTy (\ty => lowerPartitionedPm cb loc call callArgs extraArgs params rtTerms lenv ty b0)
 
-      execIf : {0 rfc : FC} -> {0 fn : Name} -> {0 ifArgs : List (Term vars)} ->
-               FC -> (condTm, tTm, fTm : Term vars) ->
-               (0 unwound : unwindApp tm = (Ref rfc Func fn, ifArgs)) ->
-               Core (Either FrontErr (ExecOut world lenv tm innerTy b0 m))
-      execIf ifc condTm tTm fTm unwound =
-        chooseExecDest m
-          (case (unwrapDelayedArg tTm, unwrapDelayedArg fTm) of
-             (Just ti, Just fi) =>
-               bindL (lowerExprU cb ifc lenv condTm TBool b0) $ \(cUid, b1) =>
-                 cb.cbBranch ifc lenv cUid BooleanChoice innerTy ti fi b1
-             _ => lowerExecFallback DestExpr cb fc lenv tm innerTy b0)
-          (lowerIfThenElseProof cb ifc condTm tTm fTm unwound lenv (TargetIOReturn innerTy) b0)
+      execIf : FC -> Term vars -> Term vars -> Term vars -> Core (Either FrontErr (CallOut m))
+      execIf ifc condTm tTm fTm = case m of
+        DestExpr => case (unwrapDelayedArg tTm, unwrapDelayedArg fTm) of
+          (Just ti, Just fi) =>
+            bindL (lowerExprU cb ifc lenv condTm TBool b0) $ \(cUid, b1) =>
+              cb.cbBranch ifc lenv cUid BooleanChoice innerTy ti fi b1
+          _ => lowerExecFallback DestExpr cb fc lenv tm innerTy b0
+        DestTail => lowerIfThenElse cb ifc condTm tTm fTm lenv (TargetIOReturn innerTy) b0
 
       -- A bare primitive action is fresh. A named or previously shared
       -- thunk still needs its ordinary application and memo protocol.
-      execute unwound loc call callArgs info actuals = do
+      execute loc call callArgs info actuals = do
         let gdef = call.callee
-            ordinary : Core (Either FrontErr (ExecOut world lenv tm innerTy b0 m))
+            ordinary : Core (Either FrontErr (CallOut m))
             ordinary =
-              bindL (lowerRtArgListProof cb loc actuals (map fst info.paramTys) b0) $ \(Element (ids, raw) argsOk) =>
-              chooseExecDest m
-                (finishCall DestExpr {decl = call.origin} {allArgs = eArgs} loc lenv gdef callArgs info ids (TargetIOReturn innerTy) raw argsOk)
-                (bindL (finishCall DestTail {decl = call.origin} {allArgs = eArgs} loc lenv gdef callArgs info ids (TargetIOReturn innerTy) raw argsOk) $ \(Element end callOk) =>
-                  ok (Element end (TailFuncCall {decl = call.origin} unwound callOk)))
+              bindL (lowerRtArgList cb loc actuals (map fst info.paramTys) b0) $ \(ids, raw) =>
+                finishCall m loc lenv gdef callArgs info ids (TargetIOReturn innerTy) raw
         case (actuals, info.paramTys) of
           ([RtExpr env action], [_]) => do
             let (Ref refFc Func n, supplied) = unwindApp action | _ => ordinary
@@ -813,17 +738,14 @@ mutual
             st <- get LSt
             Just RunAction <- pure (SortedMap.lookup info.fnId st.actionFlows) | _ => ordinary
             Just primCall <- primitiveAction st n supplied env | _ => ordinary
-            runHook unwound (pickCallFc st loc refFc) primCall supplied env
+            runHook (pickCallFc st loc refFc) primCall supplied env
           ([RtExpr env action, RtExpr scope (TDelay _ _ ty next)], [(_, Owned), (_, Owned)]) => do
             True <- pure (info.retTy == innerTy) | _ => ordinary
             st <- get LSt
             Just RunThen <- pure (SortedMap.lookup info.fnId st.actionFlows) | _ => ordinary
             True <- isUnitStateAction (substStaticEnv scope ty) | _ => ordinary
             bindL (lowerExecMode DestExpr cb loc env action TUnit b0) $ \(_, b1) =>
-              chooseExecDest m
-                (lowerExecMode DestExpr cb loc scope next innerTy b1)
-                (bindL (lowerExecMode DestTail cb loc scope next innerTy b1) $ \(Element end nextOk) =>
-                  ok (Element end (TailFuncCall {decl = call.origin} unwound (FuncTailStep nextOk Refl))))
+              lowerExecMode m cb loc scope next innerTy b1
           _ => ordinary
 
       resultOf : Name -> List (Term vars) -> Core (Maybe ClosedTerm)
@@ -834,19 +756,17 @@ mutual
 
       -- A continuation's body stays in its own scope. Moving it under the
       -- result would copy the rest of a `do` block at each of its actions.
-      bindThen unwound isPure bfc resultTy act k = do
+      bindThen isPure bfc resultTy act k = do
         Fuse {x} rig dom body <- pure (formationOrder k) | FormFirst => fallback
         Just aClosed <- resultTy | Nothing => fallback
         bindL (lowerTypeTerm bfc aClosed) $ \aTy =>
           bindL (lowerExecMode DestExpr cb bfc lenv act aTy b0) $ \(xUid, b1) =>
             if isPure
-              then chooseExecDest m
-                     (lowerExprU cb bfc (LCons {x = MN (known Kx) 0} (VRuntime xUid aTy) lenv) (App bfc (weaken k) (Local bfc Nothing 0 First)) innerTy b1)
-                     (bindL (lowerTailProof cb bfc (LCons {x = MN (known Kx) 0} (VRuntime xUid aTy) lenv) (App bfc (weaken k) (Local bfc Nothing 0 First)) (TargetReturn innerTy) b1) $ \(Element end next) =>
-                       ok (Element end (TailUnwound Refl unwound next)))
+              then case m of
+                DestExpr => lowerExprU cb bfc (LCons {x = MN (known Kx) 0} (VRuntime xUid aTy) lenv) (App bfc (weaken k) (Local bfc Nothing 0 First)) innerTy b1
+                DestTail => Front.Lower.Tail.lowerTail cb bfc (LCons {x = MN (known Kx) 0} (VRuntime xUid aTy) lenv) (App bfc (weaken k) (Local bfc Nothing 0 First)) (TargetReturn innerTy) b1
               else bindL (deferBindLet cb bfc (LCons {x = MN (known Kx) 0} (VRuntime xUid aTy) lenv) rig (Local bfc Nothing 0 First) (weaken dom) body b1) $ \(lv, b2) =>
-                liftExecTail m (TailUnwound Refl unwound) <$>
-                  lowerExecMode m cb bfc (LCons {x} lv lenv) body innerTy b2
+                lowerExecMode m cb bfc (LCons {x} lv lenv) body innerTy b2
 
   tryUnfoldInlineIO : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> Name -> GlobalDef -> (pmArgs : Scope) ->
                       Body pmArgs -> List (Term vars) -> FnBuilder ->
@@ -895,8 +815,7 @@ mutual
                 Just xTm =>
                   bindL (lowerExprU cb fc lenv xTm aTy b0) $ \(xUid, b1) =>
                     emitFusedBind fc h lenv k (VRuntime xUid aTy) b1 $ \innerEnv, b2 =>
-                      map (\(Element end _) => end) <$>
-                        lowerExecMode DestTail cb fc innerEnv (App fc (Local fc Nothing 1 (Later First)) (Local fc Nothing 0 First)) h.retTy b2
+                      lowerExecMode DestTail cb fc innerEnv (App fc (Local fc Nothing 1 (Later First)) (Local fc Nothing 0 First)) h.retTy b2
                 Nothing =>
                   bindL (ensureClosHandle (RuntimeBinder TUnit Owned) aTy) $ \actH => do
                     bindL (if !(formedAt ClosureInput (AtCall lenv) act)
@@ -906,8 +825,7 @@ mutual
                       emitFusedBind fc h lenv k actLV b1 $ \innerEnv, b2 =>
                         bindL (lowerExecMode DestExpr cb fc innerEnv (Local fc Nothing 0 First) aTy b2) $ \(xUid, b3) =>
                           let kEnv = LCons {x = MN (known Kx) 2} (VRuntime xUid aTy) innerEnv in
-                          map (\(Element end _) => end) <$>
-                            lowerExecMode DestTail cb fc kEnv (App fc (Local fc Nothing 2 (Later (Later First))) (Local fc Nothing 0 First)) h.retTy b3
+                          lowerExecMode DestTail cb fc kEnv (App fc (Local fc Nothing 2 (Later (Later First))) (Local fc Nothing 0 First)) h.retTy b3
           Nothing => case gdef.definition of
             PMDef _ pmArgs body =>
               tryUnfoldInlineIO cb fc lenv fullN gdef pmArgs body args b0 (ok Nothing)
@@ -915,41 +833,35 @@ mutual
                      (\finalEnv, rhsTm, b1 => do
                         source <- prepareStatic finalEnv rhsTm
                         enterUnitAction fc h (freeIndicesSet 0 source) finalEnv b1 $ \innerEnv, b2 =>
-                          withInlineCallSite fc gdef (map (\(Element end _) => end) <$> lowerExecMode DestTail cb fc innerEnv source h.retTy b2))
+                          withInlineCallSite fc gdef (lowerExecMode DestTail cb fc innerEnv source h.retTy b2))
             _ => ok Nothing
 
-  lowerShortCircuitBoolProof : {0 world : CheckedWorld} -> {0 tm : Term vars} -> {0 rfc : FC} -> {0 fn : Name} ->
-                               {0 bArgs : List (Term vars)} ->
-                               LowerCallbacks world -> FC -> (isAnd : Bool) -> (lhsTm, rhsTm : Term vars) ->
-                               (0 unwound : unwindApp tm = (Ref rfc Func fn, bArgs)) ->
-                               (lenv : LocalEnv vars) -> (tgt : LowerTarget) -> (b0 : FnBuilder) ->
-                               LowerM {world} (Subset RegionEnd (\e => TailEnd world lenv tm tgt b0 e))
-  lowerShortCircuitBoolProof cb fc isAnd lhsTm rhsTm unwound lenv tgt b0 =
+  lowerShortCircuitBool : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> (isAnd : Bool) ->
+                          Term vars -> Term vars -> LocalEnv vars -> LowerTarget -> FnBuilder ->
+                          LowerM {world} RegionEnd
+  lowerShortCircuitBool cb fc isAnd lhsTm rhsTm lenv tgt b0 =
     bindL (lowerExprU cb fc lenv lhsTm TBool b0) $ \(lUid, b1) =>
     bindL (prepLazyBranch cb fc lenv rhsTm tgt b1) $ \(rhsBr, b2) =>
       let (sUid, b3) = emitConst (CBool (not isAnd)) (enterArm b2) in
-      bindL (pure (finishSubProofB (YieldValue sUid, b3))) $ \(Element (shortArm, b4) shortClose) =>
+      bindL (pure (finishSubE (YieldValue sUid, b3))) $ \(shortArm, b4) =>
       bindL (runLazyBranch cb fc lenv rhsBr tgt (enterArm b4)) $ \rhsEnd =>
-      bindL (pure (finishSubProofB rhsEnd)) $ \(Element (rhsArm, b5) rhsClose) =>
+      bindL (pure (finishSubE rhsEnd)) $ \(rhsArm, b5) =>
         case isAnd of
-          True  => ok (Element (BranchOn lUid [(1, rhsArm)] shortArm, b5) (TailBranch unwound rhsClose shortClose))
-          False => ok (Element (BranchOn lUid [(1, shortArm)] rhsArm, b5) (TailBranch unwound shortClose rhsClose))
+          True  => ok (BranchOn lUid [(1, rhsArm)] shortArm, b5)
+          False => ok (BranchOn lUid [(1, shortArm)] rhsArm, b5)
 
-  lowerIfThenElseProof : {0 world : CheckedWorld} -> {0 tm : Term vars} -> {0 rfc : FC} -> {0 fn : Name} ->
-                         {0 ifArgs : List (Term vars)} ->
-                         LowerCallbacks world -> FC -> (condTm, tTm, fTm : Term vars) ->
-                         (0 unwound : unwindApp tm = (Ref rfc Func fn, ifArgs)) ->
-                         (lenv : LocalEnv vars) -> (tgt : LowerTarget) -> (b0 : FnBuilder) ->
-                         LowerM {world} (Subset RegionEnd (\e => TailEnd world lenv tm tgt b0 e))
-  lowerIfThenElseProof cb fc condTm tTm fTm unwound lenv tgt b0 =
+  lowerIfThenElse : {0 world : CheckedWorld} -> LowerCallbacks world -> FC ->
+                    Term vars -> Term vars -> Term vars -> LocalEnv vars -> LowerTarget -> FnBuilder ->
+                    LowerM {world} RegionEnd
+  lowerIfThenElse cb fc condTm tTm fTm lenv tgt b0 =
     bindL (lowerExprU cb fc lenv condTm TBool b0) $ \(cUid, b1) =>
     bindL (prepLazyBranch cb fc lenv tTm tgt b1) $ \(tBr, b2) =>
     bindL (prepLazyBranch cb fc lenv fTm tgt b2) $ \(fBr, b3) =>
     bindL (runLazyBranch cb fc lenv tBr tgt (enterArm b3)) $ \tEnd =>
-    bindL (pure (finishSubProofB tEnd)) $ \(Element (tArm, b4) tClose) =>
+    bindL (pure (finishSubE tEnd)) $ \(tArm, b4) =>
     bindL (runLazyBranch cb fc lenv fBr tgt (enterArm b4)) $ \fEnd =>
-    bindL (pure (finishSubProofB fEnd)) $ \(Element (fArm, b5) fClose) =>
-      ok (Element (BranchOn cUid [(1, tArm)] fArm, b5) (TailBranch unwound tClose fClose))
+    bindL (pure (finishSubE fEnd)) $ \(fArm, b5) =>
+      ok (BranchOn cUid [(1, tArm)] fArm, b5)
 
   lookupTwoCtorSum : Bool -> FC -> Name -> List (Term vars) -> LocalEnv vars ->
                      LowerM (Maybe (Nat, CtorInfo, CtorInfo))
@@ -972,45 +884,28 @@ mutual
         _ => ok Nothing
       _ => ok Nothing
 
-  public export
-  data TwoCtorProof : (0 out : (UOpId, RegionId, RegionId, FnBuilder)) -> Type where
-    MkTwoCtorProof : {0 e0, e1 : RegionEnd} -> {0 b2 : FnBuilder} ->
-                     (0 c0 : finishSubRegion e0 = Right (r0, b2)) ->
-                     (0 c1 : finishSubRegion e1 = Right (r1, bEnd)) ->
-                     TwoCtorProof (tagUid, r0, r1, bEnd)
-
-  0 twoCtorTailBranch : {0 world : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} ->
-                        {0 tm : Term vs} -> {0 rfc : FC} -> {0 fn : Name} -> {0 mArgs : List (Term vs)} ->
-                        {0 tgt : LowerTarget} -> {0 b0, bEnd : FnBuilder} ->
-                        {0 tagUid : UOpId} -> {0 r0, r1 : RegionId} ->
-                        (0 unwound : unwindApp tm = (Ref rfc Func fn, mArgs)) ->
-                        (0 prf : TwoCtorProof (tagUid, r0, r1, bEnd)) ->
-                        TailEnd world env tm tgt b0 (BranchOn tagUid [(0, r0)] r1, bEnd)
-  twoCtorTailBranch unwound (MkTwoCtorProof c0Ok c1Ok) = TailBranch unwound c0Ok c1Ok
-
   export
   emitTwoCtorSwitch : {0 world : CheckedWorld} -> LowerCallbacks world -> FC ->
-                      (mLeft : Maybe (CtorInfo, Ty)) -> (c1 : CtorInfo) -> (ty1 : Ty) ->
-                      (arm0Tm, arm1Tm : Term vars) -> (scrutUid : UOpId) ->
-                      (lenv : LocalEnv vars) -> (tgt : LowerTarget) -> (b0 : FnBuilder) ->
-                      LowerM {world} (Subset (UOpId, RegionId, RegionId, FnBuilder) (\p => TwoCtorProof p))
+                      Maybe (CtorInfo, Ty) -> CtorInfo -> Ty ->
+                      Term vars -> Term vars -> UOpId ->
+                      LocalEnv vars -> LowerTarget -> FnBuilder ->
+                      LowerM {world} (UOpId, RegionId, RegionId, FnBuilder)
   emitTwoCtorSwitch cb fc mLeft c1 ty1 arm0Tm arm1Tm scrutUid lenv tgt b0 =
     bindL (pure (emitTag (fcToLoc fc) scrutUid b0)) $ \(tagUid, b1) =>
        let buildArm0 : Core (Either FrontErr RegionEnd)
            buildArm0 = case mLeft of
-             Nothing => map (map (\(Element end _) => end)) (lowerTailProof cb fc lenv arm0Tm tgt (enterArm b1))
+             Nothing => Front.Lower.Tail.lowerTail cb fc lenv arm0Tm tgt (enterArm b1)
              Just (c0, t0) =>
                bindL (pure (emitField (fcToLoc fc) c0 0 scrutUid (enterArm b1))) $ \(f0Uid, b1a) =>
-                 map (map (\(Element end _) => end)) $
-                   lowerTailProof cb fc (LCons {x = MN (known Kx) 0} (VRuntime f0Uid t0) lenv)
-                     (App fc (weaken arm0Tm) (Local fc Nothing 0 First)) tgt b1a
+                 Front.Lower.Tail.lowerTail cb fc (LCons {x = MN (known Kx) 0} (VRuntime f0Uid t0) lenv)
+                   (App fc (weaken arm0Tm) (Local fc Nothing 0 First)) tgt b1a
        in bindL buildArm0 $ \end0 =>
-          bindL (pure (finishSubProofB end0)) $ \(Element (rgn0, b2) c0Ok) =>
+          bindL (pure (finishSubE end0)) $ \(rgn0, b2) =>
           bindL (pure (emitField (fcToLoc fc) c1 0 scrutUid (enterArm b2))) $ \(f1Uid, b3) =>
-          bindL (lowerTailProof cb fc (LCons {x = MN (known Kx) 0} (VRuntime f1Uid ty1) lenv)
-                                (App fc (weaken arm1Tm) (Local fc Nothing 0 First)) tgt b3) $ \(Element end1 _) =>
-          bindL (pure (finishSubProofB end1)) $ \(Element (rgn1, b4) c1Ok) =>
-            ok (Element (tagUid, rgn0, rgn1, b4) (MkTwoCtorProof c0Ok c1Ok))
+          bindL (Front.Lower.Tail.lowerTail cb fc (LCons {x = MN (known Kx) 0} (VRuntime f1Uid ty1) lenv)
+                           (App fc (weaken arm1Tm) (Local fc Nothing 0 First)) tgt b3) $ \end1 =>
+          bindL (pure (finishSubE end1)) $ \(rgn1, b4) =>
+            ok (tagUid, rgn0, rgn1, b4)
 
   matchTwoCtorControl : {0 world : CheckedWorld} -> Bool -> LowerCallbacks world -> FC -> Name -> List (Term vars) -> Term vars -> Term vars -> (scrutTm : Term vars) ->
                         (lenv : LocalEnv vars) -> (b0 : FnBuilder) -> Core (Either FrontErr r) ->
@@ -1033,97 +928,87 @@ mutual
       _ => fallbackAct
 
   lowerTwoCtorMode : {0 world : CheckedWorld} -> (m : CallDest) -> Bool ->
-                     {0 rfc : FC} -> {0 fn : Name} -> {0 mArgs : List (Term vars)} ->
-                     (0 unwound : unwindApp tm = (Ref rfc Func fn, mArgs)) ->
                      LowerCallbacks world -> FC -> Name -> List (Term vars) ->
-                     Term vars -> Term vars -> Term vars -> (lenv : LocalEnv vars) -> (innerTy : Ty) -> (b0 : FnBuilder) ->
-                     Core (Either FrontErr (ExecOut world lenv tm innerTy b0 m)) ->
-                     LowerM {world} (ExecOut world lenv tm innerTy b0 m)
-  lowerTwoCtorMode DestTail isEither unwound cb fc fullN preArgs aLazy bLazy scrutTm lenv innerTy b0 fallbackAct =
+                     Term vars -> Term vars -> Term vars -> LocalEnv vars -> Ty -> FnBuilder ->
+                     Core (Either FrontErr (CallOut m)) ->
+                     LowerM {world} (CallOut m)
+  lowerTwoCtorMode DestTail isEither cb fc fullN preArgs aLazy bLazy scrutTm lenv innerTy b0 fallbackAct =
     matchTwoCtorControl isEither cb fc fullN preArgs aLazy bLazy scrutTm lenv b0 fallbackAct $ \_, mLeft, c1, t1, aIn, bIn, u, b1 =>
-      bindL (emitTwoCtorSwitch cb fc mLeft c1 t1 aIn bIn u lenv (TargetIOReturn innerTy) b1) $ \(Element (tagUid, r0, r1, bEnd) prf) =>
-        ok (Element (BranchOn tagUid [(0, r0)] r1, bEnd) (twoCtorTailBranch unwound prf))
-  lowerTwoCtorMode DestExpr isEither _ cb fc fullN preArgs aLazy bLazy scrutTm lenv innerTy b0 fallbackAct =
+      bindL (emitTwoCtorSwitch cb fc mLeft c1 t1 aIn bIn u lenv (TargetIOReturn innerTy) b1) $ \(tagUid, r0, r1, bEnd) =>
+        ok (BranchOn tagUid [(0, r0)] r1, bEnd)
+  lowerTwoCtorMode DestExpr isEither cb fc fullN preArgs aLazy bLazy scrutTm lenv innerTy b0 fallbackAct =
     matchTwoCtorControl isEither cb fc fullN preArgs aLazy bLazy scrutTm lenv b0 fallbackAct $ \sid, mLeft, c1, t1, aIn, bIn, u, b1 =>
       cb.cbBranch fc lenv u (TaggedChoice sid mLeft c1 t1) innerTy aIn bIn b1
 
   export
-  lowerTailProof : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> (lenv : LocalEnv vars) ->
-                   (tm : Term vars) -> (tgt : LowerTarget) -> (b0 : FnBuilder) ->
-                   LowerM {world} (Subset RegionEnd (\e => TailEnd world lenv tm tgt b0 e))
-  lowerTailProof cb fc lenv tm (TargetIOReturn innerTy) b0 =
+  lowerTail : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars ->
+              Term vars -> LowerTarget -> FnBuilder -> LowerM {world} RegionEnd
+  lowerTail cb fc lenv tm (TargetIOReturn innerTy) b0 =
     lowerExecMode DestTail cb fc lenv tm innerTy b0
-  lowerTailProof cb fc lenv (Bind bfc x (Let lfc rig val ty) sc) (TargetReturn retTy) b0 =
-    case (retTy, decideMaybe (unwrapDelayedLet sc)) of
-      (TMemo inner, IsJust body uw) =>
+  lowerTail cb fc lenv (Bind bfc x (Let lfc rig val ty) sc) (TargetReturn retTy) b0 =
+    case (retTy, unwrapDelayedLet sc) of
+      (TMemo inner, Just body) =>
         bindL (lowerMemoDelay cb fc lenv (Erased fc Placeholder) (Bind bfc x (Let lfc rig val ty) body) (TMemo inner) b0) $ \(u, b1) =>
-          ok (Element (YieldValue u, b1) (TailDelayed uw))
+          ok (YieldValue u, b1)
       _ =>
         bindL (bindLetArg cb fc lenv rig val ty sc b0) $ \(lv, b1) =>
-        bindL (lowerTailProof cb fc (LCons {x} lv lenv) sc (TargetReturn retTy) b1) $ \(Element end scOk) =>
-          ok (Element end (TailBind scOk))
-  lowerTailProof cb fc lenv (Bind bfc x (PLet lfc rig val ty) sc) (TargetReturn retTy) b0 =
-    case (retTy, decideMaybe (unwrapDelayedLet sc)) of
-      (TMemo inner, IsJust body uw) =>
+        Front.Lower.Tail.lowerTail cb fc (LCons {x} lv lenv) sc (TargetReturn retTy) b1
+  lowerTail cb fc lenv (Bind bfc x (PLet lfc rig val ty) sc) (TargetReturn retTy) b0 =
+    case (retTy, unwrapDelayedLet sc) of
+      (TMemo inner, Just body) =>
         bindL (lowerMemoDelay cb fc lenv (Erased fc Placeholder) (Bind bfc x (Let lfc rig val ty) body) (TMemo inner) b0) $ \(u, b1) =>
-          ok (Element (YieldValue u, b1) (TailDelayed uw))
+          ok (YieldValue u, b1)
       _ =>
         bindL (bindLetArg cb fc lenv rig val ty sc b0) $ \(lv, b1) =>
-        bindL (lowerTailProof cb fc (LCons {x} lv lenv) sc (TargetReturn retTy) b1) $ \(Element end scOk) =>
-          ok (Element end (TailBind scOk))
-  lowerTailProof _ fc _ (Erased _ Impossible) (TargetReturn _) b0 = do
+        Front.Lower.Tail.lowerTail cb fc (LCons {x} lv lenv) sc (TargetReturn retTy) b1
+  lowerTail _ fc _ (Erased _ Impossible) (TargetReturn _) b0 = do
     st <- get LSt
-    ok (Element (CrashAt CrashPremiseFalse (crashLoc st fc), b0) (TailImpossible (crashLoc st fc)))
-  lowerTailProof cb fc lenv tm (TargetReturn retTy) b0 =
-    case unwindAppProof tm of
-      Element (Bind bfc x (Lam lfc rig info domTy) sc, a :: as) unwound =>
+    ok (CrashAt CrashPremiseFalse (crashLoc st fc), b0)
+  lowerTail cb fc lenv tm (TargetReturn retTy) b0 =
+    case unwindApp tm of
+      (Bind _ x (Lam _ rig _ domTy) sc, a :: as) =>
         bindL (bindLocalArg cb fc lenv rig a domTy b0) $ \(lv, b1) =>
-        bindL (lowerTailProof cb fc (LCons {x} lv lenv) (foldl (\acc, z => App fc acc z) sc (map weaken as)) (TargetReturn retTy) b1) $ \(Element end scOk) =>
-          ok (Element end (TailUnwound Refl unwound scOk))
-      Element (Local lfc lr idx p, args) unwound =>
+        Front.Lower.Tail.lowerTail cb fc (LCons {x} lv lenv) (foldl (\acc, z => App fc acc z) sc (map weaken as)) (TargetReturn retTy) b1
+      (Local _ _ idx p, args) =>
         case lookupLocal idx lenv p of
           VStaticCap capTm capVals =>
             peelCapLams lenv (weakenClosed lenv capTm) capVals args $ \extEnv, bodyTm, wArgs =>
-              bindL (lowerTailProof cb fc extEnv (foldl (\acc, z => App fc acc z) bodyTm wArgs) (TargetReturn retTy) b0) $ \(Element end innerOk) =>
-                ok (Element end (TailUnwound Refl unwound innerOk))
+              Front.Lower.Tail.lowerTail cb fc extEnv (foldl (\acc, z => App fc acc z) bodyTm wArgs) (TargetReturn retTy) b0
           _ => fallbackExpr
-      Element (Ref rfc Func fn, args) unwound => do
+      (Ref rfc Func fn, args) => do
         st0 <- get LSt; fullN <- toFullNames fn
         let callFc = pickCallFc st0 fc rfc
         Just binding <- resolveCall st0 fullN
           | Nothing => failE (refuse RefUnsupported callFc ("undefined symbol " ++ show fullN) "ensure symbol is defined and imported")
         case binding of
           Left (_ ** op) =>
-            bindL (lowerPrimApp DestTail cb callFc fullN op args lenv retTy b0) $ \(Element end primOk) =>
-              ok (Element end (TailPrim unwound primOk))
+            lowerPrimApp DestTail cb callFc fullN op args lenv retTy b0
           Right call =>
-            let lowerCall : Core (Either FrontErr (Subset RegionEnd (\e => TailEnd world lenv tm (TargetReturn retTy) b0 e)))
-                lowerCall =
-                  bindL (lowerResolvedFuncApp DestTail cb fc rfc call args lenv retTy b0) $ \(Element end callOk) =>
-                    ok (Element end (TailFuncCall unwound callOk))
+            let lowerCall : Core (Either FrontErr RegionEnd)
+                lowerCall = lowerResolvedFuncApp DestTail cb fc rfc call args lenv retTy b0
                 twoCtor : Bool -> List (Term vars) -> Term vars -> Term vars -> Term vars ->
-                          Core (Either FrontErr (Subset RegionEnd (\e => TailEnd world lenv tm (TargetReturn retTy) b0 e)))
+                          Core (Either FrontErr RegionEnd)
                 twoCtor isEither pre l r scrut =
                   matchTwoCtorControl isEither cb callFc fullN pre l r scrut lenv b0 lowerCall $
                     \_, mL, c1, t1, aIn, bIn, u, b1 =>
-                      bindL (emitTwoCtorSwitch cb callFc mL c1 t1 aIn bIn u lenv (TargetReturn retTy) b1) $ \(Element (tagUid, r0, r1, bEnd) prf) =>
-                        ok (Element (BranchOn tagUid [(0, r0)] r1, bEnd) (twoCtorTailBranch unwound prf))
+                      bindL (emitTwoCtorSwitch cb callFc mL c1 t1 aIn bIn u lenv (TargetReturn retTy) b1) $ \(tagUid, r0, r1, bEnd) =>
+                        ok (BranchOn tagUid [(0, r0)] r1, bEnd)
             in case knownCall call of
               Just (FnControl CtrlAnd) => case args of
-                [a, b] => lowerShortCircuitBoolProof cb callFc True a b unwound lenv (TargetReturn retTy) b0
+                [a, b] => lowerShortCircuitBool cb callFc True a b lenv (TargetReturn retTy) b0
                 _ => lowerCall
               Just (FnControl CtrlOr) => case args of
-                [a, b] => lowerShortCircuitBoolProof cb callFc False a b unwound lenv (TargetReturn retTy) b0
+                [a, b] => lowerShortCircuitBool cb callFc False a b lenv (TargetReturn retTy) b0
                 _ => lowerCall
               Just (FnControl CtrlIfThenElse) => case args of
-                [_, condTm, tTm, fTm] => lowerIfThenElseProof cb callFc condTm tTm fTm unwound lenv (TargetReturn retTy) b0
+                [_, condTm, tTm, fTm] => lowerIfThenElse cb callFc condTm tTm fTm lenv (TargetReturn retTy) b0
                 _ => lowerCall
               Just (FnControl CtrlEither) => case args of [t0, t1, t2, f, g, e] => twoCtor True [t0, t1, t2, f, g] f g e; _ => lowerCall
               Just (FnControl CtrlMaybe)  => case args of [t0, t1, n, j, mTm] => twoCtor False [t0, t1, n, j] n j mTm; _ => lowerCall
               _ => lowerCall
-      Element _ _ => fallbackExpr
+      _ => fallbackExpr
     where
-      fallbackExpr : Core (Either FrontErr (Subset RegionEnd (\e => TailEnd world lenv tm (TargetReturn retTy) b0 e)))
+      fallbackExpr : Core (Either FrontErr RegionEnd)
       fallbackExpr =
-        bindL (lowerExprProof cb fc lenv tm retTy b0) $ \(Element (vUid, b1) valOk) =>
-          ok (Element (YieldValue vUid, b1) (TailYield valOk))
+        bindL (cb.lowerExpr fc lenv tm retTy b0) $ \(vUid, b1) =>
+          ok (YieldValue vUid, b1)

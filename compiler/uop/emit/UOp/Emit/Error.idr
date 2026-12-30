@@ -201,7 +201,7 @@ public export
 data UsageError
   = UnknownOption String | UnknownEmit String | UnknownTarget String
   | BadUnits String | BadProcesses BudgetError | RepeatedProcesses | ProcessesUnused
-  | MissingValue String | MissingRule | EmptyPath ValuePlace | EmptyName ValuePlace
+  | MissingValue String | EmptyPath ValuePlace
   | NoInput | ManyInputs | ManyActions | PackageFile | PackageTarget | InspectionOutput
   | SaveAndRequest | SavePath | RequestPath | RequestSource
 
@@ -215,9 +215,7 @@ Show UsageError where
   show RepeatedProcesses      = "duplicate --tool-processes"
   show ProcessesUnused        = "--tool-processes requires a native link"
   show (MissingValue option)  = "missing argument after " ++ option
-  show MissingRule            = "missing rule name after --rewrite-rule"
   show (EmptyPath place)      = "empty path " ++ show place
-  show (EmptyName place)      = "empty name " ++ show place
   show NoInput                = "expected an Idris source file (try --help)"
   show ManyInputs             = "multiple input files specified"
   show ManyActions            = "select exactly one checking, compilation or package action"

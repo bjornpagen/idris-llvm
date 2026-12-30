@@ -15,7 +15,7 @@ import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Body
 import UOp.Pass.Defunc.Graph
-import UOp.Pass.Inline.Graph
+import UOp.Pass.Graph
 import UOp.Pass.STTables
 import UOp.Switch
 import UOp.Types

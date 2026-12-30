@@ -198,33 +198,18 @@ pick _ (Just fixed) = fixed
 -- target, constructor and primitive signatures are resolved at admission.
 public export
 operandCount : Instruction -> Maybe Nat
-operandCount (InstConst _) = Just 0
 operandCount (InstAlu op) = Just (aluArity op)
 operandCount (InstFrameOp fk _) = Just (frameArity fk)
 operandCount (InstArrayBuild rank _) = Just rank
 operandCount (InstArrayView rank) = Just (S (S (rank + rank)))
 operandCount (InstGuard kind _ _) = Just (guardArity kind)
 operandCount (InstAlloc kind) = Just (allocArity kind)
-operandCount (InstCast _) = Just 1
-operandCount InstWhere = Just 3
-operandCount (InstSwitch _ _) = Just 1
-operandCount (InstField _ _ _) = Just 1
-operandCount InstTag = Just 1
-operandCount (InstMemoForce _) = Just 1
-operandCount (InstRange _ _) = Just 1
-operandCount (InstReduce _ _ _) = Just 2
-operandCount (InstSync _) = Just 0
-operandCount (InstArrayUpdate _) = Just 2
-operandCount (InstShuffle _) = Just 2
-operandCount InstDup = Just 1
-operandCount (InstDrop _) = Just 1
-operandCount InstIsUnique = Just 1
 operandCount (InstReset ReleaseFields) = Just 1
 operandCount (InstHole HoleRoot) = Just 0
 operandCount (InstHole (HoleField _)) = Just 1
 operandCount (InstHole HoleFill) = Just 2
 operandCount (InstHole HoleTake) = Just 1
-operandCount _ = Nothing
+operandCount i = (opSpec (instructionOp i)).fixedArity
 
 public export
 0 Concludes : Instruction -> Ty -> Type

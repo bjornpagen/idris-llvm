@@ -6,7 +6,6 @@ import Concurrent.Parallel
 import Concurrent.Process
 import Control.WellFounded
 import Data.Buffer
-import Data.DPair
 import Data.List
 import Data.List1
 import Data.Nat
@@ -278,13 +277,16 @@ writeBufferExact use path buf len = do
   when (len < 0) (throwE (FileFailed use FileWriteError))
   onFile use $ withFile path WriteTruncate pure $ \h => writeExact h buf 0 (cast len)
 
+writeHashedBuf : FileUse -> String -> Buffer -> Int -> Build (Int, String)
+writeHashedBuf use tmp buf len = do
+  expected <- onFile use (hashBufferSlice buf 0 len)
+  writeBufferExact use tmp buf len
+  pure expected
+
 ||| Stage an in-memory buffer slice `[0, len)` with KT128 digest verification.
 stageBuffer : (label, tempPrefix : String) -> FileUse -> (dest : String) -> Buffer -> (len : Int) -> PublishSpec
 stageBuffer label tempPrefix use dest buf len =
-  StageFile label tempPrefix use dest $ \tmp => do
-    expected <- onFile use (hashBufferSlice buf 0 len)
-    writeBufferExact use tmp buf len
-    pure expected
+  StageFile label tempPrefix use dest (\tmp => writeHashedBuf use tmp buf len)
 
 ||| Stage UTF-8 text with KT128 digest verification.
 export
@@ -301,32 +303,22 @@ stageText label tempPrefix use dest content =
       else do
         Just buf <- newBuffer n | Nothing => throwE (NoSpace n)
         liftIO (setString buf 0 content)
-        expected <- onFile use (hashBufferSlice buf 0 n)
-        writeBufferExact use tmp buf n
-        pure expected
+        writeHashedBuf use tmp buf n
 
-data StagedEntry
-  = StagedFile String String String (Int, String) Bool
-  | StagedNewDir String String String
-
-data PreparedEntry
-  = PreparedFile String String String (Int, String) Bool (Maybe (String, (Int, String)))
-  | PreparedNewDir String String String
+data Entry
+  = EntryFile String String String (Int, String) Bool (Maybe (String, (Int, String)))
+  | EntryNewDir String String String
 
 data RollbackAction
   = RestorePriorFile String String (Int, String)
   | RemoveNewFile String
   | MoveBackNewDir String String
 
-cleanupStaged : StagedEntry -> IO ()
-cleanupStaged (StagedFile _ stagedPath _ _ True) = ignore (removeFile stagedPath)
-cleanupStaged _ = pure ()
-
-cleanupPrepared : PreparedEntry -> IO ()
-cleanupPrepared (PreparedFile _ stagedPath _ _ owned bak) = do
+cleanupEntry : Entry -> IO ()
+cleanupEntry (EntryFile _ stagedPath _ _ owned bak) = do
   when owned (ignore (removeFile stagedPath))
   maybe (pure ()) (\(bakPath, _) => ignore (removeFile bakPath)) bak
-cleanupPrepared (PreparedNewDir {}) = pure ()
+cleanupEntry (EntryNewDir {}) = pure ()
 
 discardCommittedBackups : List RollbackAction -> IO ()
 discardCommittedBackups [] = pure ()
@@ -350,59 +342,59 @@ allocTemp purpose namePrefix dest = do
   when (tmp == "") (throwE (ArtifactWriteFailed dest))
   pure tmp
 
-stageOne : PublishSpec -> Build StagedEntry
+stageOne : PublishSpec -> Build Entry
 stageOne (MoveFile label src dest expected) = do
   preflightPath (label ++ " must not be a symlink") dest
-  pure (StagedFile label src dest expected False)
+  pure (EntryFile label src dest expected False Nothing)
 stageOne (MoveDir label src dest) = do
   preflightNewDir label src dest
-  pure (StagedNewDir label src dest)
+  pure (EntryNewDir label src dest)
 stageOne (StageFile label tempPrefix _ dest write) = do
   preflightPath (label ++ " must not be a symlink") dest
   tmp <- allocTemp ("allocate temp " ++ label) tempPrefix dest
-  let abort : CompileError -> Build StagedEntry
+  let abort : CompileError -> Build Entry
       abort err = liftIO (ignore (removeFile tmp)) >> throwE err
   Right expected <- liftIO (runEitherT (write tmp)) | Left err => abort err
   Right () <- verifyFileDigest ReadCopy expected tmp | Left err => abort err
-  pure (StagedFile label tmp dest expected True)
+  pure (EntryFile label tmp dest expected True Nothing)
 
-stageAll : List PublishSpec -> Build (List StagedEntry)
+stageAll : List PublishSpec -> Build (List Entry)
 stageAll = go []
   where
-    go : List StagedEntry -> List PublishSpec -> Build (List StagedEntry)
+    go : List Entry -> List PublishSpec -> Build (List Entry)
     go acc [] = pure (reverse acc)
     go acc (spec :: rest) =
       case !(liftIO (runEitherT (stageOne spec))) of
-        Left err => liftIO (traverse_ cleanupStaged acc) >> throwE err
+        Left err => liftIO (traverse_ cleanupEntry acc) >> throwE err
         Right entry => go (entry :: acc) rest
 
-backupOne : StagedEntry -> Build PreparedEntry
-backupOne (StagedNewDir label stagedPath dest) = pure (PreparedNewDir label stagedPath dest)
-backupOne (StagedFile label stagedPath dest expected owned) = do
+backupOne : Entry -> Build Entry
+backupOne e@(EntryNewDir {}) = pure e
+backupOne e@(EntryFile label stagedPath dest expected owned _) = do
   ex <- liftIO (exists dest)
   if not ex
-    then pure (PreparedFile label stagedPath dest expected owned Nothing)
+    then pure e
     else do
       priorDigest <- streamHashFile ReadCopy dest
       bak <- allocTemp ("allocate backup " ++ label) ".idris-bak" dest
-      let abort : CompileError -> Build PreparedEntry
+      let abort : CompileError -> Build Entry
           abort err = liftIO (ignore (removeFile bak)) >> throwE err
       Right _ <- liftIO (runCommand ("backup prior " ++ label) "" ["/bin/cp", "-p", "--", dest, bak])
         | Left err => abort (ToolFailed err)
       Right () <- verifyFileDigest ReadCopy priorDigest bak
         | Left err => abort err
-      pure (PreparedFile label stagedPath dest expected owned (Just (bak, priorDigest)))
+      pure (EntryFile label stagedPath dest expected owned (Just (bak, priorDigest)))
 
-prepareAll : List StagedEntry -> Build (List PreparedEntry)
+prepareAll : List Entry -> Build (List Entry)
 prepareAll = go []
   where
-    go : List PreparedEntry -> List StagedEntry -> Build (List PreparedEntry)
+    go : List Entry -> List Entry -> Build (List Entry)
     go acc [] = pure (reverse acc)
     go acc (entry :: rest) =
       case !(liftIO (runEitherT (backupOne entry))) of
         Left err => do
-          liftIO (traverse_ cleanupPrepared acc)
-          liftIO (traverse_ cleanupStaged (entry :: rest))
+          liftIO (traverse_ cleanupEntry acc)
+          liftIO (traverse_ cleanupEntry (entry :: rest))
           throwE err
         Right prep => go (prep :: acc) rest
 
@@ -449,15 +441,15 @@ publishFile label src dest Nothing = do
   runCmd ("publish " ++ label) ["/bin/mv", "-n", "--", src, dest]
   runCmd ("output appeared during publication " ++ dest) ["/bin/test", "!", "-e", src]
 
-commitPrepared : List PreparedEntry -> Build ()
+commitPrepared : List Entry -> Build ()
 commitPrepared = go []
   where
-    abort : List PreparedEntry -> List RollbackAction -> CompileError -> Build ()
-    abort rem undo err = liftIO (traverse_ cleanupPrepared rem) >> rollbackAll err undo
+    abort : List Entry -> List RollbackAction -> CompileError -> Build ()
+    abort rem undo err = liftIO (traverse_ cleanupEntry rem) >> rollbackAll err undo
 
-    go : List RollbackAction -> List PreparedEntry -> Build ()
+    go : List RollbackAction -> List Entry -> Build ()
     go committed [] = liftIO (discardCommittedBackups committed)
-    go committed (prep@(PreparedFile label stagedPath dest expected _ bak) :: rest) = do
+    go committed (prep@(EntryFile label stagedPath dest expected _ bak) :: rest) = do
       let undoThis = maybe (RemoveNewFile dest) (\(b, d) => RestorePriorFile dest b d) bak
       Right () <- liftIO (runEitherT (preflightPath (label ++ " must not be a symlink") dest))
         | Left err => abort (prep :: rest) committed err
@@ -466,7 +458,7 @@ commitPrepared = go []
       Right () <- liftIO (runEitherT (verifyMovedFile dest expected))
         | Left err => abort rest (undoThis :: committed) err
       go (undoThis :: committed) rest
-    go committed (prep@(PreparedNewDir label stagedPath dest) :: rest) = do
+    go committed (prep@(EntryNewDir label stagedPath dest) :: rest) = do
       Right () <- liftIO (runEitherT (preflightNewDir label stagedPath dest))
         | Left err => abort (prep :: rest) committed err
       Right () <- liftIO (runEitherT (runCmd ("publish " ++ label) ["/bin/mv", "-f", "--", stagedPath, dest]))
@@ -482,7 +474,7 @@ commitPrepared = go []
             | Left err => abort rest (MoveBackNewDir dest stagedPath :: committed) err
           go (MoveBackNewDir dest stagedPath :: committed) rest
 
-commitStaged : List StagedEntry -> Build ()
+commitStaged : List Entry -> Build ()
 commitStaged entries = prepareAll entries >>= commitPrepared
 
 specDest : PublishSpec -> String
@@ -531,21 +523,15 @@ export
 publishBatch : List PublishSpec -> Build ()
 publishBatch specs = stageAll specs >>= commitStaged
 
-||| Validate destination disjointness against `protectedInputs` and duplicates,
-||| then stage, verify, back up existing targets, and commit atomically with rollback.
-publishProtected : List String -> List PublishSpec -> Build ()
-publishProtected _ [] = pure ()
-publishProtected protectedInputs specs = do
-  validateDestinations protectedInputs (map specDest specs)
-  publishBatch specs
-
 ||| Shared buffer-staging and atomic commit contract for callers publishing
 ||| in-memory `(dest, buf, len)` outputs alongside protected inputs.
 export
 publishBuffers : List String -> List (String, Buffer, Int) -> Build ()
-publishBuffers protectedInputs items =
-  publishProtected protectedInputs $
-    map (\(dest, buf, len) => stageBuffer "output path" ".idris-stage" (WriteOutput dest) dest buf len) items
+publishBuffers _ [] = pure ()
+publishBuffers protectedInputs items = do
+  let specs = map (\(dest, buf, len) => stageBuffer "output path" ".idris-stage" (WriteOutput dest) dest buf len) items
+  validateDestinations protectedInputs (map specDest specs)
+  publishBatch specs
 
 ||| Stage and verify auxiliary outputs before executing `emitStdout`; commit
 ||| only if `emitStdout` succeeds, otherwise clean up staged temps.
@@ -554,7 +540,7 @@ publishAfter : Build () -> List PublishSpec -> Build ()
 publishAfter emitStdout specs = do
   staged <- stageAll specs
   Right () <- liftIO (runEitherT emitStdout)
-    | Left err => liftIO (traverse_ cleanupStaged staged) >> throwE err
+    | Left err => liftIO (traverse_ cleanupEntry staged) >> throwE err
   commitStaged staged
 
 export
@@ -562,9 +548,8 @@ atomicWriteRaw : String -> String -> String -> IO (Either FileError ())
 atomicWriteRaw tempPrefix path content =
   map (mapFst toFileErr) (runEitherT (publishBatch [stageText "output path" tempPrefix (WriteOutput path) path content]))
 
-capture : RequestUse -> (hw : HwTarget) -> String -> (source : SourceGraph hw imports) ->
-          (0 canonical : CanonicalCapture hw source) -> Build ()
-capture use hw path source _ = do
+capture : RequestUse -> (hw : HwTarget) -> String -> (source : SourceGraph hw imports) -> Build ()
+capture use hw path source = do
   preflightPath "request path must not be a symlink" path
   Just buf <- newBuffer (cast streamCap) | Nothing => throwE (NoSpace (cast streamCap))
   let verifyAt = \file => withFile file Read pure (\h => streamVerifyRequest h buf hw source)
@@ -578,43 +563,15 @@ capture use hw path source _ = do
       unless ok (throwE (ArtifactWriteFailed tmp))
       streamHashFile (OpenRequest tmp) tmp]
 
--- A private top-level constructor is visible in child namespaces. Keep
--- the receipt constructor local to the action that earns it.
-issue : (hw : HwTarget) -> (src : SourceGraph hw imports) -> (0 canonical : CanonicalCapture hw src) ->
-        Exists (\r : (Maybe (RequestUse, String) -> Type) =>
-                  (request : Maybe (RequestUse, String)) -> Build (Proven (r request)))
-issue hw src canonical = Evidence Receipt perform
-  where
-    data Receipt : Maybe (RequestUse, String) -> Type where [noHints]
-      Fresh : Receipt Nothing
-      Captured : Receipt (Just (use, path))
-    perform : (request : Maybe (RequestUse, String)) -> Build (Proven (Receipt request))
-    perform Nothing = pure (Because Fresh)
-    perform (Just (use, file)) = capture use hw file src canonical $> Because Captured
-
-export
-data Permission : (0 src : SourceGraph hw imports) -> Type where
-  Granted : {0 src : SourceGraph hw imports} -> (0 selected : src.intent.delivery = GenerateCode request) ->
-            (0 canonical : CanonicalCapture hw src) ->
-            (0 done : (issue hw src canonical).fst request) -> Permission src
-
-export
-0 canonicalOf : {0 src : SourceGraph hw imports} -> Permission src -> CanonicalCapture hw src
-canonicalOf (Granted _ canonical _) = canonical
-
 targetPath : String -> Delivery -> String
 targetPath _ (GenerateCode (Just (_, reqPath))) = reqPath
 targetPath path _ = path
 
 export
-authorizeOutput : (hw : HwTarget) -> String -> (src : SourceGraph hw imports) -> Build (Maybe (Permission src))
+authorizeOutput : (hw : HwTarget) -> String -> (src : SourceGraph hw imports) -> Build Bool
 authorizeOutput hw path src = do
-  Because canonical <- liftEither (mapFst (NotWritable (targetPath path src.intent.delivery)) (captureProof hw src))
-  dispatch canonical src.intent.delivery Refl
-  where
-    dispatch : (0 canonical : CanonicalCapture hw src) -> (mode : Delivery) ->
-               (0 selected : src.intent.delivery = mode) -> Build (Maybe (Permission src))
-    dispatch cert RequestOnly _ = capture Save hw path src cert $> Nothing
-    dispatch cert (GenerateCode request) selected = do
-      Because done <- (issue hw src cert).snd request
-      pure (Just (Granted selected cert done))
+  liftEither (mapFst (NotWritable (targetPath path src.intent.delivery)) (checkPlacements src.input.mod))
+  case src.intent.delivery of
+    RequestOnly => capture Save hw path src $> False
+    GenerateCode Nothing => pure True
+    GenerateCode (Just (use, file)) => capture use hw file src $> True

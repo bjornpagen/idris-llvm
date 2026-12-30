@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-// Run the same frame, ownership and GMP contracts against both production archives.
+// Frame, ownership, mailbox, cancellation, partition, and GMP contracts for both archives.
 #include "rust/shard/Pull.h"
 
 #include <cerrno>
@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #include "idris_rt.h"
@@ -26,7 +27,7 @@ extern "C" bool timer_committed(uint64_t);
 
 namespace {
 
-constexpr uint32_t kStressShards = 8;
+constexpr uint32_t kShards = 8;
 
 uint64_t mix64(uint64_t x) noexcept {
   x = (x ^ (x >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
@@ -34,24 +35,44 @@ uint64_t mix64(uint64_t x) noexcept {
   return x ^ (x >> 31);
 }
 
-std::atomic<uint64_t> g_start_thread_calls{0};
+std::atomic<uint64_t> g_starts{0};
 
-void countingStartThread() noexcept {
-  g_start_thread_calls.fetch_add(1, std::memory_order_relaxed);
+void bump(std::atomic<uint64_t> &a) noexcept { a.fetch_add(1, std::memory_order_relaxed); }
+void chk(std::atomic<uint64_t> &errs, bool ok) noexcept { if (!ok) bump(errs); }
+
+void countStart() noexcept {
+  g_starts.fetch_add(1, std::memory_order_relaxed);
   if (idris_rt_reactor_attach() != 0) std::abort();
 }
 
-IdrisRtShardHooks makeHooks(size_t scratch_bytes = 0,
-                            IdrisRtShardCreateThreadFn create_fn = nullptr) noexcept {
-  IdrisRtShardHooks h{};
-  h.start_thread = countingStartThread;
-  h.stack_bytes = idris_rt_domain_stack;
-  h.scratch_bytes = scratch_bytes;
-  h.create_thread = create_fn;
-  return h;
+IdrisRtShardHooks makeHooks(size_t scratch = 0, IdrisRtShardCreateThreadFn create = nullptr) noexcept {
+  return {countStart, idris_rt_domain_stack, scratch, create};
 }
 
-bool msgIsZero(const IdrisRtShardMsg &m) noexcept {
+struct Rt {
+  IdrisRtShardRuntime *p = nullptr;
+  explicit Rt(IdrisRtShardRuntime *r) : p(r) {}
+  ~Rt() { if (p) idris_rt_shard_shutdown(p, nullptr, nullptr); }
+  Rt(const Rt &) = delete;
+  Rt &operator=(const Rt &) = delete;
+  operator IdrisRtShardRuntime *() const { return p; }
+  IdrisRtShardStats shutdown(IdrisRtShardMsgDropFn drain = nullptr, void *arg = nullptr) {
+    IdrisRtShardStats st{};
+    idris_rt_shard_shutdown_with_stats(std::exchange(p, nullptr), drain, arg, &st);
+    return st;
+  }
+};
+
+template <class F> void runShards(IdrisRtShardRuntime *rt, F &&f) {
+  idris_rt_shard_dispatch(rt, [](IdrisRtShard *s, void *p) { (*static_cast<F *>(p))(s); }, &f);
+}
+
+template <class F> void runRange(IdrisRtShardRuntime *rt, uint64_t n, F &&f) {
+  idris_rt_shard_dispatch_range(
+      rt, n, [](IdrisRtShard *s, uint64_t b, uint64_t e, void *p) { (*static_cast<F *>(p))(s, b, e); }, &f);
+}
+
+bool msgZero(const IdrisRtShardMsg &m) noexcept {
   return m.tag == 0 && m.word0 == 0 && m.word1 == 0 && m.src_shard == 0 && m.flags == 0;
 }
 
@@ -60,24 +81,27 @@ bool msgEq(const IdrisRtShardMsg &a, const IdrisRtShardMsg &b) noexcept {
          a.src_shard == b.src_shard && a.flags == b.flags;
 }
 
-void releaseStr(const idris_rt_str *s) noexcept {
-  auto *hdr = const_cast<idris_rt_header *>(&s->header);
-  if (idris_rt_last_cell(hdr)) {
-    idris_rt_free_token(hdr);
-  }
+void dropStr(const idris_rt_str *s) noexcept {
+  auto *h = const_cast<idris_rt_header *>(&s->header);
+  if (idris_rt_last_cell(h)) idris_rt_free_token(h);
 }
 
-idris_rt_big makeBig(uint64_t seed, size_t limbs, bool negative) noexcept {
+void dropBig(idris_rt_big b) noexcept {
+  auto *h = reinterpret_cast<idris_rt_header *>(b);
+  if (!idris_rt_word_is_small(b) && idris_rt_last_cell(h)) idris_rt_free_token(h);
+}
+
+idris_rt_big makeBig(uint64_t seed, size_t limbs, bool neg) noexcept {
   mpz_t z;
   mpz_init(z);
   std::vector<uint64_t> words(limbs);
   for (size_t i = 0; i < limbs; ++i) words[i] = mix64(seed + i * 17 + 1) | 1u;
   mpz_import(z, limbs, -1, sizeof(uint64_t), 0, 0, words.data());
-  if (negative) mpz_neg(z, z);
+  if (neg) mpz_neg(z, z);
   char *cstr = mpz_get_str(nullptr, 10, z);
   const idris_rt_str *s = idris_rt_str_from_utf8(cstr, std::strlen(cstr));
   idris_rt_big b = idris_rt_big_from_str(s);
-  releaseStr(s);
+  dropStr(s);
   void (*freeFn)(void *, size_t);
   mp_get_memory_functions(nullptr, nullptr, &freeFn);
   freeFn(cstr, std::strlen(cstr) + 1);
@@ -85,1246 +109,650 @@ idris_rt_big makeBig(uint64_t seed, size_t limbs, bool negative) noexcept {
   return b;
 }
 
-void releaseBig(idris_rt_big b) noexcept {
-  auto *hdr = reinterpret_cast<idris_rt_header *>(b);
-  if (!idris_rt_word_is_small(b) && idris_rt_last_cell(hdr)) {
-    idris_rt_free_token(hdr);
-  }
-}
-
-
-// ---------------------------------------------------------------------------
-// 1. Single-Thread Fast Path (`N == 1`, zero helpers spawned)
-// ---------------------------------------------------------------------------
-
-struct SingleCtx {
-  pthread_t main_tid;
-  uint64_t shard_calls;
-  uint64_t range_calls;
-  uint64_t last_begin;
-  uint64_t last_end;
-  uint64_t nested_calls;
-  uint64_t errors;
-};
-
-void singleNestedRangeFn(IdrisRtShard *self, uint64_t begin, uint64_t end, void *raw) noexcept {
-  auto *ctx = static_cast<SingleCtx *>(raw);
-  ++ctx->nested_calls;
-  if (self->id != 0 || self->count != 1 || begin != 0 || end != 19) ++ctx->errors;
-  idris_rt_shard_barrier(self);
-  void *p = idris_rt_shard_scratch_alloc(self, 64, 16);
-  if (p == nullptr || (reinterpret_cast<uintptr_t>(p) & 15u) != 0) ++ctx->errors;
-  else std::memset(p, 0x5A, 64);
-  idris_rt_shard_scratch_reset(self);
-}
-
-void singleShardFn(IdrisRtShard *self, void *raw) noexcept {
-  auto *ctx = static_cast<SingleCtx *>(raw);
-  ++ctx->shard_calls;
-  if (!pthread_equal(pthread_self(), ctx->main_tid)) ++ctx->errors;
-  if (self->id != 0 || self->count != 1 || self->scratch_cap != 4096) ++ctx->errors;
-  idris_rt_shard_barrier(self);
-
-  idris_rt_shard_scratch_reset(self);
-  auto *buf = static_cast<uint64_t *>(idris_rt_shard_scratch_alloc(self, 128, 64));
-  if (buf == nullptr || (reinterpret_cast<uintptr_t>(buf) & 63u) != 0) {
-    ++ctx->errors;
-    return;
-  }
-  for (size_t i = 0; i < 16; ++i) buf[i] = UINT64_C(0xA5A5000000000000) + i;
-
-  uint64_t outer_tag = 0xCAFE;
-  self->local = &outer_tag;
-  // Nested dispatch on N == 1 must preserve outer `local` and live scratch bytes!
-  idris_rt_shard_dispatch_range(self->rt, 19, singleNestedRangeFn, ctx);
-  if (self->local != &outer_tag || self->scratch_used != 128) ++ctx->errors;
-  for (size_t i = 0; i < 16; ++i) {
-    if (buf[i] != UINT64_C(0xA5A5000000000000) + i) ++ctx->errors;
-  }
-
-  // Over-capacity allocation must return nullptr without corrupting `scratch_used`.
-  if (idris_rt_shard_scratch_alloc(self, 4096, 8) != nullptr) ++ctx->errors;
-  if (self->scratch_used != 128) ++ctx->errors;
-  // Non-power-of-two alignment must return nullptr cleanly.
-  if (idris_rt_shard_scratch_alloc(self, 16, 3) != nullptr) ++ctx->errors;
-  idris_rt_shard_scratch_reset(self);
-  if (self->scratch_used != 0) ++ctx->errors;
-
-  // Send/recv on N == 1.
-  IdrisRtShardMsg m{77, 111, 222, 0, 3};
-  if (!idris_rt_shard_try_send(self->rt, 0, &m) || !msgIsZero(m)) ++ctx->errors;
-  IdrisRtShardMsg out{};
-  if (!idris_rt_shard_try_recv(self, &out) || out.tag != 77 || out.word0 != 111 || out.word1 != 222)
-    ++ctx->errors;
-}
-
-void singleRangeFn(IdrisRtShard *self, uint64_t begin, uint64_t end, void *raw) noexcept {
-  auto *ctx = static_cast<SingleCtx *>(raw);
-  ++ctx->range_calls;
-  if (!pthread_equal(pthread_self(), ctx->main_tid)) ++ctx->errors;
-  if (self->id != 0 || self->count != 1) ++ctx->errors;
-  ctx->last_begin = begin;
-  ctx->last_end = end;
-}
-
 bool testSingleThreadFastPath() noexcept {
-  g_start_thread_calls.store(0, std::memory_order_relaxed);
-  IdrisRtShardHooks hooks = makeHooks(4096);
-  IdrisRtShardRuntime *rt = idris_rt_shard_open(1, &hooks);
-  if (rt == nullptr) return false;
-  if (g_start_thread_calls.load() != 0) {
-    idris_rt_shard_shutdown(rt, nullptr, nullptr);
-    return false;
+  g_starts.store(0, std::memory_order_relaxed);
+  auto hooks = makeHooks(4096);
+  Rt rt(idris_rt_shard_open(1, &hooks));
+  if (!rt || g_starts.load() != 0) return false;
+
+  pthread_t mainTid = pthread_self();
+  uint64_t shardCalls = 0, rangeCalls = 0, nestedCalls = 0, errs = 0, lastB = 0, lastE = 0;
+  runShards(rt, [&](IdrisRtShard *self) {
+    ++shardCalls;
+    if (!pthread_equal(pthread_self(), mainTid) || self->id != 0 || self->count != 1 ||
+        self->scratch_cap != 4096) ++errs;
+    idris_rt_shard_barrier(self);
+    idris_rt_shard_scratch_reset(self);
+    auto *buf = static_cast<uint64_t *>(idris_rt_shard_scratch_alloc(self, 128, 64));
+    if (!buf || (reinterpret_cast<uintptr_t>(buf) & 63u) != 0) { ++errs; return; }
+    for (size_t i = 0; i < 16; ++i) buf[i] = UINT64_C(0xA5A5000000000000) + i;
+
+    uint64_t tag = 0xCAFE;
+    self->local = &tag;
+    runRange(self->rt, 19, [&](IdrisRtShard *ns, uint64_t b, uint64_t e) {
+      ++nestedCalls;
+      if (ns->id != 0 || ns->count != 1 || b != 0 || e != 19) ++errs;
+      idris_rt_shard_barrier(ns);
+      void *p = idris_rt_shard_scratch_alloc(ns, 64, 16);
+      if (!p || (reinterpret_cast<uintptr_t>(p) & 15u) != 0) ++errs; else std::memset(p, 0x5A, 64);
+      idris_rt_shard_scratch_reset(ns);
+    });
+    if (self->local != &tag || self->scratch_used != 128) ++errs;
+    for (size_t i = 0; i < 16; ++i) if (buf[i] != UINT64_C(0xA5A5000000000000) + i) ++errs;
+    if (idris_rt_shard_scratch_alloc(self, 4096, 8) != nullptr || self->scratch_used != 128 ||
+        idris_rt_shard_scratch_alloc(self, 16, 3) != nullptr) ++errs;
+    idris_rt_shard_scratch_reset(self);
+    if (self->scratch_used != 0) ++errs;
+
+    IdrisRtShardMsg m{77, 111, 222, 0, 3}, out{};
+    if (!idris_rt_shard_try_send(self->rt, 0, &m) || !msgZero(m)) ++errs;
+    if (!idris_rt_shard_try_recv(self, &out) || out.tag != 77 || out.word0 != 111 || out.word1 != 222) ++errs;
+  });
+
+  for (uint64_t t : {uint64_t{0}, uint64_t{1}, uint64_t{7}, uint64_t{512}}) {
+    runRange(rt, t, [&](IdrisRtShard *self, uint64_t b, uint64_t e) {
+      ++rangeCalls;
+      if (!pthread_equal(pthread_self(), mainTid) || self->id != 0 || self->count != 1) ++errs;
+      lastB = b;
+      lastE = e;
+    });
+    if (lastB != 0 || lastE != t) return false;
   }
 
-  SingleCtx ctx{pthread_self(), 0, 0, 0, 0, 0, 0};
-  idris_rt_shard_dispatch(rt, singleShardFn, &ctx);
-  const uint64_t totals[] = {0, 1, 7, 512};
-  for (uint64_t t : totals) {
-    idris_rt_shard_dispatch_range(rt, t, singleRangeFn, &ctx);
-    if (ctx.last_begin != 0 || ctx.last_end != t) {
-      idris_rt_shard_shutdown(rt, nullptr, nullptr);
-      return false;
-    }
-  }
-
-  IdrisRtShardStats final_stats{};
-  idris_rt_shard_shutdown_with_stats(rt, nullptr, nullptr, &final_stats);
-  // Null shutdown must be a safe no-op.
+  auto st = rt.shutdown();
   idris_rt_shard_shutdown(nullptr, nullptr, nullptr);
-
-  return ctx.errors == 0 && ctx.shard_calls == 1 && ctx.nested_calls == 1 &&
-         ctx.range_calls == 4 && g_start_thread_calls.load() == 0 &&
-         final_stats.worker_starts == 0 && final_stats.dispatches == 6 &&
-         final_stats.scratch_allocs == 2 && final_stats.scratch_peak_bytes == 192 &&
-         final_stats.shutdowns == 1 && final_stats.messages_sent == 1 &&
-         final_stats.messages_rejected == 0 && final_stats.messages_destroyed_on_shutdown == 0;
-}
-
-// ---------------------------------------------------------------------------
-// 2. Persistent Reuse (2 + 10,000 Dispatches) + Scratch + Per-Shard Frames
-// ---------------------------------------------------------------------------
-
-struct PersistCtx {
-  pthread_t tids[kStressShards];
-  char *scratch_bases[kStressShards];
-  uint64_t locals[kStressShards];
-  uint64_t phase;
-  std::atomic<uint64_t> errors;
-};
-
-void persistTwoDispatchFn(IdrisRtShard *self, void *raw) noexcept {
-  auto *ctx = static_cast<PersistCtx *>(raw);
-  if (ctx->phase == 0) {
-    ctx->tids[self->id] = pthread_self();
-    ctx->scratch_bases[self->id] = self->scratch_base;
-    ctx->locals[self->id] = UINT64_C(0x1000000) + self->id;
-    self->local = &ctx->locals[self->id];
-  } else {
-    if (!pthread_equal(pthread_self(), ctx->tids[self->id]))
-      ctx->errors.fetch_add(1, std::memory_order_relaxed);
-    if (self->local != &ctx->locals[self->id])
-      ctx->errors.fetch_add(1, std::memory_order_relaxed);
-  }
-  idris_rt_shard_scratch_reset(self);
-  void *p = idris_rt_shard_scratch_alloc(self, 128, 64);
-  if (p == nullptr || (reinterpret_cast<uintptr_t>(p) & 63u) != 0) {
-    ctx->errors.fetch_add(1, std::memory_order_relaxed);
-  } else {
-    std::memset(p, static_cast<int>(0x10 + self->id), 128);
-  }
-}
-
-void persistTenKFn(IdrisRtShard *self, void *raw) noexcept {
-  auto *ctx = static_cast<PersistCtx *>(raw);
-  if (!pthread_equal(pthread_self(), ctx->tids[self->id]) ||
-      self->local != &ctx->locals[self->id]) {
-    ctx->errors.fetch_add(1, std::memory_order_relaxed);
-  }
-  idris_rt_shard_scratch_reset(self);
-  const size_t sz = static_cast<size_t>(self->id + 1u) * 32u;
-  auto *p = static_cast<uint8_t *>(idris_rt_shard_scratch_alloc(self, sz, 32));
-  if (p == nullptr || (reinterpret_cast<uintptr_t>(p) & 31u) != 0) {
-    ctx->errors.fetch_add(1, std::memory_order_relaxed);
-    return;
-  }
-  p[0] = static_cast<uint8_t>(self->id);
-  p[sz - 1] = static_cast<uint8_t>(self->id ^ 0xFFu);
-}
-
-struct FrameStressCtx {
-  pthread_t expected_tids[kStressShards];
-  std::atomic<uint64_t> errors;
-  std::atomic<uint32_t> completed;
-};
-
-void frameIsolationShard(IdrisRtShard *self, void *raw) noexcept {
-  auto *ctx = static_cast<FrameStressCtx *>(raw);
-  if (!pthread_equal(pthread_self(), ctx->expected_tids[self->id])) {
-    ctx->errors.fetch_add(1, std::memory_order_relaxed);
-  }
-  constexpr uint32_t kDepth = 1024;
-  constexpr int64_t kFrameBytes = 80; // > 80 KiB total depth -> spans multiple chunks!
-  const uint64_t shardSeed = mix64(UINT64_C(0xF00DCAFE) + self->id);
-
-  for (uint32_t round = 0; round < 4; ++round) {
-    for (uint32_t d = 0; d < kDepth; ++d) {
-      char *frame = idris_rt_frame_push(kFrameBytes);
-      const uint64_t tag = mix64(shardSeed ^ (static_cast<uint64_t>(round) << 32) ^ d);
-      uint64_t words[10];
-      for (uint32_t w = 0; w < 10; ++w) words[w] = tag ^ (UINT64_C(0x101010101010101) * w);
-      std::memcpy(frame, words, sizeof(words));
-    }
-    idris_rt_shard_barrier(self);
-    for (uint32_t rev = 0; rev < kDepth; ++rev) {
-      const uint32_t d = kDepth - 1 - rev;
-      char *top = idris_rt_frame_top();
-      char *frame = top - kFrameBytes;
-      const uint64_t tag = mix64(shardSeed ^ (static_cast<uint64_t>(round) << 32) ^ d);
-      uint64_t words[10];
-      std::memcpy(words, frame, sizeof(words));
-      for (uint32_t w = 0; w < 10; ++w) {
-        if (words[w] != (tag ^ (UINT64_C(0x101010101010101) * w))) {
-          ctx->errors.fetch_add(1, std::memory_order_relaxed);
-          break;
-        }
-      }
-      idris_rt_frame_pop(kFrameBytes);
-    }
-    idris_rt_shard_barrier(self);
-  }
-  ctx->completed.fetch_add(1, std::memory_order_relaxed);
+  return errs == 0 && shardCalls == 1 && nestedCalls == 1 && rangeCalls == 4 &&
+         g_starts.load() == 0 && st.worker_starts == 0 && st.dispatches == 6 &&
+         st.scratch_allocs == 2 && st.scratch_peak_bytes == 192 && st.shutdowns == 1 &&
+         st.messages_sent == 1 && st.messages_rejected == 0 && st.messages_destroyed_on_shutdown == 0;
 }
 
 bool testPersistentReuseAndFrames() noexcept {
-  g_start_thread_calls.store(0, std::memory_order_relaxed);
-  IdrisRtShardHooks hooks = makeHooks(64u * 1024u);
-  IdrisRtShardRuntime *rt = idris_rt_shard_open(kStressShards, &hooks);
-  if (rt == nullptr) return false;
+  g_starts.store(0, std::memory_order_relaxed);
+  auto hooks = makeHooks(64u * 1024u);
+  Rt rt(idris_rt_shard_open(kShards, &hooks));
+  if (!rt) return false;
 
   IdrisRtShardStats st{};
   idris_rt_shard_stats(rt, &st);
-  if (st.worker_starts != kStressShards - 1 || st.dispatches != 0 || st.shutdowns != 0 ||
-      g_start_thread_calls.load() != kStressShards - 1) {
-    idris_rt_shard_shutdown(rt, nullptr, nullptr);
-    return false;
-  }
+  if (st.worker_starts != kShards - 1 || st.dispatches != 0 || st.shutdowns != 0 ||
+      g_starts.load() != kShards - 1) return false;
 
-  // Phase A: 2 consecutive dispatches on the exact same persistent workers.
-  PersistCtx pctx{};
-  pctx.errors.store(0, std::memory_order_relaxed);
-  pctx.phase = 0;
-  idris_rt_shard_dispatch(rt, persistTwoDispatchFn, &pctx);
-  pctx.phase = 1;
-  idris_rt_shard_dispatch(rt, persistTwoDispatchFn, &pctx);
+  pthread_t tids[kShards]{};
+  char *bases[kShards]{};
+  uint64_t locals[kShards]{};
+  std::atomic<uint64_t> errs{0};
 
-  // Verify disjoint, 128B-aligned per-shard scratch arenas.
-  for (uint32_t i = 0; i < kStressShards; ++i) {
-    const uintptr_t ai = reinterpret_cast<uintptr_t>(pctx.scratch_bases[i]);
-    if (ai == 0 || (ai & 127u) != 0) {
-      idris_rt_shard_shutdown(rt, nullptr, nullptr);
-      return false;
-    }
-    for (uint32_t j = i + 1; j < kStressShards; ++j) {
-      const uintptr_t aj = reinterpret_cast<uintptr_t>(pctx.scratch_bases[j]);
-      const uintptr_t diff = ai < aj ? (aj - ai) : (ai - aj);
-      if (diff < 64u * 1024u) {
-        idris_rt_shard_shutdown(rt, nullptr, nullptr);
-        return false;
+  for (uint64_t phase : {uint64_t{0}, uint64_t{1}}) {
+    runShards(rt, [&](IdrisRtShard *s) {
+      if (phase == 0) {
+        tids[s->id] = pthread_self();
+        bases[s->id] = s->scratch_base;
+        locals[s->id] = UINT64_C(0x1000000) + s->id;
+        s->local = &locals[s->id];
+      } else {
+        chk(errs, pthread_equal(pthread_self(), tids[s->id]) && s->local == &locals[s->id]);
       }
+      idris_rt_shard_scratch_reset(s);
+      void *p = idris_rt_shard_scratch_alloc(s, 128, 64);
+      chk(errs, p && (reinterpret_cast<uintptr_t>(p) & 63u) == 0);
+      if (p) std::memset(p, static_cast<int>(0x10 + s->id), 128);
+    });
+  }
+  for (uint32_t i = 0; i < kShards; ++i) {
+    auto ai = reinterpret_cast<uintptr_t>(bases[i]);
+    if (ai == 0 || (ai & 127u) != 0) return false;
+    for (uint32_t j = i + 1; j < kShards; ++j) {
+      auto aj = reinterpret_cast<uintptr_t>(bases[j]);
+      if ((ai < aj ? aj - ai : ai - aj) < 64u * 1024u) return false;
     }
   }
-
   idris_rt_shard_stats(rt, &st);
-  if (pctx.errors.load() != 0 || st.worker_starts != kStressShards - 1 || st.dispatches != 2 ||
-      st.scratch_allocs != 2 * kStressShards || st.scratch_peak_bytes != 128 ||
-      st.shutdowns != 0) {
-    idris_rt_shard_shutdown(rt, nullptr, nullptr);
-    return false;
-  }
+  if (errs.load() != 0 || st.dispatches != 2 || st.scratch_allocs != 2 * kShards ||
+      st.scratch_peak_bytes != 128) return false;
 
-  // Phase B: 10,000 consecutive dispatches on the exact same persistent workers!
-  constexpr uint64_t kManyDispatches = 10000;
-  for (uint64_t d = 0; d < kManyDispatches; ++d) {
-    idris_rt_shard_dispatch(rt, persistTenKFn, &pctx);
+  constexpr uint64_t kMany = 10000;
+  for (uint64_t d = 0; d < kMany; ++d) {
+    runShards(rt, [&](IdrisRtShard *s) {
+      chk(errs, pthread_equal(pthread_self(), tids[s->id]) && s->local == &locals[s->id]);
+      idris_rt_shard_scratch_reset(s);
+      const size_t sz = static_cast<size_t>(s->id + 1u) * 32u;
+      auto *p = static_cast<uint8_t *>(idris_rt_shard_scratch_alloc(s, sz, 32));
+      if (!p || (reinterpret_cast<uintptr_t>(p) & 31u) != 0) { bump(errs); return; }
+      p[0] = static_cast<uint8_t>(s->id);
+      p[sz - 1] = static_cast<uint8_t>(s->id ^ 0xFFu);
+    });
   }
-  idris_rt_shard_stats(rt, &st);
-  const uint64_t want_dispatches = 2 + kManyDispatches;
-  const uint64_t want_allocs = (2 + kManyDispatches) * kStressShards;
-  const uint64_t want_peak = kStressShards * 32u; // 256 bytes on shard 7
-  if (pctx.errors.load() != 0 || st.worker_starts != kStressShards - 1 ||
-      st.dispatches != want_dispatches || st.scratch_allocs != want_allocs ||
-      st.scratch_peak_bytes != want_peak || st.shutdowns != 0) {
-    idris_rt_shard_shutdown(rt, nullptr, nullptr);
-    return false;
-  }
+  auto fst = rt.shutdown();
+  constexpr uint64_t wantD = 2 + kMany, wantA = wantD * kShards;
+  if (errs.load() != 0 || fst.worker_starts != kShards - 1 || fst.dispatches != wantD ||
+      fst.scratch_allocs != wantA || fst.scratch_peak_bytes != kShards * 32u ||
+      fst.shutdowns != 1 || g_starts.load() != kShards - 1) return false;
 
-  IdrisRtShardStats final_stats{};
-  idris_rt_shard_shutdown_with_stats(rt, nullptr, nullptr, &final_stats);
-  if (final_stats.worker_starts != kStressShards - 1 ||
-      final_stats.dispatches != want_dispatches || final_stats.scratch_allocs != want_allocs ||
-      final_stats.scratch_peak_bytes != want_peak || final_stats.shutdowns != 1 ||
-      g_start_thread_calls.load() != kStressShards - 1) {
-    return false;
-  }
-
-  // Phase C: Per-shard LIFO frame isolation across > 80 KiB multi-chunk depth
-  // over 3 consecutive dispatches on ONE persistent runtime, cleanly drained on shutdown.
-  IdrisRtShardRuntime *frt = idris_rt_shard_open(kStressShards, &hooks);
-  if (frt == nullptr) return false;
-  PersistCtx tid_ctx{};
-  tid_ctx.errors.store(0, std::memory_order_relaxed);
-  tid_ctx.phase = 0;
-  idris_rt_shard_dispatch(frt, persistTwoDispatchFn, &tid_ctx);
-
-  FrameStressCtx fctx{};
-  std::memcpy(fctx.expected_tids, tid_ctx.tids, sizeof(fctx.expected_tids));
-  fctx.errors.store(0, std::memory_order_relaxed);
-  fctx.completed.store(0, std::memory_order_relaxed);
+  Rt frt(idris_rt_shard_open(kShards, &hooks));
+  if (!frt) return false;
+  runShards(frt, [&](IdrisRtShard *s) { tids[s->id] = pthread_self(); });
+  std::atomic<uint32_t> completed{0};
   for (uint32_t d = 0; d < 3; ++d) {
-    idris_rt_shard_dispatch(frt, frameIsolationShard, &fctx);
+    runShards(frt, [&](IdrisRtShard *s) {
+      chk(errs, pthread_equal(pthread_self(), tids[s->id]));
+      constexpr uint32_t kDepth = 1024;
+      constexpr int64_t kBytes = 80;
+      const uint64_t seed = mix64(UINT64_C(0xF00DCAFE) + s->id);
+      for (uint32_t round = 0; round < 4; ++round) {
+        for (uint32_t k = 0; k < kDepth; ++k) {
+          char *frame = idris_rt_frame_push(kBytes);
+          uint64_t tag = mix64(seed ^ (static_cast<uint64_t>(round) << 32) ^ k), words[10];
+          for (uint32_t w = 0; w < 10; ++w) words[w] = tag ^ (UINT64_C(0x101010101010101) * w);
+          std::memcpy(frame, words, sizeof words);
+        }
+        idris_rt_shard_barrier(s);
+        for (uint32_t rev = 0; rev < kDepth; ++rev) {
+          uint32_t k = kDepth - 1 - rev;
+          uint64_t tag = mix64(seed ^ (static_cast<uint64_t>(round) << 32) ^ k), words[10];
+          std::memcpy(words, idris_rt_frame_top() - kBytes, sizeof words);
+          for (uint32_t w = 0; w < 10; ++w)
+            if (words[w] != (tag ^ (UINT64_C(0x101010101010101) * w))) { bump(errs); break; }
+          idris_rt_frame_pop(kBytes);
+        }
+        idris_rt_shard_barrier(s);
+      }
+      completed.fetch_add(1, std::memory_order_relaxed);
+    });
   }
-  idris_rt_shard_shutdown(frt, nullptr, nullptr);
-  if (fctx.errors.load() != 0 || fctx.completed.load() != 3 * kStressShards) return false;
-  return true;
+  frt.shutdown();
+  return errs.load() == 0 && completed.load() == 3 * kShards;
 }
 
-// ---------------------------------------------------------------------------
-// 3. Exact Range Partition Coverage, Disjointness & UINT64_MAX Overflow Safety
-// ---------------------------------------------------------------------------
-
-struct RangeSliceRec {
-  uint64_t begin;
-  uint64_t end;
-  uint32_t invoked;
-};
-
-struct RangeCheckCtx {
-  RangeSliceRec slices[kStressShards];
-  std::atomic<uint32_t> *hits;
-  uint64_t total;
-  bool touch_hits;
-  std::atomic<uint64_t> errors;
-};
-
-void rangeVerifyFn(IdrisRtShard *self, uint64_t begin, uint64_t end, void *raw) noexcept {
-  auto *ctx = static_cast<RangeCheckCtx *>(raw);
-  ctx->slices[self->id].begin = begin;
-  ctx->slices[self->id].end = end;
-  ctx->slices[self->id].invoked += 1u;
-  if (begin > end || end > ctx->total) {
-    ctx->errors.fetch_add(1, std::memory_order_relaxed);
-  }
-  // Empty shards MUST still be invoked so barriers never deadlock when total < count!
-  idris_rt_shard_barrier(self);
-  if (ctx->touch_hits) {
-    for (uint64_t i = begin; i < end; ++i) {
-      ctx->hits[i].fetch_add(1u, std::memory_order_relaxed);
-    }
-  }
-}
-
-bool checkRangeCase(IdrisRtShardRuntime *rt, uint32_t n, uint64_t total,
-                    bool touch_hits) noexcept {
-  std::vector<std::atomic<uint32_t>> hits(touch_hits ? static_cast<size_t>(total) : 0u);
+bool checkRange(IdrisRtShardRuntime *rt, uint32_t n, uint64_t total, bool touch) noexcept {
+  struct Slice { uint64_t b, e; uint32_t n; } slices[kShards]{};
+  std::vector<std::atomic<uint32_t>> hits(touch ? static_cast<size_t>(total) : 0u);
   for (auto &h : hits) h.store(0, std::memory_order_relaxed);
+  std::atomic<uint64_t> errs{0};
 
-  RangeCheckCtx ctx{};
-  ctx.hits = hits.data();
-  ctx.total = total;
-  ctx.touch_hits = touch_hits;
-  ctx.errors.store(0, std::memory_order_relaxed);
-
-  idris_rt_shard_dispatch_range(rt, total, rangeVerifyFn, &ctx);
-  if (ctx.errors.load() != 0) return false;
-  if (ctx.slices[0].begin != 0 || ctx.slices[n - 1].end != total) return false;
-
-  uint64_t min_len = UINT64_MAX;
-  uint64_t max_len = 0;
+  runRange(rt, total, [&](IdrisRtShard *s, uint64_t b, uint64_t e) {
+    slices[s->id].b = b;
+    slices[s->id].e = e;
+    slices[s->id].n += 1u;
+    if (b > e || e > total) errs.fetch_add(1, std::memory_order_relaxed);
+    idris_rt_shard_barrier(s);
+    if (touch)
+      for (uint64_t i = b; i < e; ++i) hits[i].fetch_add(1u, std::memory_order_relaxed);
+  });
+  if (errs.load() != 0 || slices[0].b != 0 || slices[n - 1].e != total) return false;
+  uint64_t minLen = UINT64_MAX, maxLen = 0;
   __extension__ using U128 = unsigned __int128;
-  U128 sum_len = 0;
+  U128 sum = 0;
   for (uint32_t s = 0; s < n; ++s) {
-    if (ctx.slices[s].invoked != 1u) return false;
-    if (s + 1 < n && ctx.slices[s].end != ctx.slices[s + 1].begin) return false;
-    const uint64_t len = ctx.slices[s].end - ctx.slices[s].begin;
-    if (len < min_len) min_len = len;
-    if (len > max_len) max_len = len;
-    sum_len += len;
+    if (slices[s].n != 1u || (s + 1 < n && slices[s].e != slices[s + 1].b)) return false;
+    uint64_t len = slices[s].e - slices[s].b;
+    if (len < minLen) minLen = len;
+    if (len > maxLen) maxLen = len;
+    sum += len;
   }
-  if (max_len - min_len > 1u) return false;
-  if (sum_len != static_cast<U128>(total)) return false;
-
-  if (touch_hits) {
-    for (uint64_t i = 0; i < total; ++i) {
+  if (maxLen - minLen > 1u || sum != static_cast<U128>(total)) return false;
+  if (touch)
+    for (uint64_t i = 0; i < total; ++i)
       if (hits[i].load(std::memory_order_relaxed) != 1u) return false;
-    }
-  }
   return true;
 }
 
 bool testExactRangePartitions() noexcept {
-  const uint32_t shard_counts[] = {1, 2, 4, 8};
-  const uint64_t mandated_totals[] = {0, 1, 3, 7, 8, 9, 13, 129, 512};
-  const uint64_t huge_totals[] = {UINT64_MAX - 7, UINT64_MAX - 1, UINT64_MAX};
-  IdrisRtShardHooks hooks = makeHooks();
-
-  for (uint32_t n : shard_counts) {
-    IdrisRtShardRuntime *rt = idris_rt_shard_open(n, &hooks);
-    if (rt == nullptr) return false;
-
-    for (uint64_t t : mandated_totals) {
-      if (!checkRangeCase(rt, n, t, true)) {
-        idris_rt_shard_shutdown(rt, nullptr, nullptr);
-        return false;
-      }
-    }
-    // Search-based sweep across varied sizes (small-scope + odd tails).
+  auto hooks = makeHooks();
+  for (uint32_t n : {1u, 2u, 4u, 8u}) {
+    Rt rt(idris_rt_shard_open(n, &hooks));
+    if (!rt) return false;
+    for (uint64_t t : {uint64_t{0}, uint64_t{1}, uint64_t{3}, uint64_t{7}, uint64_t{8},
+                       uint64_t{9}, uint64_t{13}, uint64_t{129}, uint64_t{512}})
+      if (!checkRange(rt, n, t, true)) return false;
     uint64_t rng = UINT64_C(0x5EED1234) ^ n;
     for (uint32_t k = 0; k < 16; ++k) {
       rng = mix64(rng);
-      const uint64_t t = rng % 1025u;
-      if (!checkRangeCase(rt, n, t, true)) {
-        idris_rt_shard_shutdown(rt, nullptr, nullptr);
-        return false;
-      }
+      if (!checkRange(rt, n, rng % 1025u, true)) return false;
     }
-    // Overflow-safety near UINT64_MAX (zero 64-bit multiplication overflow!).
-    for (uint64_t t : huge_totals) {
-      if (!checkRangeCase(rt, n, t, false)) {
-        idris_rt_shard_shutdown(rt, nullptr, nullptr);
-        return false;
-      }
-    }
-    idris_rt_shard_shutdown(rt, nullptr, nullptr);
+    for (uint64_t t : {UINT64_MAX - 7, UINT64_MAX - 1, UINT64_MAX})
+      if (!checkRange(rt, n, t, false)) return false;
   }
   return true;
 }
 
-// ---------------------------------------------------------------------------
-// 4. Ownership-Transferring MPSC Mailbox, Backpressure, Cross-Shard Free & Drain
-// ---------------------------------------------------------------------------
-
-struct MailboxCtx {
-  std::atomic<uint64_t> errors;
-  std::atomic<uint64_t> total_received;
-  uint64_t capacity = 0;
+struct OwnStats {
+  std::atomic<uint64_t> alloc{0}, recv{0}, reject{0}, shut{0}, errs{0};
+  uint64_t cap = 0;
 };
 
-void mailboxBackpressureAndExchangeFn(IdrisRtShard *self, void *raw) noexcept {
-  auto *ctx = static_cast<MailboxCtx *>(raw);
-  constexpr uint32_t kPerPair = 48;
-
-  // Phase A: bounded backpressure check + failed-send untouched payload check.
-  if (self->id == 0) {
-    uint64_t pushed = 0;
-    for (uint64_t i = 0;; ++i) {
-      IdrisRtShardMsg m{1, i, i * 3u, 0, 7};
-      const auto before = m;
-      if (!idris_rt_shard_try_send(self->rt, 0, &m)) {
-        if (!msgEq(m, before)) ctx->errors.fetch_add(1, std::memory_order_relaxed);
-        break;
-      }
-      if (!msgIsZero(m)) ctx->errors.fetch_add(1, std::memory_order_relaxed);
-      ++pushed;
-    }
-    ctx->capacity = pushed;
-    if (!pushed) ctx->errors.fetch_add(1, std::memory_order_relaxed);
-
-    // Rejection leaves ownership with the sender even on a repeated send.
-    IdrisRtShardMsg overflow_msg{0xDEAD, 0xBEEF1234, 0xCAFE5678, 0, 0x99};
-    const IdrisRtShardMsg snapshot = overflow_msg;
-    if (idris_rt_shard_try_send(self->rt, 0, &overflow_msg) || !msgEq(overflow_msg, snapshot)) {
-      ctx->errors.fetch_add(1, std::memory_order_relaxed);
-    }
-
-    // Invalid destination shard must also reject and leave `*msg` untouched!
-    if (idris_rt_shard_try_send(self->rt, self->count, &overflow_msg) ||
-        !msgEq(overflow_msg, snapshot)) {
-      ctx->errors.fetch_add(1, std::memory_order_relaxed);
-    }
-
-    IdrisRtShardMsg drain{};
-    uint64_t drained = 0;
-    while (idris_rt_shard_try_recv(self, &drain)) {
-      if (drain.tag != 1 || drain.word0 != drained || drain.word1 != drained * 3u ||
-          drain.flags != 7) {
-        ctx->errors.fetch_add(1, std::memory_order_relaxed);
-      }
-      ++drained;
-    }
-    if (drained != pushed) ctx->errors.fetch_add(1, std::memory_order_relaxed);
-  }
-  idris_rt_shard_barrier(self);
-
-  // Phase B: all-to-all interleaved send + recv_wait with concurrent backpressure.
-  const uint32_t totalExpected = self->count * kPerPair;
-  uint32_t received = 0;
-  std::vector<uint32_t> nextSeq(self->count, 0);
-  uint64_t expectedSum = 0;
-  uint64_t gotSum = 0;
-  for (uint32_t s = 0; s < self->count; ++s) {
-    for (uint32_t k = 0; k < kPerPair; ++k) {
-      expectedSum += mix64((static_cast<uint64_t>(s) << 16) ^ k);
-    }
-  }
-
-  for (uint32_t k = 0; k < kPerPair; ++k) {
-    for (uint32_t dst = 0; dst < self->count; ++dst) {
-      const uint64_t val = mix64((static_cast<uint64_t>(self->id) << 16) ^ k);
-      IdrisRtShardMsg m{k, val, static_cast<uint64_t>(dst), self->id, 0xA5};
-      const IdrisRtShardMsg expected_m = m;
-      while (!idris_rt_shard_try_send(self->rt, dst, &m)) {
-        // Failed send MUST keep `m` untouched so retry moves the exact original message!
-        if (!msgEq(m, expected_m)) {
-          ctx->errors.fetch_add(1, std::memory_order_relaxed);
-        }
-        IdrisRtShardMsg in{};
-        if (idris_rt_shard_try_recv(self, &in)) {
-          if (in.src_shard >= self->count || in.tag != nextSeq[in.src_shard] ||
-              in.word1 != self->id || in.flags != 0xA5) {
-            ctx->errors.fetch_add(1, std::memory_order_relaxed);
-          } else {
-            ++nextSeq[in.src_shard];
-          }
-          gotSum += in.word0;
-          ++received;
-        }
-      }
-      if (!msgIsZero(m)) {
-        ctx->errors.fetch_add(1, std::memory_order_relaxed);
-      }
-    }
-  }
-
-  while (received < totalExpected) {
-    IdrisRtShardMsg in{};
-    if (!idris_rt_shard_recv_wait(self, &in)) {
-      ctx->errors.fetch_add(1, std::memory_order_relaxed);
-      break;
-    }
-    if (in.src_shard >= self->count || in.tag != nextSeq[in.src_shard] || in.word1 != self->id ||
-        in.flags != 0xA5) {
-      ctx->errors.fetch_add(1, std::memory_order_relaxed);
-    } else {
-      ++nextSeq[in.src_shard];
-    }
-    gotSum += in.word0;
-    ++received;
-  }
-
-  if (gotSum != expectedSum) ctx->errors.fetch_add(1, std::memory_order_relaxed);
-  ctx->total_received.fetch_add(received, std::memory_order_relaxed);
-}
-
-// Messages transfer ownership of a big integer to the receiving shard.
-struct OwnershipCtx {
-  std::atomic<uint64_t> allocated;
-  std::atomic<uint64_t> destroyed_on_recv;
-  std::atomic<uint64_t> destroyed_on_reject;
-  std::atomic<uint64_t> destroyed_on_shutdown;
-  std::atomic<uint64_t> errors;
-  uint64_t capacity = 0;
-};
-
-idris_rt_big allocOwnedPayload(uint64_t seed, OwnershipCtx *ctx) noexcept {
+idris_rt_big allocOwned(uint64_t seed, OwnStats &s) noexcept {
   idris_rt_big b = makeBig(seed, 6, (seed & 1u) != 0);
-  if (idris_rt_word_is_small(b) ||
-      !idris_rt_is_unique(reinterpret_cast<const idris_rt_header *>(b))) {
-    ctx->errors.fetch_add(1, std::memory_order_relaxed);
-  }
-  ctx->allocated.fetch_add(1, std::memory_order_relaxed);
+  chk(s.errs, !idris_rt_word_is_small(b) && idris_rt_is_unique(reinterpret_cast<const idris_rt_header *>(b)));
+  bump(s.alloc);
   return b;
 }
 
-uint64_t payloadToWord(idris_rt_big b) noexcept { return static_cast<uint64_t>(b); }
-
-void verifyAndFreePayload(uint64_t word, uint64_t seed, OwnershipCtx *ctx) noexcept {
-  const idris_rt_big b = static_cast<idris_rt_big>(word);
-  auto *hdr = reinterpret_cast<idris_rt_header *>(b);
-  if (idris_rt_word_is_small(b) || !idris_rt_is_unique(hdr)) {
-    ctx->errors.fetch_add(1, std::memory_order_relaxed);
-  }
-  // Verify numeric value against a fresh local reference before freeing cross-shard!
+void verifyFree(uint64_t word, uint64_t seed, OwnStats &s) noexcept {
+  auto b = static_cast<idris_rt_big>(word);
+  auto *h = reinterpret_cast<idris_rt_header *>(b);
+  chk(s.errs, !idris_rt_word_is_small(b) && idris_rt_is_unique(h));
   idris_rt_big ref = makeBig(seed, 6, (seed & 1u) != 0);
-  if (idris_rt_big_cmp(b, ref) != 0) {
-    ctx->errors.fetch_add(1, std::memory_order_relaxed);
-  }
-  releaseBig(ref);
-  if (!idris_rt_last_cell(hdr)) {
-    ctx->errors.fetch_add(1, std::memory_order_relaxed);
-  }
-  idris_rt_free_token(hdr);
+  chk(s.errs, idris_rt_big_cmp(b, ref) == 0);
+  dropBig(ref);
+  chk(s.errs, idris_rt_last_cell(h));
+  idris_rt_free_token(h);
 }
 
-void dropUnconsumedPayload(IdrisRtShardMsg *msg, void *raw) noexcept {
-  auto *ctx = static_cast<OwnershipCtx *>(raw);
-  verifyAndFreePayload(msg->word0, msg->word1, ctx);
-  ctx->destroyed_on_shutdown.fetch_add(1, std::memory_order_relaxed);
+void drainPayload(IdrisRtShardMsg *m, void *raw) noexcept {
+  auto *s = static_cast<OwnStats *>(raw);
+  verifyFree(m->word0, m->word1, *s);
+  bump(s->shut);
 }
 
-void crossShardOwnershipDispatchFn(IdrisRtShard *self, void *raw) noexcept {
-  auto *ctx = static_cast<OwnershipCtx *>(raw);
-  constexpr uint32_t kTransferPerShard = 32;
-  const uint32_t next = (self->id + 1u) % self->count;
-
-  // Send 32 owned heap payloads to neighbor shard `(id + 1) % count`.
-  for (uint32_t k = 0; k < kTransferPerShard; ++k) {
-    const uint64_t seed = UINT64_C(0x10000) * (self->id + 1u) + k;
-    auto payload = allocOwnedPayload(seed, ctx);
-    IdrisRtShardMsg m{k, payloadToWord(payload), seed, self->id, 1};
-    if (!idris_rt_shard_try_send(self->rt, next, &m) || !msgIsZero(m)) {
-      ctx->errors.fetch_add(1, std::memory_order_relaxed);
-      verifyAndFreePayload(m.word0, seed, ctx);
-      ctx->destroyed_on_reject.fetch_add(1, std::memory_order_relaxed);
-    }
+bool sendBig(IdrisRtShard *s, uint32_t dst, uint64_t tag, uint64_t seed, uint32_t flags, OwnStats &own) noexcept {
+  IdrisRtShardMsg m{tag, static_cast<uint64_t>(allocOwned(seed, own)), seed, s->id, flags}, snap = m;
+  if (idris_rt_shard_try_send(s->rt, dst, &m)) {
+    chk(own.errs, msgZero(m));
+    return true;
   }
-  idris_rt_shard_barrier(self);
-
-  // Neighbor shard receives & destroys all 32 payloads cross-shard!
-  for (uint32_t k = 0; k < kTransferPerShard; ++k) {
-    IdrisRtShardMsg in{};
-    if (!idris_rt_shard_recv_wait(self, &in)) {
-      ctx->errors.fetch_add(1, std::memory_order_relaxed);
-      break;
-    }
-    verifyAndFreePayload(in.word0, in.word1, ctx);
-    ctx->destroyed_on_recv.fetch_add(1, std::memory_order_relaxed);
-  }
-  idris_rt_shard_barrier(self);
-
-  // Also test rejected-send cleanup with a REAL owned heap payload when inbox is full!
-  if (self->id == 0) {
-    for (uint64_t i = 0;; ++i) {
-      const uint64_t seed = UINT64_C(0x500000) + i;
-      auto payload = allocOwnedPayload(seed, ctx);
-      IdrisRtShardMsg m{i, payloadToWord(payload), seed, 0, 2};
-      const auto before = m;
-      if (!idris_rt_shard_try_send(self->rt, 0, &m)) {
-        if (!msgEq(m, before) || !i) ctx->errors.fetch_add(1, std::memory_order_relaxed);
-        verifyAndFreePayload(before.word0, seed, ctx);
-        ctx->destroyed_on_reject.fetch_add(1, std::memory_order_relaxed);
-        ctx->capacity = i;
-        break;
-      }
-      if (!msgIsZero(m)) ctx->errors.fetch_add(1, std::memory_order_relaxed);
-    }
-    for (uint64_t i = 0; i < ctx->capacity; ++i) {
-      IdrisRtShardMsg in{};
-      if (!idris_rt_shard_try_recv(self, &in)) {
-        ctx->errors.fetch_add(1, std::memory_order_relaxed);
-        break;
-      }
-      verifyAndFreePayload(in.word0, in.word1, ctx);
-      ctx->destroyed_on_recv.fetch_add(1, std::memory_order_relaxed);
-    }
-  }
-  idris_rt_shard_barrier(self);
-
-  // Leave 16 unconsumed owned payloads per shard in inboxes for `shutdown` drain!
-  constexpr uint32_t kLeavePerShard = 16;
-  for (uint32_t k = 0; k < kLeavePerShard; ++k) {
-    const uint64_t seed = UINT64_C(0x800000) + self->id * 64u + k;
-    auto payload = allocOwnedPayload(seed, ctx);
-    IdrisRtShardMsg m{k, payloadToWord(payload), seed, self->id, 4};
-    if (!idris_rt_shard_try_send(self->rt, next, &m) || !msgIsZero(m)) {
-      ctx->errors.fetch_add(1, std::memory_order_relaxed);
-    }
-  }
-}
-
-// Stress reserve-to-publish conservation against concurrent cancel()!
-struct CancelStormCtx {
-  OwnershipCtx own;
-  std::atomic<uint32_t> producers_started;
-};
-
-void cancelStormFn(IdrisRtShard *self, void *raw) noexcept {
-  auto *ctx = static_cast<CancelStormCtx *>(raw);
-  if (self->id < self->count - 1) {
-    ctx->producers_started.fetch_add(1, std::memory_order_release);
-    for (uint32_t k = 0; k < 200; ++k) {
-      const uint64_t seed = UINT64_C(0x900000) + self->id * 1000u + k;
-      auto payload = allocOwnedPayload(seed, &ctx->own);
-      IdrisRtShardMsg m{k, payloadToWord(payload), seed, self->id, 5};
-      const IdrisRtShardMsg snap = m;
-      const uint32_t dst = (self->id + k) % self->count;
-      if (idris_rt_shard_try_send(self->rt, dst, &m)) {
-        if (!msgIsZero(m)) ctx->own.errors.fetch_add(1, std::memory_order_relaxed);
-      } else {
-        if (!msgEq(m, snap)) ctx->own.errors.fetch_add(1, std::memory_order_relaxed);
-        verifyAndFreePayload(m.word0, m.word1, &ctx->own);
-        ctx->own.destroyed_on_reject.fetch_add(1, std::memory_order_relaxed);
-      }
-    }
-  } else {
-    while (ctx->producers_started.load(std::memory_order_acquire) < self->count - 1) {
-      sched_yield();
-    }
-    usleep(50);
-    idris_rt_shard_cancel(self->rt);
-  }
-}
-
-struct ShutdownWhileActiveCtx {
-  OwnershipCtx own;
-  std::atomic<bool> dispatch_entered;
-  std::atomic<bool> shutdown_thread_started;
-};
-
-void activeDispatchBeforeShutdownFn(IdrisRtShard *self, void *raw) noexcept {
-  auto *ctx = static_cast<ShutdownWhileActiveCtx *>(raw);
-  if (self->id == 0) {
-    ctx->dispatch_entered.store(true, std::memory_order_release);
-    while (!ctx->shutdown_thread_started.load(std::memory_order_acquire)) {
-      sched_yield();
-    }
-    usleep(2000); // Give shutdown thread time to park on `idle_cv`.
-  }
-  IdrisRtShardStats live_st{};
-  idris_rt_shard_stats(self->rt, &live_st);
-  if (live_st.worker_starts != self->count - 1 || live_st.shutdowns != 0) {
-    ctx->own.errors.fetch_add(1, std::memory_order_relaxed);
-  }
-  for (uint32_t k = 0; k < 8; ++k) {
-    const uint64_t seed = UINT64_C(0xB00000) + self->id * 32u + k;
-    auto payload = allocOwnedPayload(seed, &ctx->own);
-    IdrisRtShardMsg m{k, payloadToWord(payload), seed, self->id, 6};
-    const uint32_t dst = (self->id + 1u) % self->count;
-    if (idris_rt_shard_try_send(self->rt, dst, &m)) {
-      if (!msgIsZero(m)) ctx->own.errors.fetch_add(1, std::memory_order_relaxed);
-    } else {
-      // Concurrent shutdown already set `shutting_down`: failed send MUST return `*msg` untouched!
-      if (m.tag != k || m.word0 != payloadToWord(payload) || m.word1 != seed ||
-          m.src_shard != self->id || m.flags != 6) {
-        ctx->own.errors.fetch_add(1, std::memory_order_relaxed);
-      }
-      verifyAndFreePayload(m.word0, seed, &ctx->own);
-      ctx->own.destroyed_on_reject.fetch_add(1, std::memory_order_relaxed);
-    }
-  }
-  idris_rt_shard_barrier(self);
-}
-
-struct ShutdownWaiterArg {
-  IdrisRtShardRuntime *rt;
-  ShutdownWhileActiveCtx *ctx;
-  IdrisRtShardStats final_stats;
-};
-
-void *concurrentShutdownThread(void *raw) noexcept {
-  // The final drain destroys owned heap payloads on this joining thread.
-  if (idris_rt_reactor_attach() != 0) std::abort();
-  auto *arg = static_cast<ShutdownWaiterArg *>(raw);
-  while (!arg->ctx->dispatch_entered.load(std::memory_order_acquire)) {
-    sched_yield();
-  }
-  arg->ctx->shutdown_thread_started.store(true, std::memory_order_release);
-  idris_rt_shard_shutdown_with_stats(arg->rt, dropUnconsumedPayload, &arg->ctx->own,
-                                     &arg->final_stats);
-  return nullptr;
+  chk(own.errs, msgEq(m, snap));
+  verifyFree(m.word0, m.word1, own);
+  bump(own.reject);
+  return false;
 }
 
 bool testMailboxOwnershipAndDrain() noexcept {
-  IdrisRtShardHooks hooks = makeHooks();
+  auto hooks = makeHooks();
 
   // Part 1: Backpressure + all-to-all exchange.
   {
-    IdrisRtShardRuntime *rt = idris_rt_shard_open(kStressShards, &hooks);
-    if (rt == nullptr) return false;
-    MailboxCtx mctx{{0}, {0}};
-    idris_rt_shard_dispatch(rt, mailboxBackpressureAndExchangeFn, &mctx);
-    IdrisRtShardStats st{};
-    idris_rt_shard_shutdown_with_stats(rt, nullptr, nullptr, &st);
-    const uint64_t expected_sent = mctx.capacity + kStressShards * kStressShards * 48;
-    if (mctx.errors.load() != 0 ||
-        mctx.total_received.load() != kStressShards * kStressShards * 48 ||
-        st.messages_sent != expected_sent || st.messages_rejected < 2 ||
-        st.messages_destroyed_on_shutdown != 0 || st.shutdowns != 1) {
-      return false;
-    }
-  }
-
-  // Part 2: Cross-shard owned cell transfer, cross-shard free, failed-send free, shutdown drain.
-  {
-    IdrisRtShardRuntime *rt = idris_rt_shard_open(kStressShards, &hooks);
-    if (rt == nullptr) return false;
-    OwnershipCtx octx{{0}, {0}, {0}, {0}, {0}};
-    idris_rt_shard_dispatch(rt, crossShardOwnershipDispatchFn, &octx);
-    IdrisRtShardStats st{};
-    idris_rt_shard_shutdown_with_stats(rt, dropUnconsumedPayload, &octx, &st);
-
-    const uint64_t want_recv = kStressShards * 32 + octx.capacity;
-    const uint64_t want_shutdown = kStressShards * 16;
-    const uint64_t total_destroyed = octx.destroyed_on_recv.load() +
-                                     octx.destroyed_on_reject.load() +
-                                     octx.destroyed_on_shutdown.load();
-    if (octx.errors.load() != 0 || octx.destroyed_on_recv.load() != want_recv ||
-        octx.destroyed_on_reject.load() != 1 ||
-        octx.destroyed_on_shutdown.load() != want_shutdown ||
-        total_destroyed != octx.allocated.load() ||
-        st.messages_destroyed_on_shutdown != want_shutdown || st.shutdowns != 1) {
-      return false;
-    }
-  }
-
-  // Part 3: Concurrent send storm racing against cancel() + shutdown drain (exact conservation!).
-  {
-    IdrisRtShardRuntime *rt = idris_rt_shard_open(kStressShards, &hooks);
-    if (rt == nullptr) return false;
-    CancelStormCtx sctx{{{0}, {0}, {0}, {0}, {0}}, {0}};
-    idris_rt_shard_dispatch(rt, cancelStormFn, &sctx);
-    IdrisRtShardStats st{};
-    idris_rt_shard_shutdown_with_stats(rt, dropUnconsumedPayload, &sctx.own, &st);
-    const uint64_t conserved = sctx.own.destroyed_on_recv.load() +
-                               sctx.own.destroyed_on_reject.load() +
-                               sctx.own.destroyed_on_shutdown.load();
-    if (sctx.own.errors.load() != 0 || conserved != sctx.own.allocated.load() ||
-        st.messages_sent != sctx.own.destroyed_on_shutdown.load() ||
-        st.messages_rejected != sctx.own.destroyed_on_reject.load() ||
-        st.messages_destroyed_on_shutdown != sctx.own.destroyed_on_shutdown.load() ||
-        st.shutdowns != 1) {
-      return false;
-    }
-  }
-
-  // Part 4: Concurrent shutdown arriving while a dispatch is active (`idle_cv` wait + drain).
-  {
-    IdrisRtShardRuntime *rt = idris_rt_shard_open(kStressShards, &hooks);
-    if (rt == nullptr) return false;
-    ShutdownWhileActiveCtx wctx{{{0}, {0}, {0}, {0}, {0}}, {false}, {false}};
-    ShutdownWaiterArg sarg{rt, &wctx, IdrisRtShardStats{}};
-    pthread_t shut_tid{};
-    if (pthread_create(&shut_tid, nullptr, concurrentShutdownThread, &sarg) != 0) {
-      idris_rt_shard_shutdown(rt, nullptr, nullptr);
-      return false;
-    }
-    idris_rt_shard_dispatch(rt, activeDispatchBeforeShutdownFn, &wctx);
-    pthread_join(shut_tid, nullptr);
-    const uint64_t want = kStressShards * 8u;
-    const uint64_t shut_d = wctx.own.destroyed_on_shutdown.load();
-    const uint64_t rej_d = wctx.own.destroyed_on_reject.load();
-    if (wctx.own.errors.load() != 0 || wctx.own.allocated.load() != want ||
-        shut_d + rej_d != want ||
-        sarg.final_stats.messages_sent != shut_d ||
-        sarg.final_stats.messages_rejected != rej_d ||
-        sarg.final_stats.messages_destroyed_on_shutdown != shut_d ||
-        sarg.final_stats.dispatches != 1 || sarg.final_stats.shutdowns != 1) {
-      return false;
-    }
-  }
-  return true;
-}
-
-// ---------------------------------------------------------------------------
-// 5. Cancellation Wakeup, Nested Dispatch & Partial Startup Failure Injection
-// ---------------------------------------------------------------------------
-
-struct CancelWakeCtx {
-  std::atomic<uint32_t> entering_wait;
-  std::atomic<uint32_t> woke_cancelled;
-  std::atomic<uint32_t> got_after_reset;
-  std::atomic<uint64_t> errors;
-};
-
-void cancelWakeFn(IdrisRtShard *self, void *raw) noexcept {
-  auto *ctx = static_cast<CancelWakeCtx *>(raw);
-  if (self->id == 0) {
-    while (ctx->entering_wait.load(std::memory_order_acquire) < self->count - 1) {
-      sched_yield();
-    }
-    usleep(2000); // Let workers park on `inbox.wake_cv`.
-    if (idris_rt_shard_is_cancelled(self->rt)) {
-      ctx->errors.fetch_add(1, std::memory_order_relaxed);
-    }
-    idris_rt_shard_cancel(self->rt);
-    if (!idris_rt_shard_is_cancelled(self->rt)) {
-      ctx->errors.fetch_add(1, std::memory_order_relaxed);
-    }
-    IdrisRtShardMsg m{1, 2, 3, 0, 4};
-    const IdrisRtShardMsg snap = m;
-    if (idris_rt_shard_try_send(self->rt, 1, &m) || !msgEq(m, snap)) {
-      ctx->errors.fetch_add(1, std::memory_order_relaxed);
-    }
-  } else {
-    ctx->entering_wait.fetch_add(1, std::memory_order_release);
-    IdrisRtShardMsg out{};
-    if (idris_rt_shard_recv_wait(self, &out)) {
-      ctx->errors.fetch_add(1, std::memory_order_relaxed);
-    } else {
-      ctx->woke_cancelled.fetch_add(1, std::memory_order_relaxed);
-    }
-  }
-}
-
-void postResetRecvFn(IdrisRtShard *self, void *raw) noexcept {
-  auto *ctx = static_cast<CancelWakeCtx *>(raw);
-  if (self->id == 0) {
-    for (uint32_t dst = 1; dst < self->count; ++dst) {
-      IdrisRtShardMsg m{42, dst * 100u, 7, 0, 0};
-      if (!idris_rt_shard_try_send(self->rt, dst, &m) || !msgIsZero(m)) {
-        ctx->errors.fetch_add(1, std::memory_order_relaxed);
+    Rt rt(idris_rt_shard_open(kShards, &hooks));
+    if (!rt) return false;
+    std::atomic<uint64_t> errs{0}, totalRecv{0};
+    uint64_t cap = 0;
+    runShards(rt, [&](IdrisRtShard *s) {
+      constexpr uint32_t kPerPair = 48;
+      if (s->id == 0) {
+        uint64_t pushed = 0;
+        for (uint64_t i = 0;; ++i) {
+          IdrisRtShardMsg m{1, i, i * 3u, 0, 7}, snap = m;
+          if (!idris_rt_shard_try_send(s->rt, 0, &m)) {
+            if (!msgEq(m, snap)) errs.fetch_add(1, std::memory_order_relaxed);
+            break;
+          }
+          if (!msgZero(m)) errs.fetch_add(1, std::memory_order_relaxed);
+          ++pushed;
+        }
+        cap = pushed;
+        if (!pushed) errs.fetch_add(1, std::memory_order_relaxed);
+        IdrisRtShardMsg ov{0xDEAD, 0xBEEF1234, 0xCAFE5678, 0, 0x99}, snap = ov;
+        if (idris_rt_shard_try_send(s->rt, 0, &ov) || !msgEq(ov, snap))
+          errs.fetch_add(1, std::memory_order_relaxed);
+        if (idris_rt_shard_try_send(s->rt, s->count, &ov) || !msgEq(ov, snap))
+          errs.fetch_add(1, std::memory_order_relaxed);
+        IdrisRtShardMsg d{};
+        uint64_t drained = 0;
+        while (idris_rt_shard_try_recv(s, &d)) {
+          if (d.tag != 1 || d.word0 != drained || d.word1 != drained * 3u || d.flags != 7)
+            errs.fetch_add(1, std::memory_order_relaxed);
+          ++drained;
+        }
+        if (drained != pushed) errs.fetch_add(1, std::memory_order_relaxed);
       }
-    }
-  } else {
-    IdrisRtShardMsg out{};
-    if (!idris_rt_shard_recv_wait(self, &out) || out.tag != 42 || out.word0 != self->id * 100u) {
-      ctx->errors.fetch_add(1, std::memory_order_relaxed);
-    } else {
-      ctx->got_after_reset.fetch_add(1, std::memory_order_relaxed);
-    }
+      idris_rt_shard_barrier(s);
+
+      uint32_t wantN = s->count * kPerPair, gotN = 0;
+      std::vector<uint32_t> seq(s->count, 0);
+      uint64_t wantSum = 0, gotSum = 0;
+      for (uint32_t src = 0; src < s->count; ++src)
+        for (uint32_t k = 0; k < kPerPair; ++k) wantSum += mix64((static_cast<uint64_t>(src) << 16) ^ k);
+      auto accept = [&](const IdrisRtShardMsg &in) {
+        if (in.src_shard >= s->count || in.tag != seq[in.src_shard] || in.word1 != s->id || in.flags != 0xA5)
+          errs.fetch_add(1, std::memory_order_relaxed);
+        else
+          ++seq[in.src_shard];
+        gotSum += in.word0;
+        ++gotN;
+      };
+      for (uint32_t k = 0; k < kPerPair; ++k) {
+        for (uint32_t dst = 0; dst < s->count; ++dst) {
+          IdrisRtShardMsg m{k, mix64((static_cast<uint64_t>(s->id) << 16) ^ k), dst, s->id, 0xA5}, snap = m;
+          while (!idris_rt_shard_try_send(s->rt, dst, &m)) {
+            if (!msgEq(m, snap)) errs.fetch_add(1, std::memory_order_relaxed);
+            IdrisRtShardMsg in{};
+            if (idris_rt_shard_try_recv(s, &in)) accept(in);
+          }
+          if (!msgZero(m)) errs.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+      while (gotN < wantN) {
+        IdrisRtShardMsg in{};
+        if (!idris_rt_shard_recv_wait(s, &in)) { errs.fetch_add(1, std::memory_order_relaxed); break; }
+        accept(in);
+      }
+      if (gotSum != wantSum) errs.fetch_add(1, std::memory_order_relaxed);
+      totalRecv.fetch_add(gotN, std::memory_order_relaxed);
+    });
+    auto st = rt.shutdown();
+    if (errs.load() != 0 || totalRecv.load() != kShards * kShards * 48 ||
+        st.messages_sent != cap + kShards * kShards * 48 || st.messages_rejected < 2 ||
+        st.messages_destroyed_on_shutdown != 0 || st.shutdowns != 1) return false;
+  }
+
+  // Part 2: Cross-shard owned cell transfer, reject, and shutdown drain.
+  {
+    Rt rt(idris_rt_shard_open(kShards, &hooks));
+    if (!rt) return false;
+    OwnStats own;
+    runShards(rt, [&](IdrisRtShard *s) {
+      constexpr uint32_t kXfer = 32, kLeave = 16;
+      const uint32_t next = (s->id + 1u) % s->count;
+      for (uint32_t k = 0; k < kXfer; ++k)
+        chk(own.errs, sendBig(s, next, k, UINT64_C(0x10000) * (s->id + 1u) + k, 1, own));
+      idris_rt_shard_barrier(s);
+      for (uint32_t k = 0; k < kXfer; ++k) {
+        IdrisRtShardMsg in{};
+        if (!idris_rt_shard_recv_wait(s, &in)) { bump(own.errs); break; }
+        verifyFree(in.word0, in.word1, own);
+        bump(own.recv);
+      }
+      idris_rt_shard_barrier(s);
+      if (s->id == 0) {
+        for (uint64_t i = 0;; ++i) {
+          if (!sendBig(s, 0, i, UINT64_C(0x500000) + i, 2, own)) {
+            chk(own.errs, i > 0);
+            own.cap = i;
+            break;
+          }
+        }
+        for (uint64_t i = 0; i < own.cap; ++i) {
+          IdrisRtShardMsg in{};
+          if (!idris_rt_shard_try_recv(s, &in)) { bump(own.errs); break; }
+          verifyFree(in.word0, in.word1, own);
+          bump(own.recv);
+        }
+      }
+      idris_rt_shard_barrier(s);
+      for (uint32_t k = 0; k < kLeave; ++k)
+        chk(own.errs, sendBig(s, next, k, UINT64_C(0x800000) + s->id * 64u + k, 4, own));
+    });
+    auto st = rt.shutdown(drainPayload, &own);
+    uint64_t wantR = kShards * 32 + own.cap, wantS = kShards * 16;
+    if (own.errs.load() != 0 || own.recv.load() != wantR || own.reject.load() != 1 ||
+        own.shut.load() != wantS || own.recv.load() + own.reject.load() + own.shut.load() != own.alloc.load() ||
+        st.messages_destroyed_on_shutdown != wantS || st.shutdowns != 1) return false;
+  }
+
+  // Part 3: Concurrent send storm racing against cancel() + shutdown drain.
+  {
+    Rt rt(idris_rt_shard_open(kShards, &hooks));
+    if (!rt) return false;
+    OwnStats own;
+    std::atomic<uint32_t> started{0};
+    runShards(rt, [&](IdrisRtShard *s) {
+      if (s->id < s->count - 1) {
+        started.fetch_add(1, std::memory_order_release);
+        for (uint32_t k = 0; k < 200; ++k)
+          sendBig(s, (s->id + k) % s->count, k, UINT64_C(0x900000) + s->id * 1000u + k, 5, own);
+      } else {
+        while (started.load(std::memory_order_acquire) < s->count - 1) sched_yield();
+        usleep(50);
+        idris_rt_shard_cancel(s->rt);
+      }
+    });
+    auto st = rt.shutdown(drainPayload, &own);
+    uint64_t conserved = own.recv.load() + own.reject.load() + own.shut.load();
+    if (own.errs.load() != 0 || conserved != own.alloc.load() ||
+        st.messages_sent != own.shut.load() || st.messages_rejected != own.reject.load() ||
+        st.messages_destroyed_on_shutdown != own.shut.load() || st.shutdowns != 1) return false;
+  }
+
+  // Part 4: Concurrent shutdown while a dispatch is active.
+  {
+    Rt rt(idris_rt_shard_open(kShards, &hooks));
+    if (!rt) return false;
+    OwnStats own;
+    std::atomic<bool> entered{false}, shutStarted{false};
+    struct ShutArg { IdrisRtShardRuntime *rt; OwnStats *own; std::atomic<bool> *entered, *shutStarted; IdrisRtShardStats st{}; };
+    ShutArg sarg{rt, &own, &entered, &shutStarted};
+    pthread_t tid{};
+    if (pthread_create(&tid, nullptr, [](void *raw) -> void * {
+      if (idris_rt_reactor_attach() != 0) std::abort();
+      auto *a = static_cast<ShutArg *>(raw);
+      while (!a->entered->load(std::memory_order_acquire)) sched_yield();
+      a->shutStarted->store(true, std::memory_order_release);
+      idris_rt_shard_shutdown_with_stats(a->rt, drainPayload, a->own, &a->st);
+      return nullptr;
+    }, &sarg) != 0) return false;
+
+    runShards(rt, [&](IdrisRtShard *s) {
+      if (s->id == 0) {
+        entered.store(true, std::memory_order_release);
+        while (!shutStarted.load(std::memory_order_acquire)) sched_yield();
+        usleep(2000);
+      }
+      IdrisRtShardStats lst{};
+      idris_rt_shard_stats(s->rt, &lst);
+      chk(own.errs, lst.worker_starts == s->count - 1 && lst.shutdowns == 0);
+      for (uint32_t k = 0; k < 8; ++k)
+        sendBig(s, (s->id + 1u) % s->count, k, UINT64_C(0xB00000) + s->id * 32u + k, 6, own);
+      idris_rt_shard_barrier(s);
+    });
+    pthread_join(tid, nullptr);
+    rt.p = nullptr;
+    uint64_t want = kShards * 8u, shutD = own.shut.load(), rejD = own.reject.load();
+    return own.errs.load() == 0 && own.alloc.load() == want && shutD + rejD == want &&
+           sarg.st.messages_sent == shutD && sarg.st.messages_rejected == rejD &&
+           sarg.st.messages_destroyed_on_shutdown == shutD &&
+           sarg.st.dispatches == 1 && sarg.st.shutdowns == 1;
   }
 }
 
-struct NestedCtx {
-  std::atomic<uint32_t> outer_ready;
-  std::atomic<bool> external_done;
-  std::atomic<uint64_t> inner_runs;
-  std::atomic<uint64_t> errors;
-};
-
-void doubleNestedRangeFn(IdrisRtShard *self, uint64_t begin, uint64_t end, void *raw) noexcept {
-  auto *ctx = static_cast<NestedCtx *>(raw);
-  if (self->id != 0 || self->count != 1 || begin != 0 || end != 29) {
-    ctx->errors.fetch_add(1, std::memory_order_relaxed);
-  }
-  idris_rt_shard_barrier(self);
-  void *p = idris_rt_shard_scratch_alloc(self, 32, 16);
-  if (p == nullptr) ctx->errors.fetch_add(1, std::memory_order_relaxed);
-  else std::memset(p, 0xCC, 32);
-  idris_rt_shard_scratch_reset(self);
-  ctx->inner_runs.fetch_add(1, std::memory_order_relaxed);
-}
-
-void innerNestedShardFn(IdrisRtShard *self, void *raw) noexcept {
-  auto *ctx = static_cast<NestedCtx *>(raw);
-  if (self->id != 0 || self->count != 1) ctx->errors.fetch_add(1, std::memory_order_relaxed);
-  idris_rt_shard_barrier(self);
-  void *p = idris_rt_shard_scratch_alloc(self, 64, 16);
-  if (p == nullptr) ctx->errors.fetch_add(1, std::memory_order_relaxed);
-  else std::memset(p, 0xBB, 64);
-  idris_rt_shard_dispatch_range(self->rt, 29, doubleNestedRangeFn, ctx);
-  idris_rt_shard_scratch_reset(self);
-  ctx->inner_runs.fetch_add(1, std::memory_order_relaxed);
-}
-
-void outerNestedShardFn(IdrisRtShard *self, void *raw) noexcept {
-  auto *ctx = static_cast<NestedCtx *>(raw);
-  idris_rt_shard_scratch_reset(self);
-  auto *canary = static_cast<uint64_t *>(idris_rt_shard_scratch_alloc(self, 64, 64));
-  const uint64_t magic = mix64(UINT64_C(0xABCD0000) + self->id);
-  if (canary == nullptr) {
-    ctx->errors.fetch_add(1, std::memory_order_relaxed);
-    return;
-  }
-  for (size_t i = 0; i < 8; ++i) canary[i] = magic ^ i;
-  uint64_t local_sentinel = magic;
-  self->local = &local_sentinel;
-
-  idris_rt_shard_dispatch(self->rt, innerNestedShardFn, ctx);
-
-  // Verify outer scratch & `local` were completely preserved across double-nested dispatch!
-  if (self->local != &local_sentinel || self->scratch_used != 64) {
-    ctx->errors.fetch_add(1, std::memory_order_relaxed);
-  }
-  for (size_t i = 0; i < 8; ++i) {
-    if (canary[i] != (magic ^ i)) ctx->errors.fetch_add(1, std::memory_order_relaxed);
-  }
-
-  // Hold outer dispatch open briefly so contended external caller runs inline cleanly.
-  ctx->outer_ready.fetch_add(1, std::memory_order_release);
-  if (self->id == 0) {
-    while (!ctx->external_done.load(std::memory_order_acquire)) {
-      sched_yield();
-    }
-  }
-  idris_rt_shard_barrier(self);
-}
-
-struct ContendedExternalArg {
-  IdrisRtShardRuntime *rt;
-  NestedCtx *ctx;
-  bool ok;
-};
-
-void contendedExternalRangeFn(IdrisRtShard *self, uint64_t begin, uint64_t end,
-                              void *raw) noexcept {
-  auto *ok = static_cast<bool *>(raw);
-  void *p = idris_rt_shard_scratch_alloc(self, 128, 32);
-  if (p != nullptr) std::memset(p, 0x77, 128);
-  idris_rt_shard_barrier(self);
-  *ok = (self->id == 0 && self->count == 1 && begin == 0 && end == 23 && p != nullptr &&
-         (reinterpret_cast<uintptr_t>(p) & 31u) == 0);
-}
-
-void *contendedExternalThread(void *raw) noexcept {
-  auto *arg = static_cast<ContendedExternalArg *>(raw);
-  while (arg->ctx->outer_ready.load(std::memory_order_acquire) < kStressShards) {
-    sched_yield();
-  }
-  idris_rt_shard_dispatch_range(arg->rt, 23, contendedExternalRangeFn, &arg->ok);
-  arg->ctx->external_done.store(true, std::memory_order_release);
-  return nullptr;
-}
-
-// Deterministic partial startup failure injector via `hooks.create_thread`.
-std::atomic<uint32_t> g_fail_spawn_at{0};
-std::atomic<uint32_t> g_spawn_attempts{0};
-
-int failingCreateThread(pthread_t *thread,
-                        const pthread_attr_t *attr,
-                        void *(*start_routine)(void *),
-                        void *arg) noexcept {
-  const uint32_t attempt = g_spawn_attempts.fetch_add(1, std::memory_order_relaxed) + 1u;
-  if (attempt == g_fail_spawn_at.load(std::memory_order_relaxed)) {
+std::atomic<uint32_t> g_failAt{0}, g_attempts{0};
+int failCreate(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), void *arg) noexcept {
+  if (g_attempts.fetch_add(1, std::memory_order_relaxed) + 1u == g_failAt.load(std::memory_order_relaxed))
     return EAGAIN;
-  }
-  return pthread_create(thread, attr, start_routine, arg);
+  return pthread_create(t, a, fn, arg);
 }
 
 bool testCancelNestedAndPartialOpen() noexcept {
-  IdrisRtShardHooks hooks = makeHooks();
+  auto hooks = makeHooks();
 
   // Part A: Cancellation wakes blocked recv_wait + reset_cancel restores delivery.
   {
-    IdrisRtShardRuntime *rt = idris_rt_shard_open(kStressShards, &hooks);
-    if (rt == nullptr) return false;
-    CancelWakeCtx wctx{{0}, {0}, {0}, {0}};
-    idris_rt_shard_dispatch(rt, cancelWakeFn, &wctx);
-    if (wctx.errors.load() != 0 || wctx.woke_cancelled.load() != kStressShards - 1 ||
-        !idris_rt_shard_is_cancelled(rt)) {
-      idris_rt_shard_shutdown(rt, nullptr, nullptr);
-      return false;
-    }
+    Rt rt(idris_rt_shard_open(kShards, &hooks));
+    if (!rt) return false;
+    std::atomic<uint32_t> waiting{0}, woke{0}, got{0};
+    std::atomic<uint64_t> errs{0};
+    runShards(rt, [&](IdrisRtShard *s) {
+      if (s->id == 0) {
+        while (waiting.load(std::memory_order_acquire) < s->count - 1) sched_yield();
+        usleep(2000);
+        chk(errs, !idris_rt_shard_is_cancelled(s->rt));
+        idris_rt_shard_cancel(s->rt);
+        chk(errs, idris_rt_shard_is_cancelled(s->rt));
+        IdrisRtShardMsg m{1, 2, 3, 0, 4}, snap = m;
+        chk(errs, !idris_rt_shard_try_send(s->rt, 1, &m) && msgEq(m, snap));
+      } else {
+        waiting.fetch_add(1, std::memory_order_release);
+        IdrisRtShardMsg out{};
+        if (idris_rt_shard_recv_wait(s, &out)) bump(errs);
+        else woke.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+    if (errs.load() != 0 || woke.load() != kShards - 1 || !idris_rt_shard_is_cancelled(rt)) return false;
     idris_rt_shard_reset_cancel(rt);
-    if (idris_rt_shard_is_cancelled(rt)) {
-      idris_rt_shard_shutdown(rt, nullptr, nullptr);
-      return false;
-    }
-    idris_rt_shard_dispatch(rt, postResetRecvFn, &wctx);
-    idris_rt_shard_shutdown(rt, nullptr, nullptr);
-    if (wctx.errors.load() != 0 || wctx.got_after_reset.load() != kStressShards - 1) return false;
+    if (idris_rt_shard_is_cancelled(rt)) return false;
+    runShards(rt, [&](IdrisRtShard *s) {
+      if (s->id == 0) {
+        for (uint32_t dst = 1; dst < s->count; ++dst) {
+          IdrisRtShardMsg m{42, dst * 100u, 7, 0, 0};
+          chk(errs, idris_rt_shard_try_send(s->rt, dst, &m) && msgZero(m));
+        }
+      } else {
+        IdrisRtShardMsg out{};
+        if (!idris_rt_shard_recv_wait(s, &out) || out.tag != 42 || out.word0 != s->id * 100u) bump(errs);
+        else got.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+    if (errs.load() != 0 || got.load() != kShards - 1) return false;
   }
 
-  // Part B: Double-nested dispatch + contended external caller (zero deadlock!).
+  // Part B: Double-nested dispatch + contended external caller.
   {
-    IdrisRtShardRuntime *rt = idris_rt_shard_open(kStressShards, &hooks);
-    if (rt == nullptr) return false;
-    NestedCtx nctx{{0}, {false}, {0}, {0}};
-    ContendedExternalArg ext_arg{rt, &nctx, false};
-    pthread_t ext_tid{};
-    if (pthread_create(&ext_tid, nullptr, contendedExternalThread, &ext_arg) != 0) {
-      idris_rt_shard_shutdown(rt, nullptr, nullptr);
-      return false;
-    }
-    idris_rt_shard_dispatch(rt, outerNestedShardFn, &nctx);
-    pthread_join(ext_tid, nullptr);
-    IdrisRtShardStats st{};
-    idris_rt_shard_shutdown_with_stats(rt, nullptr, nullptr, &st);
-    // 1 outer + 8 inner + 8 double-nested + 1 contended external = 18 dispatches.
-    if (nctx.errors.load() != 0 || nctx.inner_runs.load() != 2 * kStressShards || !ext_arg.ok ||
-        st.dispatches != 2 * kStressShards + 2 || st.shutdowns != 1) {
-      return false;
-    }
+    Rt rt(idris_rt_shard_open(kShards, &hooks));
+    if (!rt) return false;
+    std::atomic<uint32_t> ready{0};
+    std::atomic<bool> extDone{false};
+    std::atomic<uint64_t> innerRuns{0}, errs{0};
+    struct ExtArg { IdrisRtShardRuntime *rt; std::atomic<uint32_t> *ready; std::atomic<bool> *done; bool ok = false; };
+    ExtArg ext{rt, &ready, &extDone};
+    pthread_t tid{};
+    if (pthread_create(&tid, nullptr, [](void *raw) -> void * {
+      auto *a = static_cast<ExtArg *>(raw);
+      while (a->ready->load(std::memory_order_acquire) < kShards) sched_yield();
+      runRange(a->rt, 23, [&](IdrisRtShard *s, uint64_t b, uint64_t e) {
+        void *p = idris_rt_shard_scratch_alloc(s, 128, 32);
+        if (p) std::memset(p, 0x77, 128);
+        idris_rt_shard_barrier(s);
+        a->ok = s->id == 0 && s->count == 1 && b == 0 && e == 23 && p &&
+                (reinterpret_cast<uintptr_t>(p) & 31u) == 0;
+      });
+      a->done->store(true, std::memory_order_release);
+      return nullptr;
+    }, &ext) != 0) return false;
+
+    runShards(rt, [&](IdrisRtShard *s) {
+      idris_rt_shard_scratch_reset(s);
+      auto *canary = static_cast<uint64_t *>(idris_rt_shard_scratch_alloc(s, 64, 64));
+      uint64_t magic = mix64(UINT64_C(0xABCD0000) + s->id), sentinel = magic;
+      if (!canary) { bump(errs); return; }
+      for (size_t i = 0; i < 8; ++i) canary[i] = magic ^ i;
+      s->local = &sentinel;
+
+      runShards(s->rt, [&](IdrisRtShard *in) {
+        chk(errs, in->id == 0 && in->count == 1);
+        idris_rt_shard_barrier(in);
+        void *p = idris_rt_shard_scratch_alloc(in, 64, 16);
+        chk(errs, p != nullptr);
+        if (p) std::memset(p, 0xBB, 64);
+        runRange(in->rt, 29, [&](IdrisRtShard *dn, uint64_t b, uint64_t e) {
+          chk(errs, dn->id == 0 && dn->count == 1 && b == 0 && e == 29);
+          idris_rt_shard_barrier(dn);
+          void *q = idris_rt_shard_scratch_alloc(dn, 32, 16);
+          chk(errs, q != nullptr);
+          if (q) std::memset(q, 0xCC, 32);
+          idris_rt_shard_scratch_reset(dn);
+          bump(innerRuns);
+        });
+        idris_rt_shard_scratch_reset(in);
+        bump(innerRuns);
+      });
+
+      chk(errs, s->local == &sentinel && s->scratch_used == 64);
+      for (size_t i = 0; i < 8; ++i) chk(errs, canary[i] == (magic ^ i));
+      ready.fetch_add(1, std::memory_order_release);
+      if (s->id == 0) while (!extDone.load(std::memory_order_acquire)) sched_yield();
+      idris_rt_shard_barrier(s);
+    });
+    pthread_join(tid, nullptr);
+    auto st = rt.shutdown();
+    if (errs.load() != 0 || innerRuns.load() != 2 * kShards || !ext.ok ||
+        st.dispatches != 2 * kShards + 2 || st.shutdowns != 1) return false;
   }
 
-  // Part C: Deterministic partial startup failure at shards 1, 4, and 7 of 8 + slab overflow check.
-  IdrisRtShardHooks overflow_hooks = makeHooks(SIZE_MAX);
-  if (idris_rt_shard_open(4, &overflow_hooks) != nullptr) return false;
-
-  const uint32_t fail_points[] = {1, 4, 7};
-  for (uint32_t fp : fail_points) {
-    g_start_thread_calls.store(0, std::memory_order_relaxed);
-    g_spawn_attempts.store(0, std::memory_order_relaxed);
-    g_fail_spawn_at.store(fp, std::memory_order_relaxed);
-    IdrisRtShardHooks fail_hooks = makeHooks(16u * 1024u, failingCreateThread);
-    IdrisRtShardRuntime *rt = idris_rt_shard_open(kStressShards, &fail_hooks);
-    if (rt != nullptr || g_spawn_attempts.load() != fp || g_start_thread_calls.load() != 0) {
-      if (rt != nullptr) idris_rt_shard_shutdown(rt, nullptr, nullptr);
-      return false;
-    }
+  // Part C: Slab overflow + deterministic partial startup failure at 1, 4, 7.
+  auto overHooks = makeHooks(SIZE_MAX);
+  if (Rt(idris_rt_shard_open(4, &overHooks))) return false;
+  for (uint32_t fp : {1u, 4u, 7u}) {
+    g_starts.store(0, std::memory_order_relaxed);
+    g_attempts.store(0, std::memory_order_relaxed);
+    g_failAt.store(fp, std::memory_order_relaxed);
+    auto failHooks = makeHooks(16u * 1024u, failCreate);
+    Rt rt(idris_rt_shard_open(kShards, &failHooks));
+    if (rt || g_attempts.load() != fp || g_starts.load() != 0) return false;
   }
   return true;
 }
 
-// ---------------------------------------------------------------------------
-// 6. Concurrent GMP Stress + 64-Epoch Barrier + Independent Concurrent Runtimes
-// ---------------------------------------------------------------------------
-
-
-constexpr uint64_t kBigWorkItems = 512;
-
-struct BigOperand {
-  idris_rt_big a;
-  idris_rt_big b;
-  int64_t shift_amt;
-  uint32_t kind;
-};
-
-struct BigResult {
-  idris_rt_big sum;
-  idris_rt_big prod;
-  idris_rt_big quot;
-  idris_rt_big rem;
-  idris_rt_big shifted;
-  idris_rt_big bitop;
-  uint64_t dbl_bits;
-  int32_t cmp_ab;
-};
-
-BigResult evalBigOp(const BigOperand &op) noexcept {
-  BigResult r{};
-  r.sum = idris_rt_big_add(op.a, op.b);
-  r.prod = idris_rt_big_mul(op.a, op.b);
-  r.quot = idris_rt_big_div(op.a, op.b);
-  r.rem = idris_rt_big_mod(op.a, op.b);
-  const idris_rt_big shift_big = idris_rt_small_word(op.shift_amt);
-  r.shifted = (op.kind & 1u) ? idris_rt_big_shl(op.a, shift_big)
-                             : idris_rt_big_shr(op.a, shift_big);
-  r.bitop = (op.kind % 3 == 0) ? idris_rt_big_and(op.a, op.b)
-                               : ((op.kind % 3 == 1) ? idris_rt_big_or(op.a, op.b)
-                                                     : idris_rt_big_xor(op.a, op.b));
-  const double d = idris_rt_big_to_double(r.sum);
-  std::memcpy(&r.dbl_bits, &d, sizeof(d));
-  r.cmp_ab = idris_rt_big_cmp(op.a, op.b);
-  return r;
-}
-
-bool bigEq(idris_rt_big x, idris_rt_big y) noexcept { return idris_rt_big_cmp(x, y) == 0; }
-
-void freeBigResult(const BigResult &r) noexcept {
-  releaseBig(r.sum);
-  releaseBig(r.prod);
-  releaseBig(r.quot);
-  releaseBig(r.rem);
-  releaseBig(r.shifted);
-  releaseBig(r.bitop);
-}
-
-struct ShardBigCtx {
-  const BigOperand *ops;
-  const BigResult *golden;
-  std::atomic<uint32_t> *hits;
-  std::atomic<uint64_t> mismatches;
-};
-
-void shardBigRangeFn(IdrisRtShard *, uint64_t begin, uint64_t end, void *raw) noexcept {
-  auto *ctx = static_cast<ShardBigCtx *>(raw);
-  for (uint64_t idx = begin; idx < end; ++idx) {
-    ctx->hits[idx].fetch_add(1, std::memory_order_relaxed);
-    BigResult got = evalBigOp(ctx->ops[idx]);
-    const BigResult &exp = ctx->golden[idx];
-    if (!bigEq(got.sum, exp.sum) || !bigEq(got.prod, exp.prod) || !bigEq(got.quot, exp.quot) ||
-        !bigEq(got.rem, exp.rem) || !bigEq(got.shifted, exp.shifted) ||
-        !bigEq(got.bitop, exp.bitop) || got.dbl_bits != exp.dbl_bits ||
-        got.cmp_ab != exp.cmp_ab) {
-      ctx->mismatches.fetch_add(1, std::memory_order_relaxed);
-    }
-    freeBigResult(got);
-  }
-}
-
 bool testShardGmpStress() noexcept {
-  std::vector<BigOperand> ops(kBigWorkItems);
-  std::vector<BigResult> golden(kBigWorkItems);
-  for (uint64_t i = 0; i < kBigWorkItems; ++i) {
-    const uint32_t kind = static_cast<uint32_t>(i % 6);
-    size_t limbsA = 4, limbsB = 2;
-    const bool negA = (i % 2 == 1), negB = (i % 3 == 2);
-    if (kind == 0) { limbsA = 140; limbsB = 70; }
-    else if (kind == 1) { limbsA = 6; limbsB = 6; }
-    else if (kind == 2) { limbsA = 7; limbsB = 6; }
-    else if (kind == 3) { limbsA = 16; limbsB = 15; }
-    else if (kind == 4) { limbsA = 18; limbsB = 9; }
-    else { limbsA = 80; limbsB = 12; }
-    ops[i].a = makeBig(i * 101 + 7, limbsA, negA);
-    ops[i].b = makeBig(i * 211 + 13, limbsB, negB);
-    ops[i].shift_amt = static_cast<int64_t>((i % 3 == 0) ? 131 : (65 + (i % 64)));
-    ops[i].kind = kind;
-    golden[i] = evalBigOp(ops[i]);
-  }
-
-  IdrisRtShardHooks hooks = makeHooks();
-  IdrisRtShardRuntime *rt = idris_rt_shard_open(kStressShards, &hooks);
-  if (rt == nullptr) return false;
-
-  std::vector<std::atomic<uint32_t>> hits(kBigWorkItems);
-  bool ok = true;
-  for (uint32_t round = 0; round < 6; ++round) {
-    for (uint64_t i = 0; i < kBigWorkItems; ++i) hits[i].store(0, std::memory_order_relaxed);
-    ShardBigCtx ctx{ops.data(), golden.data(), hits.data(), {0}};
-    idris_rt_shard_dispatch_range(rt, kBigWorkItems, shardBigRangeFn, &ctx);
-    if (ctx.mismatches.load() != 0) { ok = false; break; }
-    for (uint64_t i = 0; i < kBigWorkItems; ++i) {
-      if (hits[i].load() != 1) { ok = false; break; }
+  constexpr uint64_t kItems = 512;
+  struct Op { idris_rt_big a, b; int64_t shift; uint32_t kind; };
+  struct Res {
+    idris_rt_big sum, prod, quot, rem, shifted, bitop;
+    uint64_t dbl;
+    int32_t cmp;
+    void free() const noexcept {
+      dropBig(sum); dropBig(prod); dropBig(quot); dropBig(rem); dropBig(shifted); dropBig(bitop);
     }
-    if (!ok) break;
-  }
-  idris_rt_shard_shutdown(rt, nullptr, nullptr);
+  };
+  auto eval = [](const Op &o) {
+    Res r{};
+    r.sum = idris_rt_big_add(o.a, o.b);
+    r.prod = idris_rt_big_mul(o.a, o.b);
+    r.quot = idris_rt_big_div(o.a, o.b);
+    r.rem = idris_rt_big_mod(o.a, o.b);
+    idris_rt_big sh = idris_rt_small_word(o.shift);
+    r.shifted = (o.kind & 1u) ? idris_rt_big_shl(o.a, sh) : idris_rt_big_shr(o.a, sh);
+    r.bitop = (o.kind % 3 == 0) ? idris_rt_big_and(o.a, o.b)
+                                : (o.kind % 3 == 1 ? idris_rt_big_or(o.a, o.b) : idris_rt_big_xor(o.a, o.b));
+    double d = idris_rt_big_to_double(r.sum);
+    std::memcpy(&r.dbl, &d, sizeof d);
+    r.cmp = idris_rt_big_cmp(o.a, o.b);
+    return r;
+  };
+  auto eq = [](idris_rt_big x, idris_rt_big y) { return idris_rt_big_cmp(x, y) == 0; };
 
-  for (uint64_t i = 0; i < kBigWorkItems; ++i) {
-    freeBigResult(golden[i]);
-    releaseBig(ops[i].a);
-    releaseBig(ops[i].b);
+  std::vector<Op> ops(kItems);
+  std::vector<Res> golden(kItems);
+  constexpr size_t kLA[] = {140, 6, 7, 16, 18, 80}, kLB[] = {70, 6, 6, 15, 9, 12};
+  for (uint64_t i = 0; i < kItems; ++i) {
+    uint32_t kind = static_cast<uint32_t>(i % 6);
+    ops[i] = {makeBig(i * 101 + 7, kLA[kind], i % 2 == 1),
+              makeBig(i * 211 + 13, kLB[kind], i % 3 == 2),
+              static_cast<int64_t>((i % 3 == 0) ? 131 : (65 + (i % 64))), kind};
+    golden[i] = eval(ops[i]);
+  }
+
+  auto hooks = makeHooks();
+  Rt rt(idris_rt_shard_open(kShards, &hooks));
+  if (!rt) return false;
+  std::vector<std::atomic<uint32_t>> hits(kItems);
+  bool ok = true;
+  for (uint32_t round = 0; round < 6 && ok; ++round) {
+    for (auto &h : hits) h.store(0, std::memory_order_relaxed);
+    std::atomic<uint64_t> bad{0};
+    runRange(rt, kItems, [&](IdrisRtShard *, uint64_t b, uint64_t e) {
+      for (uint64_t idx = b; idx < e; ++idx) {
+        hits[idx].fetch_add(1, std::memory_order_relaxed);
+        Res g = eval(ops[idx]);
+        const Res &w = golden[idx];
+        if (!eq(g.sum, w.sum) || !eq(g.prod, w.prod) || !eq(g.quot, w.quot) || !eq(g.rem, w.rem) ||
+            !eq(g.shifted, w.shifted) || !eq(g.bitop, w.bitop) || g.dbl != w.dbl || g.cmp != w.cmp)
+          bad.fetch_add(1, std::memory_order_relaxed);
+        g.free();
+      }
+    });
+    ok = bad.load() == 0;
+    for (uint64_t i = 0; i < kItems && ok; ++i) ok = hits[i].load() == 1;
+  }
+  rt.shutdown();
+  for (uint64_t i = 0; i < kItems; ++i) {
+    golden[i].free();
+    dropBig(ops[i].a);
+    dropBig(ops[i].b);
   }
   return ok;
 }
 
-
-struct BarrierCtx {
-  std::atomic<uint64_t> epoch_sum[kStressShards];
-  std::atomic<uint64_t> errors;
-};
-
-void barrierEpochShard(IdrisRtShard *self, void *raw) noexcept {
-  auto *ctx = static_cast<BarrierCtx *>(raw);
-  for (uint64_t e = 1; e <= 64; ++e) {
-    ctx->epoch_sum[self->id].store(e * (self->id + 1u), std::memory_order_release);
-    idris_rt_shard_barrier(self);
-    uint64_t sum = 0;
-    for (uint32_t s = 0; s < self->count; ++s)
-      sum += ctx->epoch_sum[s].load(std::memory_order_acquire);
-    const uint64_t want = e * (self->count * (self->count + 1u) / 2u);
-    if (sum != want) ctx->errors.fetch_add(1, std::memory_order_relaxed);
-    idris_rt_shard_barrier(self);
-  }
-}
-
-struct RuntimeRunnerArg {
-  bool ok;
-};
-
-void *concurrentRuntimeThread(void *raw) noexcept {
-  auto *arg = static_cast<RuntimeRunnerArg *>(raw);
-  IdrisRtShardRuntime *rt = idris_rt_shard_open(4, nullptr);
-  if (rt == nullptr) {
-    arg->ok = false;
-    return nullptr;
-  }
-  BarrierCtx bctx{};
-  bctx.errors.store(0, std::memory_order_relaxed);
-  for (uint32_t r = 0; r < 4; ++r) {
-    idris_rt_shard_dispatch(rt, barrierEpochShard, &bctx);
-  }
-  IdrisRtShardStats st{};
-  idris_rt_shard_shutdown_with_stats(rt, nullptr, nullptr, &st);
-  arg->ok = (bctx.errors.load() == 0 && st.worker_starts == 3 && st.dispatches == 4 &&
-             st.shutdowns == 1);
-  return nullptr;
-}
-
-// A refused request says why and admits no one.
 bool testAdmission() noexcept {
-  auto refused = [](const IdrisRtShardRequest *request, void *(*entry)(void *), uint32_t why) {
+  auto refused = [](const IdrisRtShardRequest *req, void *(*entry)(void *), uint32_t why) {
     IdrisRtShardAdmission batch{}, native{};
-    return !idris_rt_shard_admit(request, nullptr, &batch) && batch.refusal == (entry ? why : 4) &&
-           !idris_rt_shard_domain(request, nullptr, &native, entry) && native.refusal == why &&
+    return !idris_rt_shard_admit(req, nullptr, &batch) && batch.refusal == (entry ? why : 4) &&
+           !idris_rt_shard_domain(req, nullptr, &native, entry) && native.refusal == why &&
            batch.admitted == 0 && native.admitted == 0;
   };
   auto entry = [](void *) -> void * { std::abort(); };
   const IdrisRtShardRequest none{}, reserved{1, 0, 1, 0};
-  const auto capacity = idris_rt_tool_budget(0);
+  const auto cap = idris_rt_tool_budget(0);
   return refused(nullptr, entry, 4) && refused(&none, entry, 4) && refused(&reserved, entry, 12) &&
-         refused(&none, nullptr, 11) && capacity.available > 0 && capacity.admitted == 0 &&
+         refused(&none, nullptr, 11) && cap.available > 0 && cap.admitted == 0 &&
          idris_rt_tool_budget(1).admitted == 1 && !idris_rt_shard_host_open(0) &&
          !idris_rt_shard_host_open(UINT32_MAX);
 }
@@ -1335,64 +763,81 @@ bool testRowGrant() noexcept {
     std::atomic<unsigned> hits[10]{};
     int64_t rows, span;
   };
-  auto mark = [](void **args, int64_t begin, int64_t end) {
+  auto mark = [](void **args, int64_t b, int64_t e) {
     auto &p = *static_cast<Probe *>(args[0]);
-    if (begin < 0 || begin >= end || end > p.rows || end - begin > p.span) std::abort();
-    for (auto i = begin; i < end; ++i) ++p.hits[i];
+    if (b < 0 || b >= e || e > p.rows || e - b > p.span) std::abort();
+    for (auto i = b; i < e; ++i) ++p.hits[i];
   };
-  IdrisRtShardHooks hooks = makeHooks();
-  auto starts = g_start_thread_calls.load();
-  if (idris_rt_shard_open(0, &hooks) || g_start_thread_calls.load() != starts) return false;
+  auto hooks = makeHooks();
+  auto starts = g_starts.load();
+  if (idris_rt_shard_open(0, &hooks) || g_starts.load() != starts) return false;
   for (unsigned width : {1, 2, 4}) {
-    auto *rt = idris_rt_shard_open(width, &hooks);
+    Rt rt(idris_rt_shard_open(width, &hooks));
     if (!rt) return false;
     uint64_t expected = 0;
-    for (int rows : {0, 1, 3, 10}) for (int span : {1, 2, 7}) {
-      Probe p{.rows = rows, .span = span};
-      void *args[] = {&p};
-      if (idris_rt_shard_prepare_rows(&p.plan, rows, 0, mark) ||
-          !idris_rt_shard_prepare_rows(&p.plan, rows, span, mark)) return false;
-      if (rows && idris_rt_shard_run_rows(rt, &p.plan, nullptr)) return false;
-      if (rows) idris_rt_shard_dispatch(rt, [](IdrisRtShard *s, void *ctx) {
-        if (idris_rt_shard_run_rows(s->rt, &static_cast<Probe *>(ctx)->plan, &ctx)) std::abort();
-      }, &p);
-      for (int i = 0; i < 9; ++i)
-        if (!idris_rt_shard_run_rows(rt, &p.plan, args)) return false;
-      if (rows) expected += 10;
-      for (int i = 0; i < rows; ++i) if (p.hits[i] != 9) return false;
-    }
-    IdrisRtShardStats stats{};
-    idris_rt_shard_shutdown_with_stats(rt, nullptr, nullptr, &stats);
-    if (stats.dispatches != expected) return false;
+    for (int rows : {0, 1, 3, 10})
+      for (int span : {1, 2, 7}) {
+        Probe p;
+        p.rows = rows;
+        p.span = span;
+        void *args[] = {&p};
+        if (idris_rt_shard_prepare_rows(&p.plan, rows, 0, mark) ||
+            !idris_rt_shard_prepare_rows(&p.plan, rows, span, mark)) return false;
+        if (rows && idris_rt_shard_run_rows(rt, &p.plan, nullptr)) return false;
+        if (rows)
+          runShards(rt, [&](IdrisRtShard *s) {
+            if (idris_rt_shard_run_rows(s->rt, &p.plan, args)) std::abort();
+          });
+        for (int i = 0; i < 9; ++i)
+          if (!idris_rt_shard_run_rows(rt, &p.plan, args)) return false;
+        if (rows) expected += 10;
+        for (int i = 0; i < rows; ++i)
+          if (p.hits[i] != 9) return false;
+      }
+    if (rt.shutdown().dispatches != expected) return false;
   }
   return true;
 }
 
-bool testBarrierAndConcurrentRuntimes() noexcept {
-  IdrisRtShardHooks hooks = makeHooks();
-  IdrisRtShardRuntime *rt = idris_rt_shard_open(kStressShards, &hooks);
-  if (rt == nullptr) return false;
-  BarrierCtx bctx{};
-  bctx.errors.store(0, std::memory_order_relaxed);
-  idris_rt_shard_dispatch(rt, barrierEpochShard, &bctx);
-  idris_rt_shard_shutdown(rt, nullptr, nullptr);
-  if (bctx.errors.load() != 0) return false;
-
-  // Two completely independent `IdrisRtShardRuntime` instances concurrently!
-  pthread_t t0{}, t1{};
-  RuntimeRunnerArg a0{false}, a1{false};
-  if (pthread_create(&t0, nullptr, concurrentRuntimeThread, &a0) != 0) return false;
-  if (pthread_create(&t1, nullptr, concurrentRuntimeThread, &a1) != 0) {
-    pthread_join(t0, nullptr);
-    return false;
-  }
-  pthread_join(t0, nullptr);
-  pthread_join(t1, nullptr);
-  return a0.ok && a1.ok;
+bool runEpochs(IdrisRtShardRuntime *rt) noexcept {
+  std::atomic<uint64_t> epochSum[kShards]{}, errs{0};
+  runShards(rt, [&](IdrisRtShard *s) {
+    for (uint64_t e = 1; e <= 64; ++e) {
+      epochSum[s->id].store(e * (s->id + 1u), std::memory_order_release);
+      idris_rt_shard_barrier(s);
+      uint64_t sum = 0;
+      for (uint32_t k = 0; k < s->count; ++k) sum += epochSum[k].load(std::memory_order_acquire);
+      if (sum != e * (s->count * (s->count + 1u) / 2u)) errs.fetch_add(1, std::memory_order_relaxed);
+      idris_rt_shard_barrier(s);
+    }
+  });
+  return errs.load() == 0;
 }
 
-// Exercise the same suspend and resume transitions on the primary and on
-// a peer. No explicit wait drives the provider. Only a pull can advance it.
+bool testBarrierAndConcurrentRuntimes() noexcept {
+  auto hooks = makeHooks();
+  Rt rt(idris_rt_shard_open(kShards, &hooks));
+  if (!rt || !runEpochs(rt)) return false;
+  rt.shutdown();
+
+  pthread_t t0{}, t1{};
+  bool ok0 = false, ok1 = false;
+  auto worker = +[](void *raw) -> void * {
+    Rt r(idris_rt_shard_open(4, nullptr));
+    if (!r) return nullptr;
+    bool ok = true;
+    for (uint32_t i = 0; i < 4; ++i) ok &= runEpochs(r);
+    auto st = r.shutdown();
+    *static_cast<bool *>(raw) = ok && st.worker_starts == 3 && st.dispatches == 4 && st.shutdowns == 1;
+    return nullptr;
+  };
+  if (pthread_create(&t0, nullptr, worker, &ok0) != 0) return false;
+  if (pthread_create(&t1, nullptr, worker, &ok1) != 0) { pthread_join(t0, nullptr); return false; }
+  pthread_join(t0, nullptr);
+  pthread_join(t1, nullptr);
+  return ok0 && ok1;
+}
+
 void driveTimers(IdrisRtShard *self) {
   uint64_t key = 0;
   IdrisRtDescriptor job{};
@@ -1412,17 +857,15 @@ void driveTimers(IdrisRtShard *self) {
   if (key) std::abort();
 }
 
-void *timerWorker(void *arg) {
-  auto *self = idris_rt_shard_attach(arg);
-  if (self && idris_rt_shard_ready(self, true)) driveTimers(self);
-  return nullptr;
-}
-
 bool timerProgress() {
   auto hooks = makeHooks();
   for (uint32_t width : {1u, 2u, 4u}) {
-    const IdrisRtShardRequest request{width, width, 0, 1};
-    auto *rt = idris_rt_shard_domain(&request, &hooks, nullptr, timerWorker);
+    const IdrisRtShardRequest req{width, width, 0, 1};
+    Rt rt(idris_rt_shard_domain(&req, &hooks, nullptr, [](void *arg) -> void * {
+      auto *s = idris_rt_shard_attach(arg);
+      if (s && idris_rt_shard_ready(s, true)) driveTimers(s);
+      return nullptr;
+    }));
     if (!rt) return false;
     auto *self = idris_rt_shard_primary(rt);
     for (uint64_t ns : {1u, 100000u, 1000000u}) {
@@ -1438,52 +881,31 @@ bool timerProgress() {
       for (uint32_t home = 0; home < width; ++home) {
         uint32_t status;
         uint64_t result;
-        if (!idris_rt_shard_result(rt, tokens[home], &status, &result) ||
-            status != 0 || result != home) std::abort();
+        if (!idris_rt_shard_result(rt, tokens[home], &status, &result) || status != 0 || result != home)
+          std::abort();
       }
       if (!idris_rt_shard_release(self, epoch)) std::abort();
     }
-    idris_rt_shard_shutdown(rt, nullptr, nullptr);
   }
   return true;
 }
 
 int runAllSuites() noexcept {
+  struct { const char *label; bool (*fn)(); } suites[] = {
+      {"shard-single-thread-fast-path", testSingleThreadFastPath},
+      {"shard-persistent-reuse-10k-frames-scratch", testPersistentReuseAndFrames},
+      {"shard-range-partition-exact", testExactRangePartitions},
+      {"shard-mailbox-ownership-and-drain", testMailboxOwnershipAndDrain},
+      {"shard-cancel-nested-and-partial-open", testCancelNestedAndPartialOpen},
+  };
   if (!idris_rt_shard_physical_count() || !testAdmission() || !testRowGrant()) {
     std::fprintf(stderr, "FAIL: shard-admission-or-row-grant\n");
     return 1;
   }
-
-  if (!testSingleThreadFastPath()) {
-    std::fprintf(stderr, "FAIL: shard-single-thread-fast-path\n");
-    return 1;
+  for (const auto &s : suites) {
+    if (!s.fn()) { std::fprintf(stderr, "FAIL: %s\n", s.label); return 1; }
+    std::printf("%s: ok\n", s.label);
   }
-  std::printf("shard-single-thread-fast-path: ok\n");
-
-  if (!testPersistentReuseAndFrames()) {
-    std::fprintf(stderr, "FAIL: shard-persistent-reuse-10k-frames-scratch\n");
-    return 1;
-  }
-  std::printf("shard-persistent-reuse-10k-frames-scratch: ok\n");
-
-  if (!testExactRangePartitions()) {
-    std::fprintf(stderr, "FAIL: shard-range-partition-exact\n");
-    return 1;
-  }
-  std::printf("shard-range-partition-exact: ok\n");
-
-  if (!testMailboxOwnershipAndDrain()) {
-    std::fprintf(stderr, "FAIL: shard-mailbox-ownership-and-drain\n");
-    return 1;
-  }
-  std::printf("shard-mailbox-ownership-and-drain: ok\n");
-
-  if (!testCancelNestedAndPartialOpen()) {
-    std::fprintf(stderr, "FAIL: shard-cancel-nested-and-partial-open\n");
-    return 1;
-  }
-  std::printf("shard-cancel-nested-and-partial-open: ok\n");
-
   if (!testShardGmpStress() || !testBarrierAndConcurrentRuntimes()) {
     std::fprintf(stderr, "FAIL: shard-gmp-barrier-concurrent-runtimes\n");
     return 1;

@@ -22,7 +22,7 @@ import UOp.Pass
 import UOp.Pass.Carrier
 import UOp.Pass.STTables
 import UOp.Pass.Sweep
-import UOp.Proofs.Eval
+import UOp.Props
 
 %hide Prelude.(>>)
 %default total

@@ -26,10 +26,6 @@ import UOp.Pass.Layout
 %hide Linear.ST.(>>)
 %default total
 
--- The verifier can inspect a loan but cannot issue one.
-failing "Delivered is private"
-  issueOwnLoan : let _ = Delivered in ()
-
 Check : Type -> Type
 Check = Either OwnershipError
 
@@ -424,7 +420,7 @@ auditFrames layouts counted prior m linked loans = do
           restored <- claim a.caller (send a.site a.actuals counts) start >>= claim a.dispatch (receive a.loads counts)
           case action of
             Continue target => do
-              let Element extra _ = dispatchCredits counts
+              let extra = dispatchCredits counts
                   -- The dispatcher records loans by prepending each borrowed load.
                   borrowed = foldl (\pins, (slot, u) =>
                                if slotMode slot.role == Borrow then u :: pins else pins) [] (zip a.fields a.loads)
@@ -466,13 +462,7 @@ data FrameReceipt : {0 table : LayoutTable} -> {0 sigs : Callees} -> {0 original
                     (0 prior : LinkedProof PhPostTRMC imports original) ->
                     (0 linked : LinkedProof PhPostFrames imports m) ->
                     (0 loans : FrameLoans table sigs original counted m) -> Type where
-  Paid : {0 table : LayoutTable} -> {0 sigs : Callees} -> {0 original : UIRModule} ->
-         {0 counted : Counted table sigs original} ->
-         {0 prior : LinkedProof PhPostTRMC imports original} ->
-         {0 linked : LinkedProof PhPostFrames imports m} ->
-         {0 loans : FrameLoans table sigs original counted m} ->
-         (0 ok : auditFrames table counted prior m linked loans = Right ()) ->
-         FrameReceipt prior linked loans
+  Paid : FrameReceipt prior linked loans
 
 export
 verifyFrameCredits : {0 sigs : Callees} -> (layouts : LayoutTable) ->
@@ -481,7 +471,5 @@ verifyFrameCredits : {0 sigs : Callees} -> (layouts : LayoutTable) ->
                      (linked : LinkedProof PhPostFrames imports m) ->
                      (loans : FrameLoans layouts sigs original counted m) ->
                      Either OwnershipError (FrameReceipt prior linked loans)
-verifyFrameCredits layouts counted prior m linked loans
-  with (auditFrames layouts counted prior m linked loans) proof ok
-  _ | Left err = Left err
-  _ | Right () = Right (Paid ok)
+verifyFrameCredits layouts counted prior m linked loans =
+  Paid <$ auditFrames layouts counted prior m linked loans

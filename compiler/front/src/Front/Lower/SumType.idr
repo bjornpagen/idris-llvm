@@ -779,15 +779,15 @@ lookupIOBindFn : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState worl
 lookupIOBindFn = lookupIOBindFnVisited []
 
 public export
-data TransportSlot : (0 w : CheckedWorld) -> (0 endpoint : ClosedTerm) -> (0 ct : CtorInfo) -> Type where
-  TransportBlocked : (0 clash : ExcludedAt w endpoint ct) -> TransportSlot w endpoint ct
-  AvailableFields : List (ClosedTerm, Ty) -> TransportSlot w endpoint ct
+data TransportSlot
+  = TransportBlocked
+  | AvailableFields (List (ClosedTerm, Ty))
 
 ||| A shared layout can contain tags excluded by the endpoint. A failed
 ||| reconstruction alone never authorizes a crash.
 export
 transportFields : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                  FC -> (end : ClosedTerm) -> (ct : CtorInfo) -> Core (Either FrontErr (TransportSlot world end ct))
+                  FC -> ClosedTerm -> CtorInfo -> Core (Either FrontErr TransportSlot)
 transportFields fc sumTyTm ct = do
   Right carrier <- canonicalizeSeqType normaliseHead sumTyTm
     | Left rej => failE (refuseSequenceRep fc rej)
@@ -801,9 +801,9 @@ transportFields fc sumTyTm ct = do
     | Nothing => do
         st <- get LSt
         let bad = mismatch "incompatible result indices"
-        Just (_ ** decl ** named) <- resolveNamedDecl st.checkedWorld ct.ctorName | Nothing => failE bad
-        Just clash <- pure (checkTrue (excludesTag (declarationSpine st.checkedWorld decl) sumTyTm)) | Nothing => failE bad
-        ok (withWorldEq st {p = \w => TransportSlot w sumTyTm ct} (TransportBlocked (ExcludedBy decl named clash)))
+        Just (_ ** decl) <- resolveDeclaration st.checkedWorld !(toFullNames ct.ctorName) | Nothing => failE bad
+        True <- pure (excludesTag (declarationSpine st.checkedWorld decl) sumTyTm) | False => failE bad
+        ok TransportBlocked
   (es, terms) <- ctorFields fc bMap cTy (the (List Bool, List ClosedTerm) ([], [])) $ \_, erased, dom, rest =>
     (\(bs, ts) => (erased :: bs, if erased then ts else force dom :: ts)) <$> force rest
   if es == ct.erasedPos && length terms == length ct.fieldTys

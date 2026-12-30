@@ -43,21 +43,10 @@ extern "C" {
 #endif
 
 /* A function that gives a fresh block of the bytes its first parameter
- * gives: no pointer live at the call reaches it, and it is never null. The
- * specification marks each such function (HelperAllocates), which the
- * generated prototypes print. */
+ * gives: no pointer live at the call reaches it, and it is never null. */
 #define IDRIS_RT_FRESH __attribute__((malloc, returns_nonnull, alloc_size(1)))
 
-/* The records lowered code and the runtime share, each laid out by the
- * compiler as the C here reads it: the header every heap object starts
- * with (idris_rt_header), a string (idris_rt_str), a big outside the small
- * range (idris_rt_bignum), the byte I/O buffer prefix (idris_rt_array),
- * a text of the program's static data (idris_rt_text), what the lowering
- * knows of the program (idris_rt_program, and idris_rt_checked_program for the
- * checked runtime) and what only the driver knows of it
- * (idris_rt_built). Declared from the dialect's specification, which the
- * compiler's description of each is printed from too and checked against
- * these structs when the compiler is built. */
+/* Shared ABI records laid out identically by the compiler and runtime/. */
 #include "idris_rt_records.h"
 
 /* A word: a pointer, an object slot, the header. The compiler places object
@@ -108,8 +97,7 @@ IDRIS_RT_INLINE char *idris_rt_array_bytes(idris_rt_array *cell) {
  * fields, object slots first (after its group's word, in a sum of more
  * constructors than the tag holds). A thunk is laid out the same: the tag of
  * the state it is in, then that state's fields, in a cell as large as its
- * largest state. A cell holds no code address. Their field layouts are
- * idr-lower's. */
+ * largest state. A cell holds no code address. */
 
 /* The bytes of a text, right after its length. */
 IDRIS_RT_INLINE const char *idris_rt_text_bytes(const idris_rt_text *text) {
@@ -133,15 +121,10 @@ extern const idris_rt_built idris_rt_program_built;
  * drifts fails to compile. */
 #include "idris_rt_ops.h"
 
-/* The runtime a unit is compiled for, which its archive's IDRIS_RT_CHECKED
- * names (runtime/CMakeLists.txt: a unit of the runtime is told it, and a
- * test reads it from the flags the build writes beside the archive it
- * links): the record of what the lowering knows of the program, and the
- * start @main calls with it. Each runtime defines its own start alone
- * (rust/start.rs), so a unit compiled for one runtime
- * links with no other; both are the declarations above, which a pairing
- * that drifted from them does not compile against. A unit compiled for no
- * runtime, the compiler's, names neither. */
+/* The runtime a unit is compiled for, selected by IDRIS_RT_CHECKED
+ * (passed by tools/idris/Native.idr and recorded beside each archive in
+ * *.c-flags). Each runtime defines its own start entry (rust/start.rs), so
+ * a unit compiled for one links with no other. */
 #ifdef IDRIS_RT_CHECKED
 #if IDRIS_RT_CHECKED
 uint64_t idris_rt_cells_held(void);
@@ -180,10 +163,9 @@ typedef idris_rt_program idris_rt_joined_program;
  * (System.File, System.Directory, System, System.Term, System.Errno,
  * System.Clock) borrow their arguments, and a string they return is new. */
 
-/* A pointer of base is a handle, an int64_t: null, every bit set, which
- * numbers no slot; standard input, output and error, the first slots of the
- * handle table, made with it and never freed; or a slot the program opened.
- * The specification gives null's handle and the streams' (idr::handles). A
+/* A pointer of base is a handle, an int64_t: -1 for null, 0/1/2 for
+ * standard input/output/error (created with the table and never freed),
+ * or a slot opened by the program. A
  * string handle read from a file or naming the current directory is the
  * program's, which frees it; one of the environment or of a directory's
  * entries is the runtime's, as getenv's and readdir's bytes are the C
@@ -213,16 +195,9 @@ typedef struct idris_rt_stack_plan {
  * page map), which is the process running out of memory. */
 typedef enum idris_rt_ran { IDRIS_RT_RAN, IDRIS_RT_REFUSED } idris_rt_ran;
 
-/* The functions lowered code does not call: idris-llvm calls them natively
- * (its folders, its tools, idr-lower's static data), and so do the runtime's
- * tests. The tools run on idris_rt_run_on_stack, as a program runs on
- * idris_rt_start's runner: it passes the same startup check (the page, and
- * the IDRIS_RT_CPU_FEATURES bits of the program CPU's features, which the
- * runtime's native code a tool links needs), then sets up the heap and GMP's
- * allocation once, before anything else of the runtime runs, so every other
- * function here is called from inside fn. A tool's own allocator that runs
- * out ends the process through idris_rt_out_of_memory, as lowered code
- * does. */
+/* Functions lowered code does not call directly (used by tools and tests).
+ * Callers run on idris_rt_run_on_stack, which performs the same page and
+ * CPU feature checks as idris_rt_start and initializes the heap once. */
 idris_rt_ran idris_rt_run_on_stack(void (*fn)(void *), void *arg, const idris_rt_stack_plan *plan,
                                    const char *name, size_t name_bytes);
 /* What a process may still commit before its host kills it, as a Linux

@@ -2,152 +2,33 @@
 <!-- Copyright (c) 2026 Bjorn Pagen -->
 # idris2ts
 
-A TypeScript 7.1 content mapper and a scoped Effect 4 host for Idris 2 libraries.
-Idris owns exported names, argument order, data constructors and failure types.
-The editor receives the current buffer. The release build compiles the same
-library root into a freestanding Wasm module.
+TypeScript 7.1 content mapper and scoped Effect 4 host for Idris 2 libraries compiled to freestanding Wasm64+SIMD128.
 
-## Local build
+## Setup & Usage
 
-From the repository root, build the compiler, prelude and Wasm64 runtime.
+From the repository root run `./dev build`, then in `packages/idris2ts` run `pnpm install --frozen-lockfile && pnpm build`. Consume with `effect` (`4.0.0-rc.118` or `4.1.7`) and `typescript` (`7.1.1-rc`). Browser bundles resolve `dist/browser.js` without Node imports.
 
-```sh
-./dev build
-export IDRIS_LLVM_ROOT="$PWD"
-cd packages/idris2ts
-pnpm install --frozen-lockfile
-pnpm build
-pnpm pack
-```
-
-Install the local tarball in the consuming ESM project alongside TypeScript
-7.1.1-rc and one supported Effect peer, either 4.0.0-rc.118 or 4.1.7. Use
-Node 26 for development. The package picks a browser entry without Node
-imports when resolved for the web.
-
-## Direct imports
-
-For example, place [Echo.idr](test/modules/Echo.idr) in `src`. A TypeScript
-caller in that directory can write
-
-```ts
-import * as Effect from "effect/Effect"
-import Echo from "./Echo.idr"
-
-export const repeat = (text: string) => Effect.scoped(Effect.gen(function* () {
-  const service = yield* Echo.open
-  return yield* service.echo(text)
-}))
-```
-
-Opening the module requires a scope and can fail with `ModuleLoadError`.
-An Idris `Either e a` operation projects to `Effect.Effect<a, e, never>`.
-A pure operation has no typed failure. Operations are lazy, run synchronously
-inside the acquired instance and may be replayed. Each acquisition owns its
-memory. A trap retires the instance. Using a service after scope exit is a
-defect. While Wasm is executing, synchronous work cannot be preempted.
-After the first successful open, the loader retains only the compiled module
-and validated codecs. Failed loads can be retried. Generated loaders call
-`load(import.meta.url, imageHash, contractHash)` to read the sibling Wasm file.
-
-Add the following top-level entry to the application tsconfig and retain its
-ordinary compiler options. Keep `noEmit` enabled during development.
+Configure `tsconfig.json` with `noEmit: true` for editing:
 
 ```json
 {
-  "contentMappers": [{
-    "package": "@idris-llvm/idris2ts",
-    "extensions": [".idr"],
-    "options": { "sourceDir": "src" }
-  }]
+  "contentMappers": [{ "package": "@idris-llvm/idris2ts", "extensions": [".idr"], "options": { "sourceDir": "src" } }]
 }
 ```
 
-The optional mapper setting `compilerRoot` selects a checkout relative to the
-config file. Otherwise the mapper uses `IDRIS_LLVM_ROOT`, then its monorepo
-location. Add installed Idris package names via `options.packages`. Run
-`pnpm exec tsc --runExternalCode -p tsconfig.json` in the trusted project.
+Run `pnpm exec tsc --runExternalCode -p tsconfig.json`. Import `.idr` modules directly: each exports `{ open: Effect.Effect<Service, ModuleLoadError, Scope.Scope> }` where Idris `Either e a` maps to `Effect.Effect<a, e, never>`.
 
-The mapper keeps state per project. It checks each requested root from stdin
-with a fresh frontend session and never starts LLVM. Saved Idris dependencies
-are read from disk. TypeScript supplies just the requested buffer. When the
-mapper has seen another dirty buffer in the dependency list it asks for a save.
-Unseen unsaved dependencies cannot be checked consistently. Save them before
-checking importers. Renames are safe only on exact verbatim spans.
+## Shipping & Verification
 
-## Shipping
-
-An emit config can extend the ordinary config.
-
-```json
-{
-  "extends": "./tsconfig.json",
-  "compilerOptions": {
-    "rootDir": "src",
-    "outDir": "dist",
-    "noEmit": false,
-    "declaration": true,
-    "rewriteRelativeImportExtensions": true
-  },
-  "contentMappers": [{
-    "package": "@idris-llvm/idris2ts",
-    "extensions": [".idr"],
-    "options": { "sourceDir": "src" },
-    "outputExtensions": { ".idr": ".idr.js" }
-  }]
-}
-```
+Extend `tsconfig.json` with `declaration: true`, `noEmit: false`, `rewriteRelativeImportExtensions: true`, and `outputExtensions: { ".idr": ".idr.js" }`, then run:
 
 ```sh
 pnpm exec tsc --runExternalCode -p tsconfig.emit.json
-pnpm exec idris2ts build src dist src/Echo.idr
+pnpm exec idris2ts build src dist [-p package] src/Lib.idr
 ```
 
-Supply each additional source path on the command line. Place `-p <package>`
-before the first path for each installed Idris package. TypeScript emits the
-rewritten caller and `.idr.d.ts`. The build command invokes the compiler once
-per library for Wasm64 with SIMD128, checks the digest in any sibling declaration, and writes
-`.idr.wasm` plus a generic `.idr.js` loader. To supply loaders for assets already
-compiled, run `idris2ts dist/Echo.idr.wasm`. Ship all three sibling files.
-A consumer needs the host and its Effect peer, with no compiler or plugin.
-Keep the Wasm files beside the loaders in browser deployments.
+For Node dev without emit, call `register("src", "dist")` from `@idris-llvm/idris2ts/register` before importing callers.
 
-For development only, a Node entry may call
-`register("src", "dist")` from `@idris-llvm/idris2ts/register` before importing
-the caller. Its returned handle has `deregister()`. This resolves relative
-`.idr` paths within the selected source tree to prebuilt artifacts.
+`idris2ts` verifies SHA-256 digests of the Wasm image and `idris2ts` section, validates IDRC v1 contracts, and uses packed little-endian wire encoding (`Int`/`Int64`/`Bits64` -> `bigint`, `Int8..32`/`Bits8..32`/`Double` -> `number`, `String` -> UTF-8, `List Bits8`/`Linear.Packed` -> `Uint8Array`, `List a` -> `ReadonlyArray`, `Maybe a` -> `_tag: "Nothing"|"Just"`, records/tagged sums).
 
-## Binary boundary
-
-IDRC version 1 contains the checked module, operations and named type graph.
-The mapper hashes canonical release bytes after excluding editor coordinates
-and dependencies. Loading verifies the SHA-256 digest of the full Wasm image
-before compilation and of its single `idris2ts` custom section before
-instantiation. IDRC uses canonical unsigned
-LEB128 for counts, IDs, lengths and coordinates. Operation data uses packed
-little-endian fields with fixed-width lengths.
-
-| Idris | TypeScript | Operation data |
-| --- | --- | --- |
-| Int, Int64, Bits64 | bigint | 8 bytes with checked signedness |
-| Int8–32, Bits8–32 | number | checked integer of the declared width |
-| Double | number | IEEE binary64 |
-| Bool, Unit | boolean, void | byte 0 or 1, empty |
-| String | string | u32 byte length and strict UTF-8 |
-| List Bits8 or Linear.Packed | Uint8Array | u32 byte length and owned bytes, distinct contract tags |
-| List a | ReadonlyArray | u32 count and values |
-| Maybe a | Nothing or Just | byte 0 or 1, then any payload |
-| Single constructor with fields | readonly record | fields in declaration order |
-| Other sums | union tagged by _tag | u32 constructor index and fields |
-
-Each root can expose multiple operations sharing the same instance and type
-graph. The checker verifies the interface before the Wasm backend processes
-the reachable implementation. Verify both steps when adding an operation.
-
-## Verification
-
-`./dev test --filter 'idris2ts*'` runs the tests on a copy of the installed
-package. Set `CHROMIUM` to a headless browser for the browser test. The Wasm test installs local tarballs offline in an isolated consumer. Set
-`EFFECT_VERSION=4.1.7` for the stable peer when it is in the pnpm store.
-Set `TSC` to test a project's own TypeScript executable. The browser test
-uses an ephemeral profile and a loopback HTTP server.
+Run `./dev test --filter 'idris2ts*'` (set `CHROMIUM` for browser tests, `EFFECT_VERSION=4.1.7` for the alternate peer).

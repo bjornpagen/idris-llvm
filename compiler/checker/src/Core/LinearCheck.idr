@@ -222,7 +222,6 @@ mutual
              (matched, ty') <- scanHoleType op envΓ var gdef.type args
              when (matched && ty' /= gdef.type) $ do
                updateTy i ty'
-               bumpEpoch
                logTerm "quantity.hole.update" 5 ("New type of " ++ show (fullname gdef)) ty'
                logTerm "quantity.hole.update" 5 ("Updated from " ++ show (fullname gdef)) gdef.type
              pure matched
@@ -692,16 +691,35 @@ mutual
              (FC -> RigCount -> Term vars -> Term vars -> Binder (Term vars)) ->
              FC -> RigCount -> Term vars -> Term vars -> Term (x :: vars) -> Glued vars ->
              Core (Usage vars, List TypeObligation)
-  checkLet m ambient rig envΓ fc mk lfc q val ty sc exp = do
+  checkLet m (S innerAmb) rig envΓ fc mk lfc q val ty sc exp = do
+    let bEnv0 = extend x (mk lfc q val ty) envΓ
+    bodyExp <- weakenGlued bEnv0 exp
+    (scUses0, scObs0) <- checkCore m innerAmb rig bEnv0 sc bodyExp
+    let (usedIn0, usedOut0) = closeScope scUses0
+    if isErased usedIn0
+       then pure (usedOut0, scObs0)
+       else do
+         (_, tyObs) <- checkCore m Z erased envΓ ty (gType lfc (MN (known Ktop) 0))
+         (valUses, valObs) <- checkCore m Z (rig |*| evaluatedOnce q) envΓ val (gnf envΓ ty)
+         let letQ = letQuantity envΓ q valUses
+         let bEnv = extend x (mk lfc letQ val ty) envΓ
+         (scUses, scObs) <- if not (isLinear q) && isLinear letQ
+                               then do bodyExp' <- weakenGlued bEnv exp
+                                       checkCore m innerAmb rig bEnv sc bodyExp'
+                               else pure (scUses0, scObs0)
+         let (usedIn, usedOut) = closeScope scUses
+         unless (isErased usedIn) $
+           ignore $ checkUseMode m fc x letQ rig usedIn first bEnv scUses [] sc True
+         pure (interleave valUses usedOut, tyObs ++ valObs ++ scObs)
+  checkLet m Z rig envΓ fc mk lfc q val ty sc exp = do
     (_, tyObs) <- checkCore m Z erased envΓ ty (gType lfc (MN (known Ktop) 0))
     (valUses, valObs) <- checkCore m Z (rig |*| evaluatedOnce q) envΓ val (gnf envΓ ty)
     let letQ = letQuantity envΓ q valUses
     let bEnv = extend x (mk lfc letQ val ty) envΓ
-    let (affine, innerAmb) = case ambient of { S k => (True, k); Z => (False, Z) }
     bodyExp <- weakenGlued bEnv exp
-    (scUses, scObs) <- checkCore m innerAmb rig bEnv sc bodyExp
+    (scUses, scObs) <- checkCore m Z rig bEnv sc bodyExp
     let (usedIn, usedOut) = closeScope scUses
-    unless (affine && isErased usedIn) $ ignore $ checkUseMode m fc x letQ rig usedIn first bEnv scUses [] sc affine
+    ignore $ checkUseMode m fc x letQ rig usedIn first bEnv scUses [] sc False
     pure (interleave valUses usedOut, tyObs ++ valObs ++ scObs)
 
   checkCore : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
@@ -814,7 +832,6 @@ mutual
       PMDef _ _ b => NameMap.toList . CaseTree.addRefs atotal NameMap.empty <$> treeOf b
       _ => pure (NameMap.toList (CaseTree.addRefs atotal NameMap.empty tree))
     ignore $ addDef (Resolved idx) ({ definition := body, refersToM := Just freshRefs } revised)
-    bumpEpoch
     logTerm "quantity" 5 ("New type of " ++ show def.fullname) ty
     logTerm "quantity" 5 ("Updated from " ++ show def.fullname) def.type
     pure ty

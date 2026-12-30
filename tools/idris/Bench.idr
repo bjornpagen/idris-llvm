@@ -100,7 +100,7 @@ session opts = do
 export
 run : List String -> IO Bool
 run ["--help"] = do
-  putStrLn "./dev bench [--suite official|unofficial|all] [--compilers idris-llvm,c,rust,chez] [--record DIR] [--prebuilt-dir DIR] [--runs N] [--jobs N] [NAME...]"
+  putStrLn "./dev bench [--suite official|unofficial|all] [--compilers idris-llvm,c,chez] [--record DIR] [--prebuilt-dir DIR] [--runs N] [--jobs N] [NAME...]"
   putStrLn "./dev bench --from-json FILE [--record DIR]"
   pure True
 run args = do

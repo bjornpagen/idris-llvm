@@ -19,12 +19,9 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub fn sha256_bytes(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    let digest = h.finalize();
+    use std::fmt::Write;
     let mut hex = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write;
+    for b in Sha256::digest(bytes) {
         let _ = write!(&mut hex, "{b:02x}");
     }
     hex
@@ -108,32 +105,26 @@ pub enum AbiScalar {
 }
 
 impl AbiScalar {
-    pub fn rust_name(self) -> &'static str {
+    fn names(self) -> (&'static str, &'static str) {
         match self {
-            Self::U8 => "u8",
-            Self::U16 => "u16",
-            Self::U32 => "u32",
-            Self::U64 => "u64",
-            Self::I8 => "i8",
-            Self::I16 => "i16",
-            Self::I32 => "i32",
-            Self::I64 => "i64",
-            Self::F64 => "f64",
+            Self::U8 => ("u8", "Bits8"),
+            Self::U16 => ("u16", "Bits16"),
+            Self::U32 => ("u32", "Bits32"),
+            Self::U64 => ("u64", "Bits64"),
+            Self::I8 => ("i8", "Int8"),
+            Self::I16 => ("i16", "Int16"),
+            Self::I32 => ("i32", "Int32"),
+            Self::I64 => ("i64", "Int64"),
+            Self::F64 => ("f64", "Double"),
         }
     }
 
+    pub fn rust_name(self) -> &'static str {
+        self.names().0
+    }
+
     pub fn idris_name(self) -> &'static str {
-        match self {
-            Self::U8 => "Bits8",
-            Self::U16 => "Bits16",
-            Self::U32 => "Bits32",
-            Self::U64 => "Bits64",
-            Self::I8 => "Int8",
-            Self::I16 => "Int16",
-            Self::I32 => "Int32",
-            Self::I64 => "Int64",
-            Self::F64 => "Double",
-        }
+        self.names().1
     }
 }
 
@@ -236,16 +227,6 @@ impl ParamContract {
             | Self::SharedStr { index, .. }
             | Self::OwnedCopyMutSlice { index, .. }
             | Self::OpaqueHandle { index, .. } => *index,
-        }
-    }
-
-    pub fn label(&self) -> &str {
-        match self {
-            Self::Scalar { label, .. }
-            | Self::SharedByteSlice { label, .. }
-            | Self::SharedStr { label, .. }
-            | Self::OwnedCopyMutSlice { label, .. }
-            | Self::OpaqueHandle { label, .. } => label,
         }
     }
 }
@@ -462,76 +443,49 @@ impl SealedContract {
         manifest_sha256: String,
     ) -> Result<Self, Refusal> {
         if !probe.rustc_version.contains(PINNED_RUSTC_COMMIT) {
-            return Err(Refusal::new(
-                format!(
-                    "extractor ran under unpinned rustc `{}` (expected commit `{}`)",
-                    probe.rustc_version, PINNED_RUSTC_COMMIT
-                ),
+            return RefusalReason::ToolchainMismatch.err(
+                format!("extractor ran under unpinned rustc `{}` (expected commit `{PINNED_RUSTC_COMMIT}`)", probe.rustc_version),
                 "toolchain pin",
-                RefusalReason::ToolchainMismatch,
                 "use the pinned nightly-2026-10-09 toolchain from packages/rust2idris/rust-toolchain.toml",
-            ));
+            );
         }
-
         if !RuntimeProfile::matches(runtime.as_ref(), &probe.cpu, &probe.features) {
-            return Err(Refusal::new(
+            return RefusalReason::TargetMismatch.err(
                 format!("probe used cpu={} features={}", probe.cpu, probe.features),
                 &manifest.module,
-                RefusalReason::TargetMismatch,
                 "compile with the selected runtime profile",
-            ));
+            );
         }
-        let target = TargetProfile {
-            rust_triple: rust_triple.to_owned(),
-            llvm_target: probe.target_llvm.clone(),
-            data_layout: probe.target_data_layout.clone(),
-            runtime,
-        };
-
         if probe.calls.len() != manifest.imports.len() {
-            return Err(Refusal::new(
+            return RefusalReason::BuildFailed.err(
                 "resolved calls do not cover the selected imports exactly",
                 &manifest.module,
-                RefusalReason::BuildFailed,
                 "regenerate the probe for this import manifest",
-            ));
+            );
         }
 
         let mut handles_by_name: BTreeMap<String, HandleFamily> = BTreeMap::new();
         let mut operations = Vec::with_capacity(manifest.imports.len());
-
         for (index, (spec, extracted)) in manifest.imports.iter().zip(&probe.calls).enumerate() {
             if extracted.probe_fn != spec.probe_name(index)
                 || extracted.as_name != spec.as_name
                 || extracted.public_path != spec.path
-                || extracted
-                    .params
-                    .iter()
-                    .enumerate()
-                    .any(|(i, p)| p.index != i)
+                || extracted.params.iter().enumerate().any(|(i, p)| p.index != i)
             {
-                return Err(Refusal::new(
+                return RefusalReason::BuildFailed.err(
                     "resolved call or parameter order differs from the selected import",
                     format!("import {}", spec.as_name),
-                    RefusalReason::BuildFailed,
                     "regenerate the probe for this import manifest",
-                ));
+                );
             }
-
-            let op = verify_operation(spec, extracted, &mut handles_by_name)?;
-            operations.push(op);
+            operations.push(verify_operation(spec, extracted, &mut handles_by_name)?);
         }
 
         // Constructors and their methods may appear in either order.
         for (spec, op) in manifest.imports.iter().zip(&operations) {
             let mut has_receiver = false;
             for p in &op.params {
-                if let ParamContract::OpaqueHandle {
-                    handle_name,
-                    type_id,
-                    ..
-                } = p
-                {
+                if let ParamContract::OpaqueHandle { handle_name, type_id, .. } = p {
                     if has_receiver
                         || matches!(
                             op.returns,
@@ -540,38 +494,34 @@ impl SealedContract {
                                 | ReturnContract::Owner(FutureOutput::Open { .. })
                         )
                     {
-                        return Err(Refusal::new(
+                        return RefusalReason::UnsupportedParamType.err(
                             "an operation cannot combine multiple resource owners",
                             &op.as_name,
-                            RefusalReason::UnsupportedParamType,
                             "borrow one owner per method and construct it separately",
-                        ));
+                        );
                     }
                     if !handles_by_name.get(handle_name).is_some_and(|h| {
                         h.type_id == *type_id
-                            && h.owner_type.is_some()
-                                == matches!(op.returns, ReturnContract::Owner(_))
+                            && h.owner_type.is_some() == matches!(op.returns, ReturnContract::Owner(_))
                     }) {
-                        return Err(Refusal::new(
+                        return RefusalReason::UnsupportedParamType.err(
                             format!("no matching constructor for {handle_name}"),
                             &op.as_name,
-                            RefusalReason::UnsupportedParamType,
                             "register a constructor for this exact Rust type including generic arguments",
-                        ));
+                        );
                     }
                     has_receiver = true;
                 }
             }
             if !has_receiver && spec.handle.is_some() {
-                return Err(Refusal::new(
+                return RefusalReason::InvalidResultAnnotation.err(
                     "handle annotation has no resource receiver",
                     &op.as_name,
-                    RefusalReason::InvalidResultAnnotation,
                     "use handle only on a method borrowing its registered family",
-                ));
+                );
             }
         }
-        let handles: Vec<HandleFamily> = handles_by_name.into_values().collect();
+
         let mut contract = Self {
             schema_version: CONTRACT_SCHEMA_VERSION,
             has_panic_impl: probe.has_panic_impl,
@@ -579,14 +529,18 @@ impl SealedContract {
             rustc_version: probe.rustc_version.clone(),
             module: manifest.module.clone(),
             package_name: manifest.package_name.clone(),
-            target,
+            target: TargetProfile {
+                rust_triple: rust_triple.to_owned(),
+                llvm_target: probe.target_llvm.clone(),
+                data_layout: probe.target_data_layout.clone(),
+                runtime,
+            },
             cargo_lock_sha256,
             manifest_sha256,
-            handles,
+            handles: handles_by_name.into_values().collect(),
             operations,
             contract_sha256: String::new(),
         };
-
         contract.contract_sha256 = contract.digest()?;
         contract.validate_names()?;
         Ok(contract)
@@ -608,40 +562,22 @@ impl SealedContract {
     }
 }
 
-fn resolve_label_to_index(
-    label: &str,
-    extracted: &ExtractedCall,
-    where_: &str,
-) -> Result<usize, Refusal> {
+fn resolve_label_to_index(label: &str, ex: &ExtractedCall, where_: &str) -> Result<usize, Refusal> {
     if let Some(num) = label.strip_prefix('#') {
         let one_based: usize = num.parse().unwrap_or(0);
-        if one_based >= 1 && one_based <= extracted.params.len() {
+        if (1..=ex.params.len()).contains(&one_based) {
             return Ok(one_based - 1);
         }
-        return Err(Refusal::new(
-            format!(
-                "parameter position `{label}` is out of range for `{}` (arity {})",
-                extracted.public_path,
-                extracted.params.len()
-            ),
+        return RefusalReason::MissingParamLabel.err(
+            format!("parameter position `{label}` is out of range for `{}` (arity {})", ex.public_path, ex.params.len()),
             where_,
-            RefusalReason::MissingParamLabel,
-            format!(
-                "choose a valid formal parameter label or position #1..#{}",
-                extracted.params.len()
-            ),
-        ));
+            format!("choose a valid formal parameter label or position #1..#{}", ex.params.len()),
+        );
     }
-
-    if let Some(p) = extracted
-        .params
-        .iter()
-        .find(|p| p.label.as_deref() == Some(label))
-    {
+    if let Some(p) = ex.params.iter().find(|p| p.label.as_deref() == Some(label)) {
         return Ok(p.index);
     }
-
-    let available: Vec<String> = extracted
+    let available: Vec<_> = ex
         .params
         .iter()
         .map(|p| match &p.label {
@@ -649,22 +585,11 @@ fn resolve_label_to_index(
             None => format!("#{} <unnamed>", p.index + 1),
         })
         .collect();
-    Err(Refusal::new(
-        format!(
-            "parameter label `{label}` not found on `{}`",
-            extracted.public_path
-        ),
+    RefusalReason::MissingParamLabel.err(
+        format!("parameter label `{label}` not found on `{}`", ex.public_path),
         where_,
-        RefusalReason::MissingParamLabel,
-        format!(
-            "use one of the actual parameter labels ({})",
-            if available.is_empty() {
-                "none".to_owned()
-            } else {
-                available.join(", ")
-            }
-        ),
-    ))
+        format!("use one of the actual parameter labels ({})", if available.is_empty() { "none".to_owned() } else { available.join(", ") }),
+    )
 }
 
 fn verify_operation(
@@ -673,105 +598,63 @@ fn verify_operation(
     handles: &mut BTreeMap<String, HandleFamily>,
 ) -> Result<VerifiedOperation, Refusal> {
     let loc = format!("import {} ({})", spec.as_name, spec.path);
-
     if ex.is_unsafe {
-        return Err(Refusal::new(
-            format!(
-                "`{}` is an `unsafe fn` and cannot be imported directly",
-                spec.path
-            ),
+        return RefusalReason::UnsupportedParamType.err(
+            format!("`{}` is an `unsafe fn` and cannot be imported directly", spec.path),
             loc,
-            RefusalReason::UnsupportedParamType,
             "expose a safe Rust wrapper function that enforces the required preconditions",
-        ));
+        );
     }
 
-    let mut owned_copy_param: Option<usize> = None;
-    if let ResultAnnotation::OwnedCopy { ref input_label } = spec.result {
-        let idx = resolve_label_to_index(input_label, ex, &format!("{loc}, result"))?;
-        owned_copy_param = Some(idx);
-    }
+    let owned_copy_param = match &spec.result {
+        ResultAnnotation::OwnedCopy { input_label } => {
+            Some(resolve_label_to_index(input_label, ex, &format!("{loc}, result"))?)
+        }
+        _ => None,
+    };
 
     let mut params = Vec::with_capacity(ex.params.len());
     for p in &ex.params {
         let ploc = format!("{loc}, param #{}", p.index + 1);
-        let label = p
-            .label
-            .clone()
-            .unwrap_or_else(|| format!("arg{}", p.index + 1));
+        let label = p.label.clone().unwrap_or_else(|| format!("arg{}", p.index + 1));
+        let reject = |why: RefusalReason, what: String, guidance: &str| why.err(what, &ploc, guidance);
 
         if p.requires_static {
-            return Err(Refusal::new(
-                format!(
-                    "`{}` parameter #{} (`{label}`) requires `'static` lifetime",
-                    spec.path,
-                    p.index + 1
-                ),
-                ploc,
+            return reject(
                 RefusalReason::StaticBorrowRequired,
+                format!("`{}` parameter #{} (`{label}`) requires `'static` lifetime", spec.path, p.index + 1),
                 "use genuinely static bytes or an owned operation instead of borrowing a transient buffer",
-            ));
+            );
         }
 
         let pc = match &p.ty {
-            ExtractedTy::Scalar(s) => ParamContract::Scalar {
-                index: p.index,
-                label,
-                ty: *s,
-            },
-            ExtractedTy::SharedByteSlice { .. } => ParamContract::SharedByteSlice {
-                index: p.index,
-                label,
-            },
-            ExtractedTy::SharedStr { .. } => ParamContract::SharedStr {
-                index: p.index,
-                label,
-            },
-            ExtractedTy::MutByteSlice { .. } => {
-                if owned_copy_param == Some(p.index) {
-                    ParamContract::OwnedCopyMutSlice {
-                        index: p.index,
-                        label,
-                    }
-                } else {
-                    return Err(Refusal::new(
-                        format!(
-                            "`{}` parameter #{} (`{label}`) takes `&mut [u8]` without an Idris exclusivity proof",
-                            spec.path,
-                            p.index + 1
-                        ),
-                        ploc,
-                        RefusalReason::UnprovenMutableExclusivity,
-                        format!(
-                            "either request an explicit owned copy via `result = \"owned-copy:{label}\"` (with visible copy cost) or omit direct mutation until exclusive-loan proofs land"
-                        ),
-                    ));
-                }
+            ExtractedTy::Scalar(s) => ParamContract::Scalar { index: p.index, label, ty: *s },
+            ExtractedTy::SharedByteSlice { .. } => ParamContract::SharedByteSlice { index: p.index, label },
+            ExtractedTy::SharedStr { .. } => ParamContract::SharedStr { index: p.index, label },
+            ExtractedTy::MutByteSlice { .. } if owned_copy_param == Some(p.index) => {
+                ParamContract::OwnedCopyMutSlice { index: p.index, label }
             }
-            ExtractedTy::OpaqueAdt {
-                type_id, by_ref, ..
-            } => {
+            ExtractedTy::MutByteSlice { .. } => {
+                return reject(
+                    RefusalReason::UnprovenMutableExclusivity,
+                    format!("`{}` parameter #{} (`{label}`) takes `&mut [u8]` without an Idris exclusivity proof", spec.path, p.index + 1),
+                    &format!("either request an explicit owned copy via `result = \"owned-copy:{label}\"` (with visible copy cost) or omit direct mutation until exclusive-loan proofs land"),
+                );
+            }
+            ExtractedTy::OpaqueAdt { type_id, by_ref, .. } => {
                 let Some(handle_name) = spec.handle.as_ref() else {
-                    return Err(Refusal::new(
-                        format!(
-                            "`{}` parameter #{} (`{label}`) is an opaque Rust type without a declared handle family",
-                            spec.path,
-                            p.index + 1
-                        ),
-                        ploc,
+                    return reject(
                         RefusalReason::UnsupportedParamType,
+                        format!("`{}` parameter #{} (`{label}`) is an opaque Rust type without a declared handle family", spec.path, p.index + 1),
                         "declare `handle = \"<HandleName>\"` on this import and register its constructor with `result = \"handle:<HandleName>\"`",
-                    ));
+                    );
                 };
-                let Some(receiver) =
-                    by_ref.filter(|kind| spec.driver == Driver::Owner || *kind == RefKind::Shared)
-                else {
-                    return Err(Refusal::new(
-                        "a resource method needs a supported receiver borrow",
-                        ploc,
+                let Some(receiver) = by_ref.filter(|kind| spec.driver == Driver::Owner || *kind == RefKind::Shared) else {
+                    return reject(
                         RefusalReason::UnprovenMutableExclusivity,
+                        "a resource method needs a supported receiver borrow".into(),
                         "accept &Self, or &mut Self with the owner driver",
-                    ));
+                    );
                 };
                 ParamContract::OpaqueHandle {
                     receiver,
@@ -782,38 +665,31 @@ fn verify_operation(
                 }
             }
             ExtractedTy::Callback { description } => {
-                return Err(Refusal::new(
-                    format!(
-                        "`{}` requires a callback parameter `{description}`",
-                        spec.path
-                    ),
-                    ploc,
+                return reject(
                     RefusalReason::CallbackNotAllowed,
+                    format!("`{}` requires a callback parameter `{description}`", spec.path),
                     "specialize the callback on the Rust side; Rust callbacks into Idris are forbidden",
-                ));
+                );
             }
             ExtractedTy::Future(_) => {
-                return Err(Refusal::new(
-                    format!("`{}` takes a Future parameter", spec.path),
-                    ploc,
+                return reject(
                     RefusalReason::UnsupportedAsync,
+                    format!("`{}` takes a Future parameter", spec.path),
                     "keep future construction inside Rust and expose a synchronous or receipt-governed boundary",
-                ));
+                );
             }
             other => {
-                return Err(Refusal::new(
-                    format!("`{}` has unsupported parameter type `{other:?}`", spec.path),
-                    ploc,
+                return reject(
                     RefusalReason::UnsupportedParamType,
+                    format!("`{}` has unsupported parameter type `{other:?}`", spec.path),
                     "use scalars, `&[u8]`, `&str`, explicit owned-copy `&mut [u8]`, or declared opaque handles",
-                ));
+                );
             }
         };
         params.push(pc);
     }
 
     let (returns, borrow_origin) = classify_return(spec, ex, &params, handles, &loc)?;
-
     Ok(VerifiedOperation {
         as_name: spec.as_name.clone(),
         public_path: spec.path.clone(),
@@ -830,26 +706,19 @@ fn verify_operation(
 }
 
 impl ImportSpec {
-    fn public_path_key(&self) -> String {
-        format!("{}|{:?}|{:?}", self.path, self.self_type, self.args)
-    }
-
     pub fn probe_name(&self, index: usize) -> String {
         format!(
             "__r2i_probe_{index}_{}",
-            sha256_str(&self.public_path_key())
+            sha256_str(&format!("{}|{:?}|{:?}", self.path, self.self_type, self.args))
         )
     }
 
     /// Only the checked probe establishes whether this candidate spelling
     /// names the exact resource produced by the selected constructor.
     pub fn open_type(&self) -> Option<&str> {
-        if self.driver != Driver::Owner || !matches!(self.result, ResultAnnotation::Handle { .. }) {
-            return None;
-        }
-        self.self_type
-            .as_deref()
-            .or_else(|| self.path.rsplit_once("::").map(|p| p.0))
+        (self.driver == Driver::Owner && matches!(self.result, ResultAnnotation::Handle { .. }))
+            .then(|| self.self_type.as_deref().or_else(|| self.path.rsplit_once("::").map(|p| p.0)))
+            .flatten()
     }
 }
 
@@ -870,9 +739,7 @@ fn validate_future(
     let ExtractedTy::Future(output) = &ex.return_ty else {
         return Err(reject("expected a Future with a concrete Output"));
     };
-    let receiver = params
-        .iter()
-        .any(|p| matches!(p, ParamContract::OpaqueHandle { .. }));
+    let receiver = params.iter().any(|p| matches!(p, ParamContract::OpaqueHandle { .. }));
     if !matches!(spec.result, ResultAnnotation::Ordinary) {
         return Err(reject("a future requires an owner result"));
     }
@@ -905,139 +772,96 @@ fn classify_return(
         return validate_future(ex, spec, params, loc)
             .map(|result| (ReturnContract::Owner(result), BorrowOrigin::None));
     }
+    let rloc = format!("{loc}, result");
+    let ret_loc = format!("{loc}, return");
+    let bad_ret = |why: RefusalReason, what: String, guidance: &str| why.err(what, &ret_loc, guidance);
+    let error_shape = |err: &ExtractedTy| match err {
+        ExtractedTy::OwnedString => ErrorShape::Utf8Text,
+        _ => ErrorShape::OpaqueDisplay,
+    };
+
     match &spec.result {
         ResultAnnotation::IndexOf { haystack_label } => {
-            let h_idx = resolve_label_to_index(haystack_label, ex, &format!("{loc}, result"))?;
+            let h_idx = resolve_label_to_index(haystack_label, ex, &rloc)?;
             if !matches!(params[h_idx], ParamContract::SharedByteSlice { .. }) {
-                return Err(Refusal::new(
-                    format!(
-                        "`index-of:{haystack_label}` targets parameter #{} which is not `&[u8]`",
-                        h_idx + 1
-                    ),
-                    format!("{loc}, result"),
-                    RefusalReason::InvalidResultAnnotation,
+                return RefusalReason::InvalidResultAnnotation.err(
+                    format!("`index-of:{haystack_label}` targets parameter #{} which is not `&[u8]`", h_idx + 1),
+                    &rloc,
                     "point `index-of:<label>` at a `&[u8]` parameter",
-                ));
+                );
             }
             match &ex.return_ty {
-                ExtractedTy::Option(inner)
-                    if matches!(**inner, ExtractedTy::Scalar(ScalarTy::Usize)) =>
-                {
-                    Ok((
-                        ReturnContract::OptionIndex {
-                            haystack_param: h_idx,
-                        },
-                        BorrowOrigin::None,
-                    ))
+                ExtractedTy::Option(inner) if matches!(**inner, ExtractedTy::Scalar(ScalarTy::Usize)) => {
+                    Ok((ReturnContract::OptionIndex { haystack_param: h_idx }, BorrowOrigin::None))
                 }
-                other => Err(Refusal::new(
-                    format!(
-                        "`index-of:{haystack_label}` requires return type `Option<usize>`, got `{other:?}`"
-                    ),
-                    format!("{loc}, result"),
-                    RefusalReason::UnsupportedReturnType,
+                other => RefusalReason::UnsupportedReturnType.err(
+                    format!("`index-of:{haystack_label}` requires return type `Option<usize>`, got `{other:?}`"),
+                    &rloc,
                     "omit `result` for non-index returns or target a Rust function returning `Option<usize>`",
-                )),
+                ),
             }
         }
-        ResultAnnotation::PrefixOf {
-            input_label,
-            count_label,
-        } => {
-            let i_idx = resolve_label_to_index(input_label, ex, &format!("{loc}, result"))?;
-            let c_idx = resolve_label_to_index(count_label, ex, &format!("{loc}, result"))?;
+        ResultAnnotation::PrefixOf { input_label, count_label } => {
+            let i_idx = resolve_label_to_index(input_label, ex, &rloc)?;
+            let c_idx = resolve_label_to_index(count_label, ex, &rloc)?;
             if !matches!(params[i_idx], ParamContract::SharedByteSlice { .. }) {
-                return Err(Refusal::new(
+                return RefusalReason::InvalidResultAnnotation.err(
                     format!("`prefix-of` input `{input_label}` is not `&[u8]`"),
-                    format!("{loc}, result"),
-                    RefusalReason::InvalidResultAnnotation,
+                    &rloc,
                     "point the first label of `prefix-of:<input>:<count>` at a `&[u8]` parameter",
-                ));
+                );
             }
-            if !matches!(
-                params[c_idx],
-                ParamContract::Scalar {
-                    ty: ScalarTy::Usize,
-                    ..
-                }
-            ) {
-                return Err(Refusal::new(
+            if !matches!(params[c_idx], ParamContract::Scalar { ty: ScalarTy::Usize, .. }) {
+                return RefusalReason::InvalidResultAnnotation.err(
                     format!("`prefix-of` count `{count_label}` is not `usize`"),
-                    format!("{loc}, result"),
-                    RefusalReason::InvalidResultAnnotation,
+                    &rloc,
                     "point the second label of `prefix-of:<input>:<count>` at a `usize` parameter",
-                ));
+                );
             }
-            match &ex.return_ty {
-                ExtractedTy::Option(inner)
-                    if matches!(**inner, ExtractedTy::SharedByteSlice { .. }) => {}
-                other => {
-                    return Err(Refusal::new(
-                        format!(
-                            "`prefix-of` requires return type `Option<&[u8]>`, got `{other:?}`"
-                        ),
-                        format!("{loc}, result"),
-                        RefusalReason::UnsupportedReturnType,
-                        "select a Rust function returning `Option<&[u8]>` or omit `prefix-of`",
-                    ));
-                }
+            if !matches!(&ex.return_ty, ExtractedTy::Option(inner) if matches!(**inner, ExtractedTy::SharedByteSlice { .. })) {
+                return RefusalReason::UnsupportedReturnType.err(
+                    format!("`prefix-of` requires return type `Option<&[u8]>`, got `{:?}`", ex.return_ty),
+                    &rloc,
+                    "select a Rust function returning `Option<&[u8]>` or omit `prefix-of`",
+                );
             }
             match &ex.borrow_origin {
                 ExtractedLifetimeOrigin::SingleInput(origin_idx) if *origin_idx == i_idx => Ok((
-                    ReturnContract::OptionPrefix {
-                        input_param: i_idx,
-                        count_param: c_idx,
-                    },
+                    ReturnContract::OptionPrefix { input_param: i_idx, count_param: c_idx },
                     BorrowOrigin::SingleOwner { param_index: i_idx },
                 )),
-                ExtractedLifetimeOrigin::MultipleInputs(idxs) => Err(Refusal::new(
+                ExtractedLifetimeOrigin::MultipleInputs(idxs) => RefusalReason::AmbiguousBorrowOrigin.err(
                     format!(
                         "`{}` cannot return a borrowed view tied uniquely to `{input_label}` (lifetime shared across parameters {:?})",
                         spec.as_name,
                         idxs.iter().map(|i| i + 1).collect::<Vec<_>>()
                     ),
-                    format!("{loc}, result"),
-                    RefusalReason::AmbiguousBorrowOrigin,
+                    &rloc,
                     "consume the view in Rust, copy it into an owned buffer, or use a tagged-origin Rust wrapper",
-                )),
-                other => Err(Refusal::new(
-                    format!(
-                        "`{}` return lifetime ({other:?}) does not uniquely borrow from `{input_label}`",
-                        spec.as_name
-                    ),
-                    format!("{loc}, result"),
-                    RefusalReason::AmbiguousBorrowOrigin,
+                ),
+                other => RefusalReason::AmbiguousBorrowOrigin.err(
+                    format!("`{}` return lifetime ({other:?}) does not uniquely borrow from `{input_label}`", spec.as_name),
+                    &rloc,
                     "ensure the Rust signature binds the returned slice lifetime exclusively to the designated input slice",
-                )),
+                ),
             }
         }
         ResultAnnotation::OwnedCopy { input_label } => {
-            let Some(i_idx) = params
-                .iter()
-                .position(|p| matches!(p, ParamContract::OwnedCopyMutSlice { .. }))
-            else {
-                return Err(Refusal::new(
+            let Some(i_idx) = params.iter().position(|p| matches!(p, ParamContract::OwnedCopyMutSlice { .. })) else {
+                return RefusalReason::InvalidResultAnnotation.err(
                     format!("owned-copy parameter `{input_label}` is not `&mut [u8]`"),
                     loc,
-                    RefusalReason::InvalidResultAnnotation,
                     "name the mutable byte slice receiving the owned copy",
-                ));
+                );
             };
             if !matches!(ex.return_ty, ExtractedTy::Unit) {
-                return Err(Refusal::new(
-                    format!(
-                        "`owned-copy:{input_label}` requires a `()`-returning in-place `&mut [u8]` callee, got `{:?}`",
-                        ex.return_ty
-                    ),
-                    format!("{loc}, result"),
-                    RefusalReason::UnsupportedReturnType,
+                return RefusalReason::UnsupportedReturnType.err(
+                    format!("`owned-copy:{input_label}` requires a `()`-returning in-place `&mut [u8]` callee, got `{:?}`", ex.return_ty),
+                    &rloc,
                     "use `owned-copy:<label>` on `fn(&mut [u8]) -> ()` operations",
-                ));
+                );
             }
-            Ok((
-                ReturnContract::OwnedCopyBytes { input_param: i_idx },
-                BorrowOrigin::None,
-            ))
+            Ok((ReturnContract::OwnedCopyBytes { input_param: i_idx }, BorrowOrigin::None))
         }
         ResultAnnotation::Handle { name } => {
             let (result, owner_type) = match (&ex.return_ty, spec.driver) {
@@ -1048,44 +872,33 @@ fn classify_return(
                     (output.as_ref(), spec.open_type().map(str::to_owned))
                 }
                 (_, Driver::Owner) => {
-                    return Err(Refusal::new(
+                    return RefusalReason::UnsupportedAsync.err(
                         "invalid owner constructor",
                         loc,
-                        RefusalReason::UnsupportedAsync,
                         "select an async T::open returning T or Result<T, i32>",
-                    ));
+                    );
                 }
                 (ty, Driver::Direct) => (ty, None),
             };
             let (owner, error) = match result {
-                ExtractedTy::Result { ok, err } => (ok.as_ref(), Some(classify_error_shape(err))),
+                ExtractedTy::Result { ok, err } => (ok.as_ref(), Some(error_shape(err))),
                 ty => (ty, None),
             };
-            let ExtractedTy::OpaqueAdt {
-                type_id,
-                by_ref: None,
-                is_send,
-                is_sync,
-                needs_drop,
-                ..
-            } = owner
-            else {
-                return Err(Refusal::new(
+            let ExtractedTy::OpaqueAdt { type_id, by_ref: None, is_send, is_sync, needs_drop, .. } = owner else {
+                return RefusalReason::UnsupportedReturnType.err(
                     format!("handle {name} requires an owned Rust type, got {owner:?}"),
                     loc,
-                    RefusalReason::UnsupportedReturnType,
                     "construct an owned resource or a Result containing one",
-                ));
+                );
             };
             if spec.driver == Driver::Owner
                 && (owner_type.is_none() || ex.owner_type_id.as_ref() != Some(type_id))
             {
-                return Err(Refusal::new(
+                return RefusalReason::UnsupportedAsync.err(
                     "async constructor does not establish the selected Rust owner type",
                     loc,
-                    RefusalReason::UnsupportedAsync,
                     "select an associated constructor returning its own static resource type",
-                ));
+                );
             }
             let family = HandleFamily {
                 name: name.clone(),
@@ -1095,32 +908,22 @@ fn classify_return(
                 needs_drop: *needs_drop,
                 owner_type,
             };
-            if handles
-                .insert(name.clone(), family.clone())
-                .is_some_and(|prev| prev != family)
-            {
-                return Err(Refusal::new(
+            if handles.insert(name.clone(), family.clone()).is_some_and(|prev| prev != family) {
+                return RefusalReason::InvalidResultAnnotation.err(
                     format!("handle {name} has incompatible Rust types"),
                     loc,
-                    RefusalReason::InvalidResultAnnotation,
                     "assign a distinct name to each concrete Rust type",
-                ));
+                );
             }
             let handle_name = name.clone();
             if spec.driver == Driver::Owner {
                 return Ok((
-                    ReturnContract::Owner(FutureOutput::Open {
-                        handle: handle_name,
-                        fallible: error.is_some(),
-                    }),
+                    ReturnContract::Owner(FutureOutput::Open { handle: handle_name, fallible: error.is_some() }),
                     BorrowOrigin::None,
                 ));
             }
             let ret = match error {
-                Some(error_shape) => ReturnContract::ResultOpaqueHandle {
-                    handle_name,
-                    error_shape,
-                },
+                Some(error_shape) => ReturnContract::ResultOpaqueHandle { handle_name, error_shape },
                 None => ReturnContract::OpaqueHandle { handle_name },
             };
             Ok((ret, BorrowOrigin::None))
@@ -1130,104 +933,59 @@ fn classify_return(
             ExtractedTy::Scalar(s) => Ok((ReturnContract::Scalar(*s), BorrowOrigin::None)),
             ExtractedTy::Option(inner) => match inner.as_ref() {
                 ExtractedTy::Scalar(
-                    s @ (ScalarTy::Bool
-                    | ScalarTy::U8
-                    | ScalarTy::U16
-                    | ScalarTy::U32
-                    | ScalarTy::Usize),
+                    s @ (ScalarTy::Bool | ScalarTy::U8 | ScalarTy::U16 | ScalarTy::U32 | ScalarTy::Usize),
                 ) => Ok((ReturnContract::OptionScalar(*s), BorrowOrigin::None)),
-                ExtractedTy::Scalar(s) => Err(Refusal::new(
-                    format!(
-                        "Option<{}> cannot use a signed absence code without losing values",
-                        s.rust_name()
-                    ),
-                    format!("{loc}, return"),
+                ExtractedTy::Scalar(s) => bad_ret(
                     RefusalReason::UnsupportedReturnType,
+                    format!("Option<{}> cannot use a signed absence code without losing values", s.rust_name()),
                     "return a tagged result or a bounded unsigned value",
-                )),
-                ExtractedTy::SharedByteSlice { .. } => Err(Refusal::new(
-                    format!(
-                        "`{}` returns `Option<&[u8]>` with no checked borrow relation",
-                        spec.as_name
-                    ),
-                    format!("{loc}, return"),
+                ),
+                ExtractedTy::SharedByteSlice { .. } => bad_ret(
                     RefusalReason::AmbiguousBorrowOrigin,
+                    format!("`{}` returns `Option<&[u8]>` with no checked borrow relation", spec.as_name),
                     "either annotate `result = \"prefix-of:<input>:<count>\"`, copy into owned bytes in Rust, or consume in Rust",
-                )),
-                other => Err(Refusal::new(
-                    format!("`{}` returns unsupported `Option<{other:?}>`", spec.as_name),
-                    format!("{loc}, return"),
+                ),
+                other => bad_ret(
                     RefusalReason::UnsupportedReturnType,
+                    format!("`{}` returns unsupported `Option<{other:?}>`", spec.as_name),
                     "convert optional structured values into a supported scalar, owned bytes, or opaque handle",
-                )),
+                ),
             },
-            ExtractedTy::SharedByteSlice { .. } | ExtractedTy::SharedStr { .. } => {
-                Err(Refusal::new(
-                    format!(
-                        "`{}` returns a borrowed slice ({:?}) with no validated owner relation",
-                        spec.as_name, ex.borrow_origin
-                    ),
-                    format!("{loc}, return"),
-                    RefusalReason::AmbiguousBorrowOrigin,
-                    "return an owned buffer (`Vec<u8>` / `String`), consume the slice in Rust, or declare a checked `prefix-of` relation",
-                ))
-            }
+            ExtractedTy::SharedByteSlice { .. } | ExtractedTy::SharedStr { .. } => bad_ret(
+                RefusalReason::AmbiguousBorrowOrigin,
+                format!("`{}` returns a borrowed slice ({:?}) with no validated owner relation", spec.as_name, ex.borrow_origin),
+                "return an owned buffer (`Vec<u8>` / `String`), consume the slice in Rust, or declare a checked `prefix-of` relation",
+            ),
             ExtractedTy::OwnedBytes => Ok((ReturnContract::OwnedBytes, BorrowOrigin::None)),
             ExtractedTy::OwnedString => Ok((ReturnContract::OwnedString, BorrowOrigin::None)),
             ExtractedTy::Result { ok, err } => {
-                let error_shape = classify_error_shape(err);
+                let error_shape = error_shape(err);
                 match ok.as_ref() {
-                    ExtractedTy::OwnedBytes => Ok((
-                        ReturnContract::ResultOwnedBytes { error_shape },
-                        BorrowOrigin::None,
-                    )),
-                    ExtractedTy::OwnedString => Ok((
-                        ReturnContract::ResultOwnedString { error_shape },
-                        BorrowOrigin::None,
-                    )),
-                    ExtractedTy::Scalar(s) => Ok((
-                        ReturnContract::ResultScalar {
-                            ok: *s,
-                            error_shape,
-                        },
-                        BorrowOrigin::None,
-                    )),
-                    other => Err(Refusal::new(
-                        format!(
-                            "`{}` returns unsupported `Result<{other:?}, _>`",
-                            spec.as_name
-                        ),
-                        format!("{loc}, return"),
+                    ExtractedTy::OwnedBytes => Ok((ReturnContract::ResultOwnedBytes { error_shape }, BorrowOrigin::None)),
+                    ExtractedTy::OwnedString => Ok((ReturnContract::ResultOwnedString { error_shape }, BorrowOrigin::None)),
+                    ExtractedTy::Scalar(s) => Ok((ReturnContract::ResultScalar { ok: *s, error_shape }, BorrowOrigin::None)),
+                    other => bad_ret(
                         RefusalReason::UnsupportedReturnType,
+                        format!("`{}` returns unsupported `Result<{other:?}, _>`", spec.as_name),
                         "return `Result<Vec<u8>, E>`, `Result<String, E>`, `Result<Scalar, E>`, or annotate `result = \"handle:<Name>\"`",
-                    )),
+                    ),
                 }
             }
-            ExtractedTy::Future(_) => Err(Refusal::new(
-                format!("`{}` returns a Future", spec.as_name),
-                format!("{loc}, return"),
+            ExtractedTy::Future(_) => bad_ret(
                 RefusalReason::UnsupportedAsync,
+                format!("`{}` returns a Future", spec.as_name),
                 "choose driver = \"owner\" for a freestanding, nonblocking, drop-safe future",
-            )),
-            ExtractedTy::Callback { description } => Err(Refusal::new(
-                format!("`{}` returns a callback (`{description}`)", spec.as_name),
-                format!("{loc}, return"),
+            ),
+            ExtractedTy::Callback { description } => bad_ret(
                 RefusalReason::CallbackNotAllowed,
+                format!("`{}` returns a callback (`{description}`)", spec.as_name),
                 "do not return raw closures across the Idris/Rust boundary",
-            )),
-            other => Err(Refusal::new(
-                format!("`{}` returns unsupported type `{other:?}`", spec.as_name),
-                format!("{loc}, return"),
+            ),
+            other => bad_ret(
                 RefusalReason::UnsupportedReturnType,
+                format!("`{}` returns unsupported type `{other:?}`", spec.as_name),
                 "wrap opaque return values with `result = \"handle:<Name>\"` or return scalars / owned bytes",
-            )),
+            ),
         },
-    }
-}
-
-fn classify_error_shape(err: &ExtractedTy) -> ErrorShape {
-    match err {
-        ExtractedTy::OwnedString => ErrorShape::Utf8Text,
-        _ => ErrorShape::OpaqueDisplay,
     }
 }

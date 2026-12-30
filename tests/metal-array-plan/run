@@ -91,21 +91,16 @@ def corrupt(field, value, why, trust=True):
                         '--output','out='+str(refused)],capture_output=True,text=True,timeout=5)
     if r.returncode != 1 or why not in r.stderr or refused.exists() or 'dispatches=' in r.stdout:
         raise SystemExit(f'{field} accepted or wrong error: {r}')
-corrupt('views.1.alloc',7,'why=invalid_layout')
-corrupt('allocs.1.size',7,'why=invalid_layout')
-corrupt('dispatches.0.args.-1',7,'why=binding_conflict')
-corrupt('kernels.0.params.1.align',7,'invalid argument declaration')
-corrupt('kernels.0.width',7,'SIMD width')
-corrupt('views.1.rs',7,'why=invalid_layout')
-corrupt('profile',0,'wrong GPU profile')
-corrupt('profile',2,'wrong GPU profile')
-corrupt('family',19,'wrong GPU profile')
-corrupt('kernels.0.fp',1,'untrusted GPUPlan digest',False)
-corrupt('kernels.0.fp',4,'invalid numerical policy')
-corrupt('dispatches.0.grid.0.value',7,'untrusted GPUPlan digest',False)
-corrupt('build',bytes(32),'missing producer identity')
-corrupt('requests',bytes(32),'missing producer identity')
-corrupt('wire',17,'wrong GPU profile')
+for spec in [
+    ('views.1.alloc', 7, 'why=invalid_layout'), ('allocs.1.size', 7, 'why=invalid_layout'),
+    ('dispatches.0.args.-1', 7, 'why=binding_conflict'), ('kernels.0.params.1.align', 7, 'invalid argument declaration'),
+    ('kernels.0.width', 7, 'SIMD width'), ('views.1.rs', 7, 'why=invalid_layout'),
+    ('profile', 0, 'wrong GPU profile'), ('profile', 2, 'wrong GPU profile'), ('family', 19, 'wrong GPU profile'),
+    ('kernels.0.fp', 1, 'untrusted GPUPlan digest', False), ('kernels.0.fp', 4, 'invalid numerical policy'),
+    ('dispatches.0.grid.0.value', 7, 'untrusted GPUPlan digest', False),
+    ('build', bytes(32), 'missing producer identity'), ('requests', bytes(32), 'missing producer identity'),
+    ('wire', 17, 'wrong GPU profile')]:
+    corrupt(*spec)
 print('GPUPlan canonical round trip and 15 hostile replacements passed')
 PY
 emit dynamic transpose 3 5 2

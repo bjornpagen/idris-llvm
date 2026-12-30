@@ -10,51 +10,36 @@ use crate::end;
 #[inline(always)]
 unsafe fn count(cell: *mut Header) -> u32 {
     let n = unsafe { (*cell).count };
-    // A claimed cell keeps its final count of one. Static and lexical
-    // headers have count zero and need no storage before the header.
     #[cfg(idris_rt_checked)]
-    if n == 1 {
-        unsafe { super::native::cell_class(cell.cast()) };
-    }
+    if n == 1 { unsafe { super::native::cell_class(cell.cast()) }; }
     n
 }
 
 #[inline(always)]
 unsafe fn claimed(_cell: *mut Header) {
     #[cfg(idris_rt_checked)]
-    if unsafe { count(_cell) } != 1 {
-        end::claimed_cell_referenced();
-    }
+    if unsafe { count(_cell) } != 1 { end::claimed_cell_referenced(); }
 }
 
 #[unsafe(export_name = "idris_rt_inc_cell")]
 pub(crate) unsafe extern "C" fn inc_cell(cell: *mut u8) {
     let cell = cell.cast::<Header>();
     let n = unsafe { count(cell) };
-    if n.wrapping_sub(1) < u32::MAX - 1 {
-        unsafe { (*cell).count = n + 1 };
-    }
+    if n.wrapping_sub(1) < u32::MAX - 1 { unsafe { (*cell).count = n + 1 }; }
 }
 
-// Leave the count at one on the last reference. Its typed release owns
-// every field and will free the cell after releasing them.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_last_cell(cell: *mut u8) -> bool {
     let cell = cell.cast::<Header>();
     let n = unsafe { count(cell) };
-    // Only 2 .. MAX-1 change. The marks and the last reference stay put.
-    if n.wrapping_sub(2) < u32::MAX - 2 {
-        unsafe { (*cell).count = n - 1 };
-    }
+    if n.wrapping_sub(2) < u32::MAX - 2 { unsafe { (*cell).count = n - 1 }; }
     n == 1
 }
 
 #[inline]
 #[cfg(not(target_arch = "wasm64"))]
 pub(crate) unsafe fn drop_leaf(cell: *mut u8) {
-    if unsafe { idris_rt_last_cell(cell) } {
-        unsafe { free_cell(cell) };
-    }
+    if unsafe { idris_rt_last_cell(cell) } { unsafe { free_cell(cell) }; }
 }
 
 #[unsafe(no_mangle)]
@@ -63,22 +48,15 @@ pub(super) unsafe extern "C" fn idris_rt_last_maybe_cell(word: *mut u8) -> bool 
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_is_unique(cell: *mut Header) -> bool {
-    unsafe { count(cell) == 1 }
-}
+unsafe extern "C" fn idris_rt_is_unique(cell: *mut Header) -> bool { unsafe { count(cell) == 1 } }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_unshare(cell: *mut u8) {
-    unsafe { idris_rt_last_cell(cell) };
-}
+unsafe extern "C" fn idris_rt_unshare(cell: *mut u8) { unsafe { idris_rt_last_cell(cell) }; }
 
 #[inline(never)]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_free_token(cell: *mut Header) {
-    unsafe {
-        claimed(cell);
-        free_cell(cell.cast());
-    }
+    unsafe { claimed(cell); free_cell(cell.cast()); }
 }
 
 #[cfg_attr(idris_rt_checked, inline(never))]
@@ -102,38 +80,25 @@ unsafe extern "C" fn idris_rt_free_sized(cell: *mut Header, _size: i64) {
 unsafe extern "C" fn idris_rt_free_str(cell: *mut Header) {
     unsafe {
         let sz = (*cell).info as usize;
-        if sz != 0 {
-            idris_rt_free_sized(cell, sz as i64);
-        } else {
-            idris_rt_free_token(cell);
-        }
+        if sz != 0 { idris_rt_free_sized(cell, sz as i64); } else { idris_rt_free_token(cell); }
     }
 }
 
 #[inline(never)]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_free_maybe_token(cell: *mut Header) {
-    if !cell.is_null() {
-        unsafe { idris_rt_free_token(cell) };
-    }
+    if !cell.is_null() { unsafe { idris_rt_free_token(cell) }; }
 }
 
-// Release a linear spine whose only managed field is its self-link at
-// `next_off` (null-niched). Hoists the sole-shard bin head/count into
-// registers across the entire chain.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_free_spine(mut cell: *mut u8, next_off: i64, size: i64) {
     let off = next_off as usize;
     #[cfg(all(not(idris_rt_checked), not(target_arch = "wasm64")))]
-    if unsafe { super::native::cache::free_spine(cell, off, size as usize) } {
-        return;
-    }
+    if unsafe { super::native::cache::free_spine(cell, off, size as usize) } { return; }
     loop {
         let next = unsafe { cell.add(off).cast::<*mut u8>().read() };
         unsafe { idris_rt_free_sized(cell.cast(), size) };
-        if !unsafe { idris_rt_last_maybe_cell(next) } {
-            break;
-        }
+        if !unsafe { idris_rt_last_maybe_cell(next) } { break; }
         cell = next;
     }
 }

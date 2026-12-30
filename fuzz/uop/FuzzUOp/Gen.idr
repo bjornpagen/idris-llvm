@@ -133,6 +133,16 @@ ret r u = node r TUnit [u] InstReturn
 branch : RegionId -> UOpId -> RegionId -> RegionId -> Build UOpId
 branch r c yes no = node r TUnit [c] (InstSwitch [(1,yes)] no)
 
+leBranch : UOpId -> Integer -> (RegionId -> Build UOpId) -> (RegionId -> Build UOpId) -> Build UOpId
+leBranch n bound base step = do
+  stop <- alu rootId TBool AluSLe [n, !(num rootId bound)]
+  branch rootId stop !(arm rootId base) !(arm rootId step)
+
+listCases : UOpId -> (RegionId -> Build UOpId) -> (RegionId -> Build UOpId) -> Build UOpId
+listCases xs onCons onNil = do
+  tag <- node rootId u32Ty [xs] InstTag
+  branch rootId tag !(arm rootId onCons) !(arm rootId onNil)
+
 lit : RegionId -> ConstVal -> Build UOpId
 lit r c = node r (constTy c) [] (InstConst c)
 
@@ -327,7 +337,7 @@ genScalarWorkFn sw count = withSpan (CustomSpan "scalar-work") $ do
 
     step : UOpId -> UOpId -> UOpId -> Gen (List DivCorner, Bool, Build UOpId)
     step x y z = do
-      k <- weigh [S (weight KArithCancel), S (2 * weight KDivConst), S (2 * weight KHwBitOps),1]
+      k <- weigh [S (weight kArithCancel), S (2 * weight kDivConst), S (2 * weight kHwBitOps), 1]
       case k of
         FZ => pure ([],False,!(algebra x y z))
         FS FZ => do (ds,op) <- division x y; pure (ds,False,op)
@@ -431,14 +441,11 @@ genAdtReuseFns useStatic useWhere = withSpan (CustomSpan "adt-reuse") $ do
               v <- unbox a !(field a boxTy o 5 k 1)
               ret a !(if k == 1 then int a AluAdd x v else int a AluXor x v)
         node r TUnit [tag] (InstSwitch [(0,nil),(1,!(readSome 1))] !(readSome 2))
-      readBox = fn 5 "read_box_rec" i64Ty [borrowInt,(boxTy,Borrow)] $ \[n,b] => do
-        stop <- alu r TBool AluSLe [n,!(num r 0)]
-        base <- arm r (\a => do ret a !(unbox a b))
-        rec <- arm r $ \a => do
+      readBox = fn 5 "read_box_rec" i64Ty [borrowInt,(boxTy,Borrow)] $ \[n,b] =>
+        leBranch n 0 (\a => ret a !(unbox a b)) $ \a => do
           one <- num a 1
           x <- call a 5 i64Ty [!(int a AluSub n one),b]
           ret a !(int a AluAdd x one)
-        branch r stop base rec
       driver = fn 6 "adt_driver" i64Ty [borrowInt,borrowInt] $ \[x,y] => do
         let observe = \p,b => do
               times <- int p AluAnd y !(num p 1)
@@ -462,13 +469,10 @@ genAdtReuseFns useStatic useWhere = withSpan (CustomSpan "adt-reuse") $ do
           if shared then ret r !(int r AluAdd v !(call r 4 i64Ty [original])) else ret r v
       -- A box would be passed as its field, and a short list unrolled. The
       -- walk over a long constant list leaves cells to promote.
-      readList = fn 25 "read_list_rec" i64Ty [(listTy,Borrow)] $ \[xs] => do
-        tag <- node r u32Ty [xs] InstTag
-        nil <- arm r (\p => do ret p !(num p 0))
-        cons <- arm r $ \p => do
+      readList = fn 25 "read_list_rec" i64Ty [(listTy,Borrow)] $ \[xs] =>
+        listCases xs (\p => do
           v <- call p 25 i64Ty [!(field p listTy xs 1 1 1)]
-          ret p !(int p AluXor !(int p AluMul v !(num p 3)) !(field p i64Ty xs 1 1 0))
-        branch r tag cons nil
+          ret p !(int p AluXor !(int p AluMul v !(num p 3)) !(field p i64Ty xs 1 1 0))) (\p => ret p !(num p 0))
   pure ([transform,readOpt,readBox,driver] ++ (if useStatic then [readList] else []))
 
 genClosureFn : Gen FnGraph
@@ -512,90 +516,53 @@ genTrmcLoopFns = withSpan (CustomSpan "trmc-loops") $ do
   delta <- pickFromVect [1,3,5,-2,7]
   add <- genBool
   filter <- genBool
-  let r = rootId
-      build = fn 8 "build_list" listTy [borrowInt,(listTy,Owned)] $ \[n,xs] => do
-        stop <- alu r TBool AluSLe [n,!(num r 0)]
-        base <- arm r (\p => ret p xs)
-        step <- arm r $ \p => do
+  let build = fn 8 "build_list" listTy [borrowInt,(listTy,Owned)] $ \[n,xs] =>
+        leBranch n 0 (\p => ret p xs) $ \p => do
           n' <- int p AluSub n !(num p 1)
           cons <- con p 1 1 [n,xs]
           node p TUnit [n',cons] (InstTailCall 8)
-        branch r stop base step
-      walk = fn 9 "map_list" listTy [(listTy,Borrow)] $ \[xs] => do
-        tag <- node r u32Ty [xs] InstTag
-        nil <- arm r (\p => do ret p !(lit p (CAtom 1 0)))
-        cons <- arm r $ \p => do
+      walk = fn 9 "map_list" listTy [(listTy,Borrow)] $ \[xs] =>
+        listCases xs (\p => do
           x <- field p i64Ty xs 1 1 0
           tail <- field p listTy xs 1 1 1
           y <- int p AluAdd x !(num p delta)
-          let keep = \q => do
-                rest <- call q 9 listTy [tail]
-                ret q !(con q 1 1 [y,rest])
+          let keep = \q => do rest <- call q 9 listTy [tail]; ret q !(con q 1 1 [y,rest])
           if filter then do
             bit <- int p AluAnd x !(num p 1)
-            skip <- arm p (\q => node q TUnit [tail] (InstTailCall 9))
-            branch p bit !(arm p keep) skip
-           else keep p
-        branch r tag cons nil
-      fold = fn 10 "fold_list" i64Ty [(listTy,Owned)] $ \[xs] => do
-        tag <- node r u32Ty [xs] InstTag
-        nil <- arm r (\p => do ret p !(num p 0))
-        cons <- arm r $ \p => do
+            branch p bit !(arm p keep) !(arm p (\q => node q TUnit [tail] (InstTailCall 9)))
+          else keep p) (\p => ret p !(lit p (CAtom 1 0)))
+      fold = fn 10 "fold_list" i64Ty [(listTy,Owned)] $ \[xs] =>
+        listCases xs (\p => do
           x <- field p i64Ty xs 1 1 0
-          tail <- field p listTy xs 1 1 1
-          v <- call p 10 i64Ty [tail]
-          ret p !(if add then int p AluAdd x v else int p AluXor x v)
-        branch r tag cons nil
+          v <- call p 10 i64Ty [!(field p listTy xs 1 1 1)]
+          ret p !(if add then int p AluAdd x v else int p AluXor x v)) (\p => ret p !(num p 0))
   pure ([build,walk,fold],len)
 
 genTreeAndMutualFns : Gen (List FnGraph)
 genTreeAndMutualFns = withSpan (CustomSpan "tree-trmc-mutual") $ do
   delta <- pickFromVect [1,3,-2,7]
   let r = rootId
-      walk = fn 11 "tree_map" treeTy [(treeTy,Owned),borrowInt] $ \[tree,d] => do
-        tag <- node r u32Ty [tree] InstTag
-        leaf <- arm r $ \p => do
-          x <- field p i64Ty tree 3 0 0
-          ret p !(con p 3 0 [!(int p AluAdd x d)])
-        fork <- arm r $ \p => do
-          l <- field p treeTy tree 3 1 0
-          b <- field p boxTy tree 3 1 1
-          h <- field p treeTy tree 3 1 2
-          left <- call p 11 treeTy [l,d]
-          right <- call p 11 treeTy [h,d]
-          ret p !(con p 3 1 [left,b,right])
-        branch r tag fork leaf
-      totalTree = fn 12 "tree_sum" i64Ty [(treeTy,Owned)] $ \[tree] => do
-        tag <- node r u32Ty [tree] InstTag
-        leaf <- arm r (\p => do ret p !(field p i64Ty tree 3 0 0))
-        fork <- arm r $ \p => do
-          l <- field p treeTy tree 3 1 0
-          b <- field p boxTy tree 3 1 1
-          h <- field p treeTy tree 3 1 2
-          left <- call p 12 i64Ty [l]
-          right <- call p 12 i64Ty [h]
-          ret p !(int p AluAdd !(int p AluAdd left !(unbox p b)) right)
-        branch r tag fork leaf
+      walk = fn 11 "tree_map" treeTy [(treeTy,Owned),borrowInt] $ \[tree,d] =>
+        listCases tree (\p => do
+          l <- field p treeTy tree 3 1 0; b <- field p boxTy tree 3 1 1; h <- field p treeTy tree 3 1 2
+          ret p !(con p 3 1 [!(call p 11 treeTy [l,d]),b,!(call p 11 treeTy [h,d])]))
+          (\p => do x <- field p i64Ty tree 3 0 0; ret p !(con p 3 0 [!(int p AluAdd x d)]))
+      totalTree = fn 12 "tree_sum" i64Ty [(treeTy,Owned)] $ \[tree] =>
+        listCases tree (\p => do
+          l <- field p treeTy tree 3 1 0; b <- field p boxTy tree 3 1 1; h <- field p treeTy tree 3 1 2
+          ret p !(int p AluAdd !(int p AluAdd !(call p 12 i64Ty [l]) !(unbox p b)) !(call p 12 i64Ty [h])))
+          (\p => ret p !(field p i64Ty tree 3 0 0))
       driver = fn 13 "tree_driver" i64Ty [borrowInt] $ \[x] => do
         depth <- int r AluAnd x !(num r 3)
         tree <- call r 26 treeTy [!(int r AluAdd depth !(num r 1)),x]
-        mapped <- call r 11 treeTy [tree,!(num r delta)]
-        ret r !(call r 12 i64Ty [mapped])
-      mutualStep = \f,name,other,value => fn f name i64Ty [borrowInt] $ \[n] => do
-        stop <- alu r TBool AluSLe [n,!(num r 0)]
-        base <- arm r (\p => do ret p !(num p value))
-        step <- arm r (\p => do node p TUnit [!(int p AluSub n !(num p 1))] (InstTailCall other))
-        branch r stop base step
+        ret r !(call r 12 i64Ty [!(call r 11 treeTy [tree,!(num r delta)])])
+      mutualStep = \f,name,other,value => fn f name i64Ty [borrowInt] $ \[n] =>
+        leBranch n 0 (\p => ret p !(num p value)) (\p => node p TUnit [!(int p AluSub n !(num p 1))] (InstTailCall other))
       -- The compiler evaluates a tree of known shape, so build one it cannot see.
-      make = fn 26 "tree_make" treeTy [borrowInt,borrowInt] $ \[n,x] => do
-        stop <- alu r TBool AluSLe [n,!(num r 0)]
-        leaf <- arm r (\p => do ret p !(con p 3 0 [x]))
-        fork <- arm r $ \p => do
+      make = fn 26 "tree_make" treeTy [borrowInt,borrowInt] $ \[n,x] =>
+        leBranch n 0 (\p => ret p !(con p 3 0 [x])) $ \p => do
           n' <- int p AluSub n !(num p 1)
-          left <- call p 26 treeTy [n',x]
-          right <- call p 26 treeTy [n',!(int p AluAdd x n)]
-          ret p !(con p 3 1 [left,!(box p n),right])
-        branch r stop leaf fork
+          ret p !(con p 3 1 [!(call p 26 treeTy [n',x]),!(box p n),!(call p 26 treeTy [n',!(int p AluAdd x n)])])
   pure [make,walk,totalTree,driver,mutualStep 14 "mut_even" 15 1,mutualStep 15 "mut_odd" 14 0]
 
 genFrameCycleFn : Gen (List FnGraph,Integer,Integer)
@@ -606,22 +573,15 @@ genFrameCycleFn = withSpan (CustomSpan "frame-cycle") $ do
   -- The hardware stack takes the first activations. Only a deeper call
   -- reaches the frame stack, so search on both sides of that bound.
   depth <- map (+ minus nativeFastBudget 2) (pickNatRange 0 10)
-  let r = rootId
-      fib = fn 16 "rec_fib" i64Ty [borrowInt] $ \[n] => do
-        stop <- alu r TBool AluSLe [n,!(num r 1)]
-        base <- arm r (\p => do ret p !(int p AluAdd n !(num p bump)))
-        next <- arm r $ \p => do
+  let fib = fn 16 "rec_fib" i64Ty [borrowInt] $ \[n] =>
+        leBranch n 1 (\p => ret p !(int p AluAdd n !(num p bump))) $ \p => do
           x <- call p 16 i64Ty [!(int p AluSub n !(num p 1))]
           y <- call p 16 i64Ty [!(int p AluSub n !(num p 2))]
           ret p !(if add then int p AluAdd x y else int p AluXor x y)
-        branch r stop base next
-      deep = fn 27 "rec_deep" i64Ty [borrowInt] $ \[n] => do
-        stop <- alu r TBool AluSLe [n,!(num r 0)]
-        base <- arm r (\p => do ret p !(num p bump))
-        next <- arm r $ \p => do
+      deep = fn 27 "rec_deep" i64Ty [borrowInt] $ \[n] =>
+        leBranch n 0 (\p => ret p !(num p bump)) $ \p => do
           x <- call p 27 i64Ty [!(int p AluSub n !(num p 1))]
           ret p !(int p AluXor !(int p AluMul x !(num p 3)) n)
-        branch r stop base next
   pure ([fib,deep],input,cast depth)
 
 genArrayFuseFn : Bool -> Gen FnGraph
@@ -706,21 +666,14 @@ genStrWriterFns = withSpan (CustomSpan "str-writer") $ do
   first <- pickFromVect ["","Z"]
   prepend <- genBool
   let r = rootId
-      rep = fn 20 "rep_tail" TStr [borrowInt,(TStr,Borrow),(TStr,Owned)] $ \[n,s,acc] => do
-        stop <- alu r TBool AluSLe [n,!(num r 0)]
-        base <- arm r (\p => ret p acc)
-        step <- arm r $ \p => do
+      rep = fn 20 "rep_tail" TStr [borrowInt,(TStr,Borrow),(TStr,Owned)] $ \[n,s,acc] =>
+        leBranch n 0 (\p => ret p acc) $ \p => do
           cat <- builtin p SymStrConcat TStr (if prepend then [s,acc] else [acc,s])
-          n' <- int p AluSub n !(num p 1)
-          node p TUnit [n',s,cat] (InstTailCall 20)
-        branch r stop base step
-      wrap = fn 21 "wrap_rec" TStr [borrowInt] $ \[n] => do
-        stop <- alu r TBool AluSLe [n,!(num r 0)]
-        base <- arm r (\p => do ret p !(lit p (CStr "*")))
-        step <- arm r $ \p => do
+          node p TUnit [!(int p AluSub n !(num p 1)),s,cat] (InstTailCall 20)
+      wrap = fn 21 "wrap_rec" TStr [borrowInt] $ \[n] =>
+        leBranch n 0 (\p => ret p !(lit p (CStr "*"))) $ \p => do
           nested <- call p 21 TStr [!(int p AluSub n !(num p 1))]
           ret p !(builtin p SymStrConcat TStr [!(lit p (CStr "(")),nested,!(lit p (CStr ")"))])
-        branch r stop base step
       driver = fn 22 "str_driver" i64Ty [] $ \[] => do
         n <- num r reps
         a <- call r 20 TStr [n,!(lit r (CStr tok)),!(lit r (CStr first))]
@@ -824,17 +777,16 @@ checkDevicePlan issue (p,k,_) = do
     | Left _ => Left "device plan requires a constructed kernel"
     | Right (_ ** (_, Left e)) => Left (show e)
   let fp = MkFpContract True True False False False
+      verifyReq = \o => do
+        Element src (boundS, permit) <- issue o c ck
+        mapFst show (verifySource o (constructKernel c) src boundS permit)
   req <- fixedMatrixReq p k
-  let order = Grid p req fp
-  Element src (boundS, permit) <- issue order c ck
-  Element vk issued <- mapFst show (verifySource order (constructKernel c) src boundS permit)
-  let other = if p == ProfPtx PtxSm86 then ProfMetal MetalM2 else ProfPtx PtxSm86
-  when (gpuProfileTarget p == gpuProfileTarget other) (Left "wrong profile aliased")
+  Element vk issued <- verifyReq (Grid p req fp)
+  when (gpuProfileTarget p == gpuProfileTarget (if p == ProfPtx PtxSm86 then ProfMetal MetalM2 else ProfPtx PtxSm86))
+    (Left "wrong profile aliased")
   Element spec _ <- mapFst show (planGpuKernel p req vk fp (snd issued))
   unless spec.usesTensorMma (Left "tensor product was not selected")
-  let strictOrder = Grid p req fpContractStrict
-  Element sSrc (sBound, sPermit) <- issue strictOrder c ck
-  Element sVk sIssued <- mapFst show (verifySource strictOrder (constructKernel c) sSrc sBound sPermit)
+  Element sVk sIssued <- verifyReq (Grid p req fpContractStrict)
   Left (PlanLegalityError ErrFpContractRequired) <- pure (planGpuKernel p req sVk fpContractStrict (snd sIssued))
     | _ => Left "strict grant admitted matrix contraction"
   bound <- mapFst show (bindLaunch spec [])
@@ -866,19 +818,16 @@ entryGraph a b c flag len (fibN,depth) fs = fn 0 "idris_main" TUnit [] $ \[] => 
   y <- num r b
   z <- num r c
   acc <- call r 1 i64Ty [x,y,z]
-  let add = \f,args => do call r f i64Ty args
-      actions : List (FnId, Build UOpId)
+  let actions : List (FnId, Build UOpId)
       actions =
-        [(2,do add 2 [x,!(num r 2)]), (6,add 6 [x,y]),
-         (7,do add 7 [!(lit r (CBool flag)),x,y,z]),
-         (8, do
-           list <- call r 8 listTy [!(num r len),!(lit r (CAtom 1 0))]
-           mapped <- call r 9 listTy [list]
-           int r AluAdd !(add 10 [mapped]) !(add 10 [list])),
-         (13,do int r AluAdd !(add 13 [x]) !(add 14 [!(num r 5)])),
-         (16,do add 16 [!(num r fibN)]),(27,do add 27 [!(num r depth)]),
-         (17,add 17 [x]),(18,add 18 [x,y]),(19,add 19 [y]),(22,add 22 []),
-         (24,do int r AluAdd !(add 24 []) !(add 24 []))]
+        [(2,call r 2 i64Ty [x,!(num r 2)]), (6,call r 6 i64Ty [x,y]),
+         (7,call r 7 i64Ty [!(lit r (CBool flag)),x,y,z]),
+         (8, do list <- call r 8 listTy [!(num r len),!(lit r (CAtom 1 0))]
+                int r AluAdd !(call r 10 i64Ty [!(call r 9 listTy [list])]) !(call r 10 i64Ty [list])),
+         (13,int r AluAdd !(call r 13 i64Ty [x]) !(call r 14 i64Ty [!(num r 5)])),
+         (16,call r 16 i64Ty [!(num r fibN)]),(27,call r 27 i64Ty [!(num r depth)]),
+         (17,call r 17 i64Ty [x]),(18,call r 18 i64Ty [x,y]),(19,call r 19 i64Ty [y]),(22,call r 22 i64Ty []),
+         (24,int r AluAdd !(call r 24 i64Ty []) !(call r 24 i64Ty []))]
   final <- foldlM (\v,action => do int r AluAdd v !action) acc
                   [action | (f,action) <- actions, any (\g => g.fnId == f) fs]
   _ <- builtin r SymIoPutS TUnit [final]
@@ -889,29 +838,16 @@ boost : (SwarmKnob -> Bool) -> Swarm SwarmKnob -> Swarm SwarmKnob
 boost wanted sw = MkSwarm (map (\i => let k = fromFin i in if wanted k then Always else weightOf sw k) (allFins 12))
 
 want : Pending PipeFeat -> SwarmKnob -> Bool
-want p KArithCancel = p.names HitAegraphElim
-want p KDivConst = p.names HitDivConstNeg || p.names HitDivConstPow2 || p.names HitDivConstOdd || p.names HitDivConstIntMin
-want p KHwBitOps = p.names HitHwBitOps
-want p KFpFma = p.names HitFpStrictFma
-want p KAdtReuse = p.names HitReusePair || p.names HitDropSpec
-want p KClosures = p.names HitDefuncLambda
-want p KTrmcLoops = p.names HitTrmcLoop || p.names HitSelfOrAccumLoop
-want p KFrameCycles = p.names HitFrameCycle
-want p KArrayFuse = p.names HitArrayFuse
-want p KSoAUnbox = p.names HitSoAUnbox
-want p KZoneGuards = p.names HitZoneGuardElim
-want p KDevicePlan = p.names HitDevicePlan
+want p k = any p.names $ index k.idx
+  [ [hitAegraphElim], [hitDivConstNeg, hitDivConstPow2, hitDivConstOdd, hitDivConstIntMin]
+  , [hitHwBitOps], [hitFpStrictFma], [hitReusePair, hitDropSpec], [hitDefuncLambda]
+  , [hitTrmcLoop, hitSelfOrAccumLoop], [hitFrameCycle], [hitArrayFuse], [hitSoAUnbox]
+  , [hitZoneGuardElim], [hitDevicePlan] ]
 
 wantNative : Pending NativeFeat -> SwarmKnob -> Bool
-wantNative p KDivConst = p.names NFDivConstScalar
-wantNative p KHwBitOps = p.names NFHwBitOps
-wantNative p KAdtReuse = p.names NFAdtReuseDrop
-wantNative p KClosures = p.names NFClosureDefunc
-wantNative p KTrmcLoops = p.names NFTrmcAndLoops
-wantNative p KFrameCycles = p.names NFFrameCycle
-wantNative p KArrayFuse = p.names NFArrayFuseRange
-wantNative p KSoAUnbox = p.names NFSoAUnbox
-wantNative _ _ = False
+wantNative p k = any p.names $ index k.idx
+  [ [], [nfDivConstScalar], [nfHwBitOps], [], [nfAdtReuseDrop], [nfClosureDefunc]
+  , [nfTrmcAndLoops], [nfFrameCycle], [nfArrayFuseRange], [nfSoAUnbox], [], [] ]
 
 optional : Bool -> Gen a -> Gen (Maybe a)
 optional True g = map Just g
@@ -927,15 +863,15 @@ program native probes sw = do
   flag <- genBool
   steps <- if native then pickNatRange 4 8 else pickNatRange 3 10
   (scalar,divs,bits) <- genScalarWorkFn sw steps
-  zone <- swarmKeep sw KZoneGuards
-  adt <- if probes.probeStaticCell || probes.probeWhereHeap then pure True else swarmKeep sw KAdtReuse
-  closure <- swarmKeep sw KClosures
-  trmc <- if native then pure True else swarmKeep sw KTrmcLoops
+  zone <- swarmKeep sw kZoneGuards
+  adt <- if probes.probeStaticCell || probes.probeWhereHeap then pure True else swarmKeep sw kAdtReuse
+  closure <- swarmKeep sw kClosures
+  trmc <- if native then pure True else swarmKeep sw kTrmcLoops
   tree <- if native then pure True else if trmc then genBool else pure False
-  frame <- if native then pure True else swarmKeep sw KFrameCycles
-  array <- if probes.probeArrayView then pure True else swarmKeep sw KArrayFuse
+  frame <- if native then pure True else swarmKeep sw kFrameCycles
+  array <- if probes.probeArrayView then pure True else swarmKeep sw kArrayFuse
   mutable <- if array then genBool else pure False
-  soa <- swarmKeep sw KSoAUnbox
+  soa <- swarmKeep sw kSoAUnbox
   strings <- genBool
   caf <- genBool
   guards <- optional zone genZoneGuardFn
@@ -949,8 +885,8 @@ program native probes sw = do
   pairs <- optional soa genSoAUnboxFn
   text <- if strings then genStrWriterFns else pure []
   pureFns <- if caf then genPureCafFns else pure []
-  fp <- if native then pure Nothing else optional !(swarmKeep sw KFpFma) genFpFn
-  gpu <- if native then pure Nothing else optional !(swarmKeep sw KDevicePlan) genDevice
+  fp <- if native then pure Nothing else optional !(swarmKeep sw kFpFma) genFpFn
+  gpu <- if native then pure Nothing else optional !(swarmKeep sw kDevicePlan) genDevice
   let functions = scalar :: catMaybes [guards,clos,fuse,barrier,pairs] ++ maybe [] fst fib ++ opts ++ loops ++ trees ++ text ++ pureFns
       main = entryGraph a b c flag len (maybe (0,0) snd fib) functions
       fs = main :: functions
@@ -958,9 +894,9 @@ program native probes sw = do
       graph = MkUIRModule main.fnId (spanning (.fnId) emptyBound fs) fuzzSums signatures fs
       features : List NativeFeat
       features = [f | (f,enabled) <- the (List (NativeFeat,Bool))
-                 [(NFDivConstScalar,not (null divs)),(NFHwBitOps,bits),(NFAdtReuseDrop,adt),
-                  (NFClosureDefunc,closure),(NFTrmcAndLoops,trmc),(NFFrameCycle,frame),
-                  (NFArrayFuseRange,array),(NFSoAUnbox,soa)], enabled]
+                 [(nfDivConstScalar,not (null divs)),(nfHwBitOps,bits),(nfAdtReuseDrop,adt),
+                  (nfClosureDefunc,closure),(nfTrmcAndLoops,trmc),(nfFrameCycle,frame),
+                  (nfArrayFuseRange,array),(nfSoAUnbox,soa)], enabled]
       desc = "steps=" ++ show steps ++ " args=" ++ show (a,b,c) ++ " helpers=" ++ show (map (.fnName) functions)
   pure (MkFuzzProgram desc graph fp gpu divs bits (frame || tree) probes.probeStaticCell,features)
 

@@ -9,7 +9,7 @@
 //! relocatable package-local environment helper so downstream executables run from
 //! outside the generation and build directories.
 
-use r2i_cargo::AdapterBuild;
+use r2i_cargo::{AdapterBuild, run_checked};
 use r2i_contract::{HostKind, NativeDescriptor, Refusal, RefusalReason, WrapperVerifyReport};
 use r2i_idris::{GeneratedIdrisPackage, generate_chez_package, generate_runtime_package};
 use r2i_rust::generate_adapter;
@@ -27,7 +27,8 @@ pub fn build_upstream_chez(
     let lib_dir = upstream_dir.join("lib");
     let rust_target_dir = upstream_dir.join("cargo-target");
 
-    std::fs::create_dir_all(&lib_dir).map_err(io_fail)?;
+    let io_fail = RefusalReason::BuildFailed.io("hosts/upstream", "check disk space and directory permissions");
+    std::fs::create_dir_all(&lib_dir).map_err(&io_fail)?;
     let bridge = generate_adapter(build, HostKind::StockChez, &rust_dir)?;
 
     let clang = tools.llvm_bin.join("clang");
@@ -82,11 +83,11 @@ pub fn build_upstream_chez(
     }
 
     let staged_dylib = lib_dir.join(&dylib_filename);
-    std::fs::copy(&built_dylib, &staged_dylib).map_err(io_fail)?;
+    std::fs::copy(&built_dylib, &staged_dylib).map_err(&io_fail)?;
 
     let gen_idris = generate_chez_package(contract, &bridge)?;
     install(build, &upstream_dir, gen_idris)?;
-    std::fs::remove_dir_all(rust_target_dir).map_err(io_fail)?;
+    std::fs::remove_dir_all(rust_target_dir).map_err(&io_fail)?;
     Ok(report)
 }
 
@@ -101,31 +102,25 @@ pub fn build_hosted_owner(
 ) -> Result<(), Refusal> {
     let upstream = staging.join("upstream");
     let lib_dir = upstream.join("lib");
-    std::fs::create_dir_all(&lib_dir).map_err(io_fail)?;
-    let rt = build.tools.runtime.as_ref().ok_or_else(|| {
-        Refusal::new(
+    std::fs::create_dir_all(&lib_dir).map_err(RefusalReason::BuildFailed.io("hosts/upstream", "check disk space and directory permissions"))?;
+    let Some(rt) = build.tools.runtime.as_ref() else {
+        return RefusalReason::TargetMismatch.err(
             "owner driver requires a built runtime",
             &build.contract.module,
-            RefusalReason::TargetMismatch,
             "select the runtime used by the owner provider",
-        )
-    })?;
-    let link = Command::new(root.join("dev"))
-        .env("IDRIS_LLVM_RUNTIME_DIR", &rt.dir)
-        .arg("chez-support")
-        .arg(&lib_dir)
-        .arg(archive)
-        .output()
-        .map_err(io_fail)?;
-    if !link.status.success() {
-        return Err(Refusal::new(
-            "cannot compose the Chez runtime and the verified provider",
-            archive.display().to_string(),
-            RefusalReason::BuildFailed,
-            "build the pinned shared runtime and its Chez support archive",
-        )
-        .with_notes(vec![String::from_utf8_lossy(&link.stderr).into_owned()]));
-    }
+        );
+    };
+    run_checked(
+        Command::new(root.join("dev"))
+            .env("IDRIS_LLVM_RUNTIME_DIR", &rt.dir)
+            .arg("chez-support")
+            .arg(&lib_dir)
+            .arg(archive),
+        RefusalReason::BuildFailed,
+        "cannot compose the Chez runtime and the verified provider",
+        &archive.display().to_string(),
+        "build the pinned shared runtime and its Chez support archive",
+    )?;
     let package = generate_runtime_package(build.contract, leaves, HostKind::StockChez);
     install(build, &upstream, package)
 }
@@ -139,57 +134,39 @@ fn install(
     let lib_dir = upstream_dir.join("lib");
     let prefix_dir = upstream_dir.join("prefix");
     let pkg_dir = upstream_dir.join("idris-pkg");
-    std::fs::create_dir_all(&prefix_dir).map_err(io_fail)?;
-    let ipkg_path = gen_idris.write_to(&pkg_dir).map_err(io_fail)?;
+    let io_fail = RefusalReason::BuildFailed.io("hosts/upstream", "check disk space and directory permissions");
+    std::fs::create_dir_all(&prefix_dir).map_err(&io_fail)?;
+    let ipkg_path = gen_idris.write_to(&pkg_dir).map_err(&io_fail)?;
 
-    let stock_libdir = detect_stock_idris_libdir(&tools.idris2)?;
+    let out = run_checked(
+        Command::new(&tools.idris2).arg("--libdir"),
+        RefusalReason::ToolchainMismatch,
+        "failed to query `idris2 --libdir`",
+        &tools.idris2.display().to_string(),
+        "verify stock idris2 installation",
+    )?;
+    let stock_libdir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
     let stock_support_lib = stock_libdir.join("lib");
-    let stock_prefix = stock_libdir.parent().unwrap_or(&stock_libdir).to_path_buf();
-    let stock_data = stock_libdir.join("support");
-
+    let stock_prefix = stock_libdir.parent().unwrap_or(&stock_libdir);
     let combined_libs = format!("{}:{}", lib_dir.display(), stock_support_lib.display());
     let combined_pkg_path = format!("{}:{}", prefix_dir.display(), stock_libdir.display());
 
-    let install_out = Command::new(&tools.idris2)
-        .current_dir(&pkg_dir)
-        .arg("--cg")
-        .arg("chez")
-        .arg("--install")
-        .arg(&ipkg_path)
-        .env("CHEZ", &tools.chez)
-        .env("IDRIS2_PREFIX", &prefix_dir)
-        .env("IDRIS2_PACKAGE_PATH", &combined_pkg_path)
-        .env("IDRIS2_LIBS", &combined_libs)
-        .env("IDRIS2_DATA", &stock_data)
-        .env("IDRIS2_STOCK_PREFIX", &stock_prefix)
-        .output()
-        .map_err(|e| {
-            Refusal::new(
-                format!("failed to invoke stock idris2 --install: {e}"),
-                ipkg_path.display().to_string(),
-                RefusalReason::BuildFailed,
-                "verify stock idris2 and Chez Scheme are installed",
-            )
-        })?;
-    if !install_out.status.success() {
-        return Err(Refusal::new(
-            format!(
-                "generated Idris 2 package `{}` failed `--cg chez --total -Werror --install`",
-                gen_idris.package_name
-            ),
-            ipkg_path.display().to_string(),
-            RefusalReason::BuildFailed,
-            "inspect stock Idris 2 compiler diagnostics in notes",
-        )
-        .with_notes(vec![
-            String::from_utf8_lossy(&install_out.stdout)
-                .trim()
-                .to_owned(),
-            String::from_utf8_lossy(&install_out.stderr)
-                .trim()
-                .to_owned(),
-        ]));
-    }
+    run_checked(
+        Command::new(&tools.idris2)
+            .current_dir(&pkg_dir)
+            .args(["--cg", "chez", "--install"])
+            .arg(&ipkg_path)
+            .env("CHEZ", &tools.chez)
+            .env("IDRIS2_PREFIX", &prefix_dir)
+            .env("IDRIS2_PACKAGE_PATH", &combined_pkg_path)
+            .env("IDRIS2_LIBS", &combined_libs)
+            .env("IDRIS2_DATA", stock_libdir.join("support"))
+            .env("IDRIS2_STOCK_PREFIX", stock_prefix),
+        RefusalReason::BuildFailed,
+        &format!("generated Idris 2 package `{}` failed `--cg chez --total -Werror --install`", gen_idris.package_name),
+        &ipkg_path.display().to_string(),
+        "inspect stock Idris 2 compiler diagnostics in notes",
+    )?;
 
     // Run the compiler or the application with the same package search path.
     let env_sh = r#"#!/bin/sh
@@ -201,29 +178,8 @@ export IDRIS2_PACKAGE_PATH="$packages${IDRIS2_PACKAGE_PATH:+:$IDRIS2_PACKAGE_PAT
 export IDRIS2_LIBS="$dir/lib${IDRIS2_LIBS:+:$IDRIS2_LIBS}"
 exec "$@"
 "#;
-    std::fs::write(upstream_dir.join("with-package.sh"), env_sh).map_err(io_fail)?;
-
+    std::fs::write(upstream_dir.join("with-package.sh"), env_sh).map_err(&io_fail)?;
     Ok(())
-}
-
-fn detect_stock_idris_libdir(idris2: &Path) -> Result<PathBuf, Refusal> {
-    let out = Command::new(idris2).arg("--libdir").output().map_err(|e| {
-        Refusal::new(
-            format!("failed to query `idris2 --libdir`: {e}"),
-            idris2.display().to_string(),
-            RefusalReason::ToolchainMismatch,
-            "verify stock idris2 binary is executable",
-        )
-    })?;
-    if !out.status.success() {
-        return Err(Refusal::new(
-            "stock `idris2 --libdir` exited non-zero",
-            idris2.display().to_string(),
-            RefusalReason::ToolchainMismatch,
-            "verify stock idris2 installation",
-        ));
-    }
-    Ok(PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
 }
 
 fn cargo_linker_env_key(triple: &str) -> String {
@@ -238,13 +194,4 @@ fn cargo_linker_env_key(triple: &str) -> String {
         })
         .collect();
     format!("CARGO_TARGET_{upper}_LINKER")
-}
-
-fn io_fail(e: std::io::Error) -> Refusal {
-    Refusal::new(
-        format!("filesystem error during upstream host build: {e}"),
-        "hosts/upstream",
-        RefusalReason::BuildFailed,
-        "check disk space and directory permissions",
-    )
 }

@@ -206,26 +206,12 @@ summary n arr = unrestricted (LArray.thaw arr (\buf => let s # buf = LArray.with
 -- A non-negative size is a buffer; nothing here asks for a negative one.
 alloc : Int -> IO Buffer
 alloc n = do
-  Just buf <- newBuffer n
-    | Nothing => emptyBuffer
+  Just buf <- newBuffer n | Nothing => emptyBuffer
   pure buf
-
-copyBytes : Buffer -> Buffer -> Int -> IO ()
-copyBytes src dst n = go 0
-  where
-    go : Int -> IO ()
-    go j =
-      if j >= n then pure ()
-      else do
-        b <- getBits8 src j
-        setBits8 dst j b
-        go (j + 1)
 
 -- The whole input. A short read is the end; a full buffer is doubled.
 readAll : IO (Buffer, Int)
-readAll = do
-  buf <- alloc 1048576
-  go buf 1048576 0
+readAll = go !(alloc 1048576) 1048576 0
   where
     go : Buffer -> Int -> Int -> IO (Buffer, Int)
     go buf cap len = do
@@ -233,21 +219,18 @@ readAll = do
         | Left _ => pure (buf, len)
       let len' = len + got
       if got == 0 || len' < cap then pure (buf, len')
-        else do
-          let cap' = cap * 2
-          bigger <- alloc cap'
-          copyBytes buf bigger len'
-          go bigger cap' len'
-
-report : Tally -> IO ()
-report s = do
-  putStrLn ("json " ++ show s.jsonLines ++ " size " ++ show s.nodes ++ " sum " ++ show s.jsonSum)
-  putStrLn ("expr " ++ show s.exprLines ++ " sum " ++ show s.exprSum)
-  putStrLn ("error " ++ show s.errorLines)
+      else do
+        let cap' = cap * 2
+        bigger <- alloc cap'
+        copyData buf 0 len' bigger 0
+        go bigger cap' len'
 
 main : IO ()
 main = do
   (buf, len) <- readAll
   let n : Nat = cast len
   arr <- bufferBytes buf n
-  report (summary n arr)
+  let s = summary n arr
+  putStrLn ("json " ++ show s.jsonLines ++ " size " ++ show s.nodes ++ " sum " ++ show s.jsonSum)
+  putStrLn ("expr " ++ show s.exprLines ++ " sum " ++ show s.exprSum)
+  putStrLn ("error " ++ show s.errorLines)

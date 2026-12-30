@@ -100,6 +100,19 @@ interfaceDir dir = do
   Right [version] <- listDir root | _ => die ("expected one interface generation in " ++ root)
   pure (root ++ "/" ++ version ++ "/")
 
+corruptByte : String -> Int -> (Bits8 -> Bits8) -> IO Bool -> IO Bool
+corruptByte path idx mutate act = do
+  Right buf <- createBufferFromFile path | Left err => die (show err)
+  sz <- rawSize buf
+  when (sz <= idx) (die ("corruptByte index out of range for " ++ path))
+  orig <- getBits8 buf idx
+  setBits8 buf idx (mutate orig)
+  Right () <- writeBufferToFile path buf sz | Left (err, _) => die (show err)
+  ok <- act
+  setBits8 buf idx orig
+  Right () <- writeBufferToFile path buf sz | Left (err, _) => die (show err)
+  pure ok
+
 testCorruptAndTruncatedTtc : Budget -> List String -> String -> IO Bool
 testCorruptAndTruncatedTtc budget cli tmp = inDir tmp "corrupt" $ \dir => do
   writeT02 dir "1" "1"
@@ -118,13 +131,11 @@ testCorruptAndTruncatedTtc budget cli tmp = inDir tmp "corrupt" $ \dir => do
   good <- bytes viaTtc
   let sz : Int = cast (length good)
   when (sz <= 100) (die "short Via.ttc")
-  repaired <- for [4, sz - 4] $ \i => do
-    Right buf <- createBufferFromFile viaTtc | Left err => die (show err)
-    setBits8 buf i (!(getBits8 buf i) + 1)
-    Right () <- writeBufferToFile viaTtc buf sz | Left (err, _) => die (show err)
-    Right (0, _) <- runCompiler budget dir (cli ++ ["--total", "--emit=request", "-o", dir ++ "/out.uir", dir ++ "/Main.idr"])
-      | _ => issue "corrupt" "corrupt Via.ttc rebuild failed"
-    if !(bytes viaTtc) == good then pure True else issue "corrupt" ("Via.ttc not restored at " ++ show i)
+  repaired <- for [4, sz - 4] $ \i =>
+    corruptByte viaTtc i (+ 1) $ do
+      Right (0, _) <- runCompiler budget dir (cli ++ ["--total", "--emit=request", "-o", dir ++ "/out.uir", dir ++ "/Main.idr"])
+        | _ => issue "corrupt" "corrupt Via.ttc rebuild failed"
+      if !(bytes viaTtc) == good then pure True else issue "corrupt" ("Via.ttc not restored at " ++ show i)
   pure (all id repaired)
 
 -- 4. Option sensitivity (--total, --no-prelude) without touching source timestamps
@@ -288,6 +299,11 @@ startsWithDigit s = case unpack s of
   (c :: _) => isDigit c
   [] => False
 
+writePkg : String -> List (String, List String) -> IO ()
+writePkg dir files = do
+  mkDirs dir
+  for_ files $ \(rel, body) => writeStr (dir ++ "/" ++ rel) (unlines body)
+
 findNamedFile : String -> String -> IO (Maybe String)
 findNamedFile dir target = do
   Right entries <- listDir dir | Left _ => pure Nothing
@@ -387,36 +403,27 @@ testPackageCoherence budget compiler prefixDir stdlib version tmp = do
           then pure True
           else issue "stale" ("expected stale interface Laws/Actions, got " ++ show rc ++ "\n" ++ msg)
   for_ ["x", "y"] $ \arg => do
-    mkDirs (tmp ++ "/" ++ arg)
-    writeStr (tmp ++ "/" ++ arg ++ "/Actions.idr")
-      (unlines ["module Actions", "%default total", "public export", "pick : Int -> Int -> Int", "pick x y = " ++ arg])
-    writeStr (tmp ++ "/" ++ arg ++ "/a.ipkg")
-      (unlines ["package actions", "version = 0.1.0", "depends = base", "modules = Actions"])
+    writePkg (tmp ++ "/" ++ arg)
+      [ ("Actions.idr", ["module Actions", "%default total", "public export", "pick : Int -> Int -> Int", "pick x y = " ++ arg])
+      , ("a.ipkg", ["package actions", "version = 0.1.0", "depends = base", "modules = Actions"]) ]
     installPkg (tmp ++ "/" ++ arg) ["--install-pkg", tmp ++ "/" ++ arg ++ "/a.ipkg"]
-  mkDirs (tmp ++ "/laws")
-  writeStr (tmp ++ "/laws/Laws.idr")
-    (unlines ["module Laws", "import public Actions", "%default total", "export", "0 rule : (x,y : Int) -> pick x y = x", "rule x y = Refl"])
-  writeStr (tmp ++ "/laws/Facade.idr") "module Facade\nimport public Laws\n"
-  writeStr (tmp ++ "/laws/b.ipkg")
-    (unlines ["package laws", "version = 0.1.0", "depends = base, actions", "modules = Laws, Facade"])
+  writePkg (tmp ++ "/laws")
+    [ ("Laws.idr", ["module Laws", "import public Actions", "%default total", "export", "0 rule : (x,y : Int) -> pick x y = x", "rule x y = Refl"])
+    , ("Facade.idr", ["module Facade", "import public Laws"])
+    , ("b.ipkg", ["package laws", "version = 0.1.0", "depends = base, actions", "modules = Laws, Facade"]) ]
   installPkg (tmp ++ "/b") ["--package-path", tmp ++ "/x/" ++ version, "--install-pkg", tmp ++ "/laws/b.ipkg"]
-  for_ ["warm", "cold"] $ \mode => do
-    mkDirs (tmp ++ "/" ++ mode)
-    writeStr (tmp ++ "/" ++ mode ++ "/Proof.idr")
-      (unlines ["module Proof", "import Laws", "%default total", "export", "0 valid : pick 9 0 = the Int 9", "valid = Refl"])
-    writeStr (tmp ++ "/" ++ mode ++ "/c.ipkg")
-      (unlines ["package receipt", "version = 0.1.0", "depends = base, actions, laws", "modules = Proof"])
-    writeStr (tmp ++ "/" ++ mode ++ "/Deep.idr")
-      (unlines ["module Deep", "import Facade", "0 ok : pick 9 0 = the Int 9", "ok = Refl"])
-    writeStr (tmp ++ "/" ++ mode ++ "/deep.ipkg")
-      (unlines ["package deep", "version = 0.1.0", "depends = base, actions, laws", "modules = Deep"])
+  for_ ["warm", "cold"] $ \mode =>
+    writePkg (tmp ++ "/" ++ mode)
+      [ ("Proof.idr", ["module Proof", "import Laws", "%default total", "export", "0 valid : pick 9 0 = the Int 9", "valid = Refl"])
+      , ("c.ipkg", ["package receipt", "version = 0.1.0", "depends = base, actions, laws", "modules = Proof"])
+      , ("Deep.idr", ["module Deep", "import Facade", "0 ok : pick 9 0 = the Int 9", "ok = Refl"])
+      , ("deep.ipkg", ["package deep", "version = 0.1.0", "depends = base, actions, laws", "modules = Deep"]) ]
   writeStr (tmp ++ "/cold/Claim.idr")
     (unlines ["module Claim", "import Laws", "%default total", "0 claim : the Int 0 = the Int 9", "claim = rule 9 0"])
   -- Open goals in installed package interface.
-  mkDirs (tmp ++ "/producer")
+  writePkg (tmp ++ "/producer")
+    [("openvalue.ipkg", ["package openvalue", "version = 0.1.0", "depends = base", "modules = Producer"])]
   mkDirs (tmp ++ "/readers")
-  writeStr (tmp ++ "/producer/openvalue.ipkg")
-    (unlines ["package openvalue", "version = 0.1.0", "depends = base", "modules = Producer"])
   goalOks <- for ["?missing", "S Z"] $ \answer => do
     writeStr (tmp ++ "/producer/Producer.idr")
       (unlines ["module Producer", "%default total", "public export", "value : Nat", "value = " ++ answer])
@@ -457,17 +464,11 @@ testPackageCoherence budget compiler prefixDir stdlib version tmp = do
   fDirOk <- foreignCheck "Reinstall actions"
   for_ hashDirs $ \h => mvPath (actionsDir ++ "/9" ++ h) (actionsDir ++ "/" ++ h)
   Just actionsTtc <- findNamedFile actionsDir "Actions.ttc" | Nothing => issue "foreign" "missing Actions.ttc"
-  Right goodBuf <- createBufferFromFile actionsTtc | Left err => issue "foreign" (show err)
-  sz <- rawSize goodBuf
-  Right () <- writeBufferToFile (tmp ++ "/Actions.ttc") goodBuf sz | Left (e, _) => issue "foreign" (show e)
-  setBits8 goodBuf 11 255
-  Right () <- writeBufferToFile actionsTtc goodBuf sz | Left (e, _) => issue "foreign" (show e)
-  (rcH1, mH1) <- client "x" ["--build-pkg", tmp ++ "/warm/c.ipkg"]
-  (rcH2, mH2) <- client "x" ["-p", "actions", "-p", "laws", "--check", tmp ++ "/warm/Proof.idr"]
-  let fHeadOk = rcH1 == 3 && isInfixOf "actions-0.1.0" mH1 && isInfixOf "another build" mH1
-                && rcH2 == 3 && isInfixOf "actions-0.1.0" mH2 && isInfixOf "another build" mH2
-  Right origBuf <- createBufferFromFile (tmp ++ "/Actions.ttc") | Left err => issue "foreign" (show err)
-  Right () <- writeBufferToFile actionsTtc origBuf sz | Left (e, _) => issue "foreign" (show e)
+  fHeadOk <- corruptByte actionsTtc 11 (const 255) $ do
+    (rcH1, mH1) <- client "x" ["--build-pkg", tmp ++ "/warm/c.ipkg"]
+    (rcH2, mH2) <- client "x" ["-p", "actions", "-p", "laws", "--check", tmp ++ "/warm/Proof.idr"]
+    pure (rcH1 == 3 && isInfixOf "actions-0.1.0" mH1 && isInfixOf "another build" mH1
+          && rcH2 == 3 && isInfixOf "actions-0.1.0" mH2 && isInfixOf "another build" mH2)
   (0, _) <- client "x" ["--build-pkg", tmp ++ "/warm/c.ipkg"] | _ => issue "foreign" "restore rebuild failed"
   installPkg (tmp ++ "/x") ["--install-pkg", tmp ++ "/y/a.ipkg"]
   refreshedOk <- rejectStale "x" ["--build-pkg", tmp ++ "/warm/c.ipkg"]

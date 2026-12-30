@@ -10,5 +10,4 @@ depends = base, idris-linear, idris-array
 
 modules = Hash.KT128,
           Hash.KT128.Internal,
-          Hash.KT128.Raw,
-          Linear.Hash
+          Hash.KT128.Raw

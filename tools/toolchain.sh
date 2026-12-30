@@ -208,10 +208,50 @@ use_native_compiler() {
   export IDRIS_LLVM_RUNTIME_DIR=$release/build/dev/runtime
 }
 
+# stamp_value FILE KEY: a string field of a provenance stamp.
+stamp_value() {
+  sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p" "$1" 2> /dev/null | head -n 1
+}
+
 # stamp_field PREFIX KEY: a string of PREFIX/provenance.json, the stamp a
 # bootstrap writes once every step of it succeeded.
 stamp_field() {
-  sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p" "$1/provenance.json" 2> /dev/null | head -n 1
+  stamp_value "$1/provenance.json" "$2"
+}
+
+# lock_get TOOL KEY: a string field of toolchain.lock.json (schema 4 only).
+lock_get() {
+  lock_file=${lock:-$root/toolchain.lock.json}
+  lock_schema=$(sed -n 's/^[[:space:]]*"schema_version"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$lock_file" 2> /dev/null)
+  [ "$lock_schema" = 4 ] || { printf 'error: unsupported toolchain lock schema %s (expected 4)\n' "${lock_schema:-none}" >&2; return 1; }
+  awk -v tool="$1" -v key="$2" '
+    /^[ \t]*"[^"]*"[ \t]*:[ \t]*\{/ { split($0, part, "\""); object = part[2]; next }
+    /^[ \t]*\}/ { object = ""; next }
+    object == tool && match($0, "^[ \t]*\"" key "\"[ \t]*:[ \t]*\"") {
+      value = substr($0, RLENGTH + 1); sub(/".*$/, "", value); print value; found = 1; exit
+    }
+    END { exit !found }' "$lock_file"
+}
+
+# lock_value TOOL KEY: like lock_get, dying on missing/empty fields.
+lock_value() {
+  if ! lock_value_out=$(lock_get "$1" "$2") || [ -z "$lock_value_out" ]; then
+    printf 'error: toolchain.lock.json has no %s.%s\n' "$1" "$2" >&2
+    exit 1
+  fi
+  printf '%s\n' "$lock_value_out"
+}
+
+# lock_name_key TOOL: `tag` for a release, `describe` for a commit no tag names.
+lock_name_key() {
+  if lock_get "$1" tag > /dev/null; then
+    echo tag
+  elif lock_get "$1" describe > /dev/null; then
+    echo describe
+  else
+    printf 'error: toolchain.lock.json has neither %s.tag nor %s.describe\n' "$1" "$1" >&2
+    exit 1
+  fi
 }
 
 # The host's tools where Linux and macOS differ: coreutils' timeout

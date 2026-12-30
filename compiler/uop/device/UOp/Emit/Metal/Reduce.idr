@@ -46,38 +46,41 @@ stripe ind decl iv extent lane stride st =
          ++ ") { const long " ++ v ++ " = long(" ++ cursor ++ ");"
   in emitLine ind hdr (bindVar iv v st)
 
-data Merge = SharedPartials | GlobalBlock | RowWarp
-
-emitFold : GpuArtifact p -> Nat -> Merge -> CooperativeFold ->
+emitFold : GpuArtifact p -> Nat -> FoldMerge -> CooperativeFold ->
            (Reduction -> Nat -> String -> MetalState -> Either MetalFault MetalState) ->
            MetalState -> Either MetalFault MetalState
-emitFold a ind merge f step st = do
-  ready <- demandM a ind [f.red.extent, f.red.seed] st
-  extent <- lookupVarM ready f.red.extent
-  seed <- lookupVarM ready f.red.seed
+emitFold a ind merge f step =
   let (lane, stride) = case merge of RowWarp => ("simd_lane", "32ul"); _ => ("lid", "tg_size")
-      pad = case f.padding of ByIdentity i => mslIdentity i f.red.accTy; BySeed => seed
-      ty = mslType f.red.accTy
-      acc = "acc" ++ show f.redId
-      rv = "v" ++ show f.redId
-      decl = ty ++ " " ++ acc ++ " = " ++ pad ++ "; "
-  body <- step f.red (S ind) acc (stripe ind decl f.ivId extent lane stride ready)
-  let local = emitLine ind "}" ({varMap := ready.varMap} body)
-      simd = mslSimd f.red.step
-      seeded = \v => extent ++ " > 0l ? " ++ mslCombine f.red.step seed v ++ " : " ++ seed
-      leader = \s => emitLine ind ("if (" ++ lane ++ " == 0u) { " ++ rv ++ " = " ++ seeded rv ++ ";") s
-      merged = case merge of
-        GlobalBlock => leader (emitGlobalCombine f.red (artifactSpec a).blockX pad rv acc local)
-        RowWarp => leader (emitLine ind (ty ++ " " ++ rv ++ " = " ++ simd acc ++ ";") local)
-        SharedPartials =>
-          let incoming = "simd_lane < ((tg_size + 31u) >> 5u) ? as_type<" ++ ty ++ ">(partials[simd_lane]) : " ++ pad
-          in emitLines ind
-            [ acc ++ " = " ++ simd acc ++ ";"
-            , "if (simd_lane == 0u) partials[simd_id] = as_type<uint>(" ++ acc ++ ");"
-            , "threadgroup_barrier(mem_flags::mem_threadgroup);"
-            , acc ++ " = " ++ simd incoming ++ ";"
-            , "const " ++ ty ++ " " ++ rv ++ " = " ++ seeded acc ++ ";" ] local
-  pure (bindVar f.redId rv merged)
+      ops : GpuFoldOps MetalFault MetalState
+      ops = MkGpuFoldOps
+        (demandM a ind)
+        lookupVarM
+        (\i, t => Right (mslIdentity i t))
+        (\_, cf, ext, pad, ready => do
+           let acc = "acc" ++ show cf.redId
+               decl = mslType cf.red.accTy ++ " " ++ acc ++ " = " ++ pad ++ "; "
+           body <- step cf.red (S ind) acc (stripe ind decl cf.ivId ext lane stride ready)
+           Right (acc, emitLine ind "}" ({varMap := ready.varMap} body)))
+        (\m, cf, ext, seed, pad, acc, local =>
+           let ty = mslType cf.red.accTy
+               rv = "v" ++ show cf.redId
+               simd = mslSimd cf.red.step
+               seeded = \v => ext ++ " > 0l ? " ++ mslCombine cf.red.step seed v ++ " : " ++ seed
+               leader = \s => emitLine ind ("if (" ++ lane ++ " == 0u) { " ++ rv ++ " = " ++ seeded rv ++ ";") s
+               merged = case m of
+                 GlobalBlock => leader (emitGlobalCombine cf.red (artifactSpec a).blockX pad rv acc local)
+                 RowWarp     => leader (emitLine ind (ty ++ " " ++ rv ++ " = " ++ simd acc ++ ";") local)
+                 SharedPartials =>
+                   let incoming = "simd_lane < ((tg_size + 31u) >> 5u) ? as_type<" ++ ty ++ ">(partials[simd_lane]) : " ++ pad
+                   in emitLines ind
+                     [ acc ++ " = " ++ simd acc ++ ";"
+                     , "if (simd_lane == 0u) partials[simd_id] = as_type<uint>(" ++ acc ++ ");"
+                     , "threadgroup_barrier(mem_flags::mem_threadgroup);"
+                     , acc ++ " = " ++ simd incoming ++ ";"
+                     , "const " ++ ty ++ " " ++ rv ++ " = " ++ seeded acc ++ ";" ] local
+           in Right (rv, merged))
+        bindVar
+  in runGpuFold ops merge f
 
 openRow : GpuArtifact p -> String -> (UOpId, UOpId) -> MetalState -> Either MetalFault MetalState
 openRow a index (rp, rows) st = do
@@ -134,7 +137,7 @@ emitMetalWarp : {auto 0 apple : gpuBackend p = BackendMetal} -> (a : GpuArtifact
                 (Reduction -> Nat -> String -> MetalState -> Either MetalFault MetalState) ->
                 MetalState -> Either MetalFault MetalState
 emitMetalWarp a plan dest _ stmt step st = do
-  (ind, merge, start) <- the (Either MetalFault (Nat, Merge, MetalState)) $ case dest of
+  (ind, merge, start) <- the (Either MetalFault (Nat, FoldMerge, MetalState)) $ case dest of
     Left _ => Right (1, GlobalBlock, st)
     Right row => pure (2, RowWarp, !(openRow a "long(tgid) * long(tg_size >> 5u) + long(simd_id)" row st))
   pre <- emitStmtsSpanM a plan.preS ind stmt start

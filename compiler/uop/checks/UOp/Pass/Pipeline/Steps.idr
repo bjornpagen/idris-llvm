@@ -20,7 +20,6 @@ import UOp.Pass.Sweep
 import UOp.Pass.Tail
 import UOp.TargetProofs
 import UOp.Wire
-import UOp.WireProofs
 
 %default total
 
@@ -40,7 +39,6 @@ export
 roundTrip : String -> Phase -> UIRModule -> Tested (UIRModule, String)
 roundTrip label ph m = do
   (written, _) <- assertOk (label ++ " numbering") (numbered m)
-  Because _ <- assertOk (label ++ " codec proof") (wireModuleRoundtrip written)
   decoded <- assertOk (label ++ " decode") (decodeModule (encodeModule written))
   _ <- assertOk (label ++ " linkage") (checkLinked ph noImports decoded)
   msg <- assertEq label True (decoded == written)

@@ -173,17 +173,12 @@ fixed d x =
       body = show (s `div` scale) ++ "." ++ pack (replicate (minus d (length frac)) '0') ++ frac
   in if neg then "-" ++ body else body
 
-readInt : IO Int
-readInt = go 0
-  where
-    go : Int -> IO Int
-    go acc = do
-      c <- getChar
-      if isDigit c then go (acc * 10 + cast (ord c - 48)) else pure acc
+readInt : Int -> IO Int
+readInt a = do c <- getChar; if isDigit c then readInt (a * 10 + cast (ord c - 48)) else pure a
 
 main : IO ()
 main = do
-  n <- readInt
+  n <- readInt 0
   let s0 = initialState
   putStrLn (fixed 9 (energy s0))
   let s1 = advanceLoop n s0.x0 s0.y0 s0.z0 s0.vx0 s0.vy0 s0.vz0

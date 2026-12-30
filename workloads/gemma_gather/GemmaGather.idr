@@ -82,17 +82,14 @@ decodeE2M1 nib =
 
 -- 2. Fused Quantized Row Gather + Projection Slice Kernel (Zero [M, H] Temp)
 
+nibble : Bits32 -> Bits32 -> Double -> Double
+nibble word sh sc = decodeE2M1 (prim__and_Bits32 (prim__shr_Bits32 word sh) 15) * sc
+
 dotWordFused : Bits32 -> Double -> Bits32 -> Double -> Double
-dotWordFused wWord ws pWord ps =
-  let p0 = (decodeE2M1 (prim__and_Bits32 wWord 15) * ws) * (decodeE2M1 (prim__and_Bits32 pWord 15) * ps)
-      p1 = (decodeE2M1 (prim__and_Bits32 (prim__shr_Bits32 wWord 4)  15) * ws) * (decodeE2M1 (prim__and_Bits32 (prim__shr_Bits32 pWord 4)  15) * ps)
-      p2 = (decodeE2M1 (prim__and_Bits32 (prim__shr_Bits32 wWord 8)  15) * ws) * (decodeE2M1 (prim__and_Bits32 (prim__shr_Bits32 pWord 8)  15) * ps)
-      p3 = (decodeE2M1 (prim__and_Bits32 (prim__shr_Bits32 wWord 12) 15) * ws) * (decodeE2M1 (prim__and_Bits32 (prim__shr_Bits32 pWord 12) 15) * ps)
-      p4 = (decodeE2M1 (prim__and_Bits32 (prim__shr_Bits32 wWord 16) 15) * ws) * (decodeE2M1 (prim__and_Bits32 (prim__shr_Bits32 pWord 16) 15) * ps)
-      p5 = (decodeE2M1 (prim__and_Bits32 (prim__shr_Bits32 wWord 20) 15) * ws) * (decodeE2M1 (prim__and_Bits32 (prim__shr_Bits32 pWord 20) 15) * ps)
-      p6 = (decodeE2M1 (prim__and_Bits32 (prim__shr_Bits32 wWord 24) 15) * ws) * (decodeE2M1 (prim__and_Bits32 (prim__shr_Bits32 pWord 24) 15) * ps)
-      p7 = (decodeE2M1 (prim__and_Bits32 (prim__shr_Bits32 wWord 28) 15) * ws) * (decodeE2M1 (prim__and_Bits32 (prim__shr_Bits32 pWord 28) 15) * ps)
-  in ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7))
+dotWordFused w ws p ps =
+  let lane : Bits32 -> Double
+      lane sh = nibble w sh ws * nibble p sh ps
+  in ((lane 0 + lane 4) + (lane 8 + lane 12)) + ((lane 16 + lane 20) + (lane 24 + lane 28))
 
 -- Static Fin selects a machine counter for each contiguous tile. Only
 -- termination mentions Nat. Large matrices consume multiple such tiles.
@@ -173,6 +170,13 @@ gemmaGatherProjSlicePrim x xs p ps y base width col (FS k) (Access rec) w =
     in if ok then gemmaGatherProjSlicePrim x xs p ps y base width (col+1) (weaken k) (rec _ (smaller k)) w3
              else MkIORes False w3
 
+writeNibs : Buffer -> Int -> Bits32 -> Double -> Nat -> PrimIO ()
+writeNibs _ _ _ _ Z w = MkIORes () w
+writeNibs buf t word sx (S k) w =
+  let off : Int = cast (minus 7 k)
+      MkIORes _ w1 = toPrim (setDouble buf (t + off * 8) (nibble word (cast (off * 4)) sx)) w
+  in writeNibs buf t word sx k w1
+
 gemmaDequantGatherSlicePrim : Buffer -> Buffer -> Slice v m -> Int ->
               (left : Count) -> (0 _ : Accessible LT (finToNat left)) -> PrimIO Bool
 gemmaDequantGatherSlicePrim _ _ _ _ FZ _ w = MkIORes True w
@@ -186,17 +190,23 @@ gemmaDequantGatherSlicePrim x xs tmp i (FS k) (Access rec) w =
   in if fits wi lx 4 && fits si ls 8 && fits t lt 64
     then let MkIORes word w4 = toPrim (getBits32 x wi) w3
              MkIORes sx w5 = toPrim (getDouble xs si) w4
-             val = \s => decodeE2M1 (prim__and_Bits32 (prim__shr_Bits32 word s) 15) * sx
-             MkIORes _ w6 = toPrim (setDouble tmp.scratch t (val 0)) w5
-             MkIORes _ w7 = toPrim (setDouble tmp.scratch (t+8) (val 4)) w6
-             MkIORes _ w8 = toPrim (setDouble tmp.scratch (t+16) (val 8)) w7
-             MkIORes _ w9 = toPrim (setDouble tmp.scratch (t+24) (val 12)) w8
-             MkIORes _ wa = toPrim (setDouble tmp.scratch (t+32) (val 16)) w9
-             MkIORes _ wb = toPrim (setDouble tmp.scratch (t+40) (val 20)) wa
-             MkIORes _ wc = toPrim (setDouble tmp.scratch (t+48) (val 24)) wb
-             MkIORes _ wd = toPrim (setDouble tmp.scratch (t+56) (val 28)) wc
-         in gemmaDequantGatherSlicePrim x xs tmp (i+1) (weaken k) (rec _ (smaller k)) wd
+             MkIORes _ w6 = writeNibs tmp.scratch t word sx 8 w5
+         in gemmaDequantGatherSlicePrim x xs tmp (i+1) (weaken k) (rec _ (smaller k)) w6
     else MkIORes False w3
+
+dotPair : Buffer -> Int -> Bits32 -> Double -> Int -> PrimIO Double
+dotPair tmp t proj sp lane w =
+  let MkIORes a w1 = toPrim (getDouble tmp (t + lane * 8)) w
+      MkIORes b w2 = toPrim (getDouble tmp (t + (lane + 1) * 8)) w1
+      va = a * nibble proj (cast (lane * 4)) sp
+      vb = b * nibble proj (cast ((lane + 1) * 4)) sp
+  in MkIORes (va + vb) w2
+
+dotQuad : Buffer -> Int -> Bits32 -> Double -> Int -> PrimIO Double
+dotQuad tmp t proj sp lane w =
+  let MkIORes lo w1 = dotPair tmp t proj sp lane w
+      MkIORes hi w2 = dotPair tmp t proj sp (lane + 2) w1
+  in MkIORes (lo + hi) w2
 
 dotUnpacked : Buffer -> Buffer -> Buffer -> Slice v m -> Int -> Int -> Int -> Int -> Int ->
               (left : Count) -> (0 _ : Accessible LT (finToNat left)) -> Double -> PrimIO Bool
@@ -211,17 +221,9 @@ dotUnpacked tmp p ps y a c d dst i (FS k) (Access rec) acc w =
   in if fits t lt 64 && fits wi lp 4 && fits si ls 8
     then let MkIORes proj w4 = toPrim (getBits32 p wi) w3
              MkIORes sp w5 = toPrim (getDouble ps si) w4
-             MkIORes w0 w6 = toPrim (getDouble tmp t) w5
-             MkIORes w1v w7 = toPrim (getDouble tmp (t+8)) w6
-             MkIORes w2v w8 = toPrim (getDouble tmp (t+16)) w7
-             MkIORes w3v w9 = toPrim (getDouble tmp (t+24)) w8
-             MkIORes w4v wa = toPrim (getDouble tmp (t+32)) w9
-             MkIORes w5v wb = toPrim (getDouble tmp (t+40)) wa
-             MkIORes w6v wc = toPrim (getDouble tmp (t+48)) wb
-             MkIORes w7v wd = toPrim (getDouble tmp (t+56)) wc
-             f = \x,s => x * (decodeE2M1 (prim__and_Bits32 (prim__shr_Bits32 proj s) 15) * sp)
-             v = ((f w0 0 + f w1v 4) + (f w2v 8 + f w3v 12)) + ((f w4v 16 + f w5v 20) + (f w6v 24 + f w7v 28))
-         in dotUnpacked tmp p ps y a c d dst (i+1) (weaken k) (rec _ (smaller k)) (acc + v) wd
+             MkIORes lo w6 = dotQuad tmp t proj sp 0 w5
+             MkIORes hi w7 = dotQuad tmp t proj sp 4 w6
+         in dotUnpacked tmp p ps y a c d dst (i+1) (weaken k) (rec _ (smaller k)) (acc + (lo + hi)) w7
     else MkIORes False w3
 
 gemmaProjectFromTempSlicePrim : Buffer -> Buffer -> Slice v m -> Int -> Count ->
@@ -336,23 +338,14 @@ checkTwoRowMain = do
                         (\snapBack, complete =>
                           let 1 rawEnd = thaw snapBack
                           in discardMutableThen rawEnd $ do
-                            f0 <- getDouble yFused 0
-                            f1 <- getDouble yFused 8
-                            f2 <- getDouble yFused 16
-                            f3 <- getDouble yFused 24
-                            u0 <- getDouble yUnfus 0
-                            u1 <- getDouble yUnfus 8
-                            u2 <- getDouble yUnfus 16
-                            u3 <- getDouble yUnfus 24
-                            f4 <- getDouble yFused 32
-                            f5 <- getDouble yFused 40
-                            u4 <- getDouble yUnfus 32
-                            u5 <- getDouble yUnfus 40
-                            let ys = [f0,f1,f2,f3,f4,f5]
-                                ok = complete && ys == [u0,u1,u2,u3,u4,u5] && ys == [0.0,-12.75,0.0,0.0,0.0,0.0]
-                            putStrLn ("two_row_standalone ok=" ++ show ok
-                                      ++ " y00=" ++ show f0 ++ " y01=" ++ show f1
-                                      ++ " y02=" ++ show f2 ++ " y10=" ++ show f3))))))
+                            ys <- traverse (\i => getDouble yFused (i * 8)) [0..5]
+                            us <- traverse (\i => getDouble yUnfus (i * 8)) [0..5]
+                            let ok = complete && ys == us && ys == [0.0,-12.75,0.0,0.0,0.0,0.0]
+                                vals = case ys of
+                                  (f0 :: f1 :: f2 :: f3 :: _) =>
+                                    " y00=" ++ show f0 ++ " y01=" ++ show f1 ++ " y02=" ++ show f2 ++ " y10=" ++ show f3
+                                  _ => ""
+                            putStrLn ("two_row_standalone ok=" ++ show ok ++ vals))))))
           (\snapUnexpected =>
             discardFrozenThen snapUnexpected (putStrLn "ERROR: OOB index was not rejected")))))
 

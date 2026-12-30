@@ -1,14 +1,6 @@
 module Main
 
--- Every run-time export of Prelude.Interpolation, each used:
--- interpolate at both implementations the module provides, String (the
--- identity) and Void (used where a Void cannot arrive), called by name and
--- through the interpolated strings it desugars, "a \{x} b" being
--- concat [interpolate "a ", interpolate x, interpolate " b"]; and at a
--- program's own types, one implementation declared and one built with
--- MkInterpolation, nested in one another's strings. The interface's
--- constructor is compile-time only. Each line is printed so that what
--- it computes is checked.
+-- Every run-time export of Prelude.Interpolation (String, Void, declared, MkInterpolation).
 
 import Prelude
 
@@ -24,11 +16,9 @@ record Swatch where
   colour : Colour
   name : String
 
--- A Swatch interpolates through its parts' interpolations.
 swatchInterpolation : Interpolation Swatch
 swatchInterpolation = MkInterpolation (\s => "\{name s} (\{colour s})")
 
--- Interpolation Void, reached only in a branch no value takes.
 noVoid : Either Void String -> String
 noVoid (Left v) = "never \{v}"
 noVoid (Right s) = "\{s}!"

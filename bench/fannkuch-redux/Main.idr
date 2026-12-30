@@ -87,17 +87,12 @@ loop n perm1 perm count r idx checksum maxf = do
     then pure (checksum', maxf')
     else loop n perm1 perm count r' (idx + 1) checksum' maxf'
 
-readInt : IO Int
-readInt = go 0
-  where
-    go : Int -> IO Int
-    go acc = do
-      c <- getChar
-      if isDigit c then go (acc * 10 + cast (ord c - 48)) else pure acc
+readInt : Int -> IO Int
+readInt a = do c <- getChar; if isDigit c then readInt (a * 10 + cast (ord c - 48)) else pure a
 
 main : IO ()
 main = do
-  n <- readInt
+  n <- readInt 0
   let bytes = n `shiftL` 3
   Just perm1 <- newBuffer bytes | Nothing => pure ()
   Just perm <- newBuffer bytes | Nothing => pure ()

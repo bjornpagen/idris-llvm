@@ -250,3 +250,8 @@ public export
 nodePropsNonPureKept nd h with (nodeIsFinNarrow nd)
   _ | True  = Refl
   _ | False = mustKeepCoversNonPure nd.instr h
+
+public export
+data All2 : {0 a, b : Type} -> (0 r : a -> b -> Type) -> List a -> List b -> Type where
+  Nil2  : All2 r [] []
+  Cons2 : {0 x : a} -> {0 y : b} -> r x y -> All2 r xs ys -> All2 r (x :: xs) (y :: ys)

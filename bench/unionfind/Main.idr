@@ -94,17 +94,12 @@ test n = unrestricted $ withVec (cast n) (MkNodeData 0 0) (\s =>
       () = discard s2
   in MkBang v)
 
-readInt : IO Int
-readInt = go 0
-  where
-    go : Int -> IO Int
-    go acc = do
-      c <- getChar
-      if isDigit c then go (acc * 10 + cast (ord c - 48)) else pure acc
+readInt : Int -> IO Int
+readInt a = do c <- getChar; if isDigit c then readInt (a * 10 + cast (ord c - 48)) else pure a
 
 main : IO ()
 main = do
-  n <- readInt
+  n <- readInt 0
   if n < 2
      then putStrLn "Error : input must be greater than 1"
      else putStrLn ("ok " ++ show (test n))

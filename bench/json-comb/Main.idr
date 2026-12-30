@@ -205,11 +205,9 @@ loop s = do
   t <- getLine
   if t == "" then pure s else loop (tally s t)
 
-report : Tally -> IO ()
-report s = do
+main : IO ()
+main = do
+  s <- loop (MkTally 0 0 0 0 0 0)
   putStrLn ("json " ++ show s.jsonLines ++ " size " ++ show s.nodes ++ " sum " ++ show s.jsonSum)
   putStrLn ("expr " ++ show s.exprLines ++ " sum " ++ show s.exprSum)
   putStrLn ("error " ++ show s.errorLines)
-
-main : IO ()
-main = loop (MkTally 0 0 0 0 0 0) >>= report

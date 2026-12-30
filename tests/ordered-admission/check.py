@@ -14,8 +14,7 @@ export RUSTC CARGO_HOME="$toolchain/cargo" RUSTFLAGS=-Dwarnings
 "${RUSTC%/*}/cargo" build -q --release --frozen --manifest-path "$1/Cargo.toml" --target-dir "$2"''',
     "sh", here, work.name], env={**os.environ, "root": str(here.parents[1])}, check=True, timeout=120)
 exe = Path(work.name, "release/controls")
-# 0 requests, 1 closes, and n maps n - 2 rows. Whatever holds the domain,
-# its leaf's own call is refused before it does anything.
+# 0 requests, 1 closes, and n maps n - 2 rows; busy leaf calls are refused.
 busy = {f"busy-{o}-{i}": max(0, o - 2) for o, i in product((0, 3, 5), (0, 1, 2, 3, 5))}
 spec = {
     "zero": "zero ordered width",
@@ -36,9 +35,21 @@ spec = {
     **dict.fromkeys(busy, "ordered domain is busy"),
     **dict.fromkeys(("late-equal", "late-far"), "ordered home outside admitted range"),
 }
+rows = [
+    "overlap overlap 2 2 1", "one physical 1 1 0", "two physical 2 2 1",
+    "zero reject 0 0 0", "no-grant reject 0 2 1", "small-grant reject 1 2 1",
+    "large-grant reject 2 1 0", "equal reject 2 2 2", "far reject 2 2 99",
+    "max reject 2 2 4294967295", "capacity reject 4294967295 4294967295 0",
+    "zero-stack zero-stack 2 2 1", "deny-stack deny-stack 2 2 1", "deny-attach deny-attach 2 2 1",
+    "no-entry no-entry 2 2 1", "no-slot no-slot 2 2 1", "missing-address missing-address 0 1 0",
+    "missing-empty missing-map 0 1 0", "missing-single missing-map 0 1 1", "missing-multi missing-map 0 1 3",
+    "duplicate duplicate 1 1 0", "duplicate-slot duplicate-slot 1 1 0",
+    "late-width bad-call 1 1 0 2 0", "late-zero bad-call 1 1 0 0 0", "late-equal bad-call 1 1 0 1 1",
+    "late-far bad-call 1 1 0 1 99", "late-map bad-map 1 1 0 2 3", "late-empty bad-map 1 1 0 0 0",
+    "after-close after-close 2 2 1", "double-close double-close 1 1 0",
+]
 good = {"one", "two", "overlap"}
 seen = set()
-rows = (here / "cases.txt").read_text().splitlines()
 for row in rows + [f"{name} busy 1 1 0 {name[5]} {name[7]}" for name in busy]:
     name, *args = row.split()
     assert name not in seen
@@ -49,12 +60,10 @@ for row in rows + [f"{name} busy 1 1 0 {name[5]} {name[7]}" for name in busy]:
     lines = run.stdout.splitlines()
     assert lines[0] == f"input {args[0]} grant={args[1]} width={args[2]} greatest={args[3]}", (name, lines)
     expected = []
-    # One primary, one worker at width two. Denied initialization returns
-    # without acquiring a worker-local heap, so there is nothing to detach.
     workers = int(name in ("two", "overlap", "after-close", "deny-attach"))
     detach = workers - int(name == "deny-attach")
     calls, cells = 0, busy.get(name, 0)
-    live = cells + 2 if name in busy else 0  # with the holder's dispatcher and pieces
+    live = cells + 2 if name in busy else 0
     if name in ("one", "two"):
         expected += ["opened", "body", "address home=0 result=37"]
         if name == "two":

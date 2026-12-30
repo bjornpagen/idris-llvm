@@ -665,8 +665,8 @@ data SolutionKind
   = FromHole Nat
   | FromRevision Nat
   | FromSearch
-  | FromGuess
-  | FromDelayed
+  | FromGuess Nat
+  | FromDelayed Nat
 
 -- The creation spine survives a revision. Explicit arguments subsequently
 -- supplied to a function-valued hole are never ambient captures.
@@ -687,7 +687,7 @@ rejectPattern fc env def rhs = case def.fullname of
 
 isGuessKind : SolutionKind -> Bool
 isGuessKind FromSearch = True
-isGuessKind FromGuess = True
+isGuessKind (FromGuess _) = True
 isGuessKind _ = False
 
 isRevisionKind : SolutionKind -> Bool
@@ -699,85 +699,9 @@ matchesKind (FromHole _) (Hole _ Inference) = True
 matchesKind (FromHole _) (Hole _ ImplicitBinder) = True
 matchesKind (FromRevision _) (PMDef (MkPMDefInfo (SolvedHole _) _) _ _) = True
 matchesKind FromSearch (BySearch {}) = True
-matchesKind FromGuess (Guess {}) = True
-matchesKind FromDelayed Delayed = True
+matchesKind (FromGuess _) (Guess {}) = True
+matchesKind (FromDelayed _) Delayed = True
 matchesKind _ _ = False
-
-isOpenUnknownDef : Def -> Bool
-isOpenUnknownDef (Hole {}) = True
-isOpenUnknownDef (BySearch {}) = True
-isOpenUnknownDef (Guess {}) = True
-isOpenUnknownDef Delayed = True
-isOpenUnknownDef _ = False
-
-isSolvedPMDef : Def -> Bool
-isSolvedPMDef (PMDef (MkPMDefInfo (SolvedHole _) _) _ _) = True
-isSolvedPMDef (PMDef (MkPMDefInfo SolvedSearch _) _ _) = True
-isSolvedPMDef (PMDef (MkPMDefInfo NotHole True) _ _) = True
-isSolvedPMDef _ = False
-
--- Compact snapshot of an open unknown read during admission of a ticket that
--- carries deferred obligations: pre-discharge checks exact `slotRev` via
--- `ReadCertificate`; post-discharge permits only open-to-solved transitions
--- whose name, type, quantity, visibility, escape-hatch, and erasure are intact.
-record OpenDepSnap where
-  constructor MkOpenDepSnap
-  openId   : Int
-  openFull : Name
-  openRev  : Int
-  openType : ClosedTerm
-  openRig  : RigCount
-  openVis  : Visibility
-  openEsc  : Bool
-  openEr   : List Bits64
-
-||| Sealed admission capability bound to the exact `(ContextWorld, SolverWorld)`,
-||| solver epoch, target slot revision (`TargetWitness`), and authoritative
-||| `ReadCertificate` recorded when the candidate passed QTT, scope, and cycle checks.
-export
-data SolutionTicket : Type where
-  MkSolutionTicket : (solver : SolverWorld) ->
-                     (admittedEpoch : Int) ->
-                     (target : TargetWitness) ->
-                     (kind : SolutionKind) ->
-                     (pminfo : PMDefInfo) ->
-                     (rhs : ClosedTerm) ->
-                     (aliasOpt : Maybe Int) ->
-                     (obligations : List TypeObligation) ->
-                     (cert : ReadCertificate) ->
-                     (staticReads : List QueryRead) ->
-                     (openDeps : List OpenDepSnap) ->
-                     (directDeps : List Int) ->
-                     SolutionTicket
-
-||| Outcome of attempting to admit a candidate solution into the checked store.
-public export
-data SolveOutcome
-  = Rejected String
-  | Admitted SolutionTicket
-
-||| Extract the world- and revision-bound target witness from an admitted ticket.
-export
-ticketTarget : SolutionTicket -> TargetWitness
-ticketTarget (MkSolutionTicket _ _ tw _ _ _ _ _ _ _ _ _) = tw
-
-||| Extract the authoritative `ReadCertificate` recorded when admitting a ticket.
-export
-ticketCert : SolutionTicket -> ReadCertificate
-ticketCert (MkSolutionTicket _ _ _ _ _ _ _ _ cert _ _ _) = cert
-
-||| Extract the positive and negative reads recorded when admitting a ticket.
-export
-ticketReads : SolutionTicket -> List QueryRead
-ticketReads = certReads . ticketCert
-
-ticketObligations : SolutionTicket -> List TypeObligation
-ticketObligations (MkSolutionTicket _ _ _ _ _ _ _ obs _ _ _ _) = obs
-
-||| Explicitly release an admitted ticket without modifying the store.
-export
-discardTicket : SolutionTicket -> Core ()
-discardTicket _ = pure ()
 
 -- Compact diagnostic summary of a `Core.Core.Error` preserving the actual
 -- innermost diagnostic and source location (`FC`) without `Idris.Error`.
@@ -807,228 +731,23 @@ describeError err =
     body (BadImplicit _ msg) = msg
     body _ = "Solver error"
 
--- Private atomic transaction bracket: commits staged Ctxt writes only when
--- `keepOnOk` is True and the body succeeds; always restores `startCtxt` and
--- `startUST` otherwise so rejected or read-only checks leave zero mutations.
+-- Single-writer atomic transaction bracket: commits staged Ctxt writes only
+-- when the body succeeds; always restores `startCtxt` and `startUST` otherwise.
 transact : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-           (keepOnOk : Bool) -> Core a -> Core (Either Error a)
-transact keepOnOk act = do
+           Core a -> Core (Either Error a)
+transact act = do
   startCtxt <- get Ctxt
   startUST <- get UST
   ignore branch
   res <- catch (Right <$> act) (pure . Left)
   case res of
-       Right v =>
-         if keepOnOk
-            then do commit
-                    pure (Right v)
-            else do put Ctxt startCtxt
-                    put UST startUST
-                    pure (Right v)
-       Left err =>
-         do put Ctxt startCtxt
-            put UST startUST
-            pure (Left err)
-
--- Only ticket-local QTT reads may be repeated after obligations solve
--- a previously opaque metavariable. External observations stay exact.
-forReplay : QueryRead -> QueryRead
-forReplay (ReadDefExcluded ReturnsReducing nm Nothing Nothing vis rev) =
-  ReadDefHit nm Nothing Nothing vis rev
-forReplay r = r
-
--- Partition a `QueryRead` ledger against the base `Defs` (without logging):
--- deduplicate `ReadDefHit`/`ReadDefMiss` and separate local open-unknown reads
--- (which `dischargeObs` may transition from open to solved) from static reads
--- whose exact `slotRev`/origin/digest/visibility must stay unchanged.
-partitionReads : Defs -> List QueryRead -> Core (List QueryRead, List OpenDepSnap)
-partitionReads defs qs = go ({ gamma->readLog := Nothing } defs) NameMap.empty NameMap.empty IntMap.empty [] [] qs
-  where
-    go : Defs -> NameMap () -> NameMap () -> IntMap () ->
-         List QueryRead -> List OpenDepSnap -> List QueryRead ->
-         Core (List QueryRead, List OpenDepSnap)
-    go _ _ _ _ sAcc oAcc [] = pure (reverse sAcc, reverse oAcc)
-    go d seenHits seenMiss seenOpen sAcc oAcc (r :: rest) = case r of
-      ReadDefMiss nm =>
-        if isJust (NameMap.lookup nm seenMiss)
-           then go d seenHits seenMiss seenOpen sAcc oAcc rest
-           else go d seenHits (NameMap.insert nm () seenMiss) seenOpen (r :: sAcc) oAcc rest
-      ReadDefHit nm Nothing Nothing _ rev =>
-        case !(lookupCtxtExactI nm (gamma d)) of
-             Just (idx, gd) =>
-               if isOpenUnknownDef gd.definition
-                  then if isJust (IntMap.lookup idx seenOpen)
-                          then go d seenHits seenMiss seenOpen sAcc oAcc rest
-                          else let snap = MkOpenDepSnap idx gd.fullname rev gd.type gd.multiplicity
-                                            (collapseDefault gd.visibility) gd.isEscapeHatch
-                                            (NatSet.toWords gd.eraseArgs)
-                               in go d seenHits seenMiss (IntMap.insert idx () seenOpen) sAcc (snap :: oAcc) rest
-                  else if isJust (NameMap.lookup nm seenHits)
-                          then go d seenHits seenMiss seenOpen sAcc oAcc rest
-                          else go d (NameMap.insert nm () seenHits) seenMiss seenOpen (r :: sAcc) oAcc rest
-             Nothing =>
-               if isJust (NameMap.lookup nm seenHits)
-                  then go d seenHits seenMiss seenOpen sAcc oAcc rest
-                  else go d (NameMap.insert nm () seenHits) seenMiss seenOpen (r :: sAcc) oAcc rest
-      ReadDefHit nm _ _ _ _ =>
-        if isJust (NameMap.lookup nm seenHits)
-           then go d seenHits seenMiss seenOpen sAcc oAcc rest
-           else go d (NameMap.insert nm () seenHits) seenMiss seenOpen (r :: sAcc) oAcc rest
-      _ => go d seenHits seenMiss seenOpen (r :: sAcc) oAcc rest
-
-checkOpenDeps : Defs -> List OpenDepSnap -> Core (Either String ())
-checkOpenDeps defs = go (gamma ({ gamma->readLog := Nothing } defs))
-  where
-    go : Context -> List OpenDepSnap -> Core (Either String ())
-    go _ [] = pure (Right ())
-    go gam (snap :: rest) =
-      if slotRevision snap.openId gam == snap.openRev
-         then go gam rest
-         else do
-           Just cur <- lookupCtxtExactById snap.openId gam
-             | Nothing => pure (Left ("Admitted open dependency vanished: " ++ show snap.openFull))
-           let ok = isSolvedPMDef cur.definition
-                 && cur.fullname == snap.openFull
-                 && eqTerm cur.type snap.openType
-                 && cur.multiplicity == snap.openRig
-                 && collapseDefault cur.visibility == snap.openVis
-                 && cur.isEscapeHatch == snap.openEsc
-                 && NatSet.toWords cur.eraseArgs == snap.openEr
-           if ok
-              then go gam rest
-              else pure (Left ("Admitted open dependency mutated incompatibly during obligation discharge: " ++ show snap.openFull))
-
--- Shared 3-color DFS over `base_edges ∪ overrides`: `visiting` catches union
--- cycles; `done` avoids revisiting shared acyclic subgraphs.
-checkUnionAcyclic : Defs -> IntMap (List Int) -> List Int -> Core (Either String ())
-checkUnionAcyclic defs ov targets =
-  map (const ()) <$> dfsList ({ gamma->readLog := Nothing } defs) IntMap.empty IntMap.empty targets
-  where
-    edgesOf : Defs -> Int -> Core (List Int)
-    edgesOf d i =
-      case IntMap.lookup i ov of
-           Just ds => pure ds
-           Nothing => case !(lookupDefExact (Resolved i) (gamma d)) of
-                           Just (PMDef _ _ body) =>
-                             walkTree body $ \leaf, tree => case tree of
-                               STerm _ x => IntMap.keys . termMetas IntMap.empty <$> leafTerm leaf x
-                               _ => pure []
-                           Just (Guess tm _ _) =>
-                             pure (IntMap.keys (termMetas IntMap.empty tm))
-                           _ => pure []
-
-    mutual
-      dfsList : Defs -> IntMap () -> IntMap () -> List Int -> Core (Either String (IntMap ()))
-      dfsList _ _ done [] = pure (Right done)
-      dfsList d visiting done (x :: xs) = do
-        Right done' <- dfsNode d visiting done x
-          | Left err => pure (Left err)
-        dfsList d visiting done' xs
-
-      dfsNode : Defs -> IntMap () -> IntMap () -> Int -> Core (Either String (IntMap ()))
-      dfsNode d visiting done i =
-        if isJust (IntMap.lookup i visiting)
-           then pure (Left ("Mutual cycle detected in group delta at meta " ++ show i))
-           else if isJust (IntMap.lookup i done)
-                   then pure (Right done)
-                   else do
-                     nexts <- edgesOf d i
-                     Right done' <- dfsList d (IntMap.insert i () visiting) done nexts
-                       | Left err => pure (Left err)
-                     pure (Right (IntMap.insert i () done'))
-
--- Single-pass ticket verification and override construction: validates
--- `(SolverWorld, ContextWorld)`, optional base epoch, unique target IDs,
--- `noSolve`, live `TargetWitness` revision, kind match, and read assumptions.
-prepareTickets : Defs -> UState -> Maybe Int -> (postDischarge : Bool) ->
-                 IntMap (List Int) -> List SolutionTicket ->
-                 Core (Either String (List (SolutionTicket, GlobalDef), IntMap (List Int)))
-prepareTickets _ _ _ _ ov [] = pure (Right ([], ov))
-prepareTickets defs ust mEpoch postDischarge ov
-               (t@(MkSolutionTicket sw ep tw kind _ _ _ _ cert sReads oDeps depsΔ) :: ts) = do
-  let tid = witnessTargetId tw
-      defsNoLog = { gamma->readLog := Nothing } defs
-  True <- matchesSolverWorld ust sw
-    | False => pure (Left ("Cross-solver solution ticket rejected at meta " ++ show tid))
-  if maybe False (ep /=) mEpoch
-     then pure (Left ("Stale solution ticket epoch at meta " ++ show tid))
-     else if isJust (IntMap.lookup tid ov)
-             then pure (Left ("Duplicate solution ticket targetId: " ++ show tid))
-             else if tid < defs.gamma.firstEntry || isNoSolve tid ust
-                     then pure (Left ("Target metavariable is not assignable: " ++ show tid))
-                     else do
-                       Right cur <- verifyTarget tw (gamma defsNoLog)
-                         | Left err => pure (Left err)
-                       if not (matchesKind kind cur.definition)
-                          then pure (Left ("Target metavariable state does not match ticket kind: " ++ show tid))
-                          else do
-                            readsOk <- if not postDischarge
-                                          then validateReadCert defs cert
-                                          else do
-                                            True <- sameContextWorld (certWorld cert) defs.gamma.world
-                                              | False => pure (Left "Cross-world read certificate rejected")
-                                            Right () <- validateGroupReads defs sReads
-                                              | Left err => pure (Left err)
-                                            checkOpenDeps defsNoLog oDeps
-                            case readsOk of
-                                 Left err => pure (Left err)
-                                 Right () => do
-                                   Right (rest, ov') <- prepareTickets defs ust mEpoch postDischarge
-                                                          (IntMap.insert tid depsΔ ov) ts
-                                     | Left err => pure (Left err)
-                                   pure (Right ((t, cur) :: rest, ov'))
-
-validatePrepared : Defs -> UState -> Maybe Int -> (postDischarge : Bool) ->
-                   Maybe ReadCertificate ->
-                   Maybe (ContextWorld, List QueryRead, List OpenDepSnap) ->
-                   List SolutionTicket ->
-                   Core (Either String (List (SolutionTicket, GlobalDef)))
-validatePrepared defs ust mEpoch postDischarge extraCert extraPost tickets = do
-  Right () <- checkExtra
-    | Left err => pure (Left err)
-  Right (pairs, ov) <- prepareTickets defs ust mEpoch postDischarge IntMap.empty tickets
-    | Left err => pure (Left err)
-  Right () <- checkUnionAcyclic defs ov (map (witnessTargetId . ticketTarget) tickets)
-    | Left err => pure (Left err)
-  pure (Right pairs)
-  where
-    checkExtra : Core (Either String ())
-    checkExtra = case (postDischarge, extraCert, extraPost) of
-      (False, Just ec, _) => validateReadCert defs ec
-      (True, _, Just (w, sReads, oDeps)) => do
-        True <- sameContextWorld w defs.gamma.world
-          | False => pure (Left "Cross-world read certificate rejected")
-        Right () <- validateGroupReads defs sReads
-          | Left err => pure (Left err)
-        checkOpenDeps defs oDeps
-      _ => pure (Right ())
-
-applyPairs : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-             Defs -> List (SolutionTicket, GlobalDef) -> Core ()
-applyPairs defs pairs = do
-  let targetSet = foldl (\m, (t, _) => IntMap.insert (witnessTargetId (ticketTarget t)) () m)
-                        IntMap.empty pairs
-  let clearFrontiers = any (\(MkSolutionTicket _ _ tw kind _ _ _ _ _ _ _ _, _) =>
-                              isJust (IntMap.lookup (witnessTargetId tw) defs.frontiers) || isRevisionKind kind) pairs
-  traverse_ writeOne pairs
-  when clearFrontiers $ update Ctxt { frontiers := IntMap.empty }
-  traverse_ (settleOne targetSet) pairs
-  where
-    writeOne : (SolutionTicket, GlobalDef) -> Core ()
-    writeOne (MkSolutionTicket _ _ tw _ pminfo rhs _ _ _ _ _ _, cur) =
-      ignore $ addDef (Resolved (witnessTargetId tw))
-        ({ definition := PMDef pminfo Scope.empty (LiveBody (STerm 0 rhs) []) } cur)
-
-    settleOne : IntMap () -> (SolutionTicket, GlobalDef) -> Core ()
-    settleOne targetSet (MkSolutionTicket _ _ tw kind _ _ aliasOpt _ _ _ _ _, _) =
-      let tid = witnessTargetId tw in
-      if isGuessKind kind
-         then removeGuess tid
-         else case aliasOpt of
-                   Just v => if isJust (IntMap.lookup v targetSet)
-                                then removeHole tid
-                                else aliasHole tid v
-                   Nothing => removeHole tid
+       Right v => do
+         commit
+         pure (Right v)
+       Left err => do
+         put Ctxt startCtxt
+         put UST startUST
+         pure (Left err)
 
 aliasableDef : GlobalDef -> Bool
 aliasableDef def
@@ -1079,6 +798,12 @@ data DemandMode = Ordinary | LazyAware
 isPatName : Name -> Bool
 isPatName (PV {}) = True
 isPatName _ = False
+
+data AdmitResult = Admitted | Rejected String
+
+isAdmitted : AdmitResult -> Bool
+isAdmitted Admitted = True
+isAdmitted (Rejected _) = False
 
 oriented : Sides -> a -> a -> (a, a)
 oriented InOrder x y = (x, y)
@@ -1867,80 +1592,58 @@ mutual
         ambient = case kind of
                     FromHole n => n
                     FromRevision n => n
-                    _ => fromMaybe 0 (IntMap.lookup mref ust.ambientVars)
+                    FromGuess n => n
+                    FromDelayed n => n
+                    FromSearch => fromMaybe 0 (IntMap.lookup mref ust.ambientVars)
     in checkSolutionQTT loc rig ambient rhs gd.type
 
-  -- Single QTT/scope/cycle admission gate for EVERY solved definition writer.
-  -- Read-only: captures `(TargetWitness, ReadCertificate, SolverWorld)` at
-  -- the exact base revision; subordinate unification obligations are checked
-  -- inside `transact False` (with `readLog := Nothing`) so pre-trial epoch,
-  -- revisions, Ctxt, and UST are never mutated on either `Rejected` or `Admitted`.
-  admitClosedSolution : {auto c : Ref Ctxt Defs} ->
-                        {auto u : Ref UST UState} ->
-                        FC -> Int -> SolutionKind -> ClosedTerm ->
-                        Maybe Int -> Core SolveOutcome
-  admitClosedSolution loc mref kind rhs aliasCand = do
+  -- Single-writer QTT/scope/cycle admission and atomic commit gate for
+  -- every solved definition writer. Checks QTT outside `transact` so the
+  -- common empty-obligation path skips staging; only deferred obligations
+  -- enter `transact` and re-check QTT if the target type changed.
+  admitAndCommit : {auto c : Ref Ctxt Defs} ->
+                   {auto u : Ref UST UState} ->
+                   FC -> Int -> SolutionKind -> ClosedTerm ->
+                   Maybe Int -> Core AdmitResult
+  admitAndCommit loc mref kind rhs aliasCand = do
     defs <- get Ctxt
     ust <- get UST
     if mref < defs.gamma.firstEntry || isNoSolve mref ust
        then pure (Rejected "Target metavariable is not assignable")
        else do
-         Just (tw, mdef) <- captureTarget mref (gamma ({ gamma->readLog := Nothing } defs))
+         Just mdef <- lookupCtxtExactById mref (gamma defs)
            | Nothing => pure (Rejected "Target metavariable not found")
          if not (matchesKind kind mdef.definition)
             then pure (Rejected "Target metavariable state does not match writer kind")
             else do
-              (checkRes, rawCert) <- withReadCert $ \_ => do
-                deps <- unknownsOf SolutionGraph rhs
-                if isJust (IntMap.lookup mref deps)
-                   then pure (Left "Cyclic metavariable solution")
-                   else do
-                     qttRes <- catch (Right <$> ticketQTT loc ust mref kind rhs mdef) (pure . Left)
-                     case qttRes of
-                          Left err => pure (Left (describeError err))
-                          Right obs => do
-                            defsNow <- get Ctxt
-                            aliasOpt <- case (kind, aliasCand) of
-                                             (FromHole _, Just v) => resolveAlias defsNow v
-                                             (FromRevision _, Just v) => resolveAlias defsNow v
-                                             _ => pure Nothing
-                            pure (Right (deps, obs, aliasOpt))
-              case checkRes of
-                   Left msg => pure (Rejected msg)
-                   Right (deps, obs, aliasOpt) => do
-                     feas <- case obs of
-                                  [] => pure (Right ())
-                                  _ => transact False $ do
-                                         update Ctxt { gamma->readLog := Nothing }
-                                         dischargeObs obs
-                                         Right postDef <- verifyTarget tw (gamma !(get Ctxt))
-                                           | Left err => throw (GenericMsg loc err)
-                                         unless (matchesKind kind postDef.definition) $
-                                           throw (GenericMsg loc "Target metavariable state changed during obligation check")
-                                         depsPost <- unknownsOf SolutionGraph rhs
-                                         when (isJust (IntMap.lookup mref depsPost)) $
-                                           throw (GenericMsg loc "Cyclic metavariable solution after obligation check")
-                     case feas of
-                          Left err => pure (Rejected (describeError err))
-                          Right () => do
-                            defsBase <- get Ctxt
-                            sw <- currentSolverWorld
-                            (staticReads, openDeps) <- if null obs
-                                                          then pure (certReads rawCert, the (List OpenDepSnap) [])
-                                                          else partitionReads defsBase (map forReplay (certReads rawCert))
-                            let holeInfo : PMDefInfo =
-                                  let transparent = case solutionReduction rhs of
-                                                         ReduceInline => not (isUserName mdef.fullname)
-                                                         KeepShared => False
-                                  in MkPMDefInfo (SolvedHole (captures mdef.definition)) transparent
-                            let pminfo = case kind of
-                                              FromHole _ => holeInfo
-                                              FromRevision _ => holeInfo
-                                              FromSearch => MkPMDefInfo SolvedSearch False
-                                              FromGuess => MkPMDefInfo NotHole True
-                                              FromDelayed => MkPMDefInfo NotHole True
-                            let depsΔ = IntMap.keys (termMetas IntMap.empty rhs)
-                            pure (Admitted (MkSolutionTicket sw ust.epoch tw kind pminfo rhs aliasOpt obs rawCert staticReads openDeps depsΔ))
+              deps <- unknownsOf SolutionGraph rhs
+              if isJust (IntMap.lookup mref deps)
+                 then pure (Rejected "Cyclic metavariable solution")
+                 else do
+                   qttRes <- catch (Right <$> ticketQTT loc ust mref kind rhs mdef) (pure . Left)
+                   case qttRes of
+                     Left err => pure (Rejected (describeError err))
+                     Right [] => do
+                       commitWrite defs mdef
+                       pure Admitted
+                     Right obs@(_ :: _) => do
+                       res <- transact $ do
+                         dischargeObs obs
+                         defsPost <- get Ctxt
+                         Just postDef <- lookupCtxtExactById mref (gamma defsPost)
+                           | Nothing => throw (GenericMsg loc "Target metavariable vanished during obligation check")
+                         unless (matchesKind kind postDef.definition) $
+                           throw (GenericMsg loc "Target metavariable state changed during obligation check")
+                         depsPost <- unknownsOf SolutionGraph rhs
+                         when (isJust (IntMap.lookup mref depsPost)) $
+                           throw (GenericMsg loc "Cyclic metavariable solution after obligation check")
+                         when (postDef.type /= mdef.type) $ do
+                           ustPost <- get UST
+                           [] <- ticketQTT loc ustPost mref kind rhs postDef
+                             | _ => throw (GenericMsg loc "Unresolved type after solution discharge")
+                           pure ()
+                         commitWrite defsPost postDef
+                       pure (either (Rejected . describeError) (const Admitted) res)
     where
       resolveAlias : Defs -> Int -> Core (Maybe Int)
       resolveAlias d v =
@@ -1950,75 +1653,34 @@ mutual
                      Just vdef => pure (if aliasableDef vdef then Just v else Nothing)
                      Nothing => pure Nothing
 
-  ||| Read-only single-decision validator for a group of admitted solution
-  ||| tickets (and optional caller `ReadCertificate`).
-  export
-  validateTicketGroup : {auto c : Ref Ctxt Defs} ->
-                        {auto u : Ref UST UState} ->
-                        Maybe ReadCertificate -> List SolutionTicket -> Core (Either String ())
-  validateTicketGroup extraCert tickets = do
-    defs <- get Ctxt
-    ust <- get UST
-    map (const ()) <$> validatePrepared defs ust (Just ust.epoch) False extraCert Nothing tickets
-
-  ||| Atomically validate and commit a group of admitted solution tickets
-  ||| (and optional caller `ReadCertificate`) against one base `(ContextWorld, SolverWorld)`
-  ||| and epoch. Each ticket's own `TargetWitness` and `ReadCertificate` are always
-  ||| verified even when `extraCert` is `Nothing`; applies all or none.
-  export
-  commitTicketGroup : {auto c : Ref Ctxt Defs} ->
-                      {auto u : Ref UST UState} ->
-                      Maybe ReadCertificate -> List SolutionTicket -> Core (Either String ())
-  commitTicketGroup extraCert tickets = do
-    defs <- get Ctxt
-    ust <- get UST
-    Right pairs <- validatePrepared defs ust (Just ust.epoch) False extraCert Nothing tickets
-      | Left err => pure (Left err)
-    let allObs = concatMap ticketObligations tickets
-    case allObs of
-         [] => do unless (null pairs) (applyPairs defs pairs)
-                  pure (Right ())
-         _ => do
-           extraPost <- case extraCert of
-                             Nothing => pure Nothing
-                             Just ec => do
-                               (sr, od) <- partitionReads defs (certReads ec)
-                               pure (Just (certWorld ec, sr, od))
-           res <- transact True $ do
-             dischargeObs allObs
-             defs' <- get Ctxt
-             ust' <- get UST
-             Right pairs' <- validatePrepared defs' ust' Nothing True extraCert extraPost tickets
-               | Left err => throw (GenericMsg EmptyFC err)
-             traverse_ (replay defs' ust) pairs'
-             unless (null pairs') (applyPairs defs' pairs')
-           pure (either (Left . describeError) Right res)
-
-    where
-      replay : Defs -> UState -> (SolutionTicket, GlobalDef) -> Core ()
-      replay defs ust (t@(MkSolutionTicket _ _ tw kind _ rhs _ _ _ _ _ _), gd) =
-        when (any changed (ticketReads t)) $ do
-          [] <- ticketQTT gd.location ust (witnessTargetId tw) kind rhs gd
-            | _ => throw (GenericMsg gd.location "Unresolved type after solution discharge")
-          pure ()
-        where
-          changed : QueryRead -> Bool
-          changed (ReadDefExcluded ReturnsReducing nm Nothing Nothing _ rev) =
-            maybe True (\i => slotRevision i defs.gamma /= rev) (getNameID nm defs.gamma)
-          changed _ = False
-
-  ||| Commit a single admitted ticket iff its `(ContextWorld, SolverWorld)`,
-  ||| solver epoch, `noSolve` status, target revision/kind, read certificate,
-  ||| and any deferred obligations all pass.
-  export
-  commitTicket : {auto c : Ref Ctxt Defs} ->
-                 {auto u : Ref UST UState} ->
-                 SolutionTicket -> Core Bool
-  commitTicket t = either (const False) (const True) <$> commitTicketGroup Nothing [t]
+      commitWrite : Defs -> GlobalDef -> Core ()
+      commitWrite defsNow cur = do
+        aliasOpt <- case (kind, aliasCand) of
+                         (FromHole _, Just v) => resolveAlias defsNow v
+                         (FromRevision _, Just v) => resolveAlias defsNow v
+                         _ => pure Nothing
+        let holeInfo : PMDefInfo =
+              let transparent = case solutionReduction rhs of
+                                     ReduceInline => not (isUserName cur.fullname)
+                                     KeepShared => False
+              in MkPMDefInfo (SolvedHole (captures cur.definition)) transparent
+        let pminfo = case kind of
+                          FromHole _ => holeInfo
+                          FromRevision _ => holeInfo
+                          FromSearch => MkPMDefInfo SolvedSearch False
+                          FromGuess _ => MkPMDefInfo NotHole True
+                          FromDelayed _ => MkPMDefInfo NotHole True
+        ignore $ addDef (Resolved mref)
+          ({ definition := PMDef pminfo Scope.empty (LiveBody (STerm 0 rhs) []) } cur)
+        when (isJust (IntMap.lookup mref defsNow.frontiers) || isRevisionKind kind) $
+          update Ctxt { frontiers := IntMap.empty }
+        if isGuessKind kind
+           then removeGuess mref
+           else maybe (removeHole mref) (aliasHole mref) aliasOpt
 
   projectSolution : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
                     {vars : Scope} -> FC -> (mref : Int) -> Nat -> GlobalDef ->
-                    SpineProj vars -> Term vars -> Core SolveOutcome
+                    SpineProj vars -> Term vars -> Core AdmitResult
   projectSolution loc mref num def proj tm = do
     let arity = projArity proj
     dots <- isJust . openDots <$> get UST
@@ -2028,7 +1690,7 @@ mutual
     let alias = case (arity == num, getFn tm) of
                      (True, Meta _ _ v _) => Just v
                      _ => Nothing
-    admitClosedSolution loc mref (solutionFor def (min num (captures def.definition))) rhs alias
+    admitAndCommit loc mref (solutionFor def (min num (captures def.definition))) rhs alias
 
   tryInstantiate : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
                    {vars : Scope} -> FC -> Env Term vars -> (mref : Int) ->
@@ -2036,11 +1698,11 @@ mutual
   tryInstantiate loc env mref num (LocalMeta def _) proj tm = do
     rejectPattern loc env def tm
     logTerm "unify.instantiate" 5 ("Instantiating " ++ show def.fullname) tm
-    Admitted ticket <- projectSolution loc mref num def proj tm
+    Admitted <- projectSolution loc mref num def proj tm
       | Rejected msg => do
           log "unify.instantiate" 5 ("Rejected solution for " ++ show def.fullname ++ ": " ++ msg)
           pure False
-    commitTicket ticket
+    pure True
 
   export
   Unify NF where
@@ -2056,64 +1718,54 @@ mutual
   Unify Closure where
     unify = unifyClosureB []
 
-||| Single ticketed publication entry for delayed elaborators.
+||| Single publication entry for delayed elaborators.
 export
 publishDelayedSolution : {auto c : Ref Ctxt Defs} ->
                          {auto u : Ref UST UState} ->
-                         FC -> Int -> ClosedTerm -> Core Bool
-publishDelayedSolution fc hid rhs = do
-  Admitted ticket <- admitClosedSolution fc hid FromDelayed rhs Nothing
+                         FC -> Int -> Nat -> ClosedTerm -> Core Bool
+publishDelayedSolution fc hid amb rhs = do
+  Admitted <- admitAndCommit fc hid (FromDelayed amb) rhs Nothing
     | Rejected msg => throw (GenericMsg fc msg)
-  commitTicket ticket
+  pure True
 
-||| Single ticketed publication entry for hole-to-hole aliases (e.g. literal
+||| Single publication entry for hole-to-hole aliases (e.g. literal
 ||| pattern own-holes joined back to clause holes).
 export
 publishHoleAlias : {auto c : Ref Ctxt Defs} ->
                    {auto u : Ref UST UState} ->
                    FC -> (idx : Int) -> (targetName : Name) -> (targetIdx : Int) ->
                    Core Bool
-publishHoleAlias fc idx n targetIdx = do
-  Admitted ticket <- admitClosedSolution fc idx (FromHole 0) (Meta fc n targetIdx []) (Just targetIdx)
-    | Rejected _ => pure False
-  commitTicket ticket
+publishHoleAlias fc idx n targetIdx =
+  isAdmitted <$>
+    admitAndCommit fc idx (FromHole 0) (Meta fc n targetIdx []) (Just targetIdx)
 
 data SolutionEdit = FillHole | Revise
 
 -- Retain the exact argument its elaborator checked, including as-patterns.
-admitEdit : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-            SolutionEdit -> Env Term vars -> Term vars -> Term vars -> Core SolveOutcome
-admitEdit edit env (Meta fc _ i args) rhs = do
-  defs <- get Ctxt
-  Just (LocalMeta def _) <- assignment defs.gamma i
-    | Nothing => pure (Rejected "Target is not assignable")
-  case (edit, def.definition) of
-    (FillHole, PMDef {}) => pure (Rejected "Target is not an open hole")
-    _ => do
-      rejectPattern fc env def rhs
-      let Just proj = patternEnvTm args | Nothing => pure (Rejected "Non-pattern metavariable spine")
-      if inDomain proj rhs then projectSolution fc i (projArity proj) def proj rhs else do
-        -- Only the original complete argument spine can use a refinement.
-        -- Keep its equation on both sides of the typing judgement.
-        let Just ty = inEnv env def.type | Nothing => pure (Rejected "Solution escapes metavariable domain")
-        let True = length args == captures def.definition && def.type == abstractEnvType fc env ty &&
-                   args == getArgs (applyTo fc (Ref fc Func (Resolved i)) env)
-          | False => pure (Rejected "Solution escapes metavariable domain")
-        body <- if isJust (openDots !(get UST)) then pure rhs else undotted rhs
-        admitClosedSolution fc i (solutionFor def (length env)) (mkConstant fc env body) Nothing
-admitEdit _ _ _ _ = pure (Rejected "Target is not a metavariable")
-
-export
-admitSolution : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-                Env Term vars -> Term vars -> Term vars -> Core SolveOutcome
-admitSolution = admitEdit FillHole
-
 writeSolution : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
                 SolutionEdit -> Env Term vars -> Term vars -> Term vars -> Core Bool
 writeSolution FillHole env (Erased _ (Dotted mv)) rhs = writeSolution FillHole env mv rhs
-writeSolution edit env mv rhs = do
-  Admitted ticket <- admitEdit edit env mv rhs | Rejected _ => pure False
-  commitTicket ticket
+writeSolution edit env (Meta fc _ i args) rhs = do
+  defs <- get Ctxt
+  Just (LocalMeta def _) <- assignment defs.gamma i
+    | Nothing => pure False
+  case (edit, def.definition) of
+    (FillHole, PMDef {}) => pure False
+    _ => do
+      rejectPattern fc env def rhs
+      let Just proj = patternEnvTm args | Nothing => pure False
+      res <- if inDomain proj rhs then projectSolution fc i (projArity proj) def proj rhs else do
+        -- Only the original complete argument spine can use a refinement.
+        -- Keep its equation on both sides of the typing judgement.
+        let Just ty = inEnvDropLets env def.type | Nothing => pure (Rejected "Solution escapes metavariable domain")
+        let True = length args == captures def.definition && def.type == abstractEnvTypePruned fc env ty &&
+                   args == getArgs (applyTo fc (Ref fc Func (Resolved i)) env)
+          | False => pure (Rejected "Solution escapes metavariable domain")
+        body <- if isJust (openDots !(get UST)) then pure rhs else undotted rhs
+        let (closedBody, amb) = mkConstantCount fc env body
+        admitAndCommit fc i (solutionFor def amb) closedBody Nothing
+      pure (isAdmitted res)
+writeSolution _ _ _ _ = pure False
 
 -- Replace an inferred solution with the checked argument after unification.
 export
@@ -2213,9 +1865,9 @@ retryGuess mode smode (hid, (loc, hname))
                           Gave (Found tm) end =>
                             do adopt [] end
                                logTermNF "unify.retry" 5 ("Solved " ++ show hname) Env.empty tm
-                               Admitted ticket <- admitClosedSolution loc hid FromSearch tm Nothing
+                               Admitted <- admitAndCommit loc hid FromSearch tm Nothing
                                  | Rejected msg => failed rig def (GenericMsg loc ("Rejected search solution: " ++ msg))
-                               commitTicket ticket
+                               pure True
                           -- Here, where the search is retried or refused, a
                           -- repeat is the failure it stands for.
                           Gave (Repeated r) _ => failed rig def
@@ -2233,22 +1885,20 @@ retryGuess mode smode (hid, (loc, hname))
                     case constraints cs of
                          Nothing =>
                            do logTerm "unify.retry" 5 ("Resolved " ++ show hname) tm'
-                              Admitted ticket <- admitClosedSolution loc hid FromGuess tm' Nothing
+                              Admitted <- admitAndCommit loc hid (FromGuess envb) tm' Nothing
                                 | Rejected msg => case smode of
                                     LastChance => throw (GenericMsg loc ("Rejected guess solution: " ++ msg))
                                     _ => do
-                                      when (tm' /= tm) $ do
+                                      when (tm' /= tm) $
                                         ignore $ addDef (Resolved hid) ({ definition := Guess tm' envb [] } def)
-                                        bumpEpoch
                                       u1 <- unknownsOf WithTypeDeps tm'
                                       u2 <- unknownsOf WithTypeDeps def.type
                                       waitOn hid (IntMap.mergeLeft u1 u2)
                                       pure False
-                              commitTicket ticket
+                              pure True
                          Just newcs =>
                            do let cids = postponedIds newcs
                               ignore $ addDef (Resolved hid) ({ definition := Guess tm' envb cids } def)
-                              bumpEpoch
                               let made = holesSolved cs || scAfter /= scBefore
                               unless made $ waitGuess cids
                               pure made
@@ -2267,9 +1917,11 @@ retryGuess mode smode (hid, (loc, hname))
     peelLazy : {vars : _} -> Defs -> AddLazy -> Nat -> Env Term vars ->
                Term vars -> Term vars -> Core (Term vars)
     peelLazy _ NoLazy _ _ tm _ = pure tm
+    peelLazy defs act k env tm (Bind _ _ (Let _ _ v _) tysc)
+        = peelLazy defs act k env tm (subst v tysc)
+    peelLazy defs act (S k) env (Bind fc n b@(Let {}) sc) ty
+        = Bind fc n b <$> peelLazy defs act k (extend n b env) sc (weaken ty)
     peelLazy defs act (S k) env (Bind fc n b sc) (Bind _ _ pb@(Pi {}) tysc)
-        = Bind fc n b <$> peelLazy defs act k (extend n pb env) sc (compatTerm (Ext Pre) tysc)
-    peelLazy defs act (S k) env (Bind fc n b sc) (Bind _ _ pb@(Let {}) tysc)
         = Bind fc n b <$> peelLazy defs act k (extend n pb env) sc (compatTerm (Ext Pre) tysc)
     peelLazy defs act (S k) env (Bind fc n b sc) ty
         = case act of
@@ -2440,7 +2092,6 @@ giveUpConstraints
     = do ust <- get UST
          traverse_ constraintToHole (IntMap.toList (allGuesses (guesses ust)))
          clearGuesses
-         bumpEpoch
   where
     constraintToHole : (Int, (FC, Name)) -> Core ()
     constraintToHole (hid, (_, _))

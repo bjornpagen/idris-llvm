@@ -19,7 +19,7 @@ record Options where
 
 export
 defaults : Options
-defaults = Settings "all" [] ["idris-llvm","c","rust"] 1 3 1 5 600 300 300
+defaults = Settings "all" [] ["idris-llvm","c"] 1 3 1 5 600 300 300
                     "build/bench" "" Nothing Nothing
 
 -- Inventory is independent of local files. A missing executable or input
@@ -83,8 +83,8 @@ set o "--build-dir" s = Right ({work := s} o)
 set o "--suite" s = Right ({suite := s} o)
 set o "--compilers" s =
   let cs = nub (map trim (forget (split (== ',') s))) in
-  if all (\c => elem c ["idris-llvm","c","rust","chez"]) cs
-     then Right ({compilers := cs} o) else Left "expected idris-llvm,c,rust,chez"
+  if all (\c => elem c ["idris-llvm","c","chez"]) cs
+     then Right ({compilers := cs} o) else Left "expected idris-llvm,c,chez"
 set o flag s = do
   Just n <- pure (parsePositive {a=Nat} s) | _ => Left ("invalid " ++ flag)
   when (n == 0 && not (elem flag ["--warmups","--chez-timeout"])) (Left (flag ++ " must be positive"))

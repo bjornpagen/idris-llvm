@@ -3,11 +3,11 @@
 package fuzz-stateful
 version = 0.1.0
 
-brief = "Linear.ST and Linear.Hash command sequences against pure models"
+brief = "Linear.ST command sequences against pure models"
 authors = "Bjorn Pagen"
 license = "0BSD"
 
-depends = base, contrib, test, idris-test, idris-linear, idris-array, idris-hash
+depends = base, contrib, test, idris-test, idris-linear, idris-array
 
 main = FuzzMain
 executable = fuzz-stateful

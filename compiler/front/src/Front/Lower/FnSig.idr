@@ -46,25 +46,16 @@ alreadyBound : RtArg -> Bool
 alreadyBound (RtVal {}) = True
 alreadyBound (RtExpr {}) = False
 
-||| Evaluate arguments with erased `RtArgListEnd` proof, each at its lowered parameter type.
-public export
-lowerRtArgListProof : {0 world : CheckedWorld} -> LowerCallbacks world -> FC ->
-                      (args : List RtArg) -> (tys : List Ty) -> (b : FnBuilder) ->
-                      LowerM {world} (Subset (List UOpId, FnBuilder) (\out => RtArgListEnd world args tys b out))
-lowerRtArgListProof _ _ [] [] b = ok (Element ([], b) RtArgsNil)
-lowerRtArgListProof cb fc (RtVal u :: args) (ty :: tys) b =
-  bindL (lowerRtArgListProof cb fc args tys b) $ \(Element (us, bEnd) tlOk) =>
-    ok (Element (u :: us, bEnd) (RtArgsVal tlOk))
-lowerRtArgListProof cb fc (RtExpr env tm :: args) (ty :: tys) b =
-  bindL (cb.lowerExprP fc env tm ty b) $ \(Element (u, b1) hdOk) =>
-  bindL (lowerRtArgListProof cb fc args tys b1) $ \(Element (us, bEnd) tlOk) =>
-    ok (Element (u :: us, bEnd) (RtArgsExpr hdOk tlOk))
-lowerRtArgListProof _ _ _ _ b = failE (ErrInternal (builderFnName b) Misfit)
-
 ||| Evaluate arguments, each at the type its parameter was lowered to.
 public export
 lowerRtArgList : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> List RtArg -> List Ty -> FnBuilder -> LowerM {world} (List UOpId, FnBuilder)
-lowerRtArgList cb fc args tys b = map (\(Element out _) => out) <$> lowerRtArgListProof cb fc args tys b
+lowerRtArgList _ _ [] [] b = ok ([], b)
+lowerRtArgList cb fc (RtVal u :: args) (_ :: tys) b =
+  bindL (lowerRtArgList cb fc args tys b) $ \(us, bEnd) => ok (u :: us, bEnd)
+lowerRtArgList cb fc (RtExpr env tm :: args) (ty :: tys) b =
+  bindL (cb.lowerExpr fc env tm ty b) $ \(u, b1) =>
+  bindL (lowerRtArgList cb fc args tys b1) $ \(us, bEnd) => ok (u :: us, bEnd)
+lowerRtArgList _ _ _ _ b = failE (ErrInternal (builderFnName b) Misfit)
 
 -- Each source parameter consumes zero, one, or a whole environment of
 -- runtime arguments via the single `Front.Builder.bindFormals` decoder.
@@ -1052,42 +1043,31 @@ unusedCapture (Just def) remaining@(S (S _)) = do
 unusedCapture _ _ = pure False
 
 public export
-record ProjectedBody {0 args : Scope} (0 source : Body args) where
+record ProjectedBody where
   constructor MkProjectedBody
-  pmArgs      : Scope
-  0 thin      : Thin pmArgs args
-  0 rawTree   : CaseTree args
-  projTree    : CaseTree pmArgs
-  fnTy        : ClosedTerm
-  pClasses    : List ParamClass
-  0 rawProof  : TreeOf source rawTree
-  0 projProof : ProjectedTree thin rawTree projTree
+  pmArgs   : Scope
+  projTree : CaseTree pmArgs
+  fnTy     : ClosedTerm
+  pClasses : List ParamClass
 
 export
 projectBody : FC -> (args : Scope) -> ClosedTerm -> (source : Body args) -> List ParamClass ->
-              LowerM (ProjectedBody source)
+              LowerM ProjectedBody
 projectBody fc args ty source ps = do
-  Element rawTree rawPrf <- readTreeOf source
+  rawTree <- treeOf source
   let absent = \case PUnbound => True; _ => False
   if not (any absent ps)
-    then ok (MkProjectedBody args Refl rawTree rawTree ty ps rawPrf KeepTree)
+    then ok (MkProjectedBody args rawTree ty ps)
     else do
       let (ys ** th) = omitSlots args (map absent ps)
       Just ty' <- pure (smallerType th ty) | Nothing => pure mismatch
-      pure (finish ys th rawTree ty' ps rawPrf)
+      case smallerTree th rawTree of
+        Nothing => pure mismatch
+        Just projTree => ok (MkProjectedBody ys projTree ty' (filter (\case PUnbound => False; _ => True) ps))
   where
     mismatch : Either FrontErr a
     mismatch = Left (refuse RefType fc "inconsistent scope for a lifted environment"
                        "preserve the complete scope of all lifted uses")
-
-    finish : (ys : Scope) -> (th : Thin ys args) -> (rawTree : CaseTree args) ->
-             ClosedTerm -> List ParamClass -> (0 _ : TreeOf source rawTree) ->
-             Either FrontErr (ProjectedBody source)
-    finish ys th rawTree ty' ps' rawPrf with (smallerTree th rawTree) proof projPrf
-      _ | Nothing = mismatch
-      _ | Just projTree = Right (MkProjectedBody ys th rawTree projTree ty'
-                                   (filter (\case PUnbound => False; _ => True) ps')
-                                   rawPrf (ThinnedTree projPrf))
 
 -- A unary call on the only runtime field, passing the next argument.
 -- Record the actual indices from the checked match. This rules out a

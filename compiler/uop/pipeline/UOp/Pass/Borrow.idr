@@ -21,8 +21,7 @@ import UOp.Op
 import UOp.Types
 import UOp.Pass.Carrier
 import UOp.Pass.ExpandReuse.Ledger
-import UOp.Pass.Inline.Env
-import UOp.Pass.Inline.Graph
+import UOp.Pass.Graph
 import UOp.Pass.Layout
 import UOp.Pass.OptNotes
 import UOp.Pass.Perceus.Live
@@ -472,8 +471,8 @@ buildBorrowEnv noteCfg boundaries mod layouts reserve = do
   clearDeps <- newSTTable totP; clearWork <- newSTVec (min totP 64)
   noteLog <- newOptNoteLog noteCfg
   declineWhy <- newSTTable (if optNotesEnabled noteCfg then totP else 0)
-  let live = retireDetached (boundaries, const True, mod)
-  alwaysAliased <- collectAlwaysAliasedST fnSlots totP live.fns
+  let live = (retireDetachedPartitionWith (privateBoundary boundaries) (const True) mod).kept
+  alwaysAliased <- collectAlwaysAliasedST fnSlots totP live
   dirty <- newSTVec 16
   conRgnsTbl <- newSTTable layouts.sumCount
   bodies <- indexFnsST mod
@@ -495,10 +494,10 @@ buildBorrowEnv noteCfg boundaries mod layouts reserve = do
       case (nd.instr, nd.src) of
         (InstField _ _ _, s :: _) => do
           setBitST destr s
-          modifyST destrRgnsTbl s (\cur => Just (nd.home :: fromMaybe [] cur))
+          consNatMap destrRgnsTbl s nd.home
         (InstTag, s :: _) => do
           setBitST destr s
-          modifyST destrRgnsTbl s (\cur => Just (nd.home :: fromMaybe [] cur))
+          consNatMap destrRgnsTbl s nd.home
         (InstCon sid cid FreshCell, _) => do
           let Just i = sumSlot sid layouts | Nothing => pure ()
           let Just si = findSum sid layouts | Nothing => pure ()
@@ -565,7 +564,7 @@ buildBorrowEnv noteCfg boundaries mod layouts reserve = do
     buildEulerTourST : Bound Regions -> RegionId -> List RegionNode -> ST s (STIdTable RegionId s Nat, STIdTable RegionId s Nat)
     buildEulerTourST rCap root rgns = do
       children <- newSTTable rCap
-      forEachST rgns (\r => whenJustST r.parent (\p => modifyST children p (\cur => Just (r.rgnId :: fromMaybe [] cur))))
+      forEachST rgns (\r => whenJustST r.parent (\p => consNatMap children p r.rgnId))
       tin  <- newSTIdTable rCap (the Nat 0)
       tout <- newSTIdTable rCap (the Nat 0)
       stk  <- newSTVec (S rCap.size)

@@ -82,33 +82,38 @@ emitWarpButterflyReducePlan {tier} a params planMatch mode span step = do
     SingleCta {} =>
       Right (tid, spec.blockX, s6)
   pre <- span planMatch.preS s7
-  s8 <- demandP a [p.red.extent, p.red.seed] pre
-  limit <- lookupRegP s8 p.red.extent
-  seed <- lookupRegP s8 p.red.seed
-  pad <- case p.padding of
-    ByIdentity x => ptxIdentityLit x sc
-    BySeed       => Right seed
-  let (iv, s9) = r64 s8
-      (acc, s10) = allocS (ptxScalarRegClass sc) s9
-      (loopStart, s11) = freshLbl "red" s10
-      (loopEnd, s12)   = freshLbl "red_end" s11
-      s13 = bindP p.ivId iv
-          $ brUnless "lt.u64" iv limit loopEnd
-          $ label loopStart
-          $ brUnless "gt.s64" limit "0" loopEnd
-          $ op2 "cvt.u64.u32" iv first
-          $ mov (ptxScalarMoveTy sc) acc pad s12
-  s14 <- step p.red.bodyId acc p.red.combiner sc s13
-  let s15 = label loopEnd (insn ("bra " ++ loopStart ++ ";") (op3 "add.u64" iv iv (show stride) s14))
-  s16 <- emitWarpButterflyP p.red.combiner sc acc s15
-  s17 <- case mode of
-    RowPerWarp {} => Right s16
-    SingleCta {}  => emitCtaReduce lane warpR nw p.red.combiner sc acc pad s16
-  let (value, s18) = allocS (ptxScalarRegClass sc) (brUnless "eq.u32" first "0" done s17)
-      (finish, s19) = freshLbl "red_finish" s18
-      s20 = brUnless "gt.s64" limit "0" finish (mov (ptxScalarMoveTy sc) value seed s19)
-  s21 <- emitCombineScalarP p.red.combiner sc value seed acc s20
-  s22 <- span planMatch.postS (bindP p.redId value (label finish s21))
+  let mergeKind : FoldMerge
+      mergeKind = case mode of RowPerWarp {} => RowWarp; SingleCta {} => GlobalBlock
+      foldOps : GpuFoldOps PtxFault PtxState
+      foldOps = MkGpuFoldOps
+        (demandP a)
+        lookupRegP
+        (\x, _ => ptxIdentityLit x sc)
+        (\_, cf, limit, pad, s8 => do
+           let (iv, s9) = r64 s8
+               (acc, s10) = allocS (ptxScalarRegClass sc) s9
+               (loopStart, s11) = freshLbl "red" s10
+               (loopEnd, s12)   = freshLbl "red_end" s11
+               s13 = bindP cf.ivId iv
+                   $ brUnless "lt.u64" iv limit loopEnd
+                   $ label loopStart
+                   $ brUnless "gt.s64" limit "0" loopEnd
+                   $ op2 "cvt.u64.u32" iv first
+                   $ mov (ptxScalarMoveTy sc) acc pad s12
+           s14 <- step cf.red.bodyId acc cf.red.combiner sc s13
+           Right (acc, label loopEnd (insn ("bra " ++ loopStart ++ ";") (op3 "add.u64" iv iv (show stride) s14))))
+        (\_, cf, limit, seed, pad, acc, s15 => do
+           s16 <- emitWarpButterflyP cf.red.combiner sc acc s15
+           s17 <- case mode of
+             RowPerWarp {} => Right s16
+             SingleCta {}  => emitCtaReduce lane warpR nw cf.red.combiner sc acc pad s16
+           let (value, s18) = allocS (ptxScalarRegClass sc) (brUnless "eq.u32" first "0" done s17)
+               (finish, s19) = freshLbl "red_finish" s18
+               s20 = brUnless "gt.s64" limit "0" finish (mov (ptxScalarMoveTy sc) value seed s19)
+           s21 <- emitCombineScalarP cf.red.combiner sc value seed acc s20
+           Right (value, label finish s21))
+        bindP
+  s22 <- runGpuFold foldOps mergeKind p pre >>= span planMatch.postS
   s23 <- case mode of
     SingleCta (Just rv) _ => do
       ready <- demandP a [rv] s22

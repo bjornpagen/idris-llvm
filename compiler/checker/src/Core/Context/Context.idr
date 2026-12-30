@@ -480,37 +480,6 @@ Eq LookupVisibility where
   IncludeHidden == IncludeHidden = True
   _ == _ = False
 
-||| Portable hint observation (full name, mode flag, hidden state, and revision).
-||| Process-local `Resolved Int` handles are never stored here.
-public export
-record ObservedHint where
-  constructor MkObservedHint
-  hintName   : Name
-  hintFlag   : Bool
-  hintHidden : Bool
-  hintRev    : Int
-
-public export
-Eq ObservedHint where
-  a == b = a.hintName == b.hintName && a.hintFlag == b.hintFlag
-           && a.hintHidden == b.hintHidden && a.hintRev == b.hintRev
-
-public export
-Ord ObservedHint where
-  compare a b = compare (a.hintName, a.hintFlag, a.hintHidden, a.hintRev)
-                        (b.hintName, b.hintFlag, b.hintHidden, b.hintRev)
-
-||| Distinct outcome of checking visibility in the active namespace search context,
-||| keeping unavailable/invisible distinct from absent.
-public export
-data VisibilityOutcome = VisAllowed | VisInvisible (Maybe Namespace)
-
-public export
-Eq VisibilityOutcome where
-  VisAllowed == VisAllowed = True
-  VisInvisible a == VisInvisible b = a == b
-  _ == _ = False
-
 ||| What walking an unimported module yields: its definitions and the walks of
 ||| any further unimported modules it reaches. Returning this value instead of
 ||| closing over the context's `IORef Unimported` keeps `Unimported` acyclic.
@@ -608,52 +577,6 @@ export
 unimportedEntry : Name -> Unimported -> Maybe ContextEntry
 unimportedEntry n u = lookup n u.definitions
 
-||| Opaque single-owner runtime identity of one initialized `Context` world
-||| (`initCtxtS`), preserved across `branch`/`commit`/rollback inside one
-||| world and strictly distinct across any two worlds (including forked
-||| `ModuleFiles` reloads).
-|||
-||| Single-owner invariant: `Core` threads the linear `%World` token
-||| sequentially with zero concurrency, so identity is tested in one
-||| non-yielding `%World`-threaded `PrimIO` toggle on a freshly allocated cell.
-export
-data ContextWorld : Type where
-  MkContextWorld : (cell : IORef Bool) -> ContextWorld
-
-export
-freshContextWorld : IO ContextWorld
-freshContextWorld = MkContextWorld <$> newIORef False
-
-export
-sameContextWorldPrim : ContextWorld -> ContextWorld -> PrimIO Bool
-sameContextWorldPrim (MkContextWorld r₁) (MkContextWorld r₂) w =
-  let MkIORes prev w1 = toPrim (readIORef r₁) w
-      MkIORes ()   w2 = toPrim (writeIORef r₁ (not prev)) w1
-      MkIORes seen w3 = toPrim (readIORef r₂) w2
-      MkIORes ()   w4 = toPrim (writeIORef r₁ prev) w3
-  in MkIORes (seen == not prev) w4
-
-||| Exact positive or negative query observation recorded during checking of a
-||| declaration group against one immutable base context.
-public export
-data QueryRead : Type where
-  ReadDefHit      : Name -> (owner : Maybe ModuleIdent) -> (digest : Maybe Digest) -> Visibility -> (slotRev : Int) -> QueryRead
-  ReadDefMiss     : Name -> QueryRead
-  ReadDefExcluded : LookupScope -> Name -> (owner : Maybe ModuleIdent) -> (digest : Maybe Digest) -> Visibility -> (slotRev : Int) -> QueryRead
-  ReadNameSet     : LookupVisibility -> LookupScope -> Name -> List (Name, Visibility, Int) -> QueryRead
-  ReadVisibleNS   : Namespace -> Bool -> QueryRead
-  ReadVisibility  : (currentNS : Namespace) -> (nestedNS : List Namespace) -> (ownNS : Namespace) ->
-                    Name -> VisibilityOutcome -> QueryRead
-  ReadTypeHints   : Name -> List ObservedHint -> QueryRead
-  ReadAutoHints   : List ObservedHint -> QueryRead
-  ReadOpenHints   : List ObservedHint -> QueryRead
-  ReadLocalHints  : List ObservedHint -> QueryRead
-
-public export
-record ReadLedger where
-  constructor MkReadLedger
-  reads : SnocList QueryRead
-
 -- All the GlobalDefs. We can only have one context, because name references
 -- point at locations in here, and if we have more than one the indices won't
 -- match up. So, this isn't polymorphic.
@@ -715,24 +638,9 @@ record Context where
     -- Rollback-safe overrides for semantic updates to unimported definitions
     -- (never mutates the shared `IORef Unimported` across speculative branches).
     unimportedOverrides : NameMap (Either GlobalDef LoadedDef)
-    -- Per-name non-recycled revision for unimported semantic updates and
-    -- `reachedVerdicts` updates (rolls back with `Context`, like `slotRevs`).
-    unimportedRevs : NameMap Int
     -- The modules the checked one imports or reaches, by their files, and
     -- the modules of the session whose files hold each name a user wrote.
     program : SortedMap ModuleIdent ()
     holders : NameMap (List ModuleIdent)
-    -- Optional task-local ledger capturing exact positive and negative reads
-    -- (Nothing in untracked runs so zero allocation occurs).
-    readLog : Maybe (IORef ReadLedger)
-    -- Opaque heap identity of this context world (preserved across branches of one world).
-    world : ContextWorld
-    -- Monotonic non-recycled write revision generator shared across branches and
-    -- rollbacks (like `nextEntry`), so sibling trials writing the same slot
-    -- never reuse a revision.
-    nextWriteRev : IORef Int
-    -- Per-slot revision of the last semantic write to each entry (rolls back
-    -- with `Context`, so untouched slots remain reusable across branches).
-    slotRevs : IntMap Int
 
 %name Context gam

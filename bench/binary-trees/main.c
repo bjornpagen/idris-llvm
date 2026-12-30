@@ -3,17 +3,9 @@
 /* Binary trees on one core, as Main.idr here (Lean's binarytrees.st.lean),
    in C with malloc and free. It follows the game's gcc #1 (Kevin Carson);
    the other C entries are OpenMP or pthreads. */
-#include <stdio.h>
-#include <stdlib.h>
+#include "../common.h"
 
 typedef struct Node { struct Node *l, *r; } Node;
-
-static long read_int(void) {
-  long n = 0;
-  int c;
-  while ((c = getchar()) >= '0' && c <= '9') n = n * 10 + (c - '0');
-  return n;
-}
 
 /* The unused seed mirrors make' in the other versions. */
 static Node *make_(long n, long d) {

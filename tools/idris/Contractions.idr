@@ -94,8 +94,8 @@ run seed args = do
   exec (seed ++ ["--build-dir",work ++ "/ttc","--output-dir",work ++ "/bin",
                  "--build",here ++ "/metal-contractions.ipkg"])
   exec ([clock,"120",bin ++ "clang++"] ++ target ++
-        ["-O2","-std=c++26","-fobjc-arc","-Wall","-Wextra","-Werror","-UNDEBUG",
-         "-ffp-contract=off",here ++ "/runner.mm","-fuse-ld=lld","-nostdlib++",
+        ["-O2","-std=c++26","-Wall","-Wextra","-Werror","-UNDEBUG",
+         "-ffp-contract=off",here ++ "/runner.cc","-fuse-ld=lld","-nostdlib++",
          runtime ++ "/libidris_ml_metal.a",runtime ++ "/libidris_rt.a",
          root ++ "/.toolchain/sysroot/usr/lib/libgmp.a",lib ++ "libc++.a",lib ++ "libc++abi.a",
          "-framework","Metal","-framework","Foundation","-lobjc","-o",runner])

@@ -1,10 +1,6 @@
 module Main
 
--- Every run-time export of Prelude.Basics, each used: its
--- combinators, Bool's operators, and the constructors of List and
--- SnocList, each line printed so that what it computes is checked: the
--- Bool operators at every pair of operands, and none computing an operand
--- the first decides.
+-- Every run-time export of Prelude.Basics, with lazy short-circuiting checked via boom.
 
 import Prelude
 
@@ -22,14 +18,9 @@ listLength : List Int -> Int
 listLength Nil = 0
 listLength (_ :: xs) = 1 + listLength xs
 
--- `f $ x` is application by the time Idris has elaborated it, so ($) is
--- also passed as a value, which keeps the definition.
 twice : ((Int -> Int) -> Int -> Int) -> Int
 twice app = app inc (app inc 1)
 
--- A Bool that crashes the program when it is computed: (&&), (||) and
--- ifThenElse take the operand they may not need lazily, so where the first
--- decides, it is never computed.
 partial
 boom : Int -> Bool
 boom 0 = True

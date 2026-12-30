@@ -4,14 +4,7 @@
    pixels to a byte, fifty iterations, scalar. It follows the game's gcc #8
    (Greg Buchholz), the single-threaded scalar bitmap; the other C entries
    are threaded. */
-#include <stdio.h>
-
-static long read_int(void) {
-  long n = 0;
-  int c;
-  while ((c = getchar()) >= '0' && c <= '9') n = n * 10 + (c - '0');
-  return n;
-}
+#include "../common.h"
 
 static int in_set(double cr, double ci) {
   double zr = 0, zi = 0;

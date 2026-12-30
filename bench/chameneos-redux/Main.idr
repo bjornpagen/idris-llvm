@@ -118,30 +118,17 @@ game n colours = do
   putStrLn (spell allMet)
   putStrLn ""
 
-complements : List Colour -> List Colour -> IO ()
-complements [] _ = pure ()
-complements (a :: as) bs = do
-  row a bs
-  complements as bs
-  where
-    row : Colour -> List Colour -> IO ()
-    row a [] = pure ()
-    row a (b :: bs) = do
-      putStrLn (colourName a ++ " + " ++ colourName b ++ " -> " ++ colourName (complement a b))
-      row a bs
+complements : List Colour -> IO ()
+complements cs = for_ cs $ \a => for_ cs $ \b =>
+  putStrLn (colourName a ++ " + " ++ colourName b ++ " -> " ++ colourName (complement a b))
 
-readInt : IO Int
-readInt = go 0
-  where
-    go : Int -> IO Int
-    go acc = do
-      c <- getChar
-      if isDigit c then go (acc * 10 + cast (ord c - 48)) else pure acc
+readInt : Int -> IO Int
+readInt a = do c <- getChar; if isDigit c then readInt (a * 10 + cast (ord c - 48)) else pure a
 
 main : IO ()
 main = do
-  n <- readInt
-  complements [Blue, Red, Yellow] [Blue, Red, Yellow]
+  n <- readInt 0
+  complements [Blue, Red, Yellow]
   putStrLn ""
   game n [Blue, Red, Yellow]
   game n [Blue, Red, Yellow, Red, Yellow, Blue, Red, Yellow, Red, Blue]

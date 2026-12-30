@@ -122,17 +122,15 @@ copySources dir dest pkg = do
       | Left err => die (show err)
     pure ()
 
+writeText : String -> String -> IO ()
+writeText path body = do
+  Right () <- writeFile path body | Left err => die (path ++ ": " ++ show err)
+  pure ()
+
 snapshot : String -> String -> Sources -> IO ()
 snapshot dir dest pkg = do
   copySources dir dest pkg
-  Right () <- writeFile (dir ++ "/" ++ pkg.name ++ ".interfaces") (expectedInterfacesOf pkg)
-    | Left err => die (show err)
-  pure ()
-
-writePlan : String -> List String -> IO ()
-writePlan path rows = do
-  Right () <- writeFile path (unlines rows) | Left err => die (show err)
-  pure ()
+  writeText (dir ++ "/" ++ pkg.name ++ ".interfaces") (expectedInterfacesOf pkg)
 
 export
 freeze : String -> IO ()
@@ -147,14 +145,14 @@ freeze dir = do
   unless (elem (stem main) front.files) $ die ("undeclared main in " ++ path)
   snapshot dir (dir ++ "/src/" ++ exe) front
   let flags = concatMap (\dep => if dep == "base" then [] else ["-p",dep]) front.imports
-  writePlan (dir ++ "/plan") [unwords (exe :: (stem main ++ ".idr") :: flags)]
+  writeText (dir ++ "/plan") (unlines [unwords (exe :: (stem main ++ ".idr") :: flags)])
   packages <- packageOrder (front.imports ++ clientRoots)
   rows <- for packages $ \pkg => do
     let dest = dir ++ "/packages/" ++ pkg.name
     snapshot dir (dest ++ "/" ++ pkg.dir) pkg
     invoke ["cp", manifest pkg.name, dest]
     pure pkg.name
-  writePlan (dir ++ "/packages.plan") rows
+  writeText (dir ++ "/packages.plan") (unlines rows)
   unless !(exists "tests/packet-boundary") (die "missing tests/packet-boundary")
   invoke ["cp", "-R", "tests/packet-boundary", dir ++ "/witness"]
 
@@ -164,11 +162,6 @@ baseName p = case break (== '/') (reverse (unpack p)) of
 
 subDir : String -> String -> String
 subDir base rel = if rel == "" || rel == "." then base else base ++ "/" ++ rel
-
-writeText : String -> String -> IO ()
-writeText path body = do
-  Right () <- writeFile path body | Left err => die (path ++ ": " ++ show err)
-  pure ()
 
 copyPkg : String -> String -> String -> String -> Maybe String -> IO ()
 copyPkg workDir ipkg sroot dst mExpected = do

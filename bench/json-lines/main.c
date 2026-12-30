@@ -5,14 +5,7 @@
    expressions on the odd ones, every sixteenth an unclosed array. Every
    draw is its own statement, so the draws happen in the order Main.idr
    threads its seed. */
-#include <stdio.h>
-
-static long read_int(void) {
-  long n = 0;
-  int c;
-  while ((c = getchar()) >= '0' && c <= '9') n = n * 10 + (c - '0');
-  return n;
-}
+#include "../common.h"
 
 static long long seed = 42;
 

@@ -4,8 +4,7 @@
    The tree is never shared, so every node the functional version rebuilds
    is updated in place: this is what full reuse achieves, and the floor for
    the functional versions. */
-#include <stdio.h>
-#include <stdlib.h>
+#include "../common.h"
 
 enum { RED, BLACK };
 
@@ -14,13 +13,6 @@ typedef struct Node {
   long key;
   unsigned char color, val;
 } Node;
-
-static long read_int(void) {
-  long n = 0;
-  int c;
-  while ((c = getchar()) >= '0' && c <= '9') n = n * 10 + (c - '0');
-  return n;
-}
 
 static int is_red(const Node *t) { return t && t->color == RED; }
 

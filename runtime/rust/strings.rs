@@ -2,17 +2,13 @@
 // Copyright (c) 2026 Bjorn Pagen
 
 //! String cells hold their UTF-8 bytes immediately after the two lengths.
-//! Inputs are borrowed for one call. Results own a fresh cell or the
-//! persistent empty string, including when a slice covers the whole input.
 
 use core::{mem, ptr, slice};
 
 mod build;
-mod decimal;
 #[cfg(not(target_arch = "wasm64"))]
 pub(crate) use build::encode;
-pub(crate) use build::{alloc, decode_utf8};
-pub(crate) use decimal::Decimal;
+pub(crate) use build::{Decimal, alloc, decode_utf8};
 
 #[repr(C)]
 pub(crate) struct Str {
@@ -29,32 +25,19 @@ const _: () = {
 };
 
 impl Str {
-    pub(crate) fn data(s: *const Self) -> *const u8 {
-        s.wrapping_add(1).cast()
-    }
+    pub(crate) fn data(s: *const Self) -> *const u8 { s.wrapping_add(1).cast() }
 
-    // The payload lies in the original cell allocation beyond its header.
-    // Only immutable bytes are borrowed, never the mutable reference count.
     unsafe fn read<'a>(s: *const Self) -> Text<'a> {
-        unsafe {
-            Text {
-                bytes: slice::from_raw_parts(Self::data(s), (*s).bytes),
-                scalars: (*s).scalars,
-            }
-        }
+        unsafe { Text { bytes: slice::from_raw_parts(Self::data(s), (*s).bytes), scalars: (*s).scalars } }
     }
 }
 
-struct Text<'a> {
-    bytes: &'a [u8],
-    scalars: usize,
-}
+struct Text<'a> { bytes: &'a [u8], scalars: usize }
 
 fn width(lead: u8) -> usize {
     1 + (lead >= 0xc0) as usize + (lead >= 0xe0) as usize + (lead >= 0xf0) as usize
 }
 
-// Every caller starts at the first byte of a complete scalar.
 #[inline(never)]
 unsafe fn decode(p: *const u8) -> i32 {
     unsafe {
@@ -68,55 +51,32 @@ unsafe fn decode(p: *const u8) -> i32 {
     }
 }
 
-// Non-ASCII offsets advance by whole scalar widths, starting on a lead byte.
 unsafe fn advance_utf8(p: *const u8, mut at: usize, count: usize) -> usize {
-    for _ in 0..count {
-        at += width(unsafe { *p.add(at) });
-    }
+    for _ in 0..count { at += width(unsafe { *p.add(at) }); }
     at
 }
 
 impl Text<'_> {
-    fn ascii(&self) -> bool {
-        self.bytes.len() == self.scalars
-    }
+    fn ascii(&self) -> bool { self.bytes.len() == self.scalars }
 
-    // Clamp first, then round an interior continuation byte back to its lead.
     fn boundary(&self, offset: i64) -> usize {
         let mut at = (offset.max(0) as usize).min(self.bytes.len());
-        while let Some(b) = self.bytes.get(at) {
-            if b & 0xc0 != 0x80 {
-                break;
-            }
-            at -= 1;
-        }
+        while let Some(b) = self.bytes.get(at) && b & 0xc0 == 0x80 { at -= 1; }
         at
     }
 
-    // Both ends are scalar boundaries in this string.
     unsafe fn advance(&self, at: usize, count: usize) -> usize {
-        if self.ascii() {
-            return at + count;
-        }
-        unsafe { advance_utf8(self.bytes.as_ptr(), at, count) }
+        if self.ascii() { at + count } else { unsafe { advance_utf8(self.bytes.as_ptr(), at, count) } }
     }
 
     unsafe fn substr(&self, first: usize, count: usize) -> *const Str {
-        if count == 0 {
-            return unsafe { alloc(0, 0) };
-        }
+        if count == 0 { return unsafe { alloc(0, 0) }; }
         let begin = unsafe { self.advance(0, first) };
-        let end = if first + count == self.scalars {
-            self.bytes.len()
-        } else {
-            unsafe { self.advance(begin, count) }
-        };
+        let end = if first + count == self.scalars { self.bytes.len() } else { unsafe { self.advance(begin, count) } };
         unsafe { build::copy(self.bytes.as_ptr().add(begin), end - begin, count) }
     }
 }
 
-// Lexicographic unsigned-byte order is the scalar order of UTF-8.
-// Slice comparison normalizes the result and accounts for unequal lengths.
 #[inline(never)]
 unsafe fn str_cmp_slow(a: *const Str, b: *const Str) -> i32 {
     let (a, b) = unsafe { (Str::read(a).bytes, Str::read(b).bytes) };
@@ -130,56 +90,38 @@ unsafe fn str_cmp_slow(a: *const Str, b: *const Str) -> i32 {
 #[expect(unused_attributes)]
 #[inline]
 pub(crate) unsafe extern "C" fn idris_rt_str_cmp(a: *const Str, b: *const Str) -> i32 {
-    if a == b {
-        return 0;
-    }
-    unsafe { str_cmp_slow(a, b) }
+    if a == b { 0 } else { unsafe { str_cmp_slow(a, b) } }
 }
 
 #[unsafe(no_mangle)]
 #[expect(unused_attributes)]
 #[inline]
-pub(crate) unsafe extern "C" fn idris_rt_str_length(s: *const Str) -> i64 {
-    unsafe { (*s).scalars as i64 }
-}
+pub(crate) unsafe extern "C" fn idris_rt_str_length(s: *const Str) -> i64 { unsafe { (*s).scalars as i64 } }
 
 #[unsafe(no_mangle)]
 #[expect(unused_attributes)]
 #[inline]
-pub(crate) unsafe extern "C" fn idris_rt_str_bytes_length(s: *const Str) -> i64 {
-    unsafe { (*s).bytes as i64 }
-}
+pub(crate) unsafe extern "C" fn idris_rt_str_bytes_length(s: *const Str) -> i64 { unsafe { (*s).bytes as i64 } }
 
-// Lowering checks both that the string is non-empty and that each index
-// lies in its scalar range. Keep the direct ASCII paths small for inlining.
 #[unsafe(no_mangle)]
 #[expect(unused_attributes)]
 #[inline]
 pub(crate) unsafe extern "C" fn idris_rt_str_head(s: *const Str) -> i32 {
     let p = Str::data(s);
     let lead = unsafe { *p };
-    if lead < 0x80 {
-        lead as i32
-    } else {
-        unsafe { decode(p) }
-    }
+    if lead < 0x80 { lead as i32 } else { unsafe { decode(p) } }
 }
 
 #[inline(never)]
-unsafe fn index_utf8(p: *const u8, i: usize) -> i32 {
-    unsafe { decode(p.add(advance_utf8(p, 0, i))) }
-}
+unsafe fn index_utf8(p: *const u8, i: usize) -> i32 { unsafe { decode(p.add(advance_utf8(p, 0, i))) } }
 
 #[unsafe(no_mangle)]
 #[expect(unused_attributes)]
 #[inline]
 pub(crate) unsafe extern "C" fn idris_rt_str_index(s: *const Str, index: i64) -> i32 {
     let text = unsafe { Str::read(s) };
-    if text.ascii() {
-        unsafe { *text.bytes.get_unchecked(index as usize) as i32 }
-    } else {
-        unsafe { index_utf8(text.bytes.as_ptr(), index as usize) }
-    }
+    if text.ascii() { unsafe { *text.bytes.get_unchecked(index as usize) as i32 } }
+    else { unsafe { index_utf8(text.bytes.as_ptr(), index as usize) } }
 }
 
 #[unsafe(no_mangle)]
@@ -189,11 +131,7 @@ pub(crate) unsafe extern "C" fn idris_rt_str_tail(s: *const Str) -> *const Str {
 }
 
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn idris_rt_str_substr(
-    s: *const Str,
-    start: i64,
-    len: i64,
-) -> *const Str {
+pub(crate) unsafe extern "C" fn idris_rt_str_substr(s: *const Str, start: i64, len: i64) -> *const Str {
     let text = unsafe { Str::read(s) };
     let first = (start.max(0) as usize).min(text.scalars);
     unsafe { text.substr(first, (len.max(0) as usize).min(text.scalars - first)) }
@@ -206,16 +144,12 @@ pub(crate) unsafe extern "C" fn idris_rt_str_reverse(s: *const Str) -> *const St
     let out = unsafe { alloc(n, text.scalars) };
     let dst = Str::data(out).cast_mut();
     if text.ascii() {
-        for i in 0..n {
-            unsafe { dst.add(i).write(*text.bytes.get_unchecked(n - 1 - i)) };
-        }
+        for i in 0..n { unsafe { dst.add(i).write(*text.bytes.get_unchecked(n - 1 - i)) }; }
     } else {
         let mut at = 0;
         while at < n {
             let step = width(unsafe { *text.bytes.get_unchecked(at) });
-            unsafe {
-                ptr::copy_nonoverlapping(text.bytes.as_ptr().add(at), dst.add(n - at - step), step);
-            }
+            unsafe { ptr::copy_nonoverlapping(text.bytes.as_ptr().add(at), dst.add(n - at - step), step); }
             at += step;
         }
     }
@@ -234,16 +168,12 @@ pub(crate) unsafe extern "C" fn idris_rt_str_scalar_at(s: *const Str, offset: i6
     }
 }
 
-// Even a value outside the scalar range has the width the encoder writes.
 #[unsafe(no_mangle)]
 #[expect(unused_attributes)]
 #[inline]
 pub(crate) extern "C" fn idris_rt_str_scalar_bytes(c: i32) -> i64 {
     let u = c as u32;
-    if u < 0x80 {
-        return 1;
-    }
-    2 + (u >= 0x800) as i64 + (u >= 0x10000) as i64
+    if u < 0x80 { 1 } else { 2 + (u >= 0x800) as i64 + (u >= 0x10000) as i64 }
 }
 
 #[unsafe(no_mangle)]
@@ -251,10 +181,6 @@ pub(crate) unsafe extern "C" fn idris_rt_str_drop_bytes(s: *const Str, offset: i
     let text = unsafe { Str::read(s) };
     let at = text.boundary(offset);
     let n = text.bytes.len() - at;
-    let scalars = if n == 0 || text.ascii() {
-        n
-    } else {
-        text.scalars - unsafe { build::idris_rt_utf8_count(text.bytes.as_ptr(), at) }
-    };
+    let scalars = if n == 0 || text.ascii() { n } else { text.scalars - unsafe { build::idris_rt_utf8_count(text.bytes.as_ptr(), at) } };
     unsafe { build::copy(text.bytes.as_ptr().add(at), n, scalars) }
 }

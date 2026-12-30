@@ -30,26 +30,29 @@ pub enum RefusalReason {
 impl fmt::Display for RefusalReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidManifest => write!(f, "InvalidManifest"),
-            Self::UnsupportedSchemaVersion => write!(f, "UnsupportedSchemaVersion"),
-            Self::DuplicateImportName => write!(f, "DuplicateImportName"),
-            Self::InvalidIdentifier => write!(f, "InvalidIdentifier"),
-            Self::InvalidResultAnnotation => write!(f, "InvalidResultAnnotation"),
-            Self::MissingParamLabel => write!(f, "MissingParamLabel"),
             Self::RustcRejected { code: Some(c) } => write!(f, "RustcRejected({c})"),
-            Self::RustcRejected { code: None } => write!(f, "RustcRejected"),
-            Self::UnsupportedParamType => write!(f, "UnsupportedParamType"),
-            Self::UnsupportedReturnType => write!(f, "UnsupportedReturnType"),
-            Self::AmbiguousBorrowOrigin => write!(f, "AmbiguousBorrowOrigin"),
-            Self::StaticBorrowRequired => write!(f, "StaticBorrowRequired"),
-            Self::UnprovenMutableExclusivity => write!(f, "UnprovenMutableExclusivity"),
-            Self::UnsupportedAsync => write!(f, "UnsupportedAsync"),
-            Self::CallbackNotAllowed => write!(f, "CallbackNotAllowed"),
-            Self::AbiMismatch => write!(f, "AbiMismatch"),
-            Self::TargetMismatch => write!(f, "TargetMismatch"),
-            Self::ToolchainMismatch => write!(f, "ToolchainMismatch"),
-            Self::BuildFailed => write!(f, "BuildFailed"),
+            Self::RustcRejected { code: None } => f.write_str("RustcRejected"),
+            other => write!(f, "{other:?}"),
         }
+    }
+}
+
+impl RefusalReason {
+    pub fn err<T>(
+        self,
+        what: impl Into<String>,
+        where_: impl Into<String>,
+        guidance: impl Into<String>,
+    ) -> Result<T, Refusal> {
+        Err(Refusal::new(what, where_, self, guidance))
+    }
+
+    pub fn io(
+        self,
+        where_: &'static str,
+        guidance: &'static str,
+    ) -> impl Fn(std::io::Error) -> Refusal {
+        move |e| Refusal::new(e.to_string(), where_, self.clone(), guidance)
     }
 }
 

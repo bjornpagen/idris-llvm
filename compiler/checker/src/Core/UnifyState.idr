@@ -298,15 +298,8 @@ record UState where
   waits : UnionFind Waits
   -- Monotonic revision counter bumped on every solve, alias, or invertibility/noSolve change.
   solvedCount : Int
-  -- Monotonic ticket-validity epoch bumped on every UST or tracked hole mutation
-  -- (including withNoSolve, clearGuesses, closeDots, constraint and entry edits).
-  epoch : Int
   -- Number of ambient environment binders wrapped around each open entry.
   ambientVars : IntMap Nat
-  -- Unforgeable solver-instance identity allocated lazily on first ticket
-  -- admission. Distinct across fresh `initUState` worlds and rolled back on
-  -- aborted `speculate` branches.
-  solverWorld : Maybe (IORef Bool)
 
 export
 initUState : UState
@@ -325,58 +318,11 @@ initUState = MkUState
   , nextConstraint = 0
   , waits = UnionFind.empty
   , solvedCount = 0
-  , epoch = 0
   , ambientVars = IntMap.empty
-  , solverWorld = Nothing
   }
 
 export
 data UST : Type where
-
-||| Current monotonic solver epoch used to bind solution tickets.
-export
-currentEpoch : {auto u : Ref UST UState} -> Core Int
-currentEpoch = epoch <$> get UST
-
-||| Advance the monotonic solver epoch after an external hole-metadata edit.
-export
-bumpEpoch : {auto u : Ref UST UState} -> Core ()
-bumpEpoch = update UST { epoch $= (+ 1) }
-
-||| Opaque runtime identity of one live `UST` solver world, complementing
-||| `Core.Context.ContextWorld`.
-export
-data SolverWorld : Type where
-  MkSolverWorld : IORef Bool -> SolverWorld
-
-sameSolverRef : IORef Bool -> IORef Bool -> Core Bool
-sameSolverRef r₁ r₂ = coreLift $ do
-  prev <- readIORef r₁
-  let probe = not prev
-  writeIORef r₁ probe
-  seen <- readIORef r₂
-  writeIORef r₁ prev
-  pure (seen == probe)
-
-||| Capture the unforgeable identity of the live `UST` solver world.
-export
-currentSolverWorld : {auto u : Ref UST UState} -> Core SolverWorld
-currentSolverWorld = do
-  ust <- get UST
-  case ust.solverWorld of
-       Just r => pure (MkSolverWorld r)
-       Nothing => do
-         r <- coreLift (newIORef False)
-         update UST { solverWorld := Just r }
-         pure (MkSolverWorld r)
-
-||| Verify that a `SolverWorld` belongs to the live `UState`.
-export
-matchesSolverWorld : UState -> SolverWorld -> Core Bool
-matchesSolverWorld ust (MkSolverWorld r₁) =
-  case ust.solverWorld of
-       Nothing => pure False
-       Just r₂ => sameSolverRef r₁ r₂
 
 -- Elaborators which we need to try again later, because we didn't have
 -- enough type information to elaborate successfully yet, live in a cell of
@@ -392,7 +338,7 @@ data DLY : Type where
 public export
 data DelayedElab : Type where
      MkDelayedElab : (Ref DLY (List (DelayReason, Int, NameMap (), DelayedElab)) ->
-                      (ClosedTerm -> Core ()) ->
+                      (Nat -> ClosedTerm -> Core ()) ->
                       Core (Core ())) ->
                      DelayedElab
 
@@ -404,7 +350,7 @@ DelayedElabs = List (DelayReason, Int, NameMap (), DelayedElab)
 
 export
 runDelayedElab : {auto dl : Ref DLY DelayedElabs} ->
-                 DelayedElab -> (ClosedTerm -> Core ()) -> Core (Core ())
+                 DelayedElab -> (Nat -> ClosedTerm -> Core ()) -> Core (Core ())
 runDelayedElab {dl} (MkDelayedElab elab) publish = elab dl publish
 
 export
@@ -516,8 +462,7 @@ wake n ev ust
               let (w, r) = takeWoken n ust.waits in (w, neutral, r) in
       { waits := waits',
         guesses $= release woken . release carried,
-        solvedCount $= (+ 1),
-        epoch $= (+ 1) } ust
+        solvedCount $= (+ 1) } ust
 
 ||| An unknown made invertible unifies differently: the searches whose
 ||| retry unifies with it are retried. Those it carries fail on it as they
@@ -575,8 +520,8 @@ export
 clearGuesses : {auto u : Ref UST UState} -> Core ()
 clearGuesses = update UST $ \ust =>
     { holes := ust.holes, delayedHoles := ust.delayedHoles, nextName := ust.nextName, blockOrdinals := ust.blockOrdinals,
-      nextConstraint := ust.nextConstraint, solvedCount := ust.solvedCount, epoch := ust.epoch + 1,
-      ambientVars := ust.ambientVars, solverWorld := ust.solverWorld } initUState
+      nextConstraint := ust.nextConstraint, solvedCount := ust.solvedCount,
+      ambientVars := ust.ambientVars } initUState
 
 -- Delete an unknown from all hole tables in `UState`.
 dropHoleTables : Int -> UState -> UState
@@ -639,7 +584,7 @@ releaseOne i ust =
   case lookup i m of
     Nothing    => ust
     Just Z     => wake i UnknownChanged ({ noSolve := MkNoSolve (delete i m) } ust)
-    Just (S k) => { noSolve := MkNoSolve (insert i k m), epoch $= (+ 1) } ust
+    Just (S k) => { noSolve := MkNoSolve (insert i k m) } ust
 
 releaseNoSolves : {auto u : Ref UST UState} -> List Int -> Core ()
 releaseNoSolves ids = update UST (\ust => foldl (\acc, i => releaseOne i acc) ust ids)
@@ -653,7 +598,7 @@ withNoSolves ids act = do
   update UST $ \ust =>
     let MkNoSolve m = ust.noSolve
         m' = foldl (\acc, i => acquireOne i acc) m ids
-    in { noSolve := MkNoSolve m', epoch $= (+ 1) } ust
+    in { noSolve := MkNoSolve m' } ust
   res <- catch act (\err => releaseNoSolves ids *> throw err)
   releaseNoSolves ids
   pure res
@@ -699,7 +644,7 @@ export
 closeDots : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> (outer : Maybe (List Int)) -> Core ()
 closeDots outer
     = do noted <- openDots <$> get UST
-         update UST { openDots := outer, epoch $= (+ 1) }
+         update UST { openDots := outer }
          traverse_ close (fromMaybe [] noted)
   where
     plain : Def -> Core Def
@@ -740,7 +685,7 @@ isCurrentHole i = isJust . lookup i <$> getCurrentHoles
 export
 deleteConstraint : {auto u : Ref UST UState} ->
                 Int -> Core ()
-deleteConstraint cid = update UST { constraints $= delete cid, epoch $= (+ 1) }
+deleteConstraint cid = update UST { constraints $= delete cid }
 
 export
 addConstraint : {auto u : Ref UST UState} ->
@@ -750,8 +695,7 @@ addConstraint constr
     = do ust <- get UST
          let cid = nextConstraint ust
          put UST ({ constraints $= insert cid constr,
-                    nextConstraint := cid+1,
-                    epoch $= (+ 1) } ust)
+                    nextConstraint := cid+1 } ust)
          pure cid
 
 export
@@ -768,7 +712,7 @@ addDot fc env dotarg x reason y
 
 data EntryKind = HoleEntry | GuessEntry
 
-data ScopeBind = DropLets | KeepLets
+data ScopeBind = DropLets | SearchLets | KeepLets
 
 -- The environment visits the innermost binder first. Consing its local
 -- directly gives application order. Even an omitted let occupies a slot.
@@ -783,6 +727,7 @@ scopeArgs bind fc env = go [<] env []
       let bound = isLet b
           keep = case bind of
                       KeepLets => True
+                      SearchLets => not bound
                       DropLets => not bound in
       go (s :< x) bs $
         if keep
@@ -807,7 +752,8 @@ registerEntry : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST USta
 registerEntry kind bind nocyc fc rig env n ty def
     = do let hty = case bind of
                         KeepLets => abstractFullEnvType fc env ty
-                        DropLets => abstractEnvType fc env ty
+                        SearchLets => abstractEnvType fc env ty
+                        DropLets => abstractEnvTypePruned fc env ty
          let args = scopeArgs bind fc env
          -- A hole abstracts just its supplied locals. An omitted refinement
          -- must never grant affine use of the first lambda of the answer.
@@ -821,9 +767,9 @@ registerEntry kind bind nocyc fc rig env n ty def
          case kind of
               HoleEntry => update UST { holes $= insert idx (fc, n), openDots $= map (idx ::),
                                         currentHoles $= insert idx (fc, n),
-                                        ambientVars $= insert idx ambCount, epoch $= (+ 1) }
+                                        ambientVars $= insert idx ambCount }
               GuessEntry => update UST { guesses $= insertReady idx (fc, n), openDots $= map (idx ::),
-                                         ambientVars $= insert idx ambCount, epoch $= (+ 1) }
+                                         ambientVars $= insert idx ambCount }
          pure (idx, hty, Meta fc n idx args)
 
 -- Create a new metavariable with the given name and return type,
@@ -844,14 +790,25 @@ newMeta : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
           Bool -> Core (Int, Term vars)
 newMeta fc r env n ty def cyc = newMetaLets fc r env n ty def cyc False
 
--- A refinement in a clause is a definition, so closing a term keeps it as
--- a let, matching abstractEnvType and the arguments supplied by scopeArgs.
+-- A refinement in a clause is a definition, so closing a term keeps any let
+-- it mentions, matching abstractEnvTypePruned and the arguments supplied by
+-- scopeArgs, and drops unused lets so nested scopes do not blow up.
+export
+mkConstantCount : {vars : _} -> FC -> Env Term vars -> Term vars -> (ClosedTerm, Nat)
+mkConstantCount fc env tm = go Z env tm
+  where
+    go : {vs : _} -> Nat -> Env Term vs -> Term vs -> (ClosedTerm, Nat)
+    go n [] tm = (tm, n)
+    go n (b@(Let {}) :: env) tm =
+      case shrink tm (Drop Refl) of
+        Just tm' => go n env tm'
+        Nothing  => go (S n) env (Bind fc _ b tm)
+    go {vs = x :: _} n (b :: env) tm =
+      go (S n) env (Bind fc x (Lam (binderLoc b) (multiplicity b) Explicit (binderType b)) tm)
+
 export
 mkConstant : {vars : _} -> FC -> Env Term vars -> Term vars -> ClosedTerm
-mkConstant fc [] tm = tm
-mkConstant fc (b@(Let {}) :: env) tm = mkConstant fc env (Bind fc _ b tm)
-mkConstant {vars = x :: _} fc (b :: env) tm
-    = mkConstant fc env (Bind fc x (Lam (binderLoc b) (multiplicity b) Explicit (binderType b)) tm)
+mkConstant fc env tm = fst (mkConstantCount fc env tm)
 
 -- Given a term and a type, add a new guarded constant to the global context
 -- by applying the term to the current environment.
@@ -862,7 +819,8 @@ newConstant : {vars : _} -> {auto u : Ref UST UState} -> {auto c : Ref Ctxt Defs
               Core (Term vars)
 newConstant fc rig env tm ty constrs
     = do cn <- genName (known Kpostpone)
-         let def = Guess (mkConstant fc env tm) (length env) (postponedIds constrs)
+         let (closedTm, amb) = mkConstantCount fc env tm
+         let def = Guess closedTm amb (postponedIds constrs)
          (_, defty, res) <- registerEntry GuessEntry DropLets False fc rig env cn ty def
          log "unify.constant" 5 $ "Adding new constant " ++ show (cn, fc, rig)
          logTerm "unify.constant" 10 ("New constant type " ++ show cn) defty
@@ -875,7 +833,7 @@ newSearch : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} 
             FC -> RigCount -> Name -> Env Term vars -> Name -> Term vars ->
             Core (Int, Term vars)
 newSearch fc rig def env n ty
-    = do (idx, hty, tm) <- registerEntry GuessEntry DropLets False fc rig env n ty (BySearch rig def)
+    = do (idx, hty, tm) <- registerEntry GuessEntry SearchLets False fc rig env n ty (BySearch rig def)
          log "unify.search" 10 $ "Adding new search " ++ show fc ++ " " ++ show n
          logTermNF "unify.search" 10 "New search type" Env.empty hty
          pure (idx, tm)
@@ -954,9 +912,7 @@ putBack : {auto c : Ref Ctxt Defs} ->
           {auto u : Ref UST UState} ->
           Ledger ts -> Moment ts -> Core ()
 putBack ledger at
-    = do curEpoch <- epoch <$> get UST
-         let nextEpoch = max curEpoch at.atUnify.epoch + 1
-         put UST ({ epoch := nextEpoch } at.atUnify)
+    = do put UST at.atUnify
          put Ctxt at.atCtxt
          writeBack ledger at.atRefs
   where

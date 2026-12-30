@@ -14,11 +14,7 @@ pub(super) struct Path {
 
 impl Path {
     pub(super) fn join(root: &[u8], name: &[u8]) -> Option<Self> {
-        let mut path = Self {
-            data: [0; libc::PATH_MAX as usize],
-            len: 0,
-            floor: 0,
-        };
+        let mut path = Self { data: [0; libc::PATH_MAX as usize], len: 0, floor: 0 };
         path.push(root)?;
         path.push(name)?;
         Some(path)
@@ -29,11 +25,7 @@ impl Path {
             return None;
         }
         unsafe {
-            ptr::copy_nonoverlapping(
-                part.as_ptr(),
-                self.data.as_mut_ptr().add(self.len),
-                part.len(),
-            );
+            ptr::copy_nonoverlapping(part.as_ptr(), self.data.as_mut_ptr().add(self.len), part.len());
             self.len += part.len();
             *self.data.as_mut_ptr().add(self.len) = 0;
         }
@@ -47,12 +39,8 @@ impl Path {
         }
         unsafe {
             let p = self.data.as_mut_ptr();
-            while self.len > floor && *p.add(self.len - 1) != b'/' {
-                self.len -= 1;
-            }
-            while self.len > floor && *p.add(self.len - 1) == b'/' {
-                self.len -= 1;
-            }
+            while self.len > floor && *p.add(self.len - 1) != b'/' { self.len -= 1; }
+            while self.len > floor && *p.add(self.len - 1) == b'/' { self.len -= 1; }
             *p.add(self.len) = 0;
         }
         true
@@ -60,7 +48,7 @@ impl Path {
 
     pub(super) fn open(&self) -> Option<File> {
         let fd = unsafe { libc::open(self.data.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
-        if fd < 0 { None } else { Some(File(fd)) }
+        (fd >= 0).then_some(File(fd))
     }
 
     pub(super) fn read_item<'a>(&self, name: &[u8], buf: &'a mut [u8]) -> Option<&'a [u8]> {
@@ -70,21 +58,17 @@ impl Path {
     }
 }
 
-pub(super) struct File(i32);
+pub(super) struct File(pub(super) i32);
 
 impl Drop for File {
     fn drop(&mut self) {
-        unsafe {
-            libc::close(self.0);
-        }
+        unsafe { libc::close(self.0) };
     }
 }
 
 impl File {
     fn read(&self, buffer: &mut [u8], held: usize) -> usize {
-        unsafe {
-            read_some(self.0, buffer.as_mut_ptr().add(held), buffer.len() - held).unwrap_or(0)
-        }
+        unsafe { read_some(self.0, buffer.as_mut_ptr().add(held), buffer.len() - held).unwrap_or(0) }
     }
 
     pub(super) fn small<'a>(&self, buffer: &'a mut [u8]) -> Option<&'a [u8]> {
@@ -101,7 +85,7 @@ impl File {
 }
 
 fn has(list: &[u8], controller: &[u8]) -> bool {
-    list.split(|&b| b == b',').any(|word| word == controller)
+    list.split(|&b| b == b',').any(|w| w == controller)
 }
 
 pub(super) enum Group {
@@ -132,9 +116,7 @@ fn mount(controller: &[u8], root: &[u8], line: &[u8], unified: &[u8], legacy: &[
 
 pub(super) fn find_group(root: &[u8], controller: &[u8]) -> Option<Group> {
     let mut membership = [0; PAGE];
-    let own = Path::join(root, b"/proc/self/cgroup")?
-        .open()?
-        .small(&mut membership)?;
+    let own = Path::join(root, b"/proc/self/cgroup")?.open()?.small(&mut membership)?;
     let (mut unified, mut legacy): (&[u8], &[u8]) = (&[], &[]);
     for line in own.split(|&b| b == b'\n') {
         let mut parts = line.splitn(3, |&b| b == b':');
@@ -148,8 +130,7 @@ pub(super) fn find_group(root: &[u8], controller: &[u8]) -> Option<Group> {
         return None;
     }
     let mounts = Path::join(root, b"/proc/self/mountinfo")?.open()?;
-    let mut buffer = [0; PAGE];
-    let mut held = 0;
+    let (mut buffer, mut held) = ([0; PAGE], 0);
     loop {
         let n = mounts.read(&mut buffer, held);
         if n == 0 {
@@ -159,22 +140,16 @@ pub(super) fn find_group(root: &[u8], controller: &[u8]) -> Option<Group> {
         let text = unsafe { slice::from_raw_parts(buffer.as_ptr(), held) };
         let mut consumed = 0;
         for line in text.split_inclusive(|&b| b == b'\n') {
-            let Some(line) = line.strip_suffix(b"\n") else {
-                break;
-            };
+            let Some(line) = line.strip_suffix(b"\n") else { break };
             if let Some(group) = mount(controller, root, line, unified, legacy) {
                 return Some(group);
             }
             consumed += line.len() + 1;
         }
-        // An incomplete line continues in the next fill.
         if consumed == 0 && held == PAGE {
             consumed = held;
         }
         held -= consumed;
-        unsafe {
-            let p = buffer.as_mut_ptr();
-            ptr::copy(p.add(consumed), p, held);
-        }
+        unsafe { ptr::copy(buffer.as_ptr().add(consumed), buffer.as_mut_ptr(), held) };
     }
 }

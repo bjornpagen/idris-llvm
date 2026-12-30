@@ -2,16 +2,7 @@
 // Copyright (c) 2026 Bjorn Pagen
 /* Quicksort of arrays of 32-bit words, as Main.idr here (Lean's
    qsort.lean), in C. */
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-
-static long read_int(void) {
-  long n = 0;
-  int c;
-  while ((c = getchar()) >= '0' && c <= '9') n = n * 10 + (c - '0');
-  return n;
-}
+#include "../common.h"
 
 static uint32_t bad_rand(uint32_t seed) { return seed * 1664525u + 1013904223u; }
 

@@ -3,10 +3,7 @@
 //! One lazily committed span backs the process heap. Each managed shard
 //! holds a lease on a pooled snmalloc allocator with a stable return address.
 
-use crate::{
-    end,
-    platform::{self, PAGE, Placed},
-};
+use crate::{end, platform::{self, PAGE, Placed}};
 use core::{ffi::{c_char, c_void}, ptr};
 
 unsafe extern "C" {
@@ -31,35 +28,17 @@ unsafe extern "C" {
     );
 }
 
-unsafe extern "C" fn gmp_allocate(bytes: usize) -> *mut u8 {
-    unsafe { super::allocate(bytes) }
-}
+unsafe extern "C" fn gmp_allocate(bytes: usize) -> *mut u8 { unsafe { super::allocate(bytes) } }
+unsafe extern "C" fn gmp_resize(block: *mut u8, _: usize, bytes: usize) -> *mut u8 { unsafe { super::reallocate(block, bytes) } }
+unsafe extern "C" fn gmp_release(block: *mut u8, _: usize) { unsafe { super::release(block) } }
 
-unsafe extern "C" fn gmp_resize(block: *mut u8, _: usize, bytes: usize) -> *mut u8 {
-    unsafe { super::reallocate(block, bytes) }
-}
-
-unsafe extern "C" fn gmp_release(block: *mut u8, _: usize) {
-    unsafe { super::release(block) }
-}
-
-struct Span {
-    cursor: usize,
-    end: usize,
-}
-
+struct Span { cursor: usize, end: usize }
 static mut SPAN: Span = Span { cursor: 0, end: 0 };
 
-fn round_up(bytes: usize, align: usize) -> usize {
-    bytes.wrapping_add(align - 1) & !(align - 1)
-}
+fn round_up(bytes: usize, align: usize) -> usize { bytes.wrapping_add(align - 1) & !(align - 1) }
 
-// The flat map covers its own reservation too. Only snmalloc knows the
-// granule size and entry layout for the current configuration.
 unsafe fn reserve(limit: usize) -> bool {
     let granule = unsafe { idris_sn_granule() };
-    // Align wide hosts on a 4 GiB prefetch boundary. Device applications
-    // can use a smaller gap, with only the allocator granule required.
     let alignment = if cfg!(target_os = "ios") { granule } else { 1 << 32 };
     let (mut base, mut available) = platform::heap_span(alignment);
     let address_limit = platform::address_space_limit();
@@ -71,35 +50,21 @@ unsafe fn reserve(limit: usize) -> bool {
         let mut map = map_size(length);
         loop {
             let covering = map_size(length + map);
-            if covering <= map {
-                break;
-            }
+            if covering <= map { break; }
             map = covering;
         }
         let start = round_up(map, alignment);
-        if start >= available || map == 0 {
-            return false;
-        }
+        if start >= available || map == 0 { return false; }
         let bytes = length.min(whole(available - start));
         let heap = base + start;
         match platform::reserve_at(heap - map, map) {
             Placed::Reserved => unsafe {
-                SPAN = Span {
-                    cursor: heap,
-                    end: heap + bytes,
-                };
-                idris_sn_init(
-                    ptr::with_exposed_provenance_mut(heap - map),
-                    map + bytes,
-                    limit,
-                );
+                SPAN = Span { cursor: heap, end: heap + bytes };
+                idris_sn_init(ptr::with_exposed_provenance_mut(heap - map), map + bytes, limit);
                 return true;
             },
             Placed::Refused => return false,
-            Placed::Occupied => {
-                available -= alignment;
-                base += alignment;
-            }
+            Placed::Occupied => { available -= alignment; base += alignment; }
         }
     }
     false
@@ -107,18 +72,12 @@ unsafe fn reserve(limit: usize) -> bool {
 
 pub(crate) unsafe fn initialise(limit: usize) -> bool {
     platform::local::initialise(on_exit, || unsafe {
-        if !reserve(limit) {
-            return false;
-        }
+        if !reserve(limit) { return false; }
         __gmp_set_memory_functions(gmp_allocate, gmp_resize, gmp_release);
         true
     }).is_ok()
 }
 
-// A worker's context is itself a local allocation. Its pagemap entry
-// witnesses the allocator of origin without enlarging any cell header.
-// Keep hot frame-stack cursors and small-cell bins at offset 0 on the
-// first cache lines.
 #[repr(C)]
 pub(crate) struct Local {
     pub(crate) frames: crate::frames::Stack,
@@ -135,34 +94,19 @@ pub(crate) struct Local {
 
 #[cfg(not(idris_rt_checked))]
 #[inline(always)]
-pub(crate) fn sole() -> Option<*mut Local> {
-    platform::local::sole().map(|p| p.cast())
-}
+pub(crate) fn sole() -> Option<*mut Local> { platform::local::sole().map(|p| p.cast()) }
 
 #[inline(always)]
-pub(crate) unsafe fn current() -> *mut Local {
-    unsafe { platform::local::current().cast() }
-}
+pub(crate) unsafe fn current() -> *mut Local { unsafe { platform::local::current().cast() } }
 
 unsafe fn attach() -> Result<(), i32> {
     unsafe {
-        if !platform::local::registered().is_null() {
-            return Ok(());
-        }
-        // If another shard is already sole owner, leave sole mode before
-        // acquiring this shard's snmalloc allocator.
-        if platform::local::sole().is_some() {
-            platform::local::idris_rt_enter_multi();
-        }
+        if !platform::local::registered().is_null() { return Ok(()); }
+        if platform::local::sole().is_some() { platform::local::idris_rt_enter_multi(); }
         let allocator = idris_sn_acquire();
-        if allocator.is_null() {
-            return Err(libc::ENOMEM);
-        }
+        if allocator.is_null() { return Err(libc::ENOMEM); }
         let ctx = idris_sn_try_alloc(allocator, size_of::<Local>()).cast::<Local>();
-        if ctx.is_null() {
-            idris_sn_return(allocator);
-            return Err(libc::ENOMEM);
-        }
+        if ctx.is_null() { idris_sn_return(allocator); return Err(libc::ENOMEM); }
         ctx.write(Local {
             allocator,
             frames: crate::frames::EMPTY,
@@ -184,26 +128,17 @@ unsafe fn attach() -> Result<(), i32> {
     Ok(())
 }
 
-// Hosted workers can be the first entrant. Do not reconfigure a host
-// application's process-wide GMP hooks or install our signal handlers.
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn idris_rt_reactor_attach() -> i32 {
-    if !platform::local::registered().is_null() {
-        return 0;
-    }
-    let enter = platform::local::initialise(on_exit, || unsafe {
+    if !platform::local::registered().is_null() { return 0; }
+    platform::local::initialise(on_exit, || unsafe {
         platform::system_page_size() == PAGE && reserve(platform::commit_limit())
-    });
-    enter.and_then(|()| unsafe { attach() }).err().unwrap_or(0)
+    }).and_then(|()| unsafe { attach() }).err().unwrap_or(0)
 }
 
-// POSIX clears the binding before invoking the key destructor. Restore
-// it only while cleanup is entitled to use these local services.
 unsafe extern "C" fn on_exit(raw: *mut c_void) {
     unsafe {
-        if platform::local::restore(raw).is_err() {
-            libc::abort();
-        }
+        if platform::local::restore(raw).is_err() { libc::abort(); }
         detach();
     }
 }
@@ -212,61 +147,39 @@ unsafe extern "C" fn on_exit(raw: *mut c_void) {
 pub(crate) unsafe extern "C" fn detach() {
     unsafe {
         let ctx = platform::local::registered().cast::<Local>();
-        if ctx.is_null() {
-            return;
-        }
-        if let Some(finish) = (*ctx).cleanup.take() {
-            finish();
-        }
-        if (*ctx).io.process {
-            let _ = crate::io::write_pending();
-        }
+        if ctx.is_null() { return; }
+        if let Some(finish) = (*ctx).cleanup.take() { finish(); }
+        if (*ctx).io.process { let _ = crate::io::write_pending(); }
         crate::io::release_handles();
         crate::frames::release();
         #[cfg(not(idris_rt_checked))]
         super::native::cache::drain_all();
         let allocator = (*ctx).allocator;
-        if platform::local::unbind().is_err() {
-            libc::abort();
-        }
+        if platform::local::unbind().is_err() { libc::abort(); }
         idris_sn_dealloc(allocator, ctx.cast());
         idris_sn_return(allocator);
     }
 }
 
-pub(crate) unsafe fn drain() {
-    unsafe { idris_sn_drain() };
-}
+pub(crate) unsafe fn drain() { unsafe { idris_sn_drain() }; }
 
-// Called before the user thread starts, then under snmalloc's range lock.
 unsafe fn take(bytes: usize, alignment: usize) -> *mut u8 {
     let span = unsafe { &mut *(&raw mut SPAN) };
     loop {
         let at = round_up(span.cursor, alignment);
-        if at < span.cursor || at > span.end || bytes > span.end - at {
-            return ptr::null_mut();
-        }
+        if at < span.cursor || at > span.end || bytes > span.end - at { return ptr::null_mut(); }
         match platform::reserve_at(at, bytes) {
-            Placed::Reserved => {
-                span.cursor = at + bytes;
-                return ptr::with_exposed_provenance_mut(at);
-            }
+            Placed::Reserved => { span.cursor = at + bytes; return ptr::with_exposed_provenance_mut(at); }
             Placed::Occupied => span.cursor = at + bytes,
             Placed::Refused => return ptr::null_mut(),
         }
     }
 }
 
-pub(crate) unsafe fn reserve_first(bytes: usize) -> *mut u8 {
-    unsafe { take(bytes, PAGE) }
-}
+pub(crate) unsafe fn reserve_first(bytes: usize) -> *mut u8 { unsafe { take(bytes, PAGE) } }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_heap_take(bytes: usize) -> *mut u8 {
-    unsafe { take(bytes, bytes) }
-}
+unsafe extern "C" fn idris_rt_heap_take(bytes: usize) -> *mut u8 { unsafe { take(bytes, bytes) } }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_heap_error(message: *const c_char) -> ! {
-    unsafe { end::allocator_failed(message) }
-}
+unsafe extern "C" fn idris_rt_heap_error(message: *const c_char) -> ! { unsafe { end::allocator_failed(message) } }

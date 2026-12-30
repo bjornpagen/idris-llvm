@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
 
-use super::capitalize;
+use super::{capitalize, scalar_arg_expr};
 use r2i_contract::native::Entry;
 use r2i_contract::{
     FutureOutput, ParamContract, ReturnContract, ScalarTy, SealedContract, VerifiedOperation,
@@ -20,10 +20,7 @@ pub fn emit(dst: &mut String, contract: &SealedContract) {
     if futures.is_empty() {
         return;
     }
-    let tags = futures
-        .iter()
-        .map(|(op, _)| format!("Op_{}", op.as_name))
-        .collect::<Vec<_>>();
+    let tags: Vec<_> = futures.iter().map(|(op, _)| format!("Op_{}", op.as_name)).collect();
     let _ = writeln!(dst, "data Operation = {}\n", tags.join(" | "));
     for (entry, method) in [
         (Entry::Poll, "Poll"),
@@ -31,10 +28,7 @@ pub fn emit(dst: &mut String, contract: &SealedContract) {
         (Entry::Request, "Request"),
         (Entry::Cancel, "Cancel"),
     ] {
-        let _ = writeln!(
-            dst,
-            "step{method} : Operation -> Bits64 -> Buffer -> IO Bits64"
-        );
+        let _ = writeln!(dst, "step{method} : Operation -> Bits64 -> Buffer -> IO Bits64");
         for ((op, _), tag) in futures.iter().zip(&tags) {
             let _ = writeln!(
                 dst,
@@ -51,24 +45,18 @@ pub fn emit(dst: &mut String, contract: &SealedContract) {
         dst.push_str(include_str!("retained.idr"));
         for h in &contract.handles {
             let name = &h.name;
-            let constructor = futures.iter().find(|(_, output)| matches!(output, FutureOutput::Open{handle, ..} if handle == name)).unwrap().0;
+            let constructor = futures
+                .iter()
+                .find(|(_, output)| matches!(output, FutureOutput::Open { handle, .. } if handle == name))
+                .unwrap()
+                .0;
             let close = Entry::Close.idris(constructor);
             let _ = writeln!(
                 dst,
-                r#"
-export
-data {name} : (0 s : Type) -> Type where
-  Mk{name} : Bits64 -> Buffer -> {name} s
-
-retire{name} : Bits64 -> IO Bits64
-retire{name} key = primIO (prim__{close} key)
-
-export
-close{name} : (1 h : {name} s) -> a -> LinearAction (Closed s a)
-close{name} (Mk{name} key _) value = Action $ do
-  code <- retire{name} key
-  pure (Finished (if code == 0 then Completed value else DriverError (cast code)))
-"#
+                "\nexport\ndata {name} : (0 s : Type) -> Type where\n  Mk{name} : Bits64 -> Buffer -> {name} s\n\n\
+                 retire{name} : Bits64 -> IO Bits64\nretire{name} key = primIO (prim__{close} key)\n\n\
+                 export\nclose{name} : (1 h : {name} s) -> a -> LinearAction (Closed s a)\n\
+                 close{name} (Mk{name} key _) value = Action $ do\n  code <- retire{name} key\n  pure (Finished (if code == 0 then Completed value else DriverError (cast code)))\n"
             );
         }
     }
@@ -85,175 +73,122 @@ fn emit_operation(dst: &mut String, op: &VerifiedOperation, result: &FutureOutpu
     let mut params = String::new();
     let mut start = String::new();
     let (held, key, result_ty, failed, wrap) = if op.receiver().is_some() {
-        (
-            "Bits64 -> ",
-            " key",
-            "(Maybe Bits64)",
-            "Nothing",
-            "map Just $ ",
-        )
+        ("Bits64 -> ", " key", "(Maybe Bits64)", "Nothing", "map Just $ ")
     } else {
         ("", "", "Bits64", "0", "")
     };
     for p in &op.params {
         let i = p.index();
-        if matches!(p, ParamContract::OpaqueHandle { .. }) {
-            params.push_str(" key");
-            continue;
-        }
-        let _ = write!(args, " a{i}");
-        let ty = match p {
-            ParamContract::Scalar { ty, .. } => ty,
+        match p {
+            ParamContract::OpaqueHandle { .. } => params.push_str(" key"),
             ParamContract::SharedByteSlice { .. } => {
+                let _ = write!(args, " a{i}");
                 sig.push_str("Buffer -> ");
                 let _ = writeln!(start, "  n{i} <- rawSize a{i}");
                 let _ = write!(params, " a{i} (cast n{i})");
-                continue;
             }
             ParamContract::SharedStr { .. } => {
+                let _ = write!(args, " a{i}");
                 sig.push_str("String -> ");
-                let _ = writeln!(
-                    start,
-                    "  Just (b{i}, n{i}) <- stringToUtf8Buf a{i} | Nothing => pure {failed}"
-                );
+                let _ = writeln!(start, "  Just (b{i}, n{i}) <- stringToUtf8Buf a{i} | Nothing => pure {failed}");
                 let _ = write!(params, " b{i} n{i}");
-                continue;
             }
-            _ => unreachable!(),
-        };
-        let _ = write!(sig, "{} -> ", ty.idris_public_type());
-        match ty {
-            ScalarTy::Bool => {
-                let _ = write!(params, " (if a{i} then 1 else 0)");
+            ParamContract::Scalar { ty, .. } => {
+                let var = format!("a{i}");
+                let _ = write!(args, " {var}");
+                let _ = write!(sig, "{} -> ", ty.idris_public_type());
+                if *ty == ScalarTy::Usize {
+                    let _ = writeln!(start, "  True <- pure ({var} <= 9223372036854775807) | False => pure {failed}");
+                }
+                let _ = write!(params, " {}", scalar_arg_expr(*ty, &var));
             }
-            ScalarTy::Usize => {
-                let _ = write!(params, " (cast a{i})");
-                let _ = writeln!(
-                    start,
-                    "  True <- pure (a{i} <= 9223372036854775807) | False => pure {failed}"
-                );
-            }
-            _ => {
-                let _ = write!(params, " a{i}");
-            }
+            ParamContract::OwnedCopyMutSlice { .. } => unreachable!(),
         }
     }
-    let _ = write!(
-        start,
-        "  {wrap}primIO (prim__{}{params})",
-        Entry::Start.idris(op)
-    );
     let _ = writeln!(
         dst,
-        "start{title} : {held}{sig}IO {result_ty}\nstart{title}{key}{args} = do\n{start}\n"
+        "start{title} : {held}{sig}IO {result_ty}\nstart{title}{key}{args} = do\n{start}  {wrap}primIO (prim__{}{params})\n",
+        Entry::Start.idris(op)
     );
-    let bytes = op.receipt_bytes();
-    if let FutureOutput::Open { handle, fallible } = result {
-        let (ret, success, failure) = if *fallible {
-            (
-                "(Either Int32 a)",
-                "mapOutcome Right result",
-                "    4 => map (Completed . Left) (getInt32 output 0)\n",
-            )
-        } else {
-            ("a", "result", "")
-        };
-        let body = format!("({{0 r : Type}} -> (1 h : {handle} r) -> LinearAction (Closed r a))");
-        let _ = writeln!(
-            dst,
-            r#"opened{title} : {body} -> Bits64 -> Buffer -> IO (Outcome {ret})
-opened{title} use status output =
-  case status of
-    1 => do
-      key <- getBits64 output 8
-      Finished result <- execute (use {{r = ()}} (Mk{handle} key output))
-      pure ({success})
-    2 => pure Cancelled
-    3 => map DriverError (getInt32 output 0)
-{failure}    _ => pure (DriverError (-2))
 
-export
-with{title} : {sig}({{0 s, k : Type}} -> (1 t : Task s k Running ()) -> LinearAction (Receipt s k ())) ->
-              {body} -> IO (Outcome {ret})
-with{title}{args} drive use = scoped {tag} {bytes} (start{title}{args}) (opened{title} use) drive
-
-export
-{name} : {sig}{body} -> IO (Outcome {ret})
-{name}{args} use = with{title}{args} (\t => await t) use
-"#
-        );
-        return;
-    }
-    let public = |ty: &ScalarTy| {
-        if *ty == ScalarTy::Usize {
-            "Bits64"
-        } else {
-            ty.idris_public_type()
-        }
-    };
+    let public = |ty: &ScalarTy| if *ty == ScalarTy::Usize { "Bits64" } else { ty.idris_public_type() };
     let value = |ty: &ScalarTy| match ty {
         ScalarTy::Bool => "map (/= 0) (getBits8 output 0)".to_owned(),
         ScalarTy::Usize => "getBits64 output 0".to_owned(),
         _ => format!("get{} output 0", ty.transport().idris_name()),
     };
-    let (ty, ok, error) = match result {
-        FutureOutput::Unit => ("()".to_string(), "pure (Completed ())".to_string(), ""),
+
+    let (decoder, decoder_sig, decoder_pat, ty, ok, fallible) = match result {
+        FutureOutput::Open { handle, fallible } => {
+            let (ret, success) = if *fallible {
+                ("(Either Int32 a)", "mapOutcome Right result")
+            } else {
+                ("a", "result")
+            };
+            let body = format!("({{0 r : Type}} -> (1 h : {handle} r) -> LinearAction (Closed r a))");
+            let ok = format!(
+                "do\n      key <- getBits64 output 8\n      Finished result <- execute (use {{r = ()}} (Mk{handle} key output))\n      pure ({success})"
+            );
+            (
+                format!("opened{title}"),
+                format!("{body} -> "),
+                " use",
+                ret.to_owned(),
+                ok,
+                *fallible,
+            )
+        }
+        FutureOutput::Unit => (format!("decode{title}"), String::new(), "", "()".into(), "pure (Completed ())".into(), false),
         FutureOutput::Value(s) | FutureOutput::Item(s) => (
-            public(s).to_string(),
-            format!("map Completed ({})", value(s)),
+            format!("decode{title}"),
+            String::new(),
             "",
+            public(s).into(),
+            format!("map Completed ({})", value(s)),
+            false,
         ),
         FutureOutput::Fallible(s) => (
+            format!("decode{title}"),
+            String::new(),
+            "",
             format!("(Either Int32 {})", s.as_ref().map_or("()", public)),
-            format!(
-                "map (Completed . Right) ({})",
-                s.as_ref().map_or_else(|| "pure ()".to_owned(), value)
-            ),
-            "    4 => map (Completed . Left) (getInt32 output 0)\n",
+            format!("map (Completed . Right) ({})", s.as_ref().map_or_else(|| "pure ()".to_owned(), value)),
+            true,
         ),
-        FutureOutput::Open { .. } => unreachable!(),
     };
+    let error = if fallible { "    4 => map (Completed . Left) (getInt32 output 0)\n" } else { "" };
     let _ = writeln!(
         dst,
-        r#"
-decode{title} : Bits64 -> Buffer -> IO (Outcome {ty})
-decode{title} status output =
-  case status of
-    1 => {ok}
-    2 => pure Cancelled
-    3 => map DriverError (getInt32 output 0)
-{error}    _ => pure (DriverError (-2))
-"#
+        "{decoder} : {decoder_sig}Bits64 -> Buffer -> IO (Outcome {ty})\n\
+         {decoder}{decoder_pat} status output =\n  case status of\n    1 => {ok}\n    2 => pure Cancelled\n    3 => map DriverError (getInt32 output 0)\n{error}    _ => pure (DriverError (-2))\n"
     );
+
     if let Some(handle) = op.receiver() {
         let _ = writeln!(
             dst,
-            r#"
-export
-with{title} : (1 h : {handle} s) -> {sig}({{0 r, k : Type}} -> (1 t : Task r k Running {ty}) ->
-                    LinearAction (Receipt r k {ty})) -> LinearAction (Advance s ({handle} s) {ty})
-with{title} (Mk{handle} key output){args} body =
-  advance {tag} output (start{title} key{args}) (retire{handle} key) Mk{handle} decode{title} body
-
-export
-{name} : (1 h : {handle} s) -> {sig}LinearAction (Advance s ({handle} s) {ty})
-{name} h{args} = with{title} h{args} (\t => await t)
-"#
+            "export\nwith{title} : (1 h : {handle} s) -> {sig}({{0 r, k : Type}} -> (1 t : Task r k Running {ty}) ->\n                    LinearAction (Receipt r k {ty})) -> LinearAction (Advance s ({handle} s) {ty})\n\
+             with{title} (Mk{handle} key output){args} body =\n  advance {tag} output (start{title} key{args}) (retire{handle} key) Mk{handle} {decoder} body\n\n\
+             export\n{name} : (1 h : {handle} s) -> {sig}LinearAction (Advance s ({handle} s) {ty})\n\
+             {name} h{args} = with{title} h{args} (\\t => await t)\n"
         );
-        return;
+    } else if let FutureOutput::Open { handle, .. } = result {
+        let bytes = op.receipt_bytes();
+        let body = format!("({{0 r : Type}} -> (1 h : {handle} r) -> LinearAction (Closed r a))");
+        let _ = writeln!(
+            dst,
+            "export\nwith{title} : {sig}({{0 s, k : Type}} -> (1 t : Task s k Running ()) -> LinearAction (Receipt s k ())) ->\n              {body} -> IO (Outcome {ty})\n\
+             with{title}{args} drive use = scoped {tag} {bytes} (start{title}{args}) ({decoder} use) drive\n\n\
+             export\n{name} : {sig}{body} -> IO (Outcome {ty})\n\
+             {name}{args} use = with{title}{args} (\\t => await t) use\n"
+        );
+    } else {
+        let bytes = op.receipt_bytes();
+        let _ = writeln!(
+            dst,
+            "export\nwith{title} : {sig}({{0 s, k : Type}} -> (1 t : Task s k Running {ty}) ->\n                    LinearAction (Receipt s k {ty})) -> IO (Outcome {ty})\n\
+             with{title}{args} body = scoped {tag} {bytes} (start{title}{args}) {decoder} body\n\n\
+             export\n{name} : {sig}IO (Outcome {ty})\n\
+             {name}{args} = with{title}{args} (\\t => await t)\n"
+        );
     }
-    let _ = writeln!(
-        dst,
-        r#"
-
-export
-with{title} : {sig}({{0 s, k : Type}} -> (1 t : Task s k Running {ty}) ->
-                    LinearAction (Receipt s k {ty})) -> IO (Outcome {ty})
-with{title}{args} body = scoped {tag} {bytes} (start{title}{args}) decode{title} body
-
-export
-{name} : {sig}IO (Outcome {ty})
-{name}{args} = with{title}{args} (\t => await t)
-"#
-    );
 }

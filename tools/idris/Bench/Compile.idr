@@ -16,7 +16,6 @@ import System.File
 data Compiler
   = Native String
   | Clang String (List String) (List String)
-  | Rust String (List String)
   | Chez String String String
 
 environment : String -> IO String
@@ -63,10 +62,6 @@ compiler root cid = do
       -- The only C client requiring it is pidigits.
       pure (Clang clang (["-O3"] ++ words cpu ++ ["-ffp-contract=off"])
                   (takeWhile (isPrefixOf "-") (words link)))
-    "rust" => do
-      rustc <- tool root "project_rustc"
-      pure (Rust rustc ["--edition=2024","-Copt-level=3","-Ctarget-cpu=native","-Clto=fat",
-                        "-Ccodegen-units=1","-Cpanic=abort","-Clinker=" ++ clang])
     "chez" => do
       generation <- environment "IDRIS_LLVM_HOSTED"
       info <- packageInfo (tc ++ "/idris2/src/libs/prelude/prelude.ipkg")
@@ -83,7 +78,6 @@ emitFlags = ["--tool-processes=1","--no-lto-cache"]
 
 gmp : String -> Compiler -> List String
 gmp base (Clang _ _ _) = ["-I",base ++ "/include",base ++ "/lib/libgmp.a"]
-gmp base (Rust _ _) = ["-L","native=" ++ base ++ "/lib"]
 gmp _ _ = []
 
 version : String -> IO JSON
@@ -106,14 +100,11 @@ flags cid = do
     Clang clang opts link =>
       pure $ JObject [("clang_version",!(version clang)),("clang_path",JString clang),
                       ("c_flags",cast opts),("link_flags",cast link),("pidigits",extra)]
-    Rust rustc opts =>
-      pure $ JObject [("rustc_version",!(version rustc)),("rustc_path",JString rustc),
-                      ("rust_flags",cast opts),("pidigits",extra)]
     Chez stock scheme _ =>
       pure $ JObject [("idris2_version",!(version (stock ++ "/bin/idris2"))),
                       ("chez_version",!(version scheme)),("flags",cast chezFlags)]
 
--- Variants share the same physical C and Rust inputs. Their Idris program,
+-- Variants share the same physical C input. Their Idris program,
 -- packages, measurements and result directory belong to the requested task.
 baseline : String -> String
 baseline "fannkuch-linear" = "fannkuch-redux"
@@ -135,7 +126,6 @@ arguments root name dir c = do
     Native path => release path ++ [path ++ "/stage3/idris-llvm","--prefix",path ++ "/stage3/prefix"] ++
                    emitFlags ++ packages ++ ["-o","prog"] ++ input
     Clang clang opts link => clang :: opts ++ [ref ++ "/main.c","-o","prog"] ++ link ++ pi
-    Rust rustc opts => rustc :: opts ++ [ref ++ "/main.rs","-o","prog"] ++ pi
     Chez stock scheme paths =>
       ["env","IDRIS2_PREFIX=" ++ stock,"IDRIS2_PACKAGE_PATH=" ++ paths,
        "CHEZ=" ++ scheme, stock ++ "/bin/idris2"] ++ chezFlags ++ packages ++

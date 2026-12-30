@@ -1068,7 +1068,6 @@ record RequiredPlan where
   constructor Require
   tier : MetalTier
   source : SourceGraph (gpuProfileTarget (ProfMetal tier)) UOp.ExtSym.noImports
-  0 canonical : CanonicalCapture (gpuProfileTarget (ProfMetal tier)) source
   0 verified : VerifiedKernel
   0 fromSource : kernelSource verified ~=~ source
   0 spec : GpuKernelSpec (ProfMetal tier)
@@ -1223,7 +1222,7 @@ prepareWorkload inputs w = do
   let order = Grid p req meta.wmGrant
   Right (Element src rights) <- translateKernelSource inputs.constructed inputs.incoming order meta.wmKernel | Left err => pure (Left err)
   pure $ do
-    Element kernel issued <- mapFst show (verifySource order meta.wmKernel src (fst rights) (snd rights))
+    Element kernel issued <- mapFst show (verifySource order meta.wmKernel src rights)
     Element spec selected <- mapFst show (planGpuKernel p req kernel meta.wmGrant (snd issued))
     args <- inputs.arguments w.name
     ready <- mapFst show (bindLaunch spec args)
@@ -1234,7 +1233,7 @@ prepareWorkload inputs w = do
       WVocabFusedS1 _ _ _ chunks _ _ _ _ _ => unless (vl.gx == chunks) (Left ("wrong merge width for " ++ w.name))
       _ => Right ()
     code <- mapFst show (emitMetal {p = ProfMetal tier} [image])
-    let plan = Require tier src (canonicalOf (snd rights)) kernel (snd (snd (fst issued))) spec (fst selected) ready image exact code
+    let plan = Require tier src kernel (snd (snd (fst issued))) spec (fst selected) ready image exact code
         source = code.metalSource
     unless (isPrefixOf ("// " ++ show p ++ "\n") source) (Left ("wrong profile for " ++ w.name))
     unless (isInfixOf ("kernel void " ++ w.name ++ "(") source) (Left ("missing entry point " ++ w.name))

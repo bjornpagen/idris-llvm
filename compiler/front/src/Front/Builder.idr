@@ -4,9 +4,7 @@
 module Front.Builder
 
 import Core.Context
-import Data.DPair
 import Data.List
-import Data.List.Elem
 import Data.Maybe
 import Data.Nat
 import Decidable.Equality
@@ -25,7 +23,6 @@ import public Front.Builder.Literal
 import public Front.Builder.Sequence
 import public Front.Builder.Service
 import public Front.Builder.Sums
-import public Front.Builder.Transport
 import public Front.Builder.Region
 
 %default total
@@ -538,70 +535,27 @@ excludesTag ret end = case (unwindApp ret, unwindApp end) of
   _ => False
 
 public export
-data ExcludedAt : (0 w : CheckedWorld) -> (0 endpoint : ClosedTerm) -> (0 ct : CtorInfo) -> Type where
-  ExcludedBy : {0 gd : GlobalDef} -> (0 decl : Declaration w gd) ->
-               (0 named : NamedDecl w ct.ctorName decl) ->
-               (0 clash : excludesTag (declarationSpine w decl) endpoint = True) -> ExcludedAt w endpoint ct
+data TransportArmPlan
+  = ArmBlocked
+  | ArmFields (List (UOpId -> FnBuilder -> Core (Either FrontErr (UOpId, FnBuilder))))
 
-public export
-data TransportBlock : (0 w : CheckedWorld) -> (0 originTy, targetForm : ClosedTerm) ->
-                      (0 ct : CtorInfo) -> (0 targets : List CtorInfo) -> Type where
-  ImpossibleSource : (0 _ : ct.isImpossible = True) -> TransportBlock w originTy targetForm ct targets
-  NoDestination : (0 _ : noLiveTransportDst ct targets = True) -> TransportBlock w originTy targetForm ct targets
-  OutsideSource : (0 _ : ExcludedAt w originTy ct) -> TransportBlock w originTy targetForm ct targets
-  OutsideTarget : {0 dc : CtorInfo} -> (0 _ : Elem dc targets) ->
-                  (0 _ : (dc.ctorName == ct.ctorName) = True) ->
-                  (0 _ : ExcludedAt w targetForm dc) -> TransportBlock w originTy targetForm ct targets
-
-||| Sealed certificate issued exclusively by `buildSumTransport`.
+||| Build a synthesized helper recipe and finalize its `BuiltBody`.
 export
-data SumTransportCert : (0 w : CheckedWorld) -> (0 b : BuiltBody) -> Type where
-  MkSumTransportCert : SumTransportCert w b
-
-public export
-data TransportArmPlan : (0 w : CheckedWorld) -> (0 originTy, targetForm : ClosedTerm) ->
-                        (0 sCtor : CtorInfo) -> (0 dstCtors : List CtorInfo) -> Type where
-  ArmBlocked : (0 reason : TransportBlock w originTy targetForm sCtor dstCtors) ->
-               TransportArmPlan w originTy targetForm sCtor dstCtors
-  ArmFields  : List (UOpId -> FnBuilder -> Core (Either FrontErr (UOpId, FnBuilder))) ->
-               TransportArmPlan w originTy targetForm sCtor dstCtors
-
--- Non-source helpers are determined by a recipe or a complete transport.
-export
-data SupportBody : (0 w : CheckedWorld) -> (0 b : BuiltBody) -> Type where
-  DerivedSynth        : {0 w : CheckedWorld} -> {0 b : BuiltBody} -> {0 endpoint : RegionEnd} ->
-                        (0 recipe : SynthRecipe) ->
-                        (0 built : buildSynthRecipe recipe (bodyInfo b) = Right endpoint) ->
-                        (0 sealed : finishRoot endpoint = Right b) ->
-                        SupportBody w b
-  DerivedSumTransport : {0 w : CheckedWorld} -> {0 b : BuiltBody} ->
-                        (0 cert : SumTransportCert w b) ->
-                        SupportBody w b
-
-||| Sole sealed emitter and certifier for synthesized helper recipes.
-export
-buildVerifiedRecipe : {0 w : CheckedWorld} -> (info : FnInfo) -> (recipe : SynthRecipe) ->
-                      Either FrontErr (Subset BuiltBody (\g => SupportBody w g))
+buildVerifiedRecipe : (info : FnInfo) -> (recipe : SynthRecipe) -> Either FrontErr BuiltBody
 buildVerifiedRecipe info recipe = do
-  Element end built <- checkE (buildSynthRecipe recipe info)
-  Element body sealed <- mapFst (ErrInternal (builderFnName (snd end)) . Misbuilt . show) (finishRootProof end)
+  end <- buildSynthRecipe recipe info
+  body <- mapFst (ErrInternal (builderFnName (snd end)) . Misbuilt . show) (finishRoot end)
   case decEqFnInfo (bodyInfo body) info of
     No _ => Left (ErrInternal info.mangledName Misfit)
-    Yes infoEq => Right (Element body
-      (DerivedSynth recipe
-        (replace {p = \i => buildSynthRecipe recipe i = Right end} (sym infoEq) built)
-        sealed))
+    Yes _ => Right body
 
-||| Sole sealed emitter and certifier for sum-transport helper functions.
+||| Build a sum-transport helper function, verifying constructor sums,
+||| arities, and transported field types.
 export
-buildSumTransport : {0 w : CheckedWorld} -> {0 originTy, targetForm : ClosedTerm} ->
-                    (loc : Loc) -> (fnI : FnInfo) ->
+buildSumTransport : (loc : Loc) -> (fnI : FnInfo) ->
                     (srcInfo, dstInfo : SumInfo) ->
-                    ((sCtor, dCtor : CtorInfo) ->
-                     (0 inDst : Elem dCtor dstInfo.ctors) ->
-                     (0 sameName : (dCtor.ctorName == sCtor.ctorName) = True) ->
-                     Core (Either FrontErr (TransportArmPlan w originTy targetForm sCtor dstInfo.ctors))) ->
-                    Core (Either FrontErr (body : BuiltBody ** SupportBody w body))
+                    ((sCtor, dCtor : CtorInfo) -> Core (Either FrontErr TransportArmPlan)) ->
+                    Core (Either FrontErr BuiltBody)
 buildSumTransport loc fnI srcInfo dstInfo planArm =
   case (decEqParamList fnI.paramTys [(TSum srcInfo.sumId, Owned)],
         decEqTy fnI.retTy (TSum dstInfo.sumId)) of
@@ -618,7 +572,7 @@ buildSumTransport loc fnI srcInfo dstInfo planArm =
               Right body => case (decEqFnInfo (bodyInfo body) fnI,
                                   decEqParamList (bodyInfo body).paramTys [(TSum srcInfo.sumId, Owned)],
                                   decEqTy (bodyInfo body).retTy (TSum dstInfo.sumId)) of
-                (Yes _, Yes _, Yes _) => pure (Right (body ** DerivedSumTransport MkSumTransportCert))
+                (Yes _, Yes _, Yes _) => pure (Right body)
                 _ => pure (Left (ErrInternal fnI.mangledName Misfit))
       _ => pure (Left (ErrInternal fnI.mangledName Misfit))
     _ => pure (Left (ErrInternal fnI.mangledName Misfit))
@@ -650,16 +604,14 @@ buildSumTransport loc fnI srcInfo dstInfo planArm =
         pure (Left (refuseAt RefType loc "source constructor sum mismatch during transport"
                       "report this internal sum transport mismatch"))
       else if sCtor.isImpossible then closeDead b
-      else case findElem (\dc => dc.ctorName == sCtor.ctorName && not dc.isImpossible && length dc.fieldTys == length sCtor.fieldTys) dstInfo.ctors of
+      else case find (\dc => dc.ctorName == sCtor.ctorName && not dc.isImpossible && length dc.fieldTys == length sCtor.fieldTys) dstInfo.ctors of
         Nothing => if noLiveTransportDst sCtor dstInfo.ctors
                      then closeDead b
                      else pure (Left (ErrInternal (show sCtor.ctorName) Misfit))
-        Just (dCtor ** (inDst, _)) => do
-          Just sameName <- pure (checkTrue (dCtor.ctorName == sCtor.ctorName))
-            | Nothing => pure (Left (ErrInternal (show sCtor.ctorName) Misfit))
-          Right plan <- planArm sCtor dCtor inDst sameName | Left err => pure (Left err)
+        Just dCtor => do
+          Right plan <- planArm sCtor dCtor | Left err => pure (Left err)
           case plan of
-            ArmBlocked _ => closeDead b
+            ArmBlocked => closeDead b
             ArmFields coercers =>
               if dCtor.ctorSum /= dstInfo.sumId || dCtor.isImpossible || length dCtor.fieldTys /= length sCtor.fieldTys then
                 pure (Left (refuseAt RefType loc "destination constructor mismatched during sum transport"

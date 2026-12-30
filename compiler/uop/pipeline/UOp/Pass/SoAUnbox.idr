@@ -18,8 +18,7 @@ import UOp.Op
 import UOp.Typed
 import UOp.Types
 import UOp.Pass.Body
-import UOp.Pass.Inline.Util
-import UOp.Pass.Inline.Graph
+import UOp.Pass.Graph
 import UOp.Pass.Layout
 import UOp.Pass.STTables
 import UOp.TargetProofs

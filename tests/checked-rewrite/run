@@ -1,8 +1,0 @@
-#!/bin/sh
-# SPDX-License-Identifier: 0BSD
-# Copyright (c) 2026 Bjorn Pagen
-# The witness program of Front.Lower.CheckedRewrite. It needs the compiler's
-# own packages, so it is kept in witness/, where no fixture is looked for.
-. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
-step_limit=300 snapshot_witness "$here/witness/Main.idr" > "$work/out" || { rc=$?; cat "$work/out"; exit "$rc"; }
-grep -v '^PASS: ' "$work/out"

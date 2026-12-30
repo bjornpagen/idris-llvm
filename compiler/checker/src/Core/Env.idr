@@ -149,6 +149,18 @@ abstractEnvType fc [] tm = tm
 abstractEnvType fc (b@(Let {}) :: env) tm = abstractEnvType fc env (Bind fc _ b tm)
 abstractEnvType fc (b :: env) tm = abstractEnvType fc env (Bind fc _ (asPi (binderLoc b) b) tm)
 
+-- As above, but drop `let` bindings that `tm` does not mention.
+export
+abstractEnvTypePruned : {vars : _} ->
+                        FC -> Env Term vars -> (tm : Term vars) -> ClosedTerm
+abstractEnvTypePruned fc [] tm = tm
+abstractEnvTypePruned fc (b@(Let {}) :: env) tm =
+  case shrink tm (Drop Refl) of
+    Just tm' => abstractEnvTypePruned fc env tm'
+    Nothing  => abstractEnvTypePruned fc env (Bind fc _ b tm)
+abstractEnvTypePruned fc (b :: env) tm =
+  abstractEnvTypePruned fc env (Bind fc _ (asPi (binderLoc b) b) tm)
+
 -- As above, but abstract over all binders including lets
 export
 abstractFullEnvType : {vars : _} ->
@@ -182,6 +194,23 @@ inEnv (_ :: env) ty
     = case inEnv env ty of
            Just (Bind _ _ _ sc) => Just (compat sc)
            _ => Nothing
+
+||| A type `abstractEnvTypePruned` closed over an environment, read in it.
+export
+inEnvDropLets : {vars : _} -> Env Term vars -> ClosedTerm -> Maybe (Term vars)
+inEnvDropLets [] ty = Just ty
+inEnvDropLets (Let _ c val tyB :: env) ty =
+  case inEnvDropLets env ty of
+    Just t@(Bind _ _ (Let _ c' val' tyB') sc) =>
+      if c == c' && val == val' && tyB == tyB'
+         then Just (compat sc)
+         else Just (weaken t)
+    Just t => Just (weaken t)
+    Nothing => Nothing
+inEnvDropLets (_ :: env) ty =
+  case inEnvDropLets env ty of
+    Just (Bind _ _ _ sc) => Just (compat sc)
+    _ => Nothing
 
 export
 mkExplicit : Env Term vs -> Env Term vs

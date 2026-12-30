@@ -44,17 +44,12 @@ depths minN maxN d =
     out (show n ++ "\t trees") d (sumT d n 0)
     depths minN maxN (d + 2)
 
-readInt : IO Int
-readInt = go 0
-  where
-    go : Int -> IO Int
-    go acc = do
-      c <- getChar
-      if isDigit c then go (acc * 10 + cast (ord c - 48)) else pure acc
+readInt : Int -> IO Int
+readInt a = do c <- getChar; if isDigit c then readInt (a * 10 + cast (ord c - 48)) else pure a
 
 main : IO ()
 main = do
-  n <- readInt
+  n <- readInt 0
   let minN = 4
   let maxN = max (minN + 2) n
   let stretchN = maxN + 1

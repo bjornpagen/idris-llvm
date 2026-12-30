@@ -89,7 +89,6 @@ modules =
     Idris.ProcessIdr,
     Idris.REPL.Common,
     Idris.REPL.Opts,
-    Idris.Resident,
     Idris.Resugar,
     Idris.SetOptions,
     Idris.Snapshot,

@@ -158,19 +158,10 @@ export
 checkBodyOk ph ds cb = checkBody ph ds (checkedGraph cb) = Right (Element cb Refl)
 
 carry : PhaseUpgrade ph0 ph1 -> CheckedBody ph0 ds -> CheckedBody ph1 ds
-carry (UpgradeRefl _) cb = cb
-carry UpgradeArrays cb = rephaseBody cb
-carry UpgradeTRMC cb = rephaseBody cb
-carry UpgradeFrames cb = rephaseBody cb
-
-0 carryEq : (up : PhaseUpgrade ph0 ph1) -> (cb : CheckedBody ph0 ds) -> carry up cb = rephaseBody {ph1} cb
-carryEq (UpgradeRefl _) (MkCheckedBody _ _ _ _ _) = Refl
-carryEq UpgradeArrays cb = Refl
-carryEq UpgradeTRMC cb = Refl
-carryEq UpgradeFrames cb = Refl
+carry _ cb = rephaseBody cb
 
 0 carriedGraph : (up : PhaseUpgrade ph0 ph1) -> (cb : CheckedBody ph0 ds) -> checkedGraph (carry up cb) = checkedGraph cb
-carriedGraph up cb = trans (cong checkedGraph (carryEq up cb)) (rephaseGraph {ph1} cb)
+carriedGraph _ cb = rephaseGraph {ph1} cb
 
 dropVal : Either e a -> Either e ()
 dropVal (Left err) = Left err
@@ -470,9 +461,8 @@ upgradeTransition {ph0} {ph1} up = MkDeltaTransition
   (const True)
   (carry up)
   (carriedGraph up)
-  (\cb => trans (cong checkedCalls (carryEq up cb)) (rephaseCalls {ph1} cb))
-  (\cb, _, ok => rewrite carryEq up cb in
-                 checkBodyMonoOk {ph0} {ph1} {okNode = const True} (\nd, _ => checkNodePhaseUpgrade up nd) (isPreUpgrade up) cb
+  (\cb => rephaseCalls {ph1} cb)
+  (\cb, _, ok => checkBodyMonoOk {ph0} {ph1} {okNode = const True} (\nd, _ => checkNodePhaseUpgrade up nd) (isPreUpgrade up) cb
                    (allTrueNodes (checkedGraph cb).nodes) ok)
   (\cb, _, ok => checkDefinitionMono {ph0} {ph1} {okNode = const True} (\nd, _ => checkNodePhaseUpgrade up nd) (isPreUpgrade up)
                    (checkedGraph cb) (allTrueNodes (checkedGraph cb).nodes) ok)

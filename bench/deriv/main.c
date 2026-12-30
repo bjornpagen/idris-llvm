@@ -3,8 +3,7 @@
 /* Symbolic differentiation, as Main.idr here (Perceus's deriv.kk), in C.
    Subterms are shared, so cells carry counts. Functions borrow their
    arguments and return a result the caller owns; there is no reuse. */
-#include <stdio.h>
-#include <stdlib.h>
+#include "../common.h"
 #include <string.h>
 
 enum { VAL, VAR, ADD, MUL, POW, LN };
@@ -16,13 +15,6 @@ typedef struct E {
   const char *name;     /* VAR */
   struct E *a, *b;      /* ADD, MUL, POW (a, b); LN (a) */
 } E;
-
-static long read_int(void) {
-  long n = 0;
-  int c;
-  while ((c = getchar()) >= '0' && c <= '9') n = n * 10 + (c - '0');
-  return n;
-}
 
 static E *inc(E *e) { e->rc++; return e; }
 

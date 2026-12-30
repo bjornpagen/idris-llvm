@@ -18,33 +18,17 @@ import UOp.Types
 
 ||| Unboxed numeric/boolean scalar types eligible for contiguous SIMD/GPU SoA columns.
 public export
-data SoAScalarTy : Ty -> Type where
-  SoABool    : SoAScalarTy TBool
-  SoAInt     : (w : Width) -> (s : Signedness) -> SoAScalarTy (TInt w s)
-  SoAF64     : SoAScalarTy TF64
-  SoAF32     : SoAScalarTy TF32
-  SoAF16     : SoAScalarTy TF16
-  SoABF16    : SoAScalarTy TBF16
-  SoAF8E4M3  : SoAScalarTy TF8E4M3
-  SoAF8E5M2  : SoAScalarTy TF8E5M2
-  SoAPacked4 : (k : Packed4Kind) -> SoAScalarTy (TPacked4 k)
-
-public export
-decideSoAScalarTy : (t : Ty) -> Maybe (SoAScalarTy t)
-decideSoAScalarTy TBool         = Just SoABool
-decideSoAScalarTy (TInt w s)    = Just (SoAInt w s)
-decideSoAScalarTy TF64          = Just SoAF64
-decideSoAScalarTy TF32          = Just SoAF32
-decideSoAScalarTy TF16          = Just SoAF16
-decideSoAScalarTy TBF16         = Just SoABF16
-decideSoAScalarTy TF8E4M3       = Just SoAF8E4M3
-decideSoAScalarTy TF8E5M2       = Just SoAF8E5M2
-decideSoAScalarTy (TPacked4 k)  = Just (SoAPacked4 k)
-decideSoAScalarTy _             = Nothing
-
-public export
 isSoAScalarTy : Ty -> Bool
-isSoAScalarTy t = isJust (decideSoAScalarTy t)
+isSoAScalarTy TBool         = True
+isSoAScalarTy (TInt _ _)    = True
+isSoAScalarTy TF64          = True
+isSoAScalarTy TF32          = True
+isSoAScalarTy TF16          = True
+isSoAScalarTy TBF16         = True
+isSoAScalarTy TF8E4M3       = True
+isSoAScalarTy TF8E5M2       = True
+isSoAScalarTy (TPacked4 _)  = True
+isSoAScalarTy _             = False
 
 ||| Descriptor for one flattened leaf scalar column carrying an erased scalar witness.
 public export

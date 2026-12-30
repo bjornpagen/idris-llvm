@@ -1,10 +1,8 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Phase legality and the proofs that transport it across pipeline transitions.
+||| Phase legality and window-derived proofs that transport it across pipeline transitions.
 module UOp.Arena.Phase
 
-import Data.Bits
-import Data.List
 import Data.Maybe
 import UOp.Arena.Declare
 import UOp.Arena.Error
@@ -39,48 +37,108 @@ declareUpgrade UpgradeArrays   eq = eq
 declareUpgrade UpgradeTRMC     eq = eq
 declareUpgrade UpgradeFrames   eq = eq
 
-0 opPhaseMono : (o : Op) ->
-                (allowedInPhase PhPostDefunc o = True -> allowedInPhase PhPostArrays o = True,
-                 allowedInPhase PhPostMemory o = True -> allowedInPhase PhPostTRMC o = True,
-                 allowedInPhase PhPostTRMC o = True -> allowedInPhase PhPostFrames o = True)
-opPhaseMono OpConst       = (id, id, id)
-opPhaseMono OpAlu         = (id, id, id)
-opPhaseMono OpCast        = (id, id, id)
-opPhaseMono OpWhere       = (id, id, id)
-opPhaseMono OpJump        = (id, id, id)
-opPhaseMono OpSwitch      = (id, id, id)
-opPhaseMono OpReturn      = (id, id, id)
-opPhaseMono OpCall        = (id, id, id)
-opPhaseMono OpTailCall    = (id, id, id)
-opPhaseMono OpGuard       = (id, id, id)
-opPhaseMono OpCrash       = (id, id, id)
-opPhaseMono OpCon         = (id, id, id)
-opPhaseMono OpField       = (id, id, id)
-opPhaseMono OpTag         = (id, id, id)
-opPhaseMono OpLambda      = (\case Refl impossible, \case Refl impossible, \case Refl impossible)
-opPhaseMono OpApply       = (\case Refl impossible, \case Refl impossible, \case Refl impossible)
-opPhaseMono OpMemoDelay   = (id, \case Refl impossible, \case Refl impossible)
-opPhaseMono OpMemoForce   = (id, \case Refl impossible, \case Refl impossible)
-opPhaseMono OpArrayBuild  = (id, id, id)
-opPhaseMono OpArrayIndex  = (id, id, id)
-opPhaseMono OpArrayView   = (id, id, id)
-opPhaseMono OpRange       = (id, id, id)
-opPhaseMono OpReduce      = (id, id, id)
-opPhaseMono OpSync        = (id, id, id)
-opPhaseMono OpAlloc       = (id, id, id)
-opPhaseMono OpLoad        = (id, id, id)
-opPhaseMono OpStore       = (id, id, id)
-opPhaseMono OpExchange    = (id, id, id)
-opPhaseMono OpArrayUpdate = (id, id, id)
-opPhaseMono OpShuffle     = (id, id, id)
-opPhaseMono OpDup         = (\case Refl impossible, id, id)
-opPhaseMono OpDrop        = (\case Refl impossible, id, id)
-opPhaseMono OpIsUnique    = (\case Refl impossible, id, id)
-opPhaseMono OpReset       = (\case Refl impossible, id, id)
-opPhaseMono OpReuse       = (\case Refl impossible, id, id)
-opPhaseMono OpHole        = (\case Refl impossible, \case Refl impossible, id)
-opPhaseMono OpFrameOp     = (\case Refl impossible, \case Refl impossible, \case Refl impossible)
-opPhaseMono OpExtCall     = (id, id, id)
+0 allowedDef : (ph : Phase) -> (o : Op) ->
+               allowedInPhase ph o = (isJust (decidePhaseLe (opSpec o).window.minPh ph)
+                                      && isJust (decidePhaseLe ph (opSpec o).window.maxPh))
+allowedDef ph o with (decidePhaseLe (opSpec o).window.minPh ph)
+  _ | Nothing = Refl
+  _ | Just _ with (decidePhaseLe ph (opSpec o).window.maxPh)
+    _ | Nothing = Refl
+    _ | Just _  = Refl
+
+0 andElimL : (a, b : Bool) -> (a && b) = True -> a = True
+andElimL True  _ _ = Refl
+andElimL False _ h = absurd h
+
+0 andElimR : (a, b : Bool) -> (a && b) = True -> b = True
+andElimR True  True  _ = Refl
+andElimR True  False h = absurd h
+andElimR False _     h = absurd h
+
+0 opAllowedMono : (p0, p1 : Phase) -> (o : Op) ->
+                  (0 loOk : isJust (decidePhaseLe (opSpec o).window.minPh p0) = True ->
+                            isJust (decidePhaseLe (opSpec o).window.minPh p1) = True) ->
+                  (0 hiOk : isJust (decidePhaseLe p0 (opSpec o).window.maxPh) = True ->
+                            isJust (decidePhaseLe p1 (opSpec o).window.maxPh) = True) ->
+                  allowedInPhase p0 o = True -> allowedInPhase p1 o = True
+opAllowedMono p0 p1 o loOk hiOk h =
+  let 0 both = replace {p = \b => b = True} (allowedDef p0 o) h
+  in rewrite allowedDef p1 o in rewrite loOk (andElimL _ _ both) in rewrite hiOk (andElimR _ _ both) in Refl
+
+0 loArrays : (lo : Phase) -> isJust (decidePhaseLe lo PhPostDefunc) = True -> isJust (decidePhaseLe lo PhPostArrays) = True
+loArrays PhPreDefunc  _ = Refl
+loArrays PhPostDefunc _ = Refl
+loArrays PhPostArrays h = absurd h
+loArrays PhPostMemory h = absurd h
+loArrays PhPostTRMC   h = absurd h
+loArrays PhPostFrames h = absurd h
+
+0 loMemory : (lo : Phase) -> isJust (decidePhaseLe lo PhPostArrays) = True -> isJust (decidePhaseLe lo PhPostMemory) = True
+loMemory PhPreDefunc  _ = Refl
+loMemory PhPostDefunc _ = Refl
+loMemory PhPostArrays _ = Refl
+loMemory PhPostMemory h = absurd h
+loMemory PhPostTRMC   h = absurd h
+loMemory PhPostFrames h = absurd h
+
+0 loTRMC : (lo : Phase) -> isJust (decidePhaseLe lo PhPostMemory) = True -> isJust (decidePhaseLe lo PhPostTRMC) = True
+loTRMC PhPreDefunc  _ = Refl
+loTRMC PhPostDefunc _ = Refl
+loTRMC PhPostArrays _ = Refl
+loTRMC PhPostMemory _ = Refl
+loTRMC PhPostTRMC   h = absurd h
+loTRMC PhPostFrames h = absurd h
+
+0 loFrames : (lo : Phase) -> isJust (decidePhaseLe lo PhPostTRMC) = True -> isJust (decidePhaseLe lo PhPostFrames) = True
+loFrames PhPreDefunc  _ = Refl
+loFrames PhPostDefunc _ = Refl
+loFrames PhPostArrays _ = Refl
+loFrames PhPostMemory _ = Refl
+loFrames PhPostTRMC   _ = Refl
+loFrames PhPostFrames h = absurd h
+
+maxNotArrays : Phase -> Bool
+maxNotArrays PhPostArrays = False
+maxNotArrays _            = True
+
+||| Check that an opcode is allowed to cross `PhPostArrays -> PhPostMemory`
+||| without re-running `checkBody` (`OpMemoDelay` and `OpMemoForce` end at
+||| `PhPostArrays`).
+public export
+isMemoFreeOp : Op -> Bool
+isMemoFreeOp o = maxNotArrays (opSpec o).window.maxPh
+
+0 hiArrays : (w : PhaseWindow) -> isJust (decidePhaseLe PhPostDefunc w.maxPh) = True ->
+             isJust (decidePhaseLe PhPostArrays w.maxPh) = True
+hiArrays (MkPhaseWindow _ mx _ (Left eq))          h =
+  absurd (replace {p = \x => isJust (decidePhaseLe PhPostDefunc x) = True} eq h)
+hiArrays (MkPhaseWindow _ mx _ (Right (Left eq)))  _ = rewrite eq in Refl
+hiArrays (MkPhaseWindow _ mx _ (Right (Right eq))) _ = rewrite eq in Refl
+
+0 hiMemory : (w : PhaseWindow) -> maxNotArrays w.maxPh = True ->
+             isJust (decidePhaseLe PhPostArrays w.maxPh) = True ->
+             isJust (decidePhaseLe PhPostMemory w.maxPh) = True
+hiMemory (MkPhaseWindow _ mx _ (Left eq))          _   h =
+  absurd (replace {p = \x => isJust (decidePhaseLe PhPostArrays x) = True} eq h)
+hiMemory (MkPhaseWindow _ mx _ (Right (Left eq)))  neq _ =
+  absurd (replace {p = \x => maxNotArrays x = True} eq neq)
+hiMemory (MkPhaseWindow _ mx _ (Right (Right eq))) _   _ = rewrite eq in Refl
+
+0 hiTRMC : (w : PhaseWindow) -> isJust (decidePhaseLe PhPostMemory w.maxPh) = True ->
+           isJust (decidePhaseLe PhPostTRMC w.maxPh) = True
+hiTRMC (MkPhaseWindow _ mx _ (Left eq))          h =
+  absurd (replace {p = \x => isJust (decidePhaseLe PhPostMemory x) = True} eq h)
+hiTRMC (MkPhaseWindow _ mx _ (Right (Left eq)))  h =
+  absurd (replace {p = \x => isJust (decidePhaseLe PhPostMemory x) = True} eq h)
+hiTRMC (MkPhaseWindow _ mx _ (Right (Right eq))) _ = rewrite eq in Refl
+
+0 hiFrames : (w : PhaseWindow) -> isJust (decidePhaseLe PhPostTRMC w.maxPh) = True ->
+             isJust (decidePhaseLe PhPostFrames w.maxPh) = True
+hiFrames (MkPhaseWindow _ mx _ (Left eq))          h =
+  absurd (replace {p = \x => isJust (decidePhaseLe PhPostTRMC x) = True} eq h)
+hiFrames (MkPhaseWindow _ mx _ (Right (Left eq)))  h =
+  absurd (replace {p = \x => isJust (decidePhaseLe PhPostTRMC x) = True} eq h)
+hiFrames (MkPhaseWindow _ mx _ (Right (Right eq))) _ = rewrite eq in Refl
 
 data PhaseGate : Type where
   GateHole     : Bits64 -> PhaseGate
@@ -123,6 +181,13 @@ checkNodePhase ph nd =
     then checkPhaseGate ph nd (phaseGate nd.instr)
     else Left (ErrPhaseViolation ph nd.op nd.nodeId)
 
+0 boolMonoRight : (b0, b1 : Bool) -> (0 e0, e1 : VerifyError) ->
+                  (0 step : b0 = True -> b1 = True) ->
+                  the (Either VerifyError ()) (if b0 then Right () else Left e0) = the (Either VerifyError ()) (Right ()) ->
+                  the (Either VerifyError ()) (if b1 then Right () else Left e1) = the (Either VerifyError ()) (Right ())
+boolMonoRight True  _ _ _ step _ = rewrite step Refl in Refl
+boolMonoRight False _ _ _ _    h = case h of {}
+
 0 checkPhaseGateUpgrade : {0 ph0, ph1 : Phase} -> PhaseUpgrade ph0 ph1 -> (nd : UOpNode) -> (g : PhaseGate) ->
                           checkPhaseGate ph0 nd g = Right () -> checkPhaseGate ph1 nd g = Right ()
 checkPhaseGateUpgrade (UpgradeRefl _) _ _ eq = eq
@@ -144,27 +209,15 @@ checkPhaseGateUpgrade UpgradeTRMC _ (GateMemo False) _ = Refl
 checkPhaseGateUpgrade UpgradeTRMC _ (GateMemo True) _ = Refl
 checkPhaseGateUpgrade UpgradeFrames _ (GateMemo False) _ = Refl
 checkPhaseGateUpgrade UpgradeFrames _ (GateMemo True) _ = Refl
-checkPhaseGateUpgrade UpgradeArrays _ (GateAlloc kind) eq with (allocMinPhase kind)
-  _ | PhPreDefunc  = Refl
-  _ | PhPostDefunc = Refl
-  _ | PhPostArrays = case eq of {}
-  _ | PhPostMemory = case eq of {}
-  _ | PhPostTRMC   = case eq of {}
-  _ | PhPostFrames = case eq of {}
-checkPhaseGateUpgrade UpgradeTRMC _ (GateAlloc kind) eq with (allocMinPhase kind)
-  _ | PhPreDefunc  = Refl
-  _ | PhPostDefunc = Refl
-  _ | PhPostArrays = Refl
-  _ | PhPostMemory = Refl
-  _ | PhPostTRMC   = case eq of {}
-  _ | PhPostFrames = case eq of {}
-checkPhaseGateUpgrade UpgradeFrames _ (GateAlloc kind) eq with (allocMinPhase kind)
-  _ | PhPreDefunc  = Refl
-  _ | PhPostDefunc = Refl
-  _ | PhPostArrays = Refl
-  _ | PhPostMemory = Refl
-  _ | PhPostTRMC   = Refl
-  _ | PhPostFrames = case eq of {}
+checkPhaseGateUpgrade UpgradeArrays _ (GateAlloc kind) eq with (isJust (decidePhaseLe (allocMinPhase kind) PhPostDefunc)) proof h
+  _ | False = case eq of {}
+  _ | True  = rewrite loArrays (allocMinPhase kind) h in Refl
+checkPhaseGateUpgrade UpgradeTRMC _ (GateAlloc kind) eq with (isJust (decidePhaseLe (allocMinPhase kind) PhPostMemory)) proof h
+  _ | False = case eq of {}
+  _ | True  = rewrite loTRMC (allocMinPhase kind) h in Refl
+checkPhaseGateUpgrade UpgradeFrames _ (GateAlloc kind) eq with (isJust (decidePhaseLe (allocMinPhase kind) PhPostTRMC)) proof h
+  _ | False = case eq of {}
+  _ | True  = rewrite loFrames (allocMinPhase kind) h in Refl
 checkPhaseGateUpgrade _ _ GateNone _ = Refl
 
 export
@@ -173,63 +226,22 @@ export
 checkNodePhaseUpgrade (UpgradeRefl _) _ eq = eq
 checkNodePhaseUpgrade UpgradeArrays nd eq with (allowedInPhase PhPostDefunc nd.op) proof h0
   _ | False = case eq of {}
-  _ | True = rewrite fst (opPhaseMono nd.op) h0 in checkPhaseGateUpgrade UpgradeArrays nd (phaseGate nd.instr) eq
+  _ | True =
+    let w = (opSpec nd.op).window
+    in rewrite opAllowedMono PhPostDefunc PhPostArrays nd.op (loArrays w.minPh) (hiArrays w) h0 in
+       checkPhaseGateUpgrade UpgradeArrays nd (phaseGate nd.instr) eq
 checkNodePhaseUpgrade UpgradeTRMC nd eq with (allowedInPhase PhPostMemory nd.op) proof h0
   _ | False = case eq of {}
-  _ | True = rewrite fst (snd (opPhaseMono nd.op)) h0 in checkPhaseGateUpgrade UpgradeTRMC nd (phaseGate nd.instr) eq
+  _ | True =
+    let w = (opSpec nd.op).window
+    in rewrite opAllowedMono PhPostMemory PhPostTRMC nd.op (loTRMC w.minPh) (hiTRMC w) h0 in
+       checkPhaseGateUpgrade UpgradeTRMC nd (phaseGate nd.instr) eq
 checkNodePhaseUpgrade UpgradeFrames nd eq with (allowedInPhase PhPostTRMC nd.op) proof h0
   _ | False = case eq of {}
-  _ | True = rewrite snd (snd (opPhaseMono nd.op)) h0 in checkPhaseGateUpgrade UpgradeFrames nd (phaseGate nd.instr) eq
-
-||| Check that an opcode is allowed to cross `PhPostArrays -> PhPostMemory`
-||| without re-running `checkBody` (`OpMemoDelay` and `OpMemoForce` end at
-||| `PhPostArrays`).
-public export
-isMemoFreeOp : Op -> Bool
-isMemoFreeOp OpMemoDelay = False
-isMemoFreeOp OpMemoForce = False
-isMemoFreeOp _           = True
-
-0 opMemoryMono : (o : Op) -> isMemoFreeOp o = True ->
-                 allowedInPhase PhPostArrays o = True -> allowedInPhase PhPostMemory o = True
-opMemoryMono OpConst       _ = id
-opMemoryMono OpAlu         _ = id
-opMemoryMono OpCast        _ = id
-opMemoryMono OpWhere       _ = id
-opMemoryMono OpJump        _ = id
-opMemoryMono OpSwitch      _ = id
-opMemoryMono OpReturn      _ = id
-opMemoryMono OpCall        _ = id
-opMemoryMono OpTailCall    _ = id
-opMemoryMono OpGuard       _ = id
-opMemoryMono OpCrash       _ = id
-opMemoryMono OpCon         _ = id
-opMemoryMono OpField       _ = id
-opMemoryMono OpTag         _ = id
-opMemoryMono OpLambda      _ = \case Refl impossible
-opMemoryMono OpApply       _ = \case Refl impossible
-opMemoryMono OpMemoDelay   h = absurd h
-opMemoryMono OpMemoForce   h = absurd h
-opMemoryMono OpArrayBuild  _ = id
-opMemoryMono OpArrayIndex  _ = id
-opMemoryMono OpArrayView   _ = id
-opMemoryMono OpRange       _ = id
-opMemoryMono OpReduce      _ = id
-opMemoryMono OpSync        _ = id
-opMemoryMono OpAlloc       _ = id
-opMemoryMono OpLoad        _ = id
-opMemoryMono OpStore       _ = id
-opMemoryMono OpExchange    _ = id
-opMemoryMono OpArrayUpdate _ = id
-opMemoryMono OpShuffle     _ = id
-opMemoryMono OpDup         _ = \case Refl impossible
-opMemoryMono OpDrop        _ = \case Refl impossible
-opMemoryMono OpIsUnique    _ = \case Refl impossible
-opMemoryMono OpReset       _ = \case Refl impossible
-opMemoryMono OpReuse       _ = \case Refl impossible
-opMemoryMono OpHole        _ = \case Refl impossible
-opMemoryMono OpFrameOp     _ = \case Refl impossible
-opMemoryMono OpExtCall     _ = id
+  _ | True =
+    let w = (opSpec nd.op).window
+    in rewrite opAllowedMono PhPostTRMC PhPostFrames nd.op (loFrames w.minPh) (hiFrames w) h0 in
+       checkPhaseGateUpgrade UpgradeFrames nd (phaseGate nd.instr) eq
 
 0 checkPhaseGateMemoryMono : (nd : UOpNode) -> (g : PhaseGate) ->
                              checkPhaseGate PhPostArrays nd g = Right () ->
@@ -240,13 +252,9 @@ checkPhaseGateMemoryMono _ (GateHole mask) eq with (mask /= 0)
 checkPhaseGateMemoryMono _ GateOpenHole eq = case eq of {}
 checkPhaseGateMemoryMono _ (GateMemo False) _ = Refl
 checkPhaseGateMemoryMono _ (GateMemo True)  _ = Refl
-checkPhaseGateMemoryMono _ (GateAlloc kind) eq with (allocMinPhase kind)
-  _ | PhPreDefunc  = Refl
-  _ | PhPostDefunc = Refl
-  _ | PhPostArrays = Refl
-  _ | PhPostMemory = case eq of {}
-  _ | PhPostTRMC   = case eq of {}
-  _ | PhPostFrames = case eq of {}
+checkPhaseGateMemoryMono _ (GateAlloc kind) eq with (isJust (decidePhaseLe (allocMinPhase kind) PhPostArrays)) proof h
+  _ | False = case eq of {}
+  _ | True  = rewrite loMemory (allocMinPhase kind) h in Refl
 checkPhaseGateMemoryMono _ GateNone _ = Refl
 
 export
@@ -255,7 +263,9 @@ export
                              checkNodePhase PhPostMemory nd = Right ()
 checkNodePhaseMemoryMono nd mf eq with (allowedInPhase PhPostArrays nd.op) proof h0
   _ | False = case eq of {}
-  _ | True  = rewrite opMemoryMono nd.op mf h0 in checkPhaseGateMemoryMono nd (phaseGate nd.instr) eq
+  _ | True =
+    rewrite opAllowedMono PhPostArrays PhPostMemory nd.op (loMemory (opSpec nd.op).window.minPh) (hiMemory (opSpec nd.op).window mf) h0 in
+    checkPhaseGateMemoryMono nd (phaseGate nd.instr) eq
 
 public export
 allNodesOk : (UOpNode -> Bool) -> List UOpNode -> Bool

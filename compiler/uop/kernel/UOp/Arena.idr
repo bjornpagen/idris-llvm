@@ -28,68 +28,16 @@ import UOp.Types
 
 %default total
 
--- A revision preserves every signature AND carries a closed lawful derivation
--- for every replaced body. Replacing a body necessarily puts that exact new
--- body in the residual check queue, in source order. Raw constructors are private.
-export
-data BodyEdits : (0 ph : Phase) -> (0 keep : FnGraph -> Type) -> (0 before, after, pending : List FnGraph) -> Type where
-  Unedited     : BodyEdits ph keep [] [] []
-  RetainedBody : {0 f : FnGraph} -> (0 stable : keep f) -> BodyEdits ph keep xs ys pending ->
-                 BodyEdits ph keep (f :: xs) (f :: ys) pending
-  ReplacedBody : {0 f, g : FnGraph} -> (0 law : BodyLaw ph f g) ->
-                 BodyEdits ph keep xs ys pending -> BodyEdits ph keep (f :: xs) (g :: ys) (g :: pending)
-
-export
-emptyEdits : BodyEdits ph keep [] [] []
-emptyEdits = Unedited
-
-export
-retainEdit : {0 f : FnGraph} -> (0 stable : keep f) -> BodyEdits ph keep xs ys pending ->
-             BodyEdits ph keep (f :: xs) (f :: ys) pending
-retainEdit = RetainedBody
-
-export
-replaceEdit : {0 f, g : FnGraph} -> (0 law : BodyLaw ph f g) ->
-              BodyEdits ph keep xs ys pending -> BodyEdits ph keep (f :: xs) (g :: ys) (g :: pending)
-replaceEdit = ReplacedBody
-
-export
-record BodyRevision (0 ph : Phase) (0 keep : FnGraph -> Type) (0 before : List FnGraph) where
+public export
+record BodyRevision (0 before : List FnGraph) where
   constructor Revised
-  revBodies  : List FnGraph
-  revPending : List FnGraph
-  revEdits   : BodyEdits ph keep before revBodies revPending
-
-export
-(.bodies) : BodyRevision ph keep inputFns -> List FnGraph
-(.bodies) (Revised bs _ _) = bs
-
-export
-(.pending) : BodyRevision ph keep inputFns -> List FnGraph
-(.pending) (Revised _ ps _) = ps
-
-export
-(.edits) : (r : BodyRevision ph keep inputFns) -> BodyEdits ph keep inputFns r.bodies r.pending
-(.edits) (Revised _ _ ed) = ed
-
-export
-sealRevision : (bodies, pending : List FnGraph) -> BodyEdits ph keep inputFns bodies pending ->
-               BodyRevision ph keep inputFns
-sealRevision = Revised
+  bodies  : List FnGraph
+  pending : List FnGraph
+  delta   : DeltaRow before bodies
 
 public export
-revisedModule : (m : UIRModule) -> BodyRevision ph keep m.fns -> UIRModule
+revisedModule : (m : UIRModule) -> BodyRevision m.fns -> UIRModule
 revisedModule m r = MkUIRModule m.roots m.nextFn m.sums m.closures r.bodies
-
-0 signaturesPreserved : BodyEdits ph keep xs ys todo ->
-                        map UOp.Arena.Graph.graphSignature ys = map UOp.Arena.Graph.graphSignature xs
-signaturesPreserved Unedited = Refl
-signaturesPreserved (RetainedBody {f} _ rest) = cong (graphSignature f ::) (signaturesPreserved rest)
-signaturesPreserved (ReplacedBody law rest) = cong2 (::) (lawSignature law) (signaturesPreserved rest)
-
-0 sameCallees : (entry : List1 FnId) -> (next : Bound Functions) -> BodyEdits ph keep xs ys todo ->
-                calleesFor entry next (map UOp.Arena.Graph.graphSignature ys) = calleesFor entry next (map UOp.Arena.Graph.graphSignature xs)
-sameCallees entry next edits = cong (calleesFor entry next) (signaturesPreserved edits)
 
 firstDuplicateLabel : List FnGraph -> Maybe FnGraph
 firstDuplicateLabel = go SS.empty
@@ -141,10 +89,6 @@ export
 0 linkedDeclaredSums : (lp : LinkedProof ph imports m) -> declaredSums (linkedDeclarations lp) = m.sums
 linkedDeclaredSums (MkLinkedProof ds _ _ _ _ _ declared _ _ _) = declaredSumsEq _ _ _ _ ds declared
 
-0 emptyPendingSame : BodyEdits ph keep xs ys [] -> ys = xs
-emptyPendingSame Unedited = Refl
-emptyPendingSame (RetainedBody {f} _ rest) = cong (f ::) (emptyPendingSame rest)
-
 sealLinked : {0 ph : Phase} -> {0 imports : RustRegistry} ->
              (m : UIRModule) -> (ds : Declarations) -> (callees : Callees) ->
              (cbs : List (CheckedBody ph ds)) ->
@@ -160,10 +104,26 @@ sealLinked m ds callees cbs cbsEq cbsOk declared named checks with (firstDuplica
         let indexed = byIdFromKeyed (\cb => (checkedGraph cb).fnId) cbs
         in Right (MkLinkedProof ds callees indexed cbs cbsEq cbsOk declared named checks dupEq)
 
-editsDelta : BodyEdits ph keep xs ys todo -> DeltaRow xs ys
-editsDelta Unedited = DeltaNil
-editsDelta (RetainedBody _ rest) = DeltaKeep (editsDelta rest)
-editsDelta (ReplacedBody _ rest) = DeltaReplace (editsDelta rest)
+maybeEq : Dec (x = y) -> Maybe (x = y)
+maybeEq (Yes prf) = Just prf
+maybeEq (No _)    = Nothing
+
+eqList : ((x, y : a) -> Maybe (x = y)) -> (xs, ys : List a) -> Maybe (xs = ys)
+eqList _ [] [] = Just Refl
+eqList eq (x :: xs) (y :: ys) = case (eq x y, eqList eq xs ys) of
+  (Just Refl, Just Refl) => Just Refl
+  _ => Nothing
+eqList _ _ _ = Nothing
+
+eqList1 : ((x, y : a) -> Maybe (x = y)) -> (xs, ys : List1 a) -> Maybe (xs = ys)
+eqList1 eq (x ::: xs) (y ::: ys) = case (eq x y, eqList eq xs ys) of
+  (Just Refl, Just Refl) => Just Refl
+  _ => Nothing
+
+eqBound : (a, b : Bound space) -> Maybe (a = b)
+eqBound a b = case decNat a.size b.size of
+  Yes eq => Just (trans (sym (boundAtSize a)) (trans (cong boundAt eq) (boundAtSize b)))
+  No _   => Nothing
 
 public export
 decEqList : ((x, y : a) -> Dec (x = y)) -> (xs, ys : List a) -> Dec (xs = ys)
@@ -176,20 +136,6 @@ decEqList dec (x :: xs) (y :: ys) =
     Yes Refl => case decEqList dec xs ys of
       No bad => No (\case Refl => bad Refl)
       Yes Refl => Yes Refl
-
-decEqList1 : ((x, y : a) -> Dec (x = y)) -> (xs, ys : List1 a) -> Dec (xs = ys)
-decEqList1 dec (x ::: xs) (y ::: ys) =
-  case dec x y of
-    No bad => No (\case Refl => bad Refl)
-    Yes Refl => case decEqList dec xs ys of
-      No bad => No (\case Refl => bad Refl)
-      Yes Refl => Yes Refl
-
-decEqBound : (a, b : Bound space) -> Dec (a = b)
-decEqBound a b =
-  case decNat a.size b.size of
-    No bad => No (\eq => bad (cong (.size) eq))
-    Yes eq => Yes (trans (sym (boundAtSize a)) (trans (cong boundAt eq) (boundAtSize b)))
 
 public export
 decEqMode : (a, b : OwnershipMode) -> Dec (a = b)
@@ -219,33 +165,15 @@ decEqFnSig (MkFnSig i1 p1 r1) (MkFnSig i2 p2 r2) =
         No bad => No (\case Refl => bad Refl)
         Yes Refl => Yes Refl
 
-decEqFnSigs : (xs, ys : List FnSig) -> Dec (xs = ys)
-decEqFnSigs = decEqList decEqFnSig
+eqSumRow : (a, b : (Nat, List (List Ty))) -> Maybe (a = b)
+eqSumRow (i1, c1) (i2, c2) = case (decNat i1 i2, eqList (\x, y => maybeEq (decEqTyList x y)) c1 c2) of
+  (Yes Refl, Just Refl) => Just Refl
+  _ => Nothing
 
-decEqCtorList : (xs, ys : List (List Ty)) -> Dec (xs = ys)
-decEqCtorList = decEqList decEqTyList
-
-decEqSumRow : (a, b : (Nat, List (List Ty))) -> Dec (a = b)
-decEqSumRow (i1, c1) (i2, c2) =
-  case decNat i1 i2 of
-    No bad => No (\case Refl => bad Refl)
-    Yes Refl => case decEqCtorList c1 c2 of
-      No bad => No (\case Refl => bad Refl)
-      Yes Refl => Yes Refl
-
-decEqSumRows : (xs, ys : SumRows) -> Dec (xs = ys)
-decEqSumRows = decEqList decEqSumRow
-
-decEqClosSig : (a, b : ClosSig) -> Dec (a = b)
-decEqClosSig (MkClosSig p1 r1) (MkClosSig p2 r2) =
-  case decEqParamList p1 p2 of
-    No bad => No (\case Refl => bad Refl)
-    Yes Refl => case decEqTy r1 r2 of
-      No bad => No (\case Refl => bad Refl)
-      Yes Refl => Yes Refl
-
-decEqClosEnv : (xs, ys : ClosEnv) -> Dec (xs = ys)
-decEqClosEnv = decEqList decEqClosSig
+eqClosSig : (a, b : ClosSig) -> Maybe (a = b)
+eqClosSig (MkClosSig p1 r1) (MkClosSig p2 r2) = case (decEqParamList p1 p2, decEqTy r1 r2) of
+  (Yes Refl, Yes Refl) => Just Refl
+  _ => Nothing
 
 record EqWitness (0 p : Type) where
   constructor MkEqWitness
@@ -261,17 +189,15 @@ resolveCallees :
     (EqWitness (calleesFor afterRoots afterNext afterSigs = Right newCallees),
      CallCheck oldCallees newCallees))
 resolveCallees oldRoots afterRoots oldNext afterNext oldSigs afterSigs oldCallees oldNamed =
-  case decEqFnSigs afterSigs oldSigs of
-    Yes sigsEq =>
-      case decEqBound afterNext oldNext of
-        Yes nextEq => case decEqList1 decEq afterRoots oldRoots of
-          Yes rootsEq =>
-            Right (oldCallees **
-              (MkEqWitness (rewrite rootsEq in rewrite nextEq in rewrite sigsEq in oldNamed),
-               KeepCalls Refl))
-          No _ => rebuild (Just (MkEqWitness sigsEq))
-        No _ => rebuild (Just (MkEqWitness sigsEq))
-    No _ => rebuild Nothing
+  case eqList (\x, y => maybeEq (decEqFnSig x y)) afterSigs oldSigs of
+    Just sigsEq =>
+      case (eqBound afterNext oldNext, eqList1 (\x, y => maybeEq (decEq x y)) afterRoots oldRoots) of
+        (Just nextEq, Just rootsEq) =>
+          Right (oldCallees **
+            (MkEqWitness (rewrite rootsEq in rewrite nextEq in rewrite sigsEq in oldNamed),
+             KeepCalls Refl))
+        _ => rebuild (Just (MkEqWitness sigsEq))
+    Nothing => rebuild Nothing
   where
     finishRebuild : Maybe (EqWitness (afterSigs = oldSigs)) ->
                     (res : Either VerifyError Callees) ->
@@ -361,33 +287,14 @@ checkMemoryDelta :
 checkMemoryDelta imports m lp afterFns delta =
   checkModuleDeltaWith memoryTransition imports m lp m.roots m.nextFn afterFns delta
 
-||| Transport one same-phase revision through `verifyDeltaWith` without
-||| rebuilding declarations, signatures, or unchanged `CheckedBody`s.
-||| Short-circuits in O(1) when `pending = []`.
+||| Transport one same-phase revision through `checkSameSpaceDelta` without
+||| rebuilding declarations or unchanged `CheckedBody`s.
 export
 checkRevision : (ph : Phase) -> (0 imports : RustRegistry) -> (m : UIRModule) ->
-                LinkedProof ph imports m -> (r : BodyRevision ph keep m.fns) ->
+                LinkedProof ph imports m -> (r : BodyRevision m.fns) ->
                 Either VerifyError (LinkedProof ph imports (revisedModule m r))
-checkRevision ph imports (MkUIRModule entry next _ _ oldFns)
-  (MkLinkedProof ds callees oldIndexed oldOrdered oldEq oldOk declared named checks oldLabelsOk)
-  (Revised bodies [] edits) =
-    let 0 same : (bodies = oldFns)
-        same = emptyPendingSame edits
-    in Right (MkLinkedProof ds callees oldIndexed oldOrdered (trans oldEq (sym same)) oldOk declared
-         (trans (sameCallees entry next edits) named)
-         (replace {p = \xs => firstResult (checkDefinition ph ds callees) xs = Right ()} (sym same) checks)
-         (replace {p = \xs => firstDuplicateLabel xs = Nothing} (sym same) oldLabelsOk))
-checkRevision ph imports (MkUIRModule entry next sums closures oldFns)
-  (MkLinkedProof ds callees _ oldOrdered oldEq oldOk declared named checks _)
-  (Revised bodies _ edits) =
-    case verifyDeltaWith (upgradeTransition (UpgradeRefl ph)) ds callees callees (KeepCalls Refl)
-           bodies (editsDelta edits) oldOrdered oldEq oldOk checks of
-      Left err => Left err
-      Right (Element cbs cbsPrf) =>
-        sealLinked (MkUIRModule entry next sums closures bodies) ds callees cbs
-          (fst cbsPrf) (fst (snd cbsPrf)) declared
-          (trans (sameCallees entry next edits) named)
-          (snd (snd cbsPrf))
+checkRevision ph imports m lp (Revised bodies _ delta) =
+  checkSameSpaceDelta (UpgradeRefl ph) imports m lp bodies delta
 
 ||| Equal root lists, function bounds, and function signatures yield the
 ||| identical `Callees` table across any two `LinkedProof`s.
@@ -488,13 +395,11 @@ checkDeclarationsExtension :
   Either VerifyError (LinkedProof ph1 imports (MkUIRModule afterRoots afterNext afterSums afterClosures afterFns))
 checkDeclarationsExtension up imports (MkUIRModule oldRoots oldNext oldSums oldClosures oldFns) lp
   afterRoots afterNext afterSums afterClosures afterFns delta =
-  case decEqSumRows afterSums oldSums of
-    No _ => checkLinked ph1 imports (MkUIRModule afterRoots afterNext afterSums afterClosures afterFns)
-    Yes Refl => case decEqClosEnv afterClosures oldClosures of
-      No _ => checkLinked ph1 imports (MkUIRModule afterRoots afterNext afterSums afterClosures afterFns)
-      Yes Refl =>
-        checkModuleDelta up imports (MkUIRModule oldRoots oldNext afterSums afterClosures oldFns) lp
-          afterRoots afterNext afterFns delta
+  case (eqList eqSumRow afterSums oldSums, eqList eqClosSig afterClosures oldClosures) of
+    (Just Refl, Just Refl) =>
+      checkModuleDelta up imports (MkUIRModule oldRoots oldNext afterSums afterClosures oldFns) lp
+        afterRoots afterNext afterFns delta
+    _ => checkLinked ph1 imports (MkUIRModule afterRoots afterNext afterSums afterClosures afterFns)
 
 checkDeclaredSignatures : Declarations -> List FnSig -> Either VerifyError ()
 checkDeclaredSignatures ds = traverse_ (\sig => traverse_ (declaredTy ds) (sig.retTy :: map Builtin.fst sig.params))

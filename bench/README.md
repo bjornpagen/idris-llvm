@@ -3,7 +3,7 @@
 
 # Benchmarks
 
-`./dev bench` builds and runs each program in Idris, C and Rust, one at a time,
+`./dev bench` builds and runs each program in Idris and C, one at a time,
 prints Markdown and writes `results.json` and `report.html` in a fresh directory
 under `build/bench`, or in `--record DIR`. Run `./dev self` first.
 `./dev bench --help` lists the common flags. `tools/idris/Bench/Options.idr`
@@ -16,12 +16,11 @@ lists the programs and their groups.
 ```
 
 C is built by the project's Clang with the backend's CPU and ThinLTO link flags,
-`-O3 -ffp-contract=off`. Rust is the pinned nightly at opt-level 3 for the native
-CPU, with fat LTO, one codegen unit and panic abort.
+`-O3 -ffp-contract=off`.
 
 ## Run existing Linux binaries
 
-`--prebuilt-dir DIR` measures the executables `DIR/NAME/{ours,c,rust}/prog` and
+`--prebuilt-dir DIR` measures the executables `DIR/NAME/{ours,c}/prog` and
 builds nothing. A native run prints its `game.*` directory, which has this
 layout. Match the CPU features, ABI and page size of the run host, and keep the
 matching `bench/` inputs and `tools/host.sh`. Programs with an `input-from`
@@ -40,8 +39,7 @@ everything, pass `--runs 3` and a `--slow-threshold` equal to `--timeout`. Check
 Ratios divide idris-llvm by the other compiler, so below 1 favors idris-llvm.
 Geometric means cover successful pairs only: quote the pair count with them.
 
-The programs are optimized ports, not transcriptions: some C and Rust ones use
-SIMD, and some Rust ones arenas, where Idris uses neither. The JSON parsers share
-one C and one Rust baseline, and the `-linear` variants reuse those of
-`fannkuch-redux` and `spectral-norm`, so a mean over every row counts these
-baselines more than once.
+The programs are optimized ports, not transcriptions: C uses scalar or simple
+loops where appropriate. The JSON parsers share one C baseline, and the `-linear`
+variants reuse those of `fannkuch-redux` and `spectral-norm`, so a mean over
+every row counts these baselines more than once.

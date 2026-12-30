@@ -36,7 +36,6 @@ import Front.Contract
 import Front.Diag
 import Front.Lower.Audit
 import Front.Lower.Case
-import Front.Lower.CheckedRewrite
 import Front.Lower.Env
 import Front.Lower.Expr
 import Front.Lower.FnSig
@@ -95,10 +94,6 @@ findAttached ws (Operations _ more) = go more
       Because here <- findBody ws info
       Because later <- go rest
       pure (Because (here :: later))
-
-unzipAll : {0 p : a -> Type} -> (xs : List (Subset a p)) -> Subset (List a) (All p)
-unzipAll [] = Element [] []
-unzipAll (Element x px :: rest) = let Element ys pys = unzipAll rest in Element (x :: ys) (px :: pys)
 
 ||| Only executable programs acquire the zero-argument IO wrapper. A library
 ||| keeps the concrete parameters and return of its checked operation.
@@ -251,10 +246,10 @@ entryImage : {0 w : CheckedWorld} -> Entry w -> ImageKind
 entryImage Program = ProgramImage
 entryImage (Library api) = LibraryImage (renderContract Release api)
 
-adapters : (world : CheckedWorld) -> Ref Bds (SortedMap FnId (Subset BuiltBody (Accounted world))) ->
-           Ref RW RewriteSession -> FC -> (entry : Entry world) -> BuiltBody -> LowerM {world} (Adapters (entryImage entry))
-adapters _ _ _ _ Program _ = ok RunAction
-adapters world bds rw fc (Library api) worker =
+adapters : (world : CheckedWorld) -> Ref Bds (SortedMap FnId BuiltBody) ->
+           FC -> (entry : Entry world) -> BuiltBody -> LowerM {world} (Adapters (entryImage entry))
+adapters _ _ _ Program _ = ok RunAction
+adapters world bds fc (Library api) worker =
   let (_ ::: restOps) = rootDecls api
   in bindL (resultGroups fc (bodyInfo worker).retTy) $ \first =>
        map (map (Operations first)) (more restOps)
@@ -263,13 +258,9 @@ adapters world bds rw fc (Library api) worker =
            Core (Either FrontErr (List (FnInfo, List ClosHandle, Ty)))
     more [] = ok []
     more ((op ** owner) :: rest) =
-      bindL (specialize world bds rw False (opDef op) owner Signature fc Nothing LNil []) $ \info =>
+      bindL (specialize world bds False (opDef op) owner Signature fc Nothing LNil []) $ \info =>
       bindL (resultGroups fc info.retTy) $ \args =>
         map (map ((info, args) ::)) (more rest)
-
--- Share the exact spine between the cycle check and graph admission.
-share : (x : a) -> Subset a (\v => v = x)
-share x = Element x Refl
 
 export
 lowerModule : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
@@ -279,7 +270,6 @@ lowerModule : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
 lowerModule inputs world entry path providers = do
   let mainMod = worldRoot world
       doTrace = inputs.options.traceLower
-      intent = execution inputs
   defs <- get Ctxt
   Just buf <- coreLift (newBuffer 8)
     | Nothing => failE (ErrInternal (show mainMod) (NoSpace 8))
@@ -301,42 +291,33 @@ lowerModule inputs world entry path providers = do
         Program => auditMain mainMod (declarationName owner) mainDef)
         | Left err => failE err
       let buildMods = map Builtin.fst (worldLocalSources world)
-      bds <- newRef Bds (the (SortedMap FnId (Subset BuiltBody (Accounted world))) SortedMap.empty)
-      let addSupport : (b : BuiltBody) -> (0 acc : SupportBody world b) -> Core ()
-          addSupport body acc = update Bds (SortedMap.insert (bodyGraph body).fnId (Element body (supportReceipt acc)))
+      bds <- newRef Bds (the (SortedMap FnId BuiltBody) SortedMap.empty)
+      let addSupport : BuiltBody -> Core ()
+          addSupport body = update Bds (SortedMap.insert body.bodyGraph.fnId body)
       ls <- newRef LSt (initialLowerState world buf (mainMod :: buildMods) doTrace inputs.leaves providers addSupport)
-      Right rwRules <- resolveAndAdmitRules intent.rules
-        | Left rej => failE (refuse RefUnsupported mainDef.location
-                               ("checked rewrite rule rejected: " ++ show rej)
-                               "fix or remove the invalid --rewrite-rule declaration")
-      rw <- newRef RW (initRewriteSession (if intent.improve then rwRules else emptyRuleSet))
       bindL (traceCore "front.specialize" "front" [] $
-             specialize world bds rw (executes (entryImage entry)) mainDef owner RootBody mainDef.location Nothing LNil []) $ \(Element worker source) =>
-        bindL (traceCore "front.adapters" "front" [] (adapters world bds rw mainDef.location entry worker)) $ \plan =>
-        bindL (traceCore "front.poly_sites" "front" [] (lowerPendingPolySites world bds rw)) $ \() =>
+             specialize world bds (executes (entryImage entry)) mainDef owner RootBody mainDef.location Nothing LNil []) $ \worker =>
+        bindL (traceCore "front.adapters" "front" [] (adapters world bds mainDef.location entry worker)) $ \plan =>
+        bindL (traceCore "front.poly_sites" "front" [] (lowerPendingPolySites world bds)) $ \() =>
         bindL (traceCore "front.audit_lowered" "front" [] (pure (auditAfterLowerWorld world mainDef))) $ \() =>
         traceCore "front.admit" "front" [] $ do
           stFin <- get LSt
           recorded <- get Bds
-          let Element support workers = unzipAll (values recorded)
+          let support = values recorded
           when doTrace $ coreLift (ignore $ fPutStrLn stderr ("[trace] lowered " ++ show stFin.nextFn.size ++ " fns, " ++ show (registryNextSum stFin.sumReg) ++ " sums"))
-          Right (Element (wrappers, end) made) <- pure (checkE (wrap mainDef.location worker plan stFin.nextFn))
+          Right (wrappers, end) <- pure (wrap mainDef.location worker plan stFin.nextFn)
             | Left err => failE err
           Just signatures <- pure (closureSignatures stFin.closTable)
-            | Nothing => failE (ErrInternal (bodyGraph (head wrappers)).fnName Misfit)
-          Just (Because targets) <- pure (findAttached (worker :: support) plan)
+            | Nothing => failE (ErrInternal (head wrappers).bodyGraph.fnName Misfit)
+          Just (Because _) <- pure (findAttached (worker :: support) plan)
             | Nothing => failE (ErrInternal path Misfit)
           let finSums = sumInfosMap stFin.sumReg
               allSums = map (\si => (si.sumId, map (.fieldTys) si.ctors)) (values finSums)
-          let Element bodies listed = share (worker :: (support ++ forget wrappers))
-          let Element attrPlan attrPlanned = share (assembledPlan bodies)
-          let Element allFns exact = share (applyPlan attrPlan)
+          let bodies = worker :: (support ++ forget wrappers)
+              allFns = assembled bodies
           when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] checking mutable cycles")
           case checkMutableCycles entry mainDef.location finSums allFns of
             Left err => failE err
             Right () =>
               pure (admitTranslation inputs.leaves world (execution inputs) (entryImage entry) path owner localRoot
-                                        worker source support (workerReceipt source :: workers) plan targets
-                                        stFin.nextFn wrappers bodies attrPlan
-                                        (MkUIRModule (map (\w => (bodyGraph w).fnId) wrappers) end allSums signatures allFns)
-                                        made Refl listed attrPlanned exact)
+                                        (MkUIRModule (map (\w => w.bodyGraph.fnId) wrappers) end allSums signatures allFns))

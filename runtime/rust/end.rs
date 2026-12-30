@@ -4,51 +4,27 @@
 //! Diagnostics must also work before heap setup, on a fault stack, and
 //! after memory exhaustion. Write borrowed bytes and stack digits directly.
 
-use crate::{
-    io, platform, start,
-    strings::{Decimal, Str},
-};
-use core::{
-    ffi::{CStr, c_char},
-    slice,
-};
+use crate::{io, platform, start, strings::{Decimal, Str}};
+use core::{ffi::{CStr, c_char}, slice};
 
 #[repr(C)]
-struct Text {
-    length: u32,
-}
+struct Text { length: u32 }
 
 static mut NAME: &[u8] = b"";
 
 pub(crate) unsafe fn name(p: *const u8, n: usize) {
-    unsafe {
-        NAME = if n == 0 {
-            b""
-        } else {
-            slice::from_raw_parts(p, n)
-        };
-    }
+    unsafe { NAME = if n == 0 { b"" } else { slice::from_raw_parts(p, n) }; }
 }
 
 fn write(bytes: &[u8]) {
-    if !bytes.is_empty() {
-        let _ = unsafe { platform::write_all(libc::STDERR_FILENO, bytes.as_ptr(), bytes.len()) };
-    }
+    if !bytes.is_empty() { let _ = unsafe { platform::write_all(libc::STDERR_FILENO, bytes.as_ptr(), bytes.len()) }; }
 }
 
 fn number(d: Decimal) {
     let mut buf = [0; 20];
     let n = d.len;
-    unsafe {
-        d.write(buf.as_mut_ptr());
-    }
+    unsafe { d.write(buf.as_mut_ptr()); }
     write(&buf[..n]);
-}
-
-unsafe fn text(p: *const Text) {
-    unsafe {
-        write(slice::from_raw_parts(p.add(1).cast(), (*p).length as usize));
-    }
 }
 
 fn owns_output() -> bool {
@@ -57,47 +33,23 @@ fn owns_output() -> bool {
 }
 
 fn flush() {
-    if !owns_output() {
-        return;
-    }
-    unsafe {
-        let _ = io::write_pending();
-        io::release_handles();
-    }
+    if !owns_output() { return; }
+    unsafe { let _ = io::write_pending(); io::release_handles(); }
 }
 
-fn fatal() {
-    write(unsafe { NAME });
-    write(b": fatal: ");
-}
+fn fatal() { write(unsafe { NAME }); write(b": fatal: "); }
 
-fn status(code: i32) -> ! {
-    write(b"\n");
-    platform::exit_process(code)
-}
+fn status(code: i32) -> ! { write(b"\n"); unsafe { libc::_exit(code) } }
 
-pub(crate) fn exit(code: u8) -> ! {
-    flush();
-    platform::exit_process(code as i32)
-}
+pub(crate) fn exit(code: u8) -> ! { flush(); unsafe { libc::_exit(code as i32) } }
 
 #[unsafe(no_mangle)]
-extern "C" fn idris_rt_exit(code: u8) -> ! {
-    exit(code)
-}
+extern "C" fn idris_rt_exit(code: u8) -> ! { exit(code) }
 
 #[unsafe(export_name = "idris_rt_out_of_memory")]
-pub(crate) extern "C" fn oom() -> ! {
-    flush();
-    fatal();
-    write(b"out of memory");
-    status(111)
-}
+pub(crate) extern "C" fn oom() -> ! { flush(); fatal(); write(b"out of memory"); status(111) }
 
-pub(crate) fn piped() -> ! {
-    flush();
-    platform::raise_signal(libc::SIGPIPE)
-}
+pub(crate) fn piped() -> ! { flush(); platform::raise_signal(libc::SIGPIPE) }
 
 pub(crate) fn wrong_page(built: usize, actual: usize) -> ! {
     fatal();
@@ -114,13 +66,8 @@ pub(crate) fn missing_features(mut missing: u64) -> ! {
     write(b"this processor lacks");
     while missing != 0 {
         let bit = missing.trailing_zeros() as usize;
-        if let Some(name) = start::cpu_name(bit) {
-            write(b" ");
-            write(name);
-        } else {
-            write(b" bit ");
-            number(Decimal::unsigned(bit as u64));
-        }
+        if let Some(name) = start::cpu_name(bit) { write(b" "); write(name); }
+        else { write(b" bit "); number(Decimal::unsigned(bit as u64)); }
         missing &= missing - 1;
     }
     write(b", which the program was compiled to use");
@@ -128,22 +75,15 @@ pub(crate) fn missing_features(mut missing: u64) -> ! {
 }
 
 fn internal(message: &[u8]) {
-    if owns_output() {
-        let _ = unsafe { io::write_pending() };
-    }
+    if owns_output() { let _ = unsafe { io::write_pending() }; }
     fatal();
     write(b"internal error: ");
     write(message);
 }
 
-fn abort() -> ! {
-    write(b"\n");
-    platform::raise_signal(libc::SIGABRT)
-}
+fn abort() -> ! { write(b"\n"); platform::raise_signal(libc::SIGABRT) }
 
 pub(crate) fn stack_exhausted() -> ! {
-    // The primary stack guard owns the signal path. Never consult
-    // pthread-specific storage or destroy handles from the handler.
     let _ = unsafe { io::write_pending() };
     fatal();
     write(b"internal error: the stack is exhausted");
@@ -158,10 +98,7 @@ pub(crate) fn cells_leaked(n: u64) -> ! {
 }
 
 #[cfg(idris_rt_checked)]
-pub(crate) fn count_of_dead_cell() -> ! {
-    internal(b"a count operation on a cell that died");
-    abort()
-}
+pub(crate) fn count_of_dead_cell() -> ! { internal(b"a count operation on a cell that died"); abort() }
 
 #[cfg(idris_rt_checked)]
 pub(crate) fn claimed_cell_referenced() -> ! {
@@ -202,32 +139,24 @@ fn cause(code: i32) {
 unsafe fn site(place: *const Text) {
     flush();
     fatal();
-    unsafe {
-        text(place);
-    }
+    unsafe { write(slice::from_raw_parts(place.add(1).cast(), (*place).length as usize)); }
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_crash_at(code: i32, place: *const Text) -> ! {
-    unsafe {
-        site(place);
-    }
+    unsafe { site(place); }
     cause(code);
     status(1)
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_crash_operand_at(code: i32, value: i64, place: *const Text) -> ! {
-    unsafe {
-        site(place);
-    }
+    unsafe { site(place); }
     cause(code);
     write(b" ");
     number(Decimal::signed(value));
     write(b" ");
-    if code == 10 {
-        write(b"cannot be reported");
-    }
+    if code == 10 { write(b"cannot be reported"); }
     status(1)
 }
 

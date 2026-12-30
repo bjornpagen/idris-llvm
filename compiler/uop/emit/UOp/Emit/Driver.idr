@@ -179,7 +179,7 @@ public export
 record SourceOptions where
   constructor MkSourceOptions
   sourceDir, prefixDir : Maybe FileName
-  pkgPaths, packages, rewriteRules : List String
+  pkgPaths, packages : List String
   noPrelude, dumpUir, totalDefault, traceLower : Bool
 
 public export data PackageAction = BuildPackage | InstallPackage
@@ -206,7 +206,7 @@ record RawCli where
 
 emptyRawCli : RawCli
 emptyRawCli = MkRawCli Nothing Nothing ByTarget Nothing Nothing
-  (MkSourceOptions Nothing Nothing [] [] [] False False False False)
+  (MkSourceOptions Nothing Nothing [] [] False False False False)
   (Arguments "" "" SpecHost EmitExe 1 Nothing False False False OptNotesNone True True Nothing False Nothing [] Nothing Nothing Nothing (GenerateCode Nothing))
 
 public export
@@ -221,7 +221,6 @@ usageText = fastUnlines
   , "  --source-dir <path>           Set the root of the source namespace"
   , "  -p, --package <name>          Import a package"
   , "  --no-prelude, --total         Suppress the Prelude or require totality"
-  , "  --rewrite-rule <name>         Admit and apply a proof-checked rewrite rule"
   , "  --trace, --dump-uir           Trace lowering or print the source graph"
   , "  --emit=request -o <path>      Write the canonical request and stop"
   , "  --save-request=<path>         Save the canonical request and continue"
@@ -345,7 +344,6 @@ parseCli args = go args emptyRawCli
         "--time-trace" => Just $ withPath (\d => { config->timeTrace := Just d })
         "--opt-notes" => Just $ withPath (\d, r => { config->optNotes := OptNotesFile d.text (optFilter r.config.optNotes) } r)
         "--opt-notes-filter" => Just $ pureSet (\v, r => { config->optNotes := setOptFilter v r.config.optNotes } r)
-        "--rewrite-rule" => Just $ \v, place, r => if trim v == "" then Left (EmptyName place) else Right ({ source->rewriteRules $= (++ [trim v]) } r)
         "--prefix" => Just $ withPath (\d => { source->prefixDir := Just d })
         "--source-dir" => Just $ withPath (\d => { source->sourceDir := Just d })
         "--package-path" => Just $ pureSet (\v => { source->pkgPaths $= (++ [v]) })
@@ -381,7 +379,7 @@ parseCli args = go args emptyRawCli
         _ => case valueOption arg of
           Just apply => case rest of
             v :: more => apply v (After arg) r >>= go more
-            [] => Left (if arg == "--rewrite-rule" then MissingRule else MissingValue arg)
+            [] => Left (MissingValue arg)
           Nothing => if isPrefixOf "-" arg then (case break (== '=') (unpack arg) of
             (k, '=' :: cs) => maybe (Left (UnknownOption arg)) (\apply => apply (pack cs) (Beside (pack k)) r >>= go rest) (valueOption (pack k))
             _ => Left (UnknownOption arg))
@@ -502,7 +500,7 @@ export
 execution : (i : BuildInputs) -> Execution i.profile.hw i.leaves
 execution inputs@(Admitted env _ _) = let c = env.cli in
   Requested c.cguCount env.budget c.checkedRuntime c.optimize c.debugInfo c.enableLto
-            env.options.rewriteRules (map (.digest) env.imports) c.emit (baseName c.outputPath) c.delivery (BoundInputs inputs)
+            (map (.digest) env.imports) c.emit (baseName c.outputPath) c.delivery (BoundInputs inputs)
 
 data Artifact : BackendKind -> EmitKind -> Maybe ProcessBudget -> Type where
   LlvmText : Artifact backend EmitLlvm Nothing
@@ -1260,7 +1258,7 @@ runModuleTraced tracer (Admitted env imports providers) _ (Evidence world (Eleme
   let 0 exact = Builtin.fst agreement
   delivery <- traceBuild tracer "driver.authorize_output" "driver" [] (authorizeOutput env.profile.hw env.cli.outputPath src)
   when env.options.dumpUir $ putStr (printModuleAscii src.input.mod)
-  Just permission <- pure delivery | Nothing => pure ()
+  True <- pure delivery | False => pure ()
   let cli = env.cli
       opts = optNotesConfigOf cli.optNotes
   dest <- liftEither (destination (hwBackend env.profile.hw) src.product env.cli.emit env.budget)
@@ -1295,7 +1293,7 @@ runModuleTraced tracer (Admitted env imports providers) _ (Evidence world (Eleme
         else publishBatch (optNotesSpecs ++ [stageText "output path" ".idris-out" (WriteOutput cli.outputPath) cli.outputPath txt])
     Submit permit physical action => do
       checkUnits action cli.cguCount
-      image <- liftEither (sealImage imports src env.profile planned Refl permit permission (rewrite exact in physical))
+      image <- liftEither (sealImage imports src env.profile planned Refl permit (rewrite exact in physical))
       work <- liftEither =<< traceLazyPure tracer "llvm.partition_stack" "llvm" (sizeOfModule mod) (\() => distribute src (llvmOptions src env.profile imports planned) image)
       reactor <- reactorFrames env.tools env.imports
       withScratch (outputFile env) $ \dir => do

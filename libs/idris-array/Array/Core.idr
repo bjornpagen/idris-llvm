@@ -157,14 +157,10 @@ startAcc _ origEq (_ :< Z) _ =
   Elementless (trans origEq (countChipsZero (_ :< Z) _ (multZeroRightZero (count _))))
 startAcc orig origEq (e :< S _) suf = startAcc orig origEq e (RCons FZ suf)
 
-||| Where the elements of extents start, read off their lengths.
 start : (e : Extents s) -> Start e
 start [<] = From [<]
 start ([<] :< Z) = Elementless Refl
 start ([<] :< S _) = From [<FZ]
-start ([<] :< Z :< _) = Elementless Refl
-start ([<] :< S m :< Z) = Elementless (multZeroRightZero (S m))
-start ([<] :< S _ :< S _) = From [<FZ, FZ]
 start e = startAcc e (volumeIsCount e) e RNil
 
 followAcc : Extents f -> Index f -> RevIndex ns -> Index (f <>< ns)
@@ -222,21 +218,16 @@ joinExtentsAcc : Extents f -> Extents c -> RevExtents ns -> Extents ((f ++ c) <>
 joinExtentsAcc ef [<] suf = snocExtents ef suf
 joinExtentsAcc ef (ec :< n) suf = joinExtentsAcc ef ec (RECons n suf)
 
-||| The extents of a frame and of its cells together.
 joinExtents : Extents f -> Extents c -> Extents (f ++ c)
 joinExtents ef [<] = ef
-joinExtents ef ([<] :< n) = ef :< n
 joinExtents ef ec = joinExtentsAcc ef ec RENil
 
 splitExtentsAcc : Cell c -> Extents (f ++ c) -> RevExtents ns -> (Extents f, Extents (c <>< ns))
 splitExtentsAcc [<] e suf = (e, snocExtents [<] suf)
 splitExtentsAcc (form :< _) (e :< n) suf = splitExtentsAcc form e (RECons n suf)
 
-||| The extents of a frame and of its cells, apart, the cells' form
-||| saying how many trailing axes are theirs.
 splitExtents : Cell c -> Extents (f ++ c) -> (Extents f, Extents c)
 splitExtents [<] e = (e, [<])
-splitExtents ([<] :< _) (e :< n) = (e, [<n])
 splitExtents form e = splitExtentsAcc form e RENil
 
 0 countAppend : (f, c : Shape) -> count (f ++ c) = count f * count c
@@ -886,82 +877,55 @@ namespace LArray
     Elementless empty => k (LEmpty e empty)
     From _ => k (LStored e (unsafePerformIO (fromPrim (freshSlots (volume e) v))))
 
-  ||| The element at an index, and the array given back unchanged.
   export
   read : (1 _ : LArray s a) -> Index s -> Res a (const (LArray s a))
   read (LEmpty e empty) i = noElement e empty i
   read (LStored e slots) i = readSlot slots (offset e i) # LStored e slots
 
-  ||| The array with `v` at `i`, written in place. No old version of the
-  ||| array is read again, so writing in place is the value's meaning.
   export
   write : (1 _ : LArray s a) -> Index s -> a -> LArray s a
   write (LEmpty e empty) i _ = noElement e empty i
-  write (LStored e slots) i v =
-    LStored e (unsafePerformIO (fromPrim (writeSlot slots (offset e i) v)))
+  write (LStored e slots) i v = LStored e (unsafePerformIO (fromPrim (writeSlot slots (offset e i) v)))
 
-  ||| Swap `v` into slot `i` in place, returning the previous element and the
-  ||| array in one atomic linear move.
   export
   exchange : (1 _ : LArray s a) -> Index s -> a -> Res a (const (LArray s a))
   exchange (LEmpty e empty) i _ = noElement e empty i
-  exchange (LStored e slots) i v =
-    unsafePerformIO (fromPrim (exchangeSlot e slots (offset e i) v))
+  exchange (LStored e slots) i v = unsafePerformIO (fromPrim (exchangeSlot e slots (offset e i) v))
 
-  ||| Swap the elements at `i` and `j` in place. Total when `i` and `j` name
-  ||| the same slot.
   export
   swap : (1 _ : LArray s a) -> Index s -> Index s -> LArray s a
   swap (LEmpty e empty) i _ = noElement e empty i
-  swap (LStored e slots) i j =
-    LStored e (unsafePerformIO (fromPrim (swapSlots slots (offset e i) (offset e j))))
+  swap (LStored e slots) i j = LStored e (unsafePerformIO (fromPrim (swapSlots slots (offset e i) (offset e j))))
 
-  ||| Update slot `i` in place with `f` of its current element, computing the
-  ||| slot offset once.
   export
   modify : (1 _ : LArray s a) -> Index s -> (a -> a) -> LArray s a
   modify (LEmpty e empty) i _ = noElement e empty i
-  modify (LStored e slots) i f =
-    LStored e (unsafePerformIO (fromPrim (modifySlot slots (offset e i) f)))
+  modify (LStored e slots) i f = LStored e (unsafePerformIO (fromPrim (modifySlot slots (offset e i) f)))
 
-  ||| The element of a 1D linear array at `j`, and the array given back:
-  ||| direct offset into `slots` with no `Index` cell and no `Extents` walk.
   export
   read1 : (1 _ : LArray [<n] a) -> Fin n -> Res a (const (LArray [<n] a))
   read1 (LEmpty e empty) j = noElement e empty [<j]
   read1 (LStored e slots) j = readSlot slots (cast (finToNat j)) # LStored e slots
 
-  ||| A 1D linear array with `v` written at `j` in place: direct offset into
-  ||| `slots` with no `Index` cell and no `Extents` walk.
   export
   write1 : (1 _ : LArray [<n] a) -> Fin n -> a -> LArray [<n] a
   write1 (LEmpty e empty) j _ = noElement e empty [<j]
-  write1 (LStored e slots) j v =
-    LStored e (unsafePerformIO (fromPrim (writeSlot slots (cast (finToNat j)) v)))
+  write1 (LStored e slots) j v = LStored e (unsafePerformIO (fromPrim (writeSlot slots (cast (finToNat j)) v)))
 
-  ||| Swap `v` into slot `j` of a 1D linear array in place, returning the
-  ||| previous element and the array in one atomic linear move.
   export
   exchange1 : (1 _ : LArray [<n] a) -> Fin n -> a -> Res a (const (LArray [<n] a))
   exchange1 (LEmpty e empty) j _ = noElement e empty [<j]
-  exchange1 (LStored e slots) j v =
-    unsafePerformIO (fromPrim (exchangeSlot e slots (cast (finToNat j)) v))
+  exchange1 (LStored e slots) j v = unsafePerformIO (fromPrim (exchangeSlot e slots (cast (finToNat j)) v))
 
-  ||| Swap slots `i` and `j` of a 1D linear array in place. Total when `i` and
-  ||| `j` name the same slot.
   export
   swap1 : (1 _ : LArray [<n] a) -> Fin n -> Fin n -> LArray [<n] a
   swap1 (LEmpty e empty) i _ = noElement e empty [<i]
-  swap1 (LStored e slots) i j =
-    LStored e (unsafePerformIO (fromPrim (swapSlots slots (cast (finToNat i)) (cast (finToNat j)))))
+  swap1 (LStored e slots) i j = LStored e (unsafePerformIO (fromPrim (swapSlots slots (cast (finToNat i)) (cast (finToNat j)))))
 
-  ||| Update slot `j` of a 1D linear array in place with `f` of its current
-  ||| element, computing the offset once with no `Index` cell.
   export
   modify1 : (1 _ : LArray [<n] a) -> Fin n -> (a -> a) -> LArray [<n] a
   modify1 (LEmpty e empty) j _ = noElement e empty [<j]
-  modify1 (LStored e slots) j f =
-    LStored e (unsafePerformIO (fromPrim (modifySlot slots (cast (finToNat j)) f)))
+  modify1 (LStored e slots) j f = LStored e (unsafePerformIO (fromPrim (modifySlot slots (cast (finToNat j)) f)))
 
   ||| The linear array's elements as an array, with no copy: the linear
   ||| array is consumed, so nothing writes them again.

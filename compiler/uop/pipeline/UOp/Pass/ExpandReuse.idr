@@ -17,8 +17,7 @@ import UOp.Op
 import UOp.Types
 import UOp.Pass.Layout
 import UOp.Pass.Destination
-import UOp.Pass.Inline.Graph
-import UOp.Pass.Inline.Util
+import UOp.Pass.Graph
 import UOp.Pass.STTables
 import UOp.Props
 import public UOp.Pass.ExpandReuse.Ledger
@@ -633,29 +632,26 @@ newBody f ns rs = attach f.rootArgs Refl
         (cong (\bindings => MkFnSig f.fnId (maybe [] (map argSpec) bindings) f.retTy)
               (trans now (sym old))))
 
-data ReuseStep : (0 input : FnGraph) -> Type where
-  KeepClean : (0 clean : NoShallow f) -> ReuseStep f
-  EditBody  : (g : FnGraph) -> (0 sig : graphSignature g = graphSignature f) -> ReuseStep f
-
 cellAction : LayoutTable -> (cb : CheckedBody PhPostMemory ds) ->
-             Either VerifyError (ReuseStep (checkedGraph cb))
-cellAction layouts cb with (editCells layouts cb)
-  _ | Nothing with ((pendingChecks (checkedGraph cb)).shallowResets) proof sr
-    _ | [] = Right (KeepClean (trans (pendingChecks (checkedGraph cb)).exactResets sr))
-    _ | (_ :: _) = Right (EditBody (checkedGraph cb) Refl)
-  _ | Just (ns, rs) = case newBody (checkedGraph cb) ns rs of
+             Either VerifyError (Maybe FnGraph)
+cellAction layouts cb = case editCells layouts cb of
+  Nothing =>
+    if null (pendingChecks (checkedGraph cb)).shallowResets
+      then Right Nothing
+      else Right (Just (checkedGraph cb))
+  Just (ns, rs) => case newBody (checkedGraph cb) ns rs of
     Left err => Left (ErrInFunction (checkedGraph cb).fnName err)
-    Right (Element g same) => Right (EditBody g same)
+    Right (Element g _) => Right (Just g)
 
 walkReuse : LayoutTable -> (cbs : List (CheckedBody PhPostMemory ds)) ->
             Either VerifyError (ReuseRevision (map UOp.Arena.Body.checkedGraph cbs))
-walkReuse _ [] = Right (MkReuseRevision [] [] DeltaNil ReNil)
+walkReuse _ [] = Right (MkReuseRevision [] [] DeltaNil)
 walkReuse table (cb :: cbs) = do
   step <- cellAction table cb
-  MkReuseRevision ys todo d edits <- walkReuse table cbs
+  MkReuseRevision ys todo d <- walkReuse table cbs
   case step of
-    KeepClean clean => Right (MkReuseRevision (checkedGraph cb :: ys) todo (DeltaKeep d) (ReKeep clean edits))
-    EditBody g sig  => Right (MkReuseRevision (g :: ys) (g :: todo) (DeltaReplace d) (ReEdit sig edits))
+    Nothing => Right (MkReuseRevision (checkedGraph cb :: ys) todo (DeltaKeep d))
+    Just g  => Right (MkReuseRevision (g :: ys) (g :: todo) (DeltaReplace d))
 
 export
 runDropSpecAndExpandReuse : {0 imports : RustRegistry} ->

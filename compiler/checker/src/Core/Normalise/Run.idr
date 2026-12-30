@@ -542,22 +542,73 @@ sharingLets opts = case opts.running of
   RunsAllPrimitives => { running := RunsSharingLets } opts
   _ => opts
 
-||| A closure that shares each `let` it would put in.
-export
-toSharedLets : Closure vs -> Closure vs
-toSharedLets (MkClosure o opts locs env tm) = MkClosure o (sharingLets opts) locs env tm
-toSharedLets c = c
+mutual
+  localEnvShareLets : LocalEnv vs ws -> LocalEnv vs ws
+  localEnvShareLets EmptyL = EmptyL
+  localEnvShareLets (ConsL c cs) = ConsL (toSharedLets c) (localEnvShareLets cs)
 
-||| A value, its head as it was evaluated, whose parts share their `let`s.
-export
-partsShareLets : NF vs -> NF vs
-partsShareLets (NBind fc x b (Evaluating o opts env locs sc stk))
-    = NBind fc x (map toSharedLets b) (Evaluating o (sharingLets opts) env locs sc stk)
-partsShareLets (NBind fc x b sc) = NBind fc x (map toSharedLets b) sc
-partsShareLets (NApp fc f args) = NApp fc f (map (mapSnd toSharedLets) args)
-partsShareLets (NTCon fc n ar args) = NTCon fc n ar (map (mapSnd toSharedLets) args)
-partsShareLets (NDelayed fc r v) = NDelayed fc r (partsShareLets v)
-partsShareLets v = v
+  closureListShareLets : List (Closure vs) -> List (Closure vs)
+  closureListShareLets [] = []
+  closureListShareLets (c :: cs) = toSharedLets c :: closureListShareLets cs
+
+  stackShareLets : List (FC, Closure vs) -> List (FC, Closure vs)
+  stackShareLets [] = []
+  stackShareLets ((fc, c) :: cs) = (fc, toSharedLets c) :: stackShareLets cs
+
+  piShareLets : PiInfo (Closure vs) -> PiInfo (Closure vs)
+  piShareLets Implicit = Implicit
+  piShareLets Explicit = Explicit
+  piShareLets AutoImplicit = AutoImplicit
+  piShareLets (DefImplicit c) = DefImplicit (toSharedLets c)
+
+  binderShareLets : Binder (Closure vs) -> Binder (Closure vs)
+  binderShareLets (Lam fc c p ty) = Lam fc c (piShareLets p) (toSharedLets ty)
+  binderShareLets (Let fc c val ty) = Let fc c (toSharedLets val) (toSharedLets ty)
+  binderShareLets (Pi fc c p ty) = Pi fc c (piShareLets p) (toSharedLets ty)
+  binderShareLets (PVar fc c p ty) = PVar fc c (piShareLets p) (toSharedLets ty)
+  binderShareLets (PLet fc c val ty) = PLet fc c (toSharedLets val) (toSharedLets ty)
+  binderShareLets (PVTy fc c ty) = PVTy fc c (toSharedLets ty)
+
+  headShareLets : NHead vs -> NHead vs
+  headShareLets (NMeta n i args) = NMeta n i (closureListShareLets args)
+  headShareLets hd = hd
+
+  scopeShareLets : ScopeClosure vs -> ScopeClosure vs
+  scopeShareLets (Evaluating o opts env locs sc stk)
+      = Evaluating o (sharingLets opts) env (localEnvShareLets locs) sc (stackShareLets stk)
+  scopeShareLets (Applied opts env sc stk)
+      = Applied (sharingLets opts) env (scopeShareLets sc) (stackShareLets stk)
+  scopeShareLets (Sharing val sc)
+      = Sharing (toSharedLets val) (scopeShareLets sc)
+
+  ||| A closure that shares each `let` it would put in.
+  export
+  toSharedLets : Closure vs -> Closure vs
+  toSharedLets (MkClosure o opts locs env tm)
+      = MkClosure o (sharingLets opts) (localEnvShareLets locs) env tm
+  toSharedLets (MkNFClosure opts env nf)
+      = MkNFClosure (sharingLets opts) env (partsShareLets nf)
+  toSharedLets (MkNatClosure m i) = MkNatClosure m i
+  toSharedLets (MkReadClosure applied opts env nf)
+      = MkReadClosure (toSharedLets applied) (sharingLets opts) env (partsShareLets nf)
+  toSharedLets (MkSharedClosure var val)
+      = MkSharedClosure var (toSharedLets val)
+  toSharedLets (MkMarkedClosure mark val)
+      = MkMarkedClosure mark (toSharedLets val)
+
+  ||| A value, its head as it was evaluated, whose parts share their `let`s.
+  export
+  partsShareLets : NF vs -> NF vs
+  partsShareLets (NBind fc x b sc) = NBind fc x (binderShareLets b) (scopeShareLets sc)
+  partsShareLets (NApp fc f args) = NApp fc (headShareLets f) (stackShareLets args)
+  partsShareLets (NDCon fc n t ar args) = NDCon fc n t ar (stackShareLets args)
+  partsShareLets (NTCon fc n ar args) = NTCon fc n ar (stackShareLets args)
+  partsShareLets (NAs fc s a p) = NAs fc s (partsShareLets a) (partsShareLets p)
+  partsShareLets (NDelayed fc r v) = NDelayed fc r (partsShareLets v)
+  partsShareLets (NDelay fc r ty tm) = NDelay fc r (toSharedLets ty) (toSharedLets tm)
+  partsShareLets (NForce fc r tm args) = NForce fc r (partsShareLets tm) (stackShareLets args)
+  partsShareLets (NErased fc (Dotted t)) = NErased fc (Dotted (partsShareLets t))
+  partsShareLets v = v
 
 ------------------------------------------------------------------------------
 -- Closed naturals, held by their counts

@@ -440,12 +440,6 @@ public export
 isListDecl : Declaration w gd -> Bool
 isListDecl = isExactListName . declarationName
 
-||| Sealed witness tying a `Name` to the exact resolved `Declaration w gd` in `CheckedWorld w`.
-export
-data NamedDecl : (0 w : CheckedWorld) -> (0 nm : Name) ->
-                 {0 gd : GlobalDef} -> (0 decl : Declaration w gd) -> Type where
-  MkNamedDecl : NamedDecl w nm decl
-
 ||| Sealed sequence-to-List representation certificate tied to a checked world
 ||| and exact declaration handle (`DeclHandle w`, never display-name `Eq`).
 ||| Constructor is private: issued solely by `startSealSequenceRep`.
@@ -810,12 +804,3 @@ layoutEquation w decl = do
     shape False (Local {}) = True
     shape False (PrimVal {}) = True
     shape _ _ = False
-
-||| Resolve a `Name` directly to its checked `Declaration w gd`.
-export
-resolveNamedDecl : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> (nm : Name) ->
-                   Core (Maybe (gd : GlobalDef ** decl : Declaration w gd ** NamedDecl w nm decl))
-resolveNamedDecl w nm = do
-  full <- toFullNames nm
-  Just (gd ** decl) <- resolveDeclaration w full | Nothing => pure Nothing
-  pure (Just (gd ** decl ** MkNamedDecl))

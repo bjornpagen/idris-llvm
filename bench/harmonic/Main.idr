@@ -25,17 +25,12 @@ fixed d x =
       body = show (s `div` scale) ++ "." ++ pack (replicate (minus d (length frac)) '0') ++ frac
   in if neg then "-" ++ body else body
 
-readInt : IO Int
-readInt = go 0
-  where
-    go : Int -> IO Int
-    go acc = do
-      c <- getChar
-      if isDigit c then go (acc * 10 + cast (ord c - 48)) else pure acc
+readInt : Int -> IO Int
+readInt a = do c <- getChar; if isDigit c then readInt (a * 10 + cast (ord c - 48)) else pure a
 
 main : IO ()
 main = do
-  n <- readInt
+  n <- readInt 0
   let (h, a) = series 1 n 0.0 0.0
   putStrLn (fixed 9 h)
   putStrLn (fixed 9 a)

@@ -97,19 +97,6 @@ finishHoles
              ignore $ addDef (Resolved i) ({ type := ty } def)
          setNS ns
 
--- Unrecognised failures are reported normally but cannot license cache reuse.
-rejectInterface : Ref Files ModuleFiles -> ModuleIdent -> Error -> Core a
-rejectInterface files ident err = do
-  let reason = case err of
-        ModuleNotFound fc m => Just (MissingInterface fc m)
-        GenericMsg fc msg => Just (InterfaceConflict fc msg)
-        FileErr path e => Just (InterfaceFile path e)
-        TTCError e => Just (InterfaceTTC e)
-        InternalError msg => Just (InterfaceInternal msg)
-        _ => Nothing
-  sawInput files (RejectedPackage ident reason)
-  throw err
-
 -- Pending local modules, active ancestors, and modules shadowed or tombstoned
 -- by a source snapshot cannot be satisfied by a same-named installed module.
 -- Only a fully checked closure gets a digest.
@@ -125,21 +112,17 @@ installedKey shadowCheck loc ident = do
   case lookup m.number known.settled of
     Just (Just d) =>
       case map checkedOrigin (lookup m.number known.found) of
-        Just InBuild => rejectInterface defs.files ident
-          (GenericMsg loc ("stale interface " ++ show ident ++ ": shadowed by local module"))
+        Just InBuild => throw (GenericMsg loc ("stale interface " ++ show ident ++ ": shadowed by local module"))
         _ => pure d
     _ => do
       Nothing <- shadowCheck ident
-        | Just why => rejectInterface defs.files ident (GenericMsg loc ("stale interface " ++ show ident ++ ": " ++ why))
+        | Just why => throw (GenericMsg loc ("stale interface " ++ show ident ++ ": " ++ why))
       case lookup m.number known.settled of
-        Just Nothing => rejectInterface defs.files ident (GenericMsg loc ("unresolved or cyclic interface " ++ show ident))
+        Just Nothing => throw (GenericMsg loc ("unresolved or cyclic interface " ++ show ident))
         _ => do
-          (checked, file) <- catch (do
-              (src, origin) <- installedFile loc ident
-              file <- openTTC defs.gamma.idents src
-              checked <- recordCheckedFile defs.files m src origin file
-              pure (checked, file))
-            (rejectInterface defs.files ident)
+          (src, origin) <- installedFile loc ident
+          file <- openTTC defs.gamma.idents src
+          ignore (recordCheckedFile defs.files m src origin file)
           settle Nothing
           catch (for_ (ttcHead file).headDepDigests $ \(child, expected) => do
                    actual <- installedKey shadowCheck loc child
@@ -150,10 +133,9 @@ installedKey shadowCheck loc ident = do
                    update Files @{defs.files} { settled $= IntMap.delete m.number
                                               , found $= IntMap.delete m.number
                                               , images $= IntMap.delete m.number }
-                   rejectInterface defs.files ident err)
+                   throw err)
           let digest = (ttcHead file).headKey
           settle (Just digest)
-          sawInput defs.files (SawPackage ident (checkedOrigin checked) digest)
           pure digest
 
 -- A module that a module this load reads imports, and that the load does not

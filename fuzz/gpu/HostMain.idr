@@ -9,7 +9,6 @@ import Data.Maybe
 import Data.String
 import MetalBridge
 import PropCrossTarget
-import PropDecideMetal
 import PropTensorMetal
 import System
 import System.File
@@ -41,7 +40,6 @@ main = do
   Right srv <- startMetalServer oracleBin | Left err => die ("fuzz-gpu: " ++ err)
   let props : List NamedProperty
       props = [ metalTensorProperty srv
-              , metalDecideProperty srv
               , crossTargetProperty
               ]
   summary <- runPropertiesWith opts props

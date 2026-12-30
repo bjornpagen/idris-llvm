@@ -6,7 +6,6 @@ module Front.Builder.Literal
 import Core.Name.Naturals
 import Core.TT
 import Data.Buffer
-import Data.DPair
 import Data.List
 import Data.Maybe
 import Data.Nat
@@ -19,19 +18,13 @@ import UOp.Types
 
 %default total
 
-||| Sealed IEEE-754 bit encoding witness for `Double` literals.
-||| Primitive trust boundary: host `Data.Buffer.{setDouble,getBits64}` defines
-||| the exact bit pattern for `+0.0`, `-0.0`, `+Inf`, `-Inf`, and `NaN`.
+||| Host `Data.Buffer.{setDouble,getBits64}` defines the exact IEEE-754 bit
+||| pattern for `+0.0`, `-0.0`, `+Inf`, `-Inf`, and `NaN`.
 export
-data DoubleBits : Double -> Bits64 -> Type where
-  MkDoubleBits : (0 d : Double) -> (0 bits : Bits64) -> DoubleBits d bits
-
-export
-encodeDoubleBits : HasIO io => Buffer -> (d : Double) -> io (Subset Bits64 (DoubleBits d))
+encodeDoubleBits : HasIO io => Buffer -> Double -> io Bits64
 encodeDoubleBits buf d = do
   setDouble buf 0 d
-  bits <- getBits64 buf 0
-  pure (Element bits (MkDoubleBits d bits))
+  getBits64 buf 0
 
 -- Shared pure `Constant` -> normalized `ConstVal` conversion.
 -- Only `Db` requires buffer bit conversion (`encodeDoubleBits`).
@@ -55,21 +48,6 @@ constToNormUOp (BI n)  = Just (CBig n)
 constToNormUOp (Ch ch) = Just (CChar ch)
 constToNormUOp (Str s) = Just (CStr s)
 constToNormUOp _       = Nothing
-
-||| Canonical relation from a checked Idris `Constant` to the exact normalized
-||| `ConstVal` emitted into `FnBuilder`. Closes signed/unsigned widths,
-||| arbitrary integers, Unicode chars, exact strings, unit/type erasure, and
-||| IEEE-754 `Double` bit patterns via sealed `DoubleBits`.
-public export
-data ConstLowering : (0 cst : Constant) -> (0 cv : ConstVal) -> Type where
-  LowerPrimConst     : {0 cst : Constant} -> {0 cv : ConstVal} ->
-                       (0 exact : constToNormUOp cst = Just cv) ->
-                       ConstLowering cst cv
-  LowerDoubleConst   : {0 d : Double} -> {0 bits : Bits64} ->
-                       (0 bitsOk : DoubleBits d bits) ->
-                       ConstLowering (Db d) (CF64 bits)
-  LowerWorldConst    : ConstLowering WorldVal CUnit
-  LowerPrimTypeConst : {0 pt : PrimType} -> ConstLowering (PrT pt) CUnit
 
 -- Unified closed natural-number evaluator shared by `Builder` and `Lower`
 -- (structurally recursive, zero fuel, zero downstream deps).

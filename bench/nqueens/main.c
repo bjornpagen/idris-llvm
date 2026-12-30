@@ -3,8 +3,7 @@
 /* All solutions of the n-queens problem, as Main.idr here (Perceus's
    nqueens.kk), in C. Solutions share their tails, so cons cells carry
    counts. */
-#include <stdio.h>
-#include <stdlib.h>
+#include "../common.h"
 
 typedef struct Cell {  /* a cons cell of a solution: a queen and the rest */
   long rc;
@@ -16,13 +15,6 @@ typedef struct Sols {  /* a cons cell of the list of solutions */
   Cell *head;
   struct Sols *tail;
 } Sols;
-
-static long read_int(void) {
-  long n = 0;
-  int c;
-  while ((c = getchar()) >= '0' && c <= '9') n = n * 10 + (c - '0');
-  return n;
-}
 
 static void dec(Cell *c) {
   while (c && --c->rc == 0) {

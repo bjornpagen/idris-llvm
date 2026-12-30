@@ -61,12 +61,23 @@ parameters {auto c : Ref Ctxt Defs} {0 free : Scope} (defs : Defs) (env : Env Te
     -- `let`s would double at each. One applied is its value applied: the
     -- totality check follows a `let`'s variable only where it stands alone
     -- (`CallGraph.findSC`), and would lose the calls its value makes.
+    sharedResult : ScopeClosure free -> Closure free -> Maybe (Closure free)
+    sharedResult (Sharing val sc) var = sharedResult sc (MkSharedClosure var val)
+    sharedResult (Applied _ _ sc []) var = sharedResult sc var
+    sharedResult (Evaluating o ev env' locs sc []) var =
+      case mkClosure o ev (ConsL var locs) env' sc of
+           MkSharedClosure v _ => Just v
+           _ => Nothing
+    sharedResult _ _ = Nothing
+
     quoteScope : {0 bound : Scope} -> LookupScope ->
                  SizeOf bound -> ScopeClosure free -> Closure free -> Core (Term (bound ++ free))
     quoteScope scope sz (Sharing val sc) var = quoteScope scope sz sc (MkSharedClosure var val)
     quoteScope scope sz (Evaluating o ev env' locs sc []) var
         = quoteArg scope sz (mkClosure o ev (ConsL var locs) env' sc)
-    quoteScope scope sz sc var = quoteNF scope sz !(applyScopeWith scope defs sc var)
+    quoteScope scope sz sc var = case sharedResult sc var of
+      Just v => quoteArg scope sz v
+      Nothing => quoteNF scope sz !(applyScopeWith scope defs sc var)
 
     quoteNF : {0 bound : Scope} -> LookupScope ->
               SizeOf bound -> NF free -> Core (Term (bound ++ free))

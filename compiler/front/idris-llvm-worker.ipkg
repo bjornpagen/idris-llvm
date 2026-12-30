@@ -14,7 +14,7 @@ modules
   , Front.Prims.Types
   , Front.Lower.Unify, Front.Lower.Env, Front.Lower.Premise
   , Front.Builder.Signature, Front.Builder.Literal, Front.Builder.Sequence, Front.Builder.Service
-  , Front.Builder.Sums, Front.Builder.Transport, Front.Builder.Region
+  , Front.Builder.Sums, Front.Builder.Region
   , Front.Builder
   , Front.Holes
   , Front.Prims.Hooks
@@ -22,7 +22,6 @@ modules
   , Front.Lower.FnSig
   , Front.Lower.Hooks.Util, Front.Lower.Hooks.Strings
   , Front.Lower.Hooks, Front.Lower.Refine, Front.Lower.Audit
-  , Front.Lower.CheckedRewrite
   , Front.Lower.Call, Front.Lower.Expr, Front.Lower.Tail, Front.Lower.Case
   , Front.Contract, Front.Worker
   , Front.Kernel.Decode, Front.Kernel.Equality, Front, Front.Request

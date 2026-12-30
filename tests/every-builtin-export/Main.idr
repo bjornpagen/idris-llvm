@@ -1,12 +1,6 @@
 module Main
 
--- Every run-time export of Builtin that user code may write, each
--- used: the constructors of the pairs, dependent pairs and Unit,
--- their projections, laziness, the literal interfaces' methods and
--- default implementations and transport along an equality, each line
--- printed so that what it computes is checked. The rest, assert_total,
--- assert_smaller, assert_linear, believe_me and idris_crash, are what
--- Idris marks %unsafe: escape hatches, which user code may not write.
+-- Every run-time export of Builtin (pairs, dependent pairs, Unit, laziness, literal defaults, transport).
 
 import Prelude
 
@@ -16,9 +10,6 @@ data Box : Nat -> Type where
 unbox : Box n -> Int
 unbox (MkBox x) = x
 
--- `rewrite` elaborates to rewrite__impl. It and replace are the
--- registry's identity on their last argument, applied to it or not, so
--- Core names neither: the program's own calls are what use them.
 rewriteBox : (0 prf : x = y) -> Box y -> Box x
 rewriteBox prf b = rewrite prf in b
 

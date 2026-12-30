@@ -47,112 +47,128 @@ struct Request {
     items: Vec<ItemReq>,
 }
 
-/// Minimal parser for the schema-fixed `ProbeRequest` JSON produced by `r2i-cargo`.
-/// Avoids third-party dependencies inside the `rustc_private` host binary.
-fn parse_request(text: &str) -> Result<Request, String> {
-    let probe_crate = extract_json_string(text, "probe_crate")
-        .ok_or_else(|| "missing probe_crate in R2I_EXTRACT_REQUEST".to_owned())?;
-    let mode_str = extract_json_string(text, "mode")
-        .ok_or_else(|| "missing mode in R2I_EXTRACT_REQUEST".to_owned())?;
-    let mode = match mode_str.as_str() {
-        "ProbeCalls" => Mode::ProbeCalls,
-        "VerifyWrappers" => Mode::VerifyWrappers,
-        other => return Err(format!("unknown extract mode: {other}")),
-    };
-    let mut items = Vec::new();
-    if let Some(arr_start) = text.find("\"items\"")
-        && let Some(lb) = text[arr_start..].find('[')
-        && let Some(rb) = find_matching_bracket(&text[arr_start + lb..], '[', ']')
-    {
-        let arr = &text[arr_start + lb + 1..arr_start + lb + rb];
-        let mut cursor = 0usize;
-        while let Some(ob) = arr[cursor..].find('{') {
-            let start = cursor + ob;
-            let Some(end_rel) = find_matching_bracket(&arr[start..], '{', '}') else {
-                break;
-            };
-            let obj = &arr[start..=start + end_rel];
-            if let (Some(probe_fn), Some(as_name), Some(public_path)) = (
-                extract_json_string(obj, "probe_fn"),
-                extract_json_string(obj, "as_name"),
-                extract_json_string(obj, "public_path"),
-            ) {
+/// Minimal cursor parser for the `ProbeRequest` JSON produced by `r2i-cargo`.
+struct Json<'a>(&'a str);
+
+impl<'a> Json<'a> {
+    fn ws(&mut self) {
+        self.0 = self.0.trim_start();
+    }
+
+    fn eat(&mut self, ch: char) -> bool {
+        self.ws();
+        match self.0.strip_prefix(ch) {
+            Some(rest) => {
+                self.0 = rest;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn str(&mut self) -> Result<String, String> {
+        self.ws();
+        let rest = self.0.strip_prefix('"').ok_or("expected JSON string")?;
+        let mut out = String::new();
+        let mut chars = rest.char_indices();
+        while let Some((i, ch)) = chars.next() {
+            match ch {
+                '"' => {
+                    self.0 = &rest[i + 1..];
+                    return Ok(out);
+                }
+                '\\' => match chars.next().map(|(_, c)| c).ok_or("unterminated escape")? {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    other => out.push(other),
+                },
+                c => out.push(c),
+            }
+        }
+        Err("unterminated JSON string".into())
+    }
+
+    fn obj(&mut self, mut f: impl FnMut(&str, &mut Self) -> Result<(), String>) -> Result<(), String> {
+        if !self.eat('{') {
+            return Err("expected '{'".into());
+        }
+        if !self.eat('}') {
+            loop {
+                let key = self.str()?;
+                if !self.eat(':') {
+                    return Err("expected ':'".into());
+                }
+                f(&key, self)?;
+                if self.eat('}') {
+                    break;
+                }
+                if !self.eat(',') {
+                    return Err("expected ',' or '}'".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn items(&mut self) -> Result<Vec<ItemReq>, String> {
+        if !self.eat('[') {
+            return Err("expected '['".into());
+        }
+        let mut items = Vec::new();
+        if !self.eat(']') {
+            loop {
+                let (mut probe_fn, mut as_name, mut public_path) = (None, None, None);
+                self.obj(|k, cur| {
+                    let v = cur.str()?;
+                    match k {
+                        "probe_fn" => probe_fn = Some(v),
+                        "as_name" => as_name = Some(v),
+                        "public_path" => public_path = Some(v),
+                        _ => {}
+                    }
+                    Ok(())
+                })?;
                 items.push(ItemReq {
-                    probe_fn,
-                    as_name,
-                    public_path,
+                    probe_fn: probe_fn.ok_or("missing probe_fn")?,
+                    as_name: as_name.ok_or("missing as_name")?,
+                    public_path: public_path.ok_or("missing public_path")?,
+                });
+                if self.eat(']') {
+                    break;
+                }
+                if !self.eat(',') {
+                    return Err("expected ',' or ']'".into());
+                }
+            }
+        }
+        Ok(items)
+    }
+}
+
+fn parse_request(text: &str) -> Result<Request, String> {
+    let mut cur = Json(text);
+    let (mut probe_crate, mut mode, mut items) = (None, None, Vec::new());
+    cur.obj(|k, c| {
+        match k {
+            "probe_crate" => probe_crate = Some(c.str()?),
+            "mode" => {
+                mode = Some(match c.str()?.as_str() {
+                    "ProbeCalls" => Mode::ProbeCalls,
+                    "VerifyWrappers" => Mode::VerifyWrappers,
+                    other => return Err(format!("unknown extract mode: {other}")),
                 });
             }
-            cursor = start + end_rel + 1;
+            "items" => items = c.items()?,
+            _ => return Err(format!("unexpected key in ProbeRequest: {k}")),
         }
-    }
+        Ok(())
+    })?;
     Ok(Request {
-        probe_crate,
-        mode,
+        probe_crate: probe_crate.ok_or("missing probe_crate in R2I_EXTRACT_REQUEST")?,
+        mode: mode.ok_or("missing mode in R2I_EXTRACT_REQUEST")?,
         items,
     })
-}
-
-fn find_matching_bracket(s: &str, open: char, close: char) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut in_str = false;
-    let mut esc = false;
-    for (i, ch) in s.char_indices() {
-        if in_str {
-            if esc {
-                esc = false;
-            } else if ch == '\\' {
-                esc = true;
-            } else if ch == '"' {
-                in_str = false;
-            }
-            continue;
-        }
-        if ch == '"' {
-            in_str = true;
-        } else if ch == open {
-            depth += 1;
-        } else if ch == close {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                return Some(i);
-            }
-        }
-    }
-    None
-}
-
-fn extract_json_string(s: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{key}\"");
-    let pos = s.find(&pat)?;
-    let rest = &s[pos + pat.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    if !after.starts_with('"') {
-        return None;
-    }
-    let mut out = String::new();
-    let mut esc = false;
-    for ch in after[1..].chars() {
-        if esc {
-            match ch {
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                other => out.push(other),
-            }
-            esc = false;
-        } else if ch == '\\' {
-            esc = true;
-        } else if ch == '"' {
-            return Some(out);
-        } else {
-            out.push(ch);
-        }
-    }
-    None
 }
 
 fn json_escape(s: &str) -> String {
@@ -229,6 +245,10 @@ fn scalar_variant<'tcx>(ty: Ty<'tcx>) -> Option<&'static str> {
     }
 }
 
+fn desc_variant(kind: &str, desc: impl std::fmt::Debug) -> String {
+    format!("{{\"{kind}\":{{\"description\":{}}}}}", json_escape(&format!("{desc:?}")))
+}
+
 fn classify_ty_json<'tcx>(tcx: TyCtxt<'tcx>, env: TypingEnv<'tcx>, ty: Ty<'tcx>) -> String {
     if ty.is_unit() {
         return "\"Unit\"".to_owned();
@@ -264,25 +284,19 @@ fn classify_ty_json<'tcx>(tcx: TyCtxt<'tcx>, env: TypingEnv<'tcx>, ty: Ty<'tcx>)
                     };
                     emit_opaque_adt_json(tcx, env, *inner, adt_def.did(), Some(ref_kind))
                 }
-                _ => format!(
-                    "{{\"Unsupported\":{{\"description\":{}}}}}",
-                    json_escape(&format!("{ty:?}"))
-                ),
+                _ => desc_variant("Unsupported", ty),
             }
         }
         ty::Adt(adt_def, args) => {
             let did = adt_def.did();
             if tcx.is_diagnostic_item(rustc_span::sym::Option, did) {
-                let inner = args.type_at(0);
-                return format!("{{\"Option\":{}}}", classify_ty_json(tcx, env, inner));
+                return format!("{{\"Option\":{}}}", classify_ty_json(tcx, env, args.type_at(0)));
             }
             if tcx.is_diagnostic_item(rustc_span::sym::Result, did) {
-                let ok_ty = args.type_at(0);
-                let err_ty = args.type_at(1);
                 return format!(
                     "{{\"Result\":{{\"ok\":{},\"err\":{}}}}}",
-                    classify_ty_json(tcx, env, ok_ty),
-                    classify_ty_json(tcx, env, err_ty)
+                    classify_ty_json(tcx, env, args.type_at(0)),
+                    classify_ty_json(tcx, env, args.type_at(1))
                 );
             }
             if tcx.is_diagnostic_item(rustc_span::sym::Vec, did)
@@ -296,16 +310,8 @@ fn classify_ty_json<'tcx>(tcx: TyCtxt<'tcx>, env: TypingEnv<'tcx>, ty: Ty<'tcx>)
             }
             emit_opaque_adt_json(tcx, env, ty, did, None)
         }
-        ty::FnPtr(..) | ty::Closure(..) | ty::FnDef(..) | ty::Dynamic(..) => {
-            format!(
-                "{{\"Callback\":{{\"description\":{}}}}}",
-                json_escape(&format!("{ty:?}"))
-            )
-        }
-        _ => format!(
-            "{{\"Unsupported\":{{\"description\":{}}}}}",
-            json_escape(&format!("{ty:?}"))
-        ),
+        ty::FnPtr(..) | ty::Closure(..) | ty::FnDef(..) | ty::Dynamic(..) => desc_variant("Callback", ty),
+        _ => desc_variant("Unsupported", ty),
     }
 }
 
@@ -406,20 +412,15 @@ fn abi_json<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Result<String,
     let abi = tcx
         .fn_abi_of_instance(env.as_query_input((instance, ty::List::empty())))
         .map_err(|e| format!("fn_abi_of_instance failed: {e:?}"))?;
-
-    let args_json = abi
-        .args
-        .iter()
-        .map(|arg| arg_json(tcx, arg))
-        .collect::<Vec<_>>();
-    let ret_json = arg_json(tcx, &abi.ret);
+    let args_json: Vec<_> = abi.args.iter().map(|arg| arg_json(tcx, arg)).collect();
     let fixed_c = matches!(abi.conv, rustc_abi::CanonAbi::C) && !abi.c_variadic;
     Ok(format!(
-        "{{\"conv\":{},\"fixed_c\":{fixed_c},\"can_unwind\":{},\"fixed_count\":{},\"args\":[{}],\"ret\":{ret_json}}}",
+        "{{\"conv\":{},\"fixed_c\":{fixed_c},\"can_unwind\":{},\"fixed_count\":{},\"args\":[{}],\"ret\":{}}}",
         json_escape(&format!("{:?}", abi.conv)),
         abi.can_unwind,
         abi.fixed_count,
         args_json.join(","),
+        arg_json(tcx, &abi.ret),
     ))
 }
 
@@ -505,16 +506,10 @@ fn extract_probe_calls<'tcx>(
             }
         }
         let (did, raw_args) = found.ok_or_else(|| {
-            format!(
-                "no resolved FnDef found in probe `{}` for `{}`",
-                item.probe_fn, item.public_path
-            )
+            format!("no resolved FnDef found in probe `{}` for `{}`", item.probe_fn, item.public_path)
         })?;
         let args = raw_args.no_bound_vars().ok_or_else(|| {
-            format!(
-                "generic arguments for `{}` contain bound vars",
-                item.public_path
-            )
+            format!("generic arguments for `{}` contain bound vars", item.public_path)
         })?;
 
         let poly_sig = tcx.fn_sig(did).instantiate(tcx, args);
@@ -537,31 +532,30 @@ fn extract_probe_calls<'tcx>(
             .iter()
             .any(|t| matches!(t.kind(), ty::Ref(r, _, _) if r.is_erased()))
             && accepts_loan(tcx, env, ldid, did, args);
-        let mut params_json = Vec::with_capacity(normalized_sig.inputs().len());
-        for (idx, param_ty) in normalized_sig.inputs().iter().enumerate() {
-            let label_json = labels
-                .get(idx)
-                .and_then(|opt| *opt)
-                .map(|ident| json_escape(ident.name.as_str()))
-                .unwrap_or_else(|| "null".to_owned());
-            let req_static = matches!(param_ty.kind(), ty::Ref(r, _, _) if r.is_static() || r.is_erased() && !scoped);
-            let ty_json = classify_ty_json(tcx, env, *param_ty);
-            params_json.push(format!(
-                "{{\"index\":{idx},\"label\":{label_json},\"ty\":{ty_json},\"requires_static\":{req_static}}}"
-            ));
-        }
+        let params_json: Vec<_> = normalized_sig
+            .inputs()
+            .iter()
+            .enumerate()
+            .map(|(idx, param_ty)| {
+                let label_json = labels
+                    .get(idx)
+                    .and_then(|opt| *opt)
+                    .map_or_else(|| "null".to_owned(), |ident| json_escape(ident.name.as_str()));
+                let req_static = matches!(param_ty.kind(), ty::Ref(r, _, _) if r.is_static() || r.is_erased() && !scoped);
+                format!(
+                    "{{\"index\":{idx},\"label\":{label_json},\"ty\":{},\"requires_static\":{req_static}}}",
+                    classify_ty_json(tcx, env, *param_ty)
+                )
+            })
+            .collect();
 
         // Ask rustc for <R as Future>::Output on the concrete return type.
         // Opaque, named and compiler-generated futures use this same path.
         let projected = tcx.lang_items().future_trait().and_then(|id| {
-            if !infcx
-                .type_implements_trait(id, [result], params)
-                .must_apply_modulo_regions()
-            {
-                return None;
-            }
-            let output = tcx.lang_items().future_output()?;
-            Some(Ty::new_projection(tcx, ty::IsRigid::No, output, [result]))
+            infcx.type_implements_trait(id, [result], params).must_apply_modulo_regions()
+                .then(|| tcx.lang_items().future_output())
+                .flatten()
+                .map(|output| Ty::new_projection(tcx, ty::IsRigid::No, output, [result]))
         });
         let mut owner_type_id = "null".to_owned();
         let return_ty_json = match projected {
@@ -571,23 +565,13 @@ fn extract_probe_calls<'tcx>(
                     .map_err(|e| format!("cannot normalize Future::Output: {e:?}"))?;
                 let probe = ocx
                     .deeply_normalize(&cause, params, tcx.fn_sig(ldid).instantiate_identity())
-                    .map_err(|e| {
-                        format!(
-                            "cannot normalize owner type for {}: {e:?}",
-                            item.public_path
-                        )
-                    })?;
+                    .map_err(|e| format!("cannot normalize owner type for {}: {e:?}", item.public_path))?;
                 if let Some(&named) = infcx.enter_forall(probe, |sig| sig).inputs().first() {
                     let success = match ty.kind() {
-                        ty::Adt(adt, args) if tcx.is_diagnostic_item(sym::Result, adt.did()) => {
-                            args.type_at(0)
-                        }
+                        ty::Adt(adt, args) if tcx.is_diagnostic_item(sym::Result, adt.did()) => args.type_at(0),
                         _ => ty,
                     };
-                    if tcx.opt_associated_item(did).is_some()
-                        && named == success
-                        && retained(tcx, success)
-                    {
+                    if tcx.opt_associated_item(did).is_some() && named == success && retained(tcx, success) {
                         owner_type_id = json_escape(&format!("{:?}", tcx.type_id_hash(named)));
                     }
                 }
@@ -598,27 +582,18 @@ fn extract_probe_calls<'tcx>(
 
         let erased_args = tcx.erase_and_anonymize_regions(args);
         let instance = Instance::try_resolve(tcx, env, did, erased_args)
-            .map_err(|e| {
-                format!(
-                    "instance resolution failed for `{}`: {e:?}",
-                    item.public_path
-                )
-            })?
+            .map_err(|e| format!("instance resolution failed for `{}`: {e:?}", item.public_path))?
             .ok_or_else(|| format!("no concrete instance resolved for `{}`", item.public_path))?;
         let abi_str = abi_json(tcx, instance)?;
-
-        let resolved_crate = tcx.crate_name(did.krate).to_string();
-        let diagnostic_def_path = tcx.def_path_str(did);
-        let def_path_hash = format!("{:?}", tcx.def_path_hash(did));
 
         call_entries.push(format!(
             "{{\"probe_fn\":{},\"as_name\":{},\"public_path\":{},\"resolved_crate\":{},\"diagnostic_def_path\":{},\"def_path_hash\":{},\"owner_type_id\":{owner_type_id},\"is_unsafe\":{is_unsafe},\"params\":[{}],\"return_ty\":{return_ty_json},\"borrow_origin\":{borrow_origin_json},\"abi\":{abi_str}}}",
             json_escape(&item.probe_fn),
             json_escape(&item.as_name),
             json_escape(&item.public_path),
-            json_escape(&resolved_crate),
-            json_escape(&diagnostic_def_path),
-            json_escape(&def_path_hash),
+            json_escape(tcx.crate_name(did.krate).as_str()),
+            json_escape(&tcx.def_path_str(did)),
+            json_escape(&format!("{:?}", tcx.def_path_hash(did))),
             params_json.join(","),
         ));
     }
@@ -697,6 +672,26 @@ impl Callbacks for ExtractorDriver {
     }
 }
 
+fn run_extract(args: &[String], req_path: &str) -> Result<ExitCode, String> {
+    let out_path = std::env::var("R2I_EXTRACT_OUTPUT")
+        .map_err(|_| "R2I_EXTRACT_OUTPUT must be set with R2I_EXTRACT_REQUEST".to_owned())?;
+    let rustc_version = std::env::var("R2I_RUSTC_VERSION").unwrap_or_else(|_| "unknown".to_owned());
+    let req_text = std::fs::read_to_string(req_path)
+        .map_err(|e| format!("cannot read {req_path}: {e}"))?;
+    let req = parse_request(&req_text).map_err(|e| format!("invalid request JSON: {e}"))?;
+    let mut driver = ExtractorDriver { req, rustc_version, output: None };
+    let code = rustc_driver::catch_with_exit_code(|| {
+        rustc_driver::compiler_entrypoint(args, &mut driver)
+    });
+    if code == ExitCode::SUCCESS
+        && let Some(res) = driver.output
+    {
+        let json = res.map_err(|e| format!("extraction error: {e}"))?;
+        std::fs::write(&out_path, json).map_err(|e| format!("cannot write {out_path}: {e}"))?;
+    }
+    Ok(code)
+}
+
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if let Ok(sysroot) = std::env::var("RUST_SYSROOT")
@@ -705,64 +700,19 @@ fn main() -> ExitCode {
         args.push("--sysroot".to_owned());
         args.push(sysroot);
     }
-
-    let req_path = match std::env::var("R2I_EXTRACT_REQUEST") {
-        Ok(p) => p,
-        Err(_) => {
-            return rustc_driver::catch_with_exit_code(|| {
-                let mut passthrough = Passthrough;
-                rustc_driver::compiler_entrypoint(&args, &mut passthrough)
-            });
-        }
-    };
-    let out_path = match std::env::var("R2I_EXTRACT_OUTPUT") {
-        Ok(p) => p,
-        Err(_) => {
-            eprintln!("r2i-extract: R2I_EXTRACT_OUTPUT must be set with R2I_EXTRACT_REQUEST");
-            return ExitCode::FAILURE;
-        }
-    };
-    let rustc_version = std::env::var("R2I_RUSTC_VERSION").unwrap_or_else(|_| "unknown".to_owned());
-    let req_text = match std::fs::read_to_string(&req_path) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("r2i-extract: cannot read {req_path}: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let req = match parse_request(&req_text) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("r2i-extract: invalid request JSON: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let mut driver = ExtractorDriver {
-        req,
-        rustc_version,
-        output: None,
-    };
-    let code = rustc_driver::catch_with_exit_code(|| {
-        rustc_driver::compiler_entrypoint(&args, &mut driver)
-    });
-    if code == ExitCode::SUCCESS
-        && let Some(res) = driver.output
-    {
-        match res {
-            Ok(json) => {
-                if let Err(e) = std::fs::write(&out_path, json) {
-                    eprintln!("r2i-extract: cannot write {out_path}: {e}");
-                    return ExitCode::FAILURE;
-                }
-            }
+    match std::env::var("R2I_EXTRACT_REQUEST") {
+        Ok(req_path) => match run_extract(&args, &req_path) {
+            Ok(code) => code,
             Err(e) => {
-                eprintln!("r2i-extract: extraction error: {e}");
-                return ExitCode::FAILURE;
+                eprintln!("r2i-extract: {e}");
+                ExitCode::FAILURE
             }
-        }
+        },
+        Err(_) => rustc_driver::catch_with_exit_code(|| {
+            let mut passthrough = Passthrough;
+            rustc_driver::compiler_entrypoint(&args, &mut passthrough)
+        }),
     }
-    code
 }
 
 struct Passthrough;

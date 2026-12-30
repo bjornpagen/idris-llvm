@@ -1,17 +1,6 @@
 module Main
 
--- Every run-time export of Prelude.Interfaces, each used:
--- Semigroup and Monoid with their named implementations, Functor,
--- Applicative, Alternative and Monad with their operators, Foldable with
--- every method and the folds derived from it, Traversable, Bifunctor,
--- Bifoldable and Bitraversable, and the Compose implementations of each.
--- They are taken at List, Maybe, Either, pairs, IO and at user types whose
--- implementations leave the defaults to the interface: Tree gives Foldable
--- only foldr, These gives Bifunctor only bimap and Bifoldable only
--- bifoldr, Tagged gives Bifunctor only mapFst and mapSnd, State gives
--- Monad only (>>=) and Box only join. The interfaces' constructors are
--- compile-time only. Each line is printed so that what it computes is
--- checked.
+-- Every run-time export of Prelude.Interfaces across prelude types, user types, and Compose.
 
 import Prelude
 
@@ -67,7 +56,6 @@ Bifunctor Tagged where
   mapFst f (Tag x y) = Tag (f x) y
   mapSnd g (Tag x y) = Tag x (g y)
 
--- A counter threaded through a computation; its Monad gives only (>>=).
 data State s a = MkState (s -> (a, s))
 
 runState : State s a -> s -> (a, s)
@@ -86,7 +74,6 @@ Monad (State s) where
 tick : Int -> State Int Int
 tick x = MkState (\s => (x + s, s + 1))
 
--- One value; its Monad gives only join.
 data Box a = MkBox a
 
 Show a => Show (Box a) where
@@ -102,16 +89,12 @@ Applicative Box where
 Monad Box where
   join (MkBox b) = b
 
--- The largest Int seen, a Monoid of its own.
 record MaxInt where
   constructor MkMax
   value : Int
 
-Semigroup MaxInt where
-  MkMax x <+> MkMax y = MkMax (max x y)
-
-Monoid MaxInt where
-  neutral = MkMax (-1000)
+Semigroup MaxInt where MkMax x <+> MkMax y = MkMax (max x y)
+Monoid MaxInt where neutral = MkMax (-1000)
 
 half : Int -> Maybe Int
 half x = if mod x 2 == 0 then Just (div x 2) else Nothing
@@ -131,7 +114,7 @@ ints = id
 row : List String -> IO ()
 row [] = putStrLn ""
 row [s] = putStrLn s
-row (s :: ss) = do putStr (s ++ " | "); row ss
+row (s :: ss) = putStr (s ++ " | ") *> row ss
 
 monoids : IO ()
 monoids = do
@@ -149,8 +132,7 @@ monoids = do
   row [show (force ((<+>) @{Bool.Lazy.Semigroup.All} (delay True) (delay False))), show (force (neutral @{Bool.Lazy.Monoid.All}))]
   row [show ((<+>) @{SemigroupApplicative} (Just "x") (Just "y")), show (the (Maybe String) (neutral @{MonoidApplicative}))]
   row [show ((<+>) @{SemigroupAlternative} Nothing (Just (the Int 1))), show (the (Maybe Int) (neutral @{MonoidAlternative}))]
-  row [ show (force ((<+>) @{Lazy.SemigroupAlternative} (delay (Just (the Int 2))) (delay (Just 3))))
-      , show (force (the (Lazy (List Int)) (neutral @{Lazy.MonoidAlternative}))) ]
+  row [show (force ((<+>) @{Lazy.SemigroupAlternative} (delay (Just (the Int 2))) (delay (Just 3)))), show (force (the (Lazy (List Int)) (neutral @{Lazy.MonoidAlternative})))]
 
 functors : IO ()
 functors = do
@@ -172,8 +154,7 @@ bifunctors = do
   row [show (mapFst (+ 1) (the (These Int String) (Both 1 "b"))), show (mapSnd String.length (the (These Int String) (That "that")))]
   row [show (bimap (+ 1) String.length (Tag (the Int 1) "tag")), show (mapFst show (Tag (the Int 2) 'c')), show (mapSnd not (Tag 'x' True))]
   row [show (bimap @{Bifunctor.Compose} (+ 1) show (the (List (Int, Int)) [(1, 2), (3, 4)]))]
-  row [ show (mapFst @{Bifunctor.Compose} (+ 1) (Just (the Int 5, 'a')))
-      , show (mapSnd @{Bifunctor.Compose} (+ 1) (Just ('b', the Int 6))) ]
+  row [show (mapFst @{Bifunctor.Compose} (+ 1) (Just (the Int 5, 'a'))), show (mapSnd @{Bifunctor.Compose} (+ 1) (Just ('b', the Int 6)))]
 
 applicatives : IO ()
 applicatives = do
@@ -199,8 +180,7 @@ monads = do
   row [show (Just () >> Just 'n'), show (Right 1 >>= positive), show (positive 0 >>= positive)]
   row [show (runState (tick 10 >>= tick >>= tick) 1), show (runState (join (MkState (\s => (tick s, s * 2)))) 3)]
   row [show (MkBox (the Int 4) >>= (\x => MkBox (x * 2))), show (join (MkBox (MkBox 'b')))]
-  row [ show ((>>=) @{Monad.Compose} (Just (ints [1, 2])) (\x => Just [x, x * 10]))
-      , show ((>>=) @{Monad.Compose} (Just (ints [1, 3])) (\x => if x > 2 then Nothing else Just [x])) ]
+  row [show ((>>=) @{Monad.Compose} (Just (ints [1, 2])) (\x => Just [x, x * 10])), show ((>>=) @{Monad.Compose} (Just (ints [1, 3])) (\x => if x > 2 then Nothing else Just [x]))]
   putStrLn "first" >> putStrLn "second"
   when True (putStrLn "when True")
   when False (putStrLn "when False")
@@ -215,8 +195,7 @@ foldables = do
   row [show (null tree), show (null (the (Tree Int) Leaf)), show (null (ints [])), show (null (Just 'n'))]
   row [show (toList tree), show (toList (Just 'm'))]
   row [foldMap show tree, show (foldMap (\x => [x, x]) (ints [1, 2])), foldMap show (the (Either String Int) (Right 9))]
-  row [ show (foldlM (\acc, x => if x > 0 then Just (acc + x) else Nothing) 0 tree)
-      , show (foldlM (\acc, x => half (acc + x)) 0 (ints [2, 2])) ]
+  row [show (foldlM (\acc, x => if x > 0 then Just (acc + x) else Nothing) 0 tree), show (foldlM (\acc, x => half (acc + x)) 0 (ints [2, 2]))]
   row [concat ["con", "cat"], show (concat (Just (ints [1, 2]))), concatMap show (ints [1, 2, 3]), show (concatMap (\x => [x, x]) tree)]
   row [show (and [True, True]), show (and [True, False]), show (or [False, False]), show (or (Just True)), show (and (the (List (Lazy Bool)) []))]
   row [show (and [False, 1 `div` 0 == the Int 1]), show (or [True, 1 `div` 0 == the Int 1])]
@@ -230,10 +209,8 @@ foldables = do
   sequence_ [putStrLn "sequence_ 1", putStrLn "sequence_ 2"]
   row [show (traverse_ half [2, 4]), show (traverse_ half [2, 3]), show (sequence_ [Just 'a', Just 'b']), show (for_ (Just 3) half)]
   ignore (foldlM (\acc, x => do putStrLn ("foldlM " ++ show acc ++ " " ++ show x); pure (acc + x)) 0 (ints [1, 2, 3]))
-  row [ show (foldr @{Foldable.Compose} (::) [] [Just (the Int 1), Nothing, Just 3])
-      , show (foldl @{Foldable.Compose} (+) 0 [ints [1, 2], [3]]) ]
-  row [ show (null @{Foldable.Compose} [Nothing {ty = Int}]), show (null @{Foldable.Compose} [Just 'j'])
-      , foldMap @{Foldable.Compose} show [Just (the Int 4), Just 5] ]
+  row [show (foldr @{Foldable.Compose} (::) [] [Just (the Int 1), Nothing, Just 3]), show (foldl @{Foldable.Compose} (+) 0 [ints [1, 2], [3]])]
+  row [show (null @{Foldable.Compose} [Nothing {ty = Int}]), show (null @{Foldable.Compose} [Just 'j']), foldMap @{Foldable.Compose} show [Just (the Int 4), Just 5]]
   row [show (toList @{Foldable.Compose} [ints [1, 2], [], [3]])]
 
 bifoldables : IO ()
@@ -241,14 +218,11 @@ bifoldables = do
   putStrLn "-- Bifoldable"
   row [show (bifoldr (::) (::) [] (the (Int, Int) (1, 2))), show (bifoldl (flip (::)) (flip (::)) [] (the (Int, Int) (1, 2))), show (binull ('a', 'b'))]
   row [show (bifoldr (+) (*) 1 (the (Either Int Int) (Left 4))), show (binull (the (Either Int Int) (Right 1)))]
-  row [ show (bifoldr (::) (::) [] (the (These Int Int) (Both 1 2)))
-      , show (bifoldl (flip (::)) (flip (::)) [] (the (These Int Int) (Both 1 2))) ]
+  row [show (bifoldr (::) (::) [] (the (These Int Int) (Both 1 2))), show (bifoldl (flip (::)) (flip (::)) [] (the (These Int Int) (Both 1 2)))]
   row [show (binull (the (These Int Int) (This 1))), bifoldMap show id (the (These Int String) (Both 3 "x")), bifoldMapFst show (the (These Int String) (Both 3 "x"))]
   row [bifoldMap show show (the Int 5, 'q'), bifoldMapFst show (the (Either Int Char) (Right 'r'))]
-  row [ show (bifoldr @{Bifoldable.Compose} (::) (::) [] (the (List (Either Int Int)) [Left 1, Right 2]))
-      , show (bifoldl @{Bifoldable.Compose} (flip (::)) (flip (::)) [] (the (List (Either Int Int)) [Left 1, Right 2])) ]
-  row [ show (binull @{Bifoldable.Compose} (the (List (Either Int Int)) [Left 1]))
-      , show (binull @{Bifoldable.Compose} (the (List (Either Int Int)) [])) ]
+  row [show (bifoldr @{Bifoldable.Compose} (::) (::) [] (the (List (Either Int Int)) [Left 1, Right 2])), show (bifoldl @{Bifoldable.Compose} (flip (::)) (flip (::)) [] (the (List (Either Int Int)) [Left 1, Right 2]))]
+  row [show (binull @{Bifoldable.Compose} (the (List (Either Int Int)) [Left 1])), show (binull @{Bifoldable.Compose} (the (List (Either Int Int)) []))]
 
 traversables : IO ()
 traversables = do
@@ -258,25 +232,14 @@ traversables = do
   row [show (sequence [Just (the Int 1), Just 2]), show (sequence [Just (the Int 1), Nothing])]
   row [show (sequence (map Just tree)), show (for (ints [1, 2]) positive)]
   row [show (for tree (\x => if x > 0 then Right (x * 2) else Left x)), show (traverse (\x => ints [x, x + 10]) (Just 1))]
-  row [ show (traverse @{Traversable.Compose} half [Just 2, Nothing, Just 8])
-      , show (traverse @{Traversable.Compose} half [Just 3]) ]
+  row [show (traverse @{Traversable.Compose} half [Just 2, Nothing, Just 8]), show (traverse @{Traversable.Compose} half [Just 3])]
   ys <- traverse (\x => do printLn x; pure (x * 2)) tree
   printLn ys
   putStrLn "-- Bitraversable"
   row [show (bitraverse half small (the (Int, Int) (4, 3))), show (bitraverse half small (the (Either Int Int) (Left 6)))]
   row [show (bisequence (Just (the Int 1), Just 'b')), show (bisequence (the (Either (Maybe Int) (Maybe Int)) (Right Nothing)))]
   row [show (bifor (the (These Int Int) (Both 2 4)) half half), show (bitraverse half half (the (These Int Int) (That 3)))]
-  row [ show (bitraverse @{Bitraversable.Compose} half small [Left 2, Right 1])
-      , show (bitraverse @{Bitraversable.Compose} half small [Right 0]) ]
+  row [show (bitraverse @{Bitraversable.Compose} half small [Left 2, Right 1]), show (bitraverse @{Bitraversable.Compose} half small [Right 0])]
 
 main : IO ()
-main = do
-  monoids
-  functors
-  bifunctors
-  applicatives
-  monads
-  foldables
-  bifoldables
-  traversables
-
+main = monoids *> functors *> bifunctors *> applicatives *> monads *> foldables *> bifoldables *> traversables

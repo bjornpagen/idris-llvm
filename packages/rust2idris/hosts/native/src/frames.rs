@@ -4,7 +4,7 @@
 //! Account for all functions in the composed Rust import, including callbacks
 //! whose addresses are stored in the reactor method tables.
 
-use super::io_fail;
+use r2i_cargo::run_checked;
 use r2i_contract::native::{Entry, Leaf};
 use r2i_contract::{FrameObservation, Refusal, RefusalReason, TargetProfile};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,13 +14,10 @@ use std::process::Command;
 type Frames = BTreeMap<String, FrameObservation>;
 type Exports<'a> = BTreeMap<&'a str, Entry>;
 
-fn reject(what: &str, at: &str) -> Refusal {
-    Refusal::new(
-        what,
-        at,
-        RefusalReason::AbiMismatch,
-        "use a freestanding Rust import with direct, acyclic calls and fixed stack frames",
-    )
+const GUIDANCE: &str = "use a freestanding Rust import with direct, acyclic calls and fixed stack frames";
+
+fn reject<T>(what: &str, at: &str) -> Result<T, Refusal> {
+    RefusalReason::AbiMismatch.err(what, at, GUIDANCE)
 }
 
 // Platform memory calls are charged to the outside stack reserve. Inspect
@@ -50,15 +47,8 @@ fn external(name: &str) -> bool {
 }
 
 fn run(cmd: &mut Command) -> Result<std::process::Output, Refusal> {
-    let output = cmd.output().map_err(io_fail)?;
-    if !output.status.success() {
-        return Err(reject(
-            "native inspection failed",
-            &cmd.get_program().to_string_lossy(),
-        )
-        .with_notes(vec![String::from_utf8_lossy(&output.stderr).into_owned()]));
-    }
-    Ok(output)
+    let at = cmd.get_program().to_string_lossy().into_owned();
+    run_checked(cmd, RefusalReason::AbiMismatch, "native inspection failed", &at, GUIDANCE)
 }
 
 fn symbols(llvm: &Path, unit: &Path, prefix: &str, exports: &Exports) -> Result<bool, Refusal> {
@@ -75,11 +65,11 @@ fn symbols(llvm: &Path, unit: &Path, prefix: &str, exports: &Exports) -> Result<
         ) {
             (Some(s), Some("T")) if expected.remove(s).is_some() => (),
             (Some(s), Some("U")) if external(s) => reactor |= s.starts_with("idris_rt_reactor_"),
-            _ => return Err(reject("unregistered native symbol", line)),
+            _ => return reject("unregistered native symbol", line),
         }
     }
     if let Some((name, _)) = expected.first_key_value() {
-        return Err(reject("missing native entry", name));
+        return reject("missing native entry", name);
     }
     Ok(reactor)
 }
@@ -88,7 +78,7 @@ fn symbols(llvm: &Path, unit: &Path, prefix: &str, exports: &Exports) -> Result<
 // with escaping addresses. A declaration has a synthetic external callee.
 // An actual instruction reaching that node is an unresolved call.
 fn graph(text: &str, frames: &Frames, exports: &Exports) -> Result<(), Refusal> {
-    let invalid = || reject("incomplete native call graph", "composed Rust bitcode");
+    let invalid = || Refusal::new("incomplete native call graph", "composed Rust bitcode", RefusalReason::AbiMismatch, GUIDANCE);
     let (graph, sccs) = text
         .split_once("SCCs for the program in PostOrder:\n")
         .ok_or_else(invalid)?;
@@ -107,40 +97,35 @@ fn graph(text: &str, frames: &Frames, exports: &Exports) -> Result<(), Refusal> 
         if !nodes.insert(caller)
             || !(frames.contains_key(caller) || external(caller) || caller.starts_with("llvm."))
         {
-            return Err(reject(
-                "no machine frame for native call graph vertex",
-                caller,
-            ));
+            return reject("no machine frame for native call graph vertex", caller);
         }
         for call in lines {
             if call.trim() == "CS<None> calls external node" && external(caller) {
                 continue;
             }
-            let callee = call
+            let Some(callee) = call
                 .split_once("> calls function '")
                 .and_then(|(_, s)| s.strip_suffix('\''))
-                .ok_or_else(|| {
-                    reject("indirect call or inline assembly in native import", caller)
-                })?;
+            else {
+                return reject("indirect call or inline assembly in native import", caller);
+            };
             // Only adapter entries can enter the owner. Callbacks cannot
             // start another task or reenter dispatch through another export.
             let allowed = match callee {
                 "idris_rt_allocate" => matches!(exports.get(caller), Some(Entry::Start)),
                 "idris_rt_reactor_start"
                 | "idris_rt_reactor_attach"
-                | "idris_rt_reactor_collect" => {
-                    matches!(
-                        exports.get(caller),
-                        Some(
-                            Entry::Start
-                                | Entry::Poll
-                                | Entry::Wait
-                                | Entry::Request
-                                | Entry::Cancel
-                                | Entry::Close
-                        )
+                | "idris_rt_reactor_collect" => matches!(
+                    exports.get(caller),
+                    Some(
+                        Entry::Start
+                            | Entry::Poll
+                            | Entry::Wait
+                            | Entry::Request
+                            | Entry::Cancel
+                            | Entry::Close
                     )
-                }
+                ),
                 _ => {
                     !exports.contains_key(callee)
                         && (frames.contains_key(callee)
@@ -149,10 +134,7 @@ fn graph(text: &str, frames: &Frames, exports: &Exports) -> Result<(), Refusal> 
                 }
             };
             if !allowed {
-                return Err(reject(
-                    "unbound call or reentry into a native import",
-                    &format!("{caller} -> {callee}"),
-                ));
+                return reject("unbound call or reentry into a native import", &format!("{caller} -> {callee}"));
             }
         }
     }
@@ -167,7 +149,7 @@ fn graph(text: &str, frames: &Frames, exports: &Exports) -> Result<(), Refusal> 
             .and_then(|s| s.split_once(": "))
             .ok_or_else(invalid)?;
         if member != "external node" && !nodes.remove(member) {
-            return Err(reject("recursive or unresolved native component", member));
+            return reject("recursive or unresolved native component", member);
         }
     }
     if !nodes.is_empty() {
@@ -222,19 +204,20 @@ pub(super) fn inspect(
     };
     let stack_align = layout()
         .find_map(|s| s.strip_prefix('S')?.parse::<u64>().ok())
-        .ok_or_else(|| reject("unknown native stack alignment", &target.data_layout))?
+        .ok_or_else(|| Refusal::new("unknown native stack alignment", &target.data_layout, RefusalReason::AbiMismatch, GUIDANCE))?
         / 8;
     let reactor = symbols(llvm, bc, prefix, &exports)?;
-    let runtime = target
-        .runtime
-        .as_ref()
-        .ok_or_else(|| reject("missing runtime profile", &target.llvm_target))?;
+    let Some(runtime) = target.runtime.as_ref() else {
+        return reject("missing runtime profile", &target.llvm_target);
+    };
     let llc = |mode: &str, output: &Path| {
         run(Command::new(llvm.join("llc"))
-            .arg("-O3")
-            .arg(format!("-mtriple={}", target.llvm_target))
-            .arg(format!("-mcpu={}", runtime.cpu))
-            .arg(mode)
+            .args([
+                "-O3",
+                &format!("-mtriple={}", target.llvm_target),
+                &format!("-mcpu={}", runtime.cpu),
+                mode,
+            ])
             .arg(bc)
             .arg("-o")
             .arg(output))
@@ -250,10 +233,7 @@ pub(super) fn inspect(
         || ir.contains(" personality ")
         || ir.contains(" invoke ")
     {
-        return Err(reject(
-            "native import requires startup, TLS, assembly or unwinding",
-            &target.llvm_target,
-        ));
+        return reject("native import requires startup, TLS, assembly or unwinding", &target.llvm_target);
     }
     let mut frames = Frames::new();
     for doc in docs {
@@ -264,31 +244,26 @@ pub(super) fn inspect(
             .unwrap_or("")
             .trim()
             .trim_matches('\'');
-        let obs = frame(doc, stack_align)
-            .ok_or_else(|| reject("opaque, variable or incomplete native frame", name))?;
+        let Some(obs) = frame(doc, stack_align) else {
+            return reject("opaque, variable or incomplete native frame", name);
+        };
         if name.is_empty()
             || !name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"_.$".contains(&b))
             || frames.insert(name.to_owned(), obs).is_some()
         {
-            return Err(reject("ambiguous native machine function", name));
+            return reject("ambiguous native machine function", name);
         }
     }
     let dag = run(Command::new(llvm.join("opt"))
-        .args([
-            "-passes=print-callgraph,print-callgraph-sccs",
-            "-disable-output",
-        ])
+        .args(["-passes=print-callgraph,print-callgraph-sccs", "-disable-output"])
         .arg(bc))?;
     graph(&String::from_utf8_lossy(&dag.stderr), &frames, &exports)?;
     let object = temp.join("import.o");
     llc("-filetype=obj", &object)?;
     if reactor != symbols(llvm, &object, prefix, &exports)? {
-        return Err(reject(
-            "reactor references changed during code generation",
-            &target.llvm_target,
-        ));
+        return reject("reactor references changed during code generation", &target.llvm_target);
     }
     Ok((frames, reactor))
 }

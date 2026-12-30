@@ -146,49 +146,74 @@ impl Manifest {
         })?;
 
         if raw.version != MANIFEST_SCHEMA_VERSION {
-            return Err(Refusal::new(
-                format!(
-                    "manifest version {} is unsupported (expected {})",
-                    raw.version, MANIFEST_SCHEMA_VERSION
-                ),
+            return RefusalReason::UnsupportedSchemaVersion.err(
+                format!("manifest version {} is unsupported (expected {})", raw.version, MANIFEST_SCHEMA_VERSION),
                 format!("{source_label}, version"),
-                RefusalReason::UnsupportedSchemaVersion,
                 format!("set version = {MANIFEST_SCHEMA_VERSION} in RustImports.toml"),
-            ));
+            );
         }
 
-        validate_idris_module(&raw.module, source_label)?;
+        if raw.module.split('.').any(|s| !is_upper_ident(s)) {
+            return RefusalReason::InvalidIdentifier.err(
+                format!("invalid Idris module name `{}`", raw.module),
+                format!("{source_label}, module"),
+                "use a dot-separated CamelCase Idris module path such as `Rust.Search`",
+            );
+        }
         if raw.imports.is_empty() {
-            return Err(Refusal::new(
+            return RefusalReason::InvalidManifest.err(
                 "manifest declares zero [[import]] entries",
                 source_label,
-                RefusalReason::InvalidManifest,
                 "add at least one [[import]] selection with path and as",
-            ));
+            );
         }
 
         let package_name = match raw.package {
             Some(p) => {
-                validate_pkg_name(&p, source_label)?;
+                if !ident(&p, u8::is_ascii_lowercase, |b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_'
+                }) {
+                    return RefusalReason::InvalidIdentifier.err(
+                        format!("invalid package name `{p}`"),
+                        format!("{source_label}, package"),
+                        "use a lowercase ASCII identifier with optional `-` or `_`",
+                    );
+                }
                 p
             }
-            None => default_package_name(&raw.module),
+            None => raw
+                .module
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+                .collect(),
         };
 
         let mut seen_names = BTreeSet::new();
         let mut imports = Vec::with_capacity(raw.imports.len());
         for item in raw.imports {
             let loc = format!("{source_label}, import {}", item.as_name);
-            validate_idris_ident(&item.as_name, &loc)?;
+            if !ident(&item.as_name, u8::is_ascii_lowercase, is_ident_tail) {
+                return RefusalReason::InvalidIdentifier.err(
+                    format!("invalid Idris value identifier `{}`", item.as_name),
+                    loc,
+                    "use a lowercase ASCII identifier such as `findByte`",
+                );
+            }
             if !seen_names.insert(item.as_name.clone()) {
-                return Err(Refusal::new(
+                return RefusalReason::DuplicateImportName.err(
                     format!("duplicate Idris import name `{}`", item.as_name),
                     loc,
-                    RefusalReason::DuplicateImportName,
                     "give every [[import]] entry a distinct `as` identifier",
-                ));
+                );
             }
-            validate_rust_path(&item.path, &loc)?;
+            let segs: Vec<&str> = item.path.split("::").collect();
+            if segs.len() < 2 || segs.iter().any(|s| !is_rust_ident(s)) {
+                return RefusalReason::InvalidIdentifier.err(
+                    format!("invalid public Rust path `{}`", item.path),
+                    format!("{loc}, path"),
+                    "provide a public crate-qualified Rust path such as `memchr::memchr` or `api::find`",
+                );
+            }
             let mut args = Vec::with_capacity(item.args.len());
             for (idx, a) in item.args.into_iter().enumerate() {
                 match a {
@@ -196,18 +221,16 @@ impl Manifest {
                         validate_rust_type_expr(&ty, &format!("{loc}, args[{}]", idx + 1))?;
                         args.push(GenericArgSpec::Type(ty));
                     }
-                    RawGenericArg::Const { value } => {
-                        args.push(GenericArgSpec::Const(value));
-                    }
+                    RawGenericArg::Const { value } => args.push(GenericArgSpec::Const(value)),
                 }
             }
-            let self_type = match item.self_type {
-                Some(st) => {
+            let self_type = item
+                .self_type
+                .map(|st| {
                     validate_rust_type_expr(&st.ty, &format!("{loc}, self"))?;
-                    Some(st.ty)
-                }
-                None => None,
-            };
+                    Ok::<_, Refusal>(st.ty)
+                })
+                .transpose()?;
             let result = match item.result.as_deref() {
                 None => ResultAnnotation::Ordinary,
                 Some(r) => parse_result_annotation(r, &format!("{loc}, result"))?,
@@ -235,99 +258,31 @@ impl Manifest {
     }
 }
 
-fn default_package_name(module: &str) -> String {
-    module
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect()
+fn is_ident_tail(b: &u8) -> bool {
+    b.is_ascii_alphanumeric() || *b == b'_'
 }
 
-fn validate_pkg_name(name: &str, where_: &str) -> Result<(), Refusal> {
-    if name.is_empty()
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
-        || !name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
-    {
-        return Err(Refusal::new(
-            format!("invalid package name `{name}`"),
-            format!("{where_}, package"),
-            RefusalReason::InvalidIdentifier,
-            "use a lowercase ASCII identifier with optional `-` or `_`",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_idris_module(module: &str, where_: &str) -> Result<(), Refusal> {
-    let segs: Vec<&str> = module.split('.').collect();
-    if segs.is_empty() || segs.iter().any(|s| !is_upper_ident(s)) {
-        return Err(Refusal::new(
-            format!("invalid Idris module name `{module}`"),
-            format!("{where_}, module"),
-            RefusalReason::InvalidIdentifier,
-            "use a dot-separated CamelCase Idris module path such as `Rust.Search`",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_idris_ident(ident: &str, where_: &str) -> Result<(), Refusal> {
-    let mut chars = ident.chars();
-    let ok = chars.next().is_some_and(|c| c.is_ascii_lowercase())
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
-    if !ok {
-        return Err(Refusal::new(
-            format!("invalid Idris value identifier `{ident}`"),
-            where_,
-            RefusalReason::InvalidIdentifier,
-            "use a lowercase ASCII identifier such as `findByte`",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_idris_type_ident(ident: &str, where_: &str) -> Result<(), Refusal> {
-    if !is_upper_ident(ident) {
-        return Err(Refusal::new(
-            format!("invalid Idris type/handle identifier `{ident}`"),
-            where_,
-            RefusalReason::InvalidIdentifier,
-            "use an uppercase ASCII CamelCase identifier such as `Matcher`",
-        ));
-    }
-    Ok(())
+fn ident(s: &str, head: fn(&u8) -> bool, tail: fn(&u8) -> bool) -> bool {
+    s.as_bytes()
+        .split_first()
+        .is_some_and(|(h, t)| head(h) && t.iter().all(tail))
 }
 
 fn is_upper_ident(s: &str) -> bool {
-    let mut chars = s.chars();
-    chars.next().is_some_and(|c| c.is_ascii_uppercase())
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    ident(s, u8::is_ascii_uppercase, is_ident_tail)
 }
 
-fn validate_rust_ident(s: &str) -> bool {
-    let mut chars = s.chars();
-    chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+fn is_rust_ident(s: &str) -> bool {
+    ident(s, |b| b.is_ascii_alphabetic() || *b == b'_', is_ident_tail)
 }
 
-fn validate_rust_path(path: &str, where_: &str) -> Result<(), Refusal> {
-    let segs: Vec<&str> = path.split("::").collect();
-    if segs.len() < 2 || segs.iter().any(|s| !validate_rust_ident(s)) {
-        return Err(Refusal::new(
-            format!("invalid public Rust path `{path}`"),
-            format!("{where_}, path"),
-            RefusalReason::InvalidIdentifier,
-            "provide a public crate-qualified Rust path such as `memchr::memchr` or `api::find`",
-        ));
+fn validate_idris_type_ident(ident_str: &str, where_: &str) -> Result<(), Refusal> {
+    if !is_upper_ident(ident_str) {
+        return RefusalReason::InvalidIdentifier.err(
+            format!("invalid Idris type/handle identifier `{ident_str}`"),
+            where_,
+            "use an uppercase ASCII CamelCase identifier such as `Matcher`",
+        );
     }
     Ok(())
 }
@@ -343,12 +298,11 @@ fn validate_rust_type_expr(ty: &str, where_: &str) -> Result<(), Refusal> {
         })
         || trimmed.contains(";;")
     {
-        return Err(Refusal::new(
+        return RefusalReason::InvalidIdentifier.err(
             format!("unsupported Rust type argument syntax `{ty}`"),
             where_,
-            RefusalReason::InvalidIdentifier,
             "supply a concrete Rust scalar or public type route such as `u32` or `api::Code`",
-        ));
+        );
     }
     Ok(())
 }
@@ -364,22 +318,20 @@ fn validate_label_token(label: &str, where_: &str) -> Result<(), Refusal> {
             )
         })?;
         if n == 0 {
-            return Err(Refusal::new(
+            return RefusalReason::InvalidResultAnnotation.err(
                 "positional parameter references are 1-based (`#1`, not `#0`)",
                 where_,
-                RefusalReason::InvalidResultAnnotation,
                 "replace `#0` with `#1` for the first formal parameter",
-            ));
+            );
         }
         return Ok(());
     }
-    if !validate_rust_ident(label) {
-        return Err(Refusal::new(
+    if !is_rust_ident(label) {
+        return RefusalReason::InvalidResultAnnotation.err(
             format!("invalid parameter label `{label}` in result annotation"),
             where_,
-            RefusalReason::InvalidResultAnnotation,
             "use a formal Rust parameter identifier or 1-based `#1` position",
-        ));
+        );
     }
     Ok(())
 }
@@ -389,9 +341,7 @@ fn parse_result_annotation(spec: &str, where_: &str) -> Result<ResultAnnotation,
     match parts.as_slice() {
         ["index-of", haystack] => {
             validate_label_token(haystack, where_)?;
-            Ok(ResultAnnotation::IndexOf {
-                haystack_label: (*haystack).to_owned(),
-            })
+            Ok(ResultAnnotation::IndexOf { haystack_label: (*haystack).to_owned() })
         }
         ["prefix-of", input, count] => {
             validate_label_token(input, where_)?;
@@ -403,21 +353,16 @@ fn parse_result_annotation(spec: &str, where_: &str) -> Result<ResultAnnotation,
         }
         ["owned-copy", input] => {
             validate_label_token(input, where_)?;
-            Ok(ResultAnnotation::OwnedCopy {
-                input_label: (*input).to_owned(),
-            })
+            Ok(ResultAnnotation::OwnedCopy { input_label: (*input).to_owned() })
         }
         ["handle", name] => {
             validate_idris_type_ident(name, where_)?;
-            Ok(ResultAnnotation::Handle {
-                name: (*name).to_owned(),
-            })
+            Ok(ResultAnnotation::Handle { name: (*name).to_owned() })
         }
-        _ => Err(Refusal::new(
+        _ => RefusalReason::InvalidResultAnnotation.err(
             format!("unrecognized result annotation `{spec}`"),
             where_,
-            RefusalReason::InvalidResultAnnotation,
             "use `index-of:<label>`, `prefix-of:<input>:<count>`, `owned-copy:<input>`, `handle:<Name>`, or omit `result`",
-        )),
+        ),
     }
 }

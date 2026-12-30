@@ -9,7 +9,6 @@ import Data.List1
 import Data.List.Quantifiers
 import Data.Maybe
 import Data.SortedMap as SM
-import Data.SortedSet as SS
 import Core.Case.CaseTree
 import Core.Context
 import Core.Core
@@ -44,66 +43,9 @@ import Concurrent.Process
 
 %default total
 
--- Compute the premise-attribution plan once per module and reuse both the plan
--- and its applied graphs across cycle checking and `CarriedUses` transport.
-export
-assembledPlan : List BuiltBody -> List (FnGraph, Maybe (UOpNode -> UOpNode))
-assembledPlan bodies = attributePlan (concatMap bodySites bodies) (map bodyGraph bodies)
-
-public export
-applyPlan : List (FnGraph, Maybe (UOpNode -> UOpNode)) -> List FnGraph
-applyPlan = map (\(f, mAdj) => maybe f (\adj => { nodes $= map adj } f) mAdj)
-
 public export
 assembled : List BuiltBody -> List FnGraph
-assembled bodies = applyPlan (assembledPlan bodies)
-
-||| Per-body authorization witness linking each lowered `BuiltBody` to its
-||| attributed, relocated `FnGraph` and exact transported `CarrierOutcome`s.
-public export
-data AllCarried : List BuiltBody -> List FnGraph -> List CarrierOutcome -> Type where
-  AllCarriedNil  : AllCarried [] [] []
-  AllCarriedCons : {0 b : BuiltBody} -> {0 fg : FnGraph} -> {0 u1, us : List CarrierOutcome} ->
-                   (0 step : CarriedUses (bodyGraph b) fg (bodyUses b) u1) ->
-                   (0 rest : AllCarried bs fgs us) ->
-                   AllCarried (b :: bs) (fg :: fgs) (u1 ++ us)
-
-||| Mandatory production transport across premise annotation and function-ID
-||| numbering. Reuses the single `assembledPlan` result and the already-built
-||| `rawFns` graphs (zero second `attributePlan` call, zero throwaway graph
-||| allocation).
-transportAdmitted : (place : FnId -> Either WireError FnId) ->
-                    (bodies : List BuiltBody) ->
-                    (plan : List (FnGraph, Maybe (UOpNode -> UOpNode))) ->
-                    (rawFns : List FnGraph) ->
-                    (numberedFns : List FnGraph) ->
-                    Either TransportError (uses : List CarrierOutcome ** AllCarried bodies numberedFns uses)
-transportAdmitted place bodies plan rawFns numberedFns =
-  go SS.empty bodies plan rawFns numberedFns
-  where
-    go : SS.SortedSet FnId -> (bs : List BuiltBody) ->
-         List (FnGraph, Maybe (UOpNode -> UOpNode)) ->
-         (raws : List FnGraph) ->
-         (fgs : List FnGraph) ->
-         Either TransportError (uses : List CarrierOutcome ** AllCarried bs fgs uses)
-    go _ [] _ _ [] = Right ([] ** AllCarriedNil)
-    go seen (b :: bs) ((_, mAdj) :: ps) (rawFg :: raws) (fg :: fgs) =
-      if SS.contains fg.fnId seen
-        then Left (ErrWrongFn (bodyGraph b).fnId fg.fnId)
-        else case mAdj of
-          Nothing => do
-            (u2 ** step) <- relocateBodyEdit place (bodyGraph b) fg (bodyUses b)
-            (rest ** restCarried) <- go (SS.insert fg.fnId seen) bs ps raws fgs
-            Right (u2 ++ rest ** AllCarriedCons step restCarried)
-          Just _ => do
-            (u1 ** step1) <- authorizeAnnotatedEdit (bodyGraph b) rawFg (bodyUses b)
-            (u2 ** step2) <- relocateBodyEdit place rawFg fg u1
-            (rest ** restCarried) <- go (SS.insert fg.fnId seen) bs ps raws fgs
-            Right (u2 ++ rest ** AllCarriedCons (chainCarried step1 step2) restCarried)
-    go _ (b :: _) _ _ [] = Left (ErrWrongFn (bodyGraph b).fnId (bodyGraph b).fnId)
-    go _ [] _ _ (fg :: _) = Left (ErrWrongFn fg.fnId fg.fnId)
-    go _ (b :: _) [] _ (fg :: _) = Left (ErrWrongFn (bodyGraph b).fnId fg.fnId)
-    go _ (b :: _) (_ :: _) [] (fg :: _) = Left (ErrWrongFn (bodyGraph b).fnId fg.fnId)
+assembled bodies = attribute (concatMap bodySites bodies) (map bodyGraph bodies)
 
 ||| Authentic source occurrence that requested a constructed kernel.
 public export
@@ -121,7 +63,6 @@ public export
 record Interpretation where
   constructor Interpreted
   producers : List (String, Bits64, Bits64, Bits64, Bits64)
-  uses : List CarrierOutcome
   kernelOrigin : Maybe KernelSite
 
 export
@@ -164,7 +105,6 @@ record Execution (0 hw : HwTarget) (0 imports : RustRegistry) where
   improve : Bool
   debug : Bool
   thin : Bool
-  rules : List String
   providers : List String
   artifact : EmitKind
   programName : String
@@ -381,23 +321,8 @@ namespace Lower
              (0 localRoot : (producerModule owner == worldRoot world) = True) ->
              (0 fromWorld : facts.producers = producerKeys world) ->
              (0 noKernel : facts.kernelOrigin = Nothing) ->
-             (0 worker : BuiltBody) -> (0 source : Specialized owner (executes img) worker) ->
-             (0 others : List BuiltBody) -> (0 workers : All (\b => Accounted world b) (worker :: others)) ->
-             (0 plan : Adapters img) -> (0 targets : attached (worker :: others) plan) ->
-             (0 start : Bound Functions) -> (0 workersInBound : all (\b => within start (bodyGraph b).fnId) (worker :: others) = True) ->
-             (0 wrappers : List1 BuiltBody) -> (0 raw : UIRModule) ->
-             (0 wrapped : wrap gd.location worker plan start = Right (wrappers, raw.nextFn)) ->
-             (0 selected : raw.roots = map (\w => (bodyGraph w).fnId) wrappers) ->
-             (0 bodies : List BuiltBody) -> (0 listed : bodies = worker :: (others ++ forget wrappers)) ->
-             (0 exact : raw.fns = assembled bodies) ->
-             (0 place : FnId -> Either WireError FnId) ->
-             (0 numbering : numbered raw = Right (chk.mod, place)) ->
              (0 labels : distinctLabels chk.mod.fns = Right ()) ->
-             (0 entryFns : List1 FnGraph) ->
-             (0 entries : imageEntries img chk.mod.roots Prelude.Basics.id (\fn => find (\f => f.fnId == fn) chk.mod.fns) = Right entryFns) ->
-             (0 lib : ImageLibrary img) ->
-             (0 contractOk : admitImageContract img (linkedDeclarations chk.linked) entryFns = Right lib) ->
-             (0 transported : AllCarried bodies chk.mod.fns facts.uses) -> Admission world img chk facts
+             Admission world img chk facts
     KernelIssued : {0 chk : VerifiedModule PhPreDefunc imports} ->
                    {0 gd : GlobalDef} ->
                    (0 owner : Declaration world gd) ->
@@ -469,9 +394,8 @@ namespace Lower
   AdmittedKernel ord spec intent world =
     AdmittedKernelSource ord (constructKernel spec) intent world
 
-  ||| Sealed admission constructor verifying worker reservation bounds, dense
-  ||| numbering, distinct linker labels, ordered roots, and (for libraries)
-  ||| IDRC export table order & arity. Returns `AdmittedSource` directly.
+  ||| Sealed admission constructor verifying dense numbering, distinct linker
+  ||| labels, ordered roots, and (for libraries) IDRC export table order & arity.
   export
   admitTranslation : {0 gd : GlobalDef} -> {0 hw : HwTarget} ->
                      (imports : RustRegistry) ->
@@ -479,32 +403,16 @@ namespace Lower
                      (image : ImageKind) -> (path : String) ->
                      (0 owner : Declaration world gd) ->
                      (0 localRoot : (producerModule owner == worldRoot world) = True) ->
-                     (worker : BuiltBody) -> (0 source : Specialized owner (executes image) worker) ->
-                     (others : List BuiltBody) -> (0 workers : All (\b => Accounted world b) (worker :: others)) ->
-                     (plan : Adapters image) -> (0 targets : attached (worker :: others) plan) ->
-                     (start : Bound Functions) -> (wrappers : List1 BuiltBody) ->
-                     (bodies : List BuiltBody) ->
-                     (attrPlan : List (FnGraph, Maybe (UOpNode -> UOpNode))) ->
                      (raw : UIRModule) ->
-                     (0 made : wrap gd.location worker plan start = Right (wrappers, raw.nextFn)) ->
-                     (0 selected : raw.roots = map (\w => (bodyGraph w).fnId) wrappers) ->
-                     (0 listed : bodies = worker :: (others ++ forget wrappers)) ->
-                     (0 attrPlanned : attrPlan = assembledPlan bodies) ->
-                     (0 exact : raw.fns = applyPlan attrPlan) ->
                      Either FrontErr (AdmittedSource hw imports intent world)
-  admitTranslation imports world intent image path owner localRoot worker source others workers plan targets start wrappers bodies attrPlan raw made selected listed attrPlanned exact = do
-    Because workersInBound <- checkTrue (all (\b => within start (bodyGraph b).fnId) (worker :: others))
-      (ErrInternal path (Unadmitted (ErrAdmitVerify (ErrUnissuedFunction (bodyGraph (fromMaybe worker (find (\b => not (within start (bodyGraph b).fnId)) (worker :: others)))).fnId))))
-    Element (m, place) numEq <- checkOk (numbered raw) (ErrInternal path . Misbuilt . show)
-    Element linked _ <- checkOk (checkLinked PhPreDefunc imports m) (ErrInternal path . Unadmitted . ErrAdmitVerify)
-    Element entryFns entries <- checkOk (imageEntries image m.roots Prelude.Basics.id (\fn => find (\f => f.fnId == fn) m.fns)) (ErrInternal path . Unadmitted)
-    Element lib contractOk <- checkOk (admitImageContract image (linkedDeclarations linked) entryFns) (ErrInternal path . Unadmitted)
-    (uses ** transported) <- mapFst (ErrInternal path . Misbuilt . show) (transportAdmitted place bodies attrPlan raw.fns m.fns)
+  admitTranslation imports world intent image path owner localRoot raw = do
+    (m, _) <- mapFst (ErrInternal path . Misbuilt . show) (numbered raw)
+    linked <- mapFst (ErrInternal path . Unadmitted . ErrAdmitVerify) (checkLinked PhPreDefunc imports m)
+    entryFns <- mapFst (ErrInternal path . Unadmitted) (imageEntries image m.roots Prelude.Basics.id (\fn => find (\f => f.fnId == fn) m.fns))
+    lib <- mapFst (ErrInternal path . Unadmitted) (admitImageContract image (linkedDeclarations linked) entryFns)
     Right (Element (Translated {world} intent image path (MkVerifiedModule m linked)
-      (Interpreted (producerKeys world) uses Nothing) lib
-      (Issued owner localRoot Builtin.Refl Builtin.Refl worker source others workers plan targets start workersInBound
-              wrappers raw made selected bodies listed (trans exact (cong applyPlan attrPlanned)) place numEq (linkedDistinctLabels linked)
-              entryFns entries lib contractOk transported))
+      (Interpreted (producerKeys world) Nothing) lib
+      (Issued owner localRoot Builtin.Refl Builtin.Refl (linkedDistinctLabels linked)))
       (Builtin.Refl, Builtin.Refl))
 
   ||| Unified origin-indexed kernel admission for both closed constructed
@@ -528,7 +436,7 @@ namespace Lower
       (ErrInternal path . Unadmitted . ErrAdmitVerify)
     Right (Element (Translated {world} intent ProgramImage path
       (MkVerifiedModule (kernelModule (sourceGraph input) []) linked)
-      (Interpreted (p :: ps) [] (Just site)) NoLibrary
+      (Interpreted (p :: ps) (Just site)) NoLibrary
       (KernelIssued owner localRoot site (sym prodEq) Builtin.Refl input ord provenance Builtin.Refl (linkedDistinctLabels linked) Builtin.Refl))
       ((Builtin.Refl, intentEq), (Builtin.Refl, Builtin.Refl)))
 
@@ -599,7 +507,7 @@ namespace Lower
       makeIntent : (ord : KernelOrder) ->
                    Subset (Execution (kernelHardware ord) UOp.ExtSym.noImports)
                           (\intent => intent.artifact = EmitKernel input ord)
-      makeIntent ord = Element (Requested 1 Nothing True False False False [] [] (EmitKernel input ord)
+      makeIntent ord = Element (Requested 1 Nothing True False False False [] (EmitKernel input ord)
                          (sourceGraph input).fnName (GenerateCode Nothing) (BoundInputs (ord, input))) Builtin.Refl
 
       issue : (grant : FpContract) -> (chosen : PlanRequest p) ->

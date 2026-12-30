@@ -71,25 +71,3 @@ Foldable WithBounds where
 export
 Traversable WithBounds where
   traverse f (MkBounded v a bd) = (\ v => MkBounded v a bd) <$> f v
-
-export
-irrelevantBounds : ty -> WithBounds ty
-irrelevantBounds x = MkBounded x True (MkBounds (-1) (-1) (-1) (-1))
-
-export
-removeIrrelevance : WithBounds ty -> WithBounds ty
-removeIrrelevance (MkBounded val ir bd) = MkBounded val True bd
-
-export
-mergeBounds : WithBounds ty -> WithBounds ty' -> WithBounds ty'
-mergeBounds (MkBounded _ True _) (MkBounded val True _) = irrelevantBounds val
-mergeBounds (MkBounded _ True _) b2 = b2
-mergeBounds b1 (MkBounded val True _) = const val <$> b1
-mergeBounds b1 b2 =
-  let (ur, uc) = min (start b1) (start b2)
-      (lr, lc) = max (end b1) (end b2) in
-      MkBounded b2.val False (MkBounds ur uc lr lc)
-
-export
-joinBounds : WithBounds (WithBounds ty) -> WithBounds ty
-joinBounds b = mergeBounds b b.val

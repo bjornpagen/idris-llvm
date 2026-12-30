@@ -14,7 +14,7 @@ import UOp.Pass.Body
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
-import UOp.Pass.Inline.Graph
+import UOp.Pass.Graph
 import UOp.Pass.Layout
 import UOp.Pass.Tail
 import UOp.Switch
@@ -623,7 +623,8 @@ lowerCountedLoops layouts m linked = case mapMaybe (orderedFold layouts) (linked
       (ys ** tl) <- walk starts jobs cbs
       case SM.lookup (checkedGraph cb).fnId jobs of
         Nothing => Right (checkedGraph cb :: ys ** DeltaKeep tl)
-        Just plan => case realizeFold cb starts plan of
-          g => case sameSignatureDec g (checkedGraph cb) of
+        Just plan =>
+          let g = realizeFold cb starts plan in
+          case sameSignatureDec g (checkedGraph cb) of
             Yes _ => Right (g :: ys ** DeltaReplace tl)
             No _  => Left (ErrInFunction (checkedGraph cb).fnName (ErrBadRootRegion g.root))

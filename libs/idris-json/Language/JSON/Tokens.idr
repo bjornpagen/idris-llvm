@@ -115,8 +115,3 @@ TokenKind JSONTokenKind where
   tokValue JTNull _ = ()
   tokValue (JTPunct _) _ = ()
   tokValue JTIgnore _ = ()
-
-export
-ignored : WithBounds JSONToken -> Bool
-ignored (MkBounded (Tok JTIgnore _) _ _) = True
-ignored _ = False

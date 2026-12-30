@@ -17,7 +17,7 @@ import UOp.Arena
 import UOp.Op
 import UOp.Types
 import UOp.Pass.Layout
-import UOp.Pass.Inline.Graph
+import UOp.Pass.Graph
 import UOp.Emit.LLVM.Release
 import UOp.Pass.STTables
 import UOp.Emit.LLVM.PieceLayout

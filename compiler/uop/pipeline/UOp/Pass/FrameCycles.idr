@@ -22,7 +22,7 @@ import UOp.Typed
 import UOp.Types
 import UOp.Pass.Destination
 import UOp.Pass.ExpandReuse
-import UOp.Pass.Inline.Graph
+import UOp.Pass.Graph
 import UOp.Pass.Layout
 import UOp.Pass.STTables
 import public UOp.Pass.Tail.Loop

@@ -40,18 +40,17 @@ record MetalTensorRes where
   psoSimdWidth  : Nat
   psoTgMem      : Nat
 
-public export
-record MetalDecideRes where
-  constructor MkMetalDecideRes
-  rawFirstFail  : Bits32
-  detOk         : Bool
-  psoMaxThreads : Nat
-  psoSimdWidth  : Nat
-  psoTgMem      : Nat
-
 ------------------------------------------------------------------------------
 -- Server Lifecycle (Spawn Once per Test Process)
 ------------------------------------------------------------------------------
+
+sendCmd : MetalServer -> String -> IO (Either String String)
+sendCmd srv payload = do
+  Right () <- fPutStr srv.proc.input (payload ++ "\n") | Left err => pure (Left ("IPC write failed: " ++ show err))
+  fflush srv.proc.input
+  map (map trim) (fGetLine srv.proc.output) >>= \case
+    Left err => pure (Left ("IPC read failed: " ++ show err))
+    Right s  => pure (Right s)
 
 export
 covering
@@ -61,55 +60,28 @@ startMetalServer binPath = do
     | False => pure (Left "expected an absolute Metal peer path without apostrophes")
   Right sp <- popen2 ("exec '" ++ binPath ++ "' --server")
     | Left err => pure (Left ("failed to launch metal_oracle: " ++ show err))
-  Right () <- fPutStr sp.input "PING\n"
-    | Left err => pure (Left ("failed PING write: " ++ show err))
-  fflush sp.input
-  Right line <- fGetLine sp.output
-    | Left err => pure (Left ("failed PING read: " ++ show err))
-  if trim line == "PONG"
-    then pure (Right (MkMetalServer sp))
-    else pure (Left ("unexpected metal_oracle handshake: " ++ trim line))
+  let srv = MkMetalServer sp
+  Right "PONG" <- sendCmd srv "PING"
+    | Left err => pure (Left ("metal_oracle PING failed: " ++ err))
+    | Right other => pure (Left ("unexpected metal_oracle handshake: " ++ other))
+  pure (Right srv)
 
 export
 covering
 queryMetalStats : MetalServer -> IO String
-queryMetalStats srv = do
-  Right () <- fPutStr srv.proc.input "STATS\n"
-    | Left err => pure ("STATS error: " ++ show err)
-  fflush srv.proc.input
-  Right line <- fGetLine srv.proc.output
-    | Left err => pure ("STATS read error: " ++ show err)
-  pure (trim line)
+queryMetalStats srv = either ("STATS error: " ++) id <$> sendCmd srv "STATS"
 
 export
 covering
 stopMetalServer : MetalServer -> IO Bool
 stopMetalServer srv = do
-  sent <- fPutStr srv.proc.input "QUIT\n"
-  fflush srv.proc.input
-  line <- fGetLine srv.proc.output
-  closeFile srv.proc.input
-  closeFile srv.proc.output
+  ans <- sendCmd srv "QUIT"
+  closeFile srv.proc.input; closeFile srv.proc.output
   status <- popen2Wait srv.proc
-  pure $ case (sent,line) of
-    (Right (), Right ans) => status == 0 && trim ans == "BYE"
-    _ => False
-
-------------------------------------------------------------------------------
--- Single Localized IPC Boundary Helper
-------------------------------------------------------------------------------
-
-rpcIO : MetalServer -> String -> String -> IO (Either String String)
-rpcIO srv header mslSrc = do
-  Right () <- fPutStr srv.proc.input (header ++ "\n" ++ mslSrc ++ "\n")
-    | Left err => pure (Left ("IPC write failed: " ++ show err))
-  fflush srv.proc.input
-  Right reply <- fGetLine srv.proc.output
-    | Left err => pure (Left ("IPC read failed: " ++ show err))
-  pure (Right (trim reply))
+  pure (ans == Right "BYE" && status == 0)
 
 runRpcSync : MetalServer -> String -> String -> Either String String
-runRpcSync srv header mslSrc = unsafePerformIO (rpcIO srv header mslSrc)
+runRpcSync srv header mslSrc = unsafePerformIO (sendCmd srv (header ++ "\n" ++ mslSrc))
 
 parseNatTok : String -> Maybe Nat
 parseNatTok s = do
@@ -121,15 +93,6 @@ parseBits64Tok s = do
   n <- parseNatTok s
   guard (cast {to = Integer} n <= 18446744073709551615)
   pure (cast n)
-
-parseBits32Tok : String -> Maybe Bits32
-parseBits32Tok s = do
-  n <- parseNatTok s
-  guard (cast {to = Integer} n <= 4294967295)
-  pure (cast n)
-
-parseDoubleTok : String -> Maybe Double
-parseDoubleTok s = parseDouble s
 
 ------------------------------------------------------------------------------
 -- Tensor & Decide Live GPU Execution
@@ -155,48 +118,14 @@ execTensorSync srv kind dtype fnName m n k seed auxA auxB chain tgX tgY gridX gr
   in do
     line <- runRpcSync srv hdr mslSrc
     case words line of
-      ("OK" :: sTot :: sDet :: sNan :: sUlp :: sAbs :: sIdx :: sGpu :: sRef :: sTh :: sSw :: sMem :: []) =>
-        let parsed : Maybe MetalTensorRes
-            parsed = do
-              tot  <- parseNatTok sTot
-              det  <- parseNatTok sDet
-              nanC <- parseNatTok sNan
-              ulp  <- parseBits64Tok sUlp
-              absE <- parseDoubleTok sAbs
-              wIdx <- parseNatTok sIdx
-              wGpu <- parseDoubleTok sGpu
-              wRef <- parseDoubleTok sRef
-              th   <- parseNatTok sTh
-              sw   <- parseNatTok sSw
-              mem  <- parseNatTok sMem
-              pure (MkMetalTensorRes tot (det == 1) nanC ulp absE wIdx wGpu wRef th sw mem)
+      [sTot, sDet, sNan, sUlp, sAbs, sIdx, sGpu, sRef, sTh, sSw, sMem] =>
+        let parsed = [| MkMetalTensorRes (parseNatTok sTot) (map (== 1) (parseNatTok sDet))
+                          (parseNatTok sNan) (parseBits64Tok sUlp) (parseDouble sAbs)
+                          (parseNatTok sIdx) (parseDouble sGpu) (parseDouble sRef)
+                          (parseNatTok sTh) (parseNatTok sSw) (parseNatTok sMem) |]
         in maybe (Left ("malformed TENSOR response: " ++ line)) Right parsed
       ("ERR" :: rest) => Left (unwords rest)
       _               => Left ("unexpected TENSOR response: " ++ line)
-
-public export
-execDecideSync :
-  MetalServer ->
-  (fnName : String) -> (domainN : Bits32) -> (ptsPerThread, tgSize : Nat) ->
-  (mslSrc : String) ->
-  Either String MetalDecideRes
-execDecideSync srv fnName domN pts tg mslSrc =
-  let hdr = unwords ["DECIDE", fnName, show domN, show pts, show tg, show (length mslSrc)]
-  in do
-    line <- runRpcSync srv hdr mslSrc
-    case words line of
-      ("OK" :: sFail :: sDet :: sTh :: sSw :: sMem :: []) =>
-        let parsed : Maybe MetalDecideRes
-            parsed = do
-              f   <- parseBits32Tok sFail
-              d   <- parseNatTok sDet
-              th  <- parseNatTok sTh
-              sw  <- parseNatTok sSw
-              mem <- parseNatTok sMem
-              pure (MkMetalDecideRes f (d == 1) th sw mem)
-        in maybe (Left ("malformed DECIDE response: " ++ line)) Right parsed
-      ("ERR" :: rest) => Left (unwords rest)
-      _               => Left ("unexpected DECIDE response: " ++ line)
 
 ------------------------------------------------------------------------------
 -- Contract Oracle Judgment (`Oracle.withinUlp` + `DET=1` + Zero NaN/Inf)

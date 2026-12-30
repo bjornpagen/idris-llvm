@@ -3,16 +3,8 @@
 /* spectral-norm on one core, as Main.idr here: ten rounds of the power
    method, each sum in index order. It follows the game's gcc #8, its only
    single-threaded C entry; the others are OpenMP. */
+#include "../common.h"
 #include <math.h>
-#include <stdio.h>
-#include <stdlib.h>
-
-static long read_int(void) {
-  long n = 0;
-  int c;
-  while ((c = getchar()) >= '0' && c <= '9') n = n * 10 + (c - '0');
-  return n;
-}
 
 static double A(int i, int j) { return 1.0 / ((i + j) * (i + j + 1) / 2 + i + 1); }
 

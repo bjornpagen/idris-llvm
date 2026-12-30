@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-// External hooks count effects around the actual shard implementation.
 use idris_rt_shard as _;
 
 use std::{
@@ -61,7 +60,6 @@ struct Interval { bias: *const u64, first: *const Node, stop: *const Node, head:
 mod activity;
 thread_local! {
     static ACTIVE: UnsafeCell<activity::Activity> = UnsafeCell::default();
-    // What the owner's first leaf does before its own work.
     static INNER: Cell<Option<Box<dyn FnOnce()>>> = Cell::default();
 }
 static BIAS: u64 = 7;
@@ -83,9 +81,7 @@ fn counts() {
 }
 
 fn unwrap_outcome(o: OrderedOutcome) -> OrderedOutcome {
-    if o.status == 0 {
-        return o;
-    }
+    if o.status == 0 { return o; }
     let text = unsafe { std::slice::from_raw_parts(o.reason, o.reason_len) };
     println!("refused {} errno={}", std::str::from_utf8(text).unwrap(), o.errno);
     counts();
@@ -93,33 +89,16 @@ fn unwrap_outcome(o: OrderedOutcome) -> OrderedOutcome {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn idris_rt_reactor_activity() -> *mut activity::Activity {
-    PROBES.fetch_add(1, SeqCst);
-    ACTIVE.with(UnsafeCell::get)
-}
+extern "C" fn idris_rt_reactor_activity() -> *mut activity::Activity { PROBES.fetch_add(1, SeqCst); ACTIVE.with(UnsafeCell::get) }
 #[unsafe(no_mangle)]
 extern "C" fn idris_rt_reactor_attach() -> i32 {
     ATTACH.fetch_add(1, SeqCst);
     if std::env::args().nth(1).unwrap() == "deny-attach" { libc::ENOMEM } else { 0 }
 }
-#[unsafe(no_mangle)]
-extern "C" fn idris_rt_shard_detach() {
-    DETACH.fetch_add(1, SeqCst);
-}
-#[unsafe(no_mangle)]
-extern "C" fn idris_rt_enter_multi() {
-    MULTI.fetch_add(1, SeqCst);
-}
-#[unsafe(no_mangle)]
-extern "C" fn idris_rt_domain_stack() -> u64 {
-    STACK.load(SeqCst) as u64
-}
-#[unsafe(no_mangle)]
-extern "C" fn idris_rt_out_of_memory() -> ! {
-    println!("oom");
-    counts();
-    std::process::exit(111)
-}
+#[unsafe(no_mangle)] extern "C" fn idris_rt_shard_detach() { DETACH.fetch_add(1, SeqCst); }
+#[unsafe(no_mangle)] extern "C" fn idris_rt_enter_multi() { MULTI.fetch_add(1, SeqCst); }
+#[unsafe(no_mangle)] extern "C" fn idris_rt_domain_stack() -> u64 { STACK.load(SeqCst) as u64 }
+#[unsafe(no_mangle)] extern "C" fn idris_rt_out_of_memory() -> ! { println!("oom"); counts(); std::process::exit(111) }
 #[unsafe(no_mangle)]
 extern "C" fn idris_rt_allocate(bytes: usize) -> Handle {
     LIVE.fetch_add(1, SeqCst);
@@ -147,7 +126,6 @@ fn drain(r: Handle, is_worker: bool) {
             match (*task.cast::<Interval>()).family {
                 7 => {
                     let a = &mut *task.cast::<Interval>();
-                    // A primary home must also have a nonzero, live task.
                     assert!(ACTIVE.with(|s| (*s.get()).task != 0));
                     assert_eq!(is_worker, a.first.addr() != 30);
                     CALLS.fetch_add(1, SeqCst);
@@ -171,29 +149,20 @@ fn drain(r: Handle, is_worker: bool) {
 
 extern "C" fn worker(arg: Handle) -> Handle {
     ENTRIES.fetch_add(1, SeqCst);
-    unsafe {
-        let r = idris_rt_ordered_attach(arg);
-        drain(r, true);
-        idris_rt_ordered_leave(r);
-    }
+    unsafe { let r = idris_rt_ordered_attach(arg); drain(r, true); idris_rt_ordered_leave(r); }
     LEAVES.fetch_add(1, SeqCst);
     null_mut()
 }
 
 fn ask(slot: &Handle, width: u32, home: u32) -> impl FnOnce() + use<> {
-    let o = unwrap_outcome(unsafe { idris_rt_ordered_address(slot, width, 7, &BIAS, home, 30 + u64::from(home)) });
-    let r = o.runner;
+    let r = unwrap_outcome(unsafe { idris_rt_ordered_address(slot, width, 7, &BIAS, home, 30 + u64::from(home)) }).runner;
     drain(r, false);
     move || {
         let done = unwrap_outcome(unsafe { idris_rt_addressed_finish(r) });
         assert_eq!(done.executed_home, home);
         assert_ne!(done.worker_tid, 0);
         let primary_tid = unsafe { libc::pthread_self() } as usize as u64;
-        if home == 0 {
-            assert_eq!(done.worker_tid, primary_tid);
-        } else {
-            assert_ne!(done.worker_tid, primary_tid);
-        }
+        assert!((home == 0) == (done.worker_tid == primary_tid));
         println!("address home={home} result={}", done.value);
     }
 }
@@ -201,19 +170,13 @@ fn ask(slot: &Handle, width: u32, home: u32) -> impl FnOnce() + use<> {
 fn address(slot: &Handle, width: u32, home: u32) { ask(slot, width, home)() }
 
 fn map(slot: &Handle, width: u32, len: usize, additional: u32) {
-    let mut input: Vec<_> = (0..len)
-        .map(|i| Node { header: 1, item: i as u64 * 3, next: null_mut() }).collect();
+    let mut input: Vec<_> = (0..len).map(|i| Node { header: 1, item: i as u64 * 3, next: null_mut() }).collect();
     let mut first = null_mut();
-    for node in input.iter_mut().rev() {
-        node.next = first;
-        first = node;
-    }
+    for node in input.iter_mut().rev() { node.next = first; first = node; }
     let before = PROBES.load(SeqCst);
     unsafe {
-        let o = unwrap_outcome(idris_rt_ordered_map(slot, width, 8, &BIAS, first, null(), 16, null_mut(), 24, 16, 8, 0, additional));
-        let r = o.runner;
+        let r = unwrap_outcome(idris_rt_ordered_map(slot, width, 8, &BIAS, first, null(), 16, null_mut(), 24, 16, 8, 0, additional)).runner;
         drain(r, false);
-        // A drained map no longer holds the domain, adopted or not.
         if len == 5 { address(slot, width, 0); }
         let mut y = idris_rt_ordered_adopt(r);
         for i in 0..len {
@@ -224,8 +187,6 @@ fn map(slot: &Handle, width: u32, len: usize, additional: u32) {
             y = next;
         }
         assert!(y.is_null());
-        // Width one has no unrelated worker. The only dispatcher has
-        // to enter the pull path even for a single nonempty piece.
         if len > 0 && width == 1 { assert!(PROBES.load(SeqCst) > before); }
     }
     println!("map rows={len} additional={additional}");
@@ -237,30 +198,21 @@ fn main() {
     let mut number = || args.next().unwrap().parse::<u32>().unwrap();
     let (grant, width, greatest) = (number(), number(), number());
     println!("input {mode} grant={grant} width={width} greatest={greatest}");
-    STACK.store(match mode.as_str() {
-        "deny-stack" => usize::MAX,
-        "zero-stack" => 0,
-        _ => 1024 * 1024,
-    }, SeqCst);
-    let mut slot = null_mut();
-    let mut slot2 = null_mut();
+    STACK.store(match mode.as_str() { "deny-stack" => usize::MAX, "zero-stack" => 0, _ => 1024 * 1024 }, SeqCst);
+    let (mut slot, mut slot2) = (null_mut(), null_mut());
     match mode.as_str() {
         "missing-address" => address(&slot, width, 0),
         "missing-map" => map(&slot, width, greatest as usize, 0),
         _ => (),
     }
-    let entry = if mode == "no-entry" { None } else { Some(worker as Start) };
+    let entry = (mode != "no-entry").then_some(worker as Start);
     unsafe {
         let dst = if mode == "no-slot" { null_mut() } else { &raw mut slot };
         unwrap_outcome(idris_rt_ordered_open(dst, entry, grant, width, greatest));
         assert!(!slot.is_null());
         println!("opened");
-        if mode == "duplicate" {
-            unwrap_outcome(idris_rt_ordered_open(dst, entry, grant, width, greatest));
-        }
-        if mode == "duplicate-slot" {
-            unwrap_outcome(idris_rt_ordered_open(&raw mut slot2, entry, grant, width, greatest));
-        }
+        if mode == "duplicate" { unwrap_outcome(idris_rt_ordered_open(dst, entry, grant, width, greatest)); }
+        if mode == "duplicate-slot" { unwrap_outcome(idris_rt_ordered_open(&raw mut slot2, entry, grant, width, greatest)); }
         match mode.as_str() {
             "bad-call" => address(&slot, number(), number()),
             "bad-map" => map(&slot, number(), number() as usize, 0),
@@ -275,7 +227,6 @@ fn main() {
                 INNER.set(Some(Box::new(move || enter(inner))));
                 enter(outer)
             }
-            // Every answer outlives later requests and the domain itself.
             "overlap" => {
                 let answers = [0, 1, 0].map(|home| ask(&slot, width, home));
                 map(&slot, width, 1, 0);
@@ -288,13 +239,10 @@ fn main() {
                 return
             }
             _ => {
-                // Any refusal above must prevent this entry effect.
                 println!("body");
                 address(&slot, width, 0);
                 if greatest == 1 { address(&slot, width, 1); }
-                for (n, k) in [(0, 0), (1, 0), (5, 4), (5, 1), (5, 0)] {
-                    map(&slot, width, n, k);
-                }
+                for (n, k) in [(0, 0), (1, 0), (5, 4), (5, 1), (5, 0)] { map(&slot, width, n, k); }
                 address(&slot, width, 0);
             }
         }

@@ -42,11 +42,11 @@ ensureRecipeFn : {0 world : CheckedWorld} -> {0 n : Nat} -> String -> String -> 
                  SynthRecipe -> LowerM {world} FnInfo
 ensureRecipeFn key stem params retTy recipe =
   withMemoFn key ("idr___" ++ stem) (toList params) retTy $ \info =>
-    case buildVerifiedRecipe {w = world} info recipe of
+    case buildVerifiedRecipe info recipe of
       Left err => failE err
-      Right (Element body acc) => do
+      Right body => do
         st' <- get LSt
-        st'.installSupport body acc
+        st'.installSupport body
         ok ()
 
 needNamedCtor : Loc -> Nat -> String -> Nat -> LowerM CtorInfo

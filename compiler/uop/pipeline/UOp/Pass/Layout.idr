@@ -19,7 +19,7 @@ import UOp.Contract
 import UOp.ExtSym
 import public UOp.HashName
 import UOp.Op
-import UOp.Pass.Inline.Graph
+import UOp.Pass.Graph
 import public UOp.Pass.Layout.Representation
 import public UOp.Pass.Layout.Plan
 import UOp.Pass.OptNotes
@@ -282,37 +282,10 @@ data PredPtrFirst : (p : Ty -> Bool) -> List (Nat, Ty) -> Type where
   PPFPtrCons : {0 p : Ty -> Bool} -> {0 x : (Nat, Ty)} -> {0 xs : List (Nat, Ty)} ->
                (0 ok : p (Builtin.snd x) = True) -> PredPtrFirst p xs -> PredPtrFirst p (x :: xs)
 
-public export data FieldBucket = BPtr | BScalar Align
-
-public export
-fieldKey : (Nat -> Maybe SumRepr) -> (Ty -> Bool) -> (Nat, Ty) -> FieldBucket
-fieldKey rm p (_, t) = if p t then BPtr else BScalar (tySizeAlignWithReprs rm t).align
-
-0 fieldKeyIsPtr : (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> (ft : (Nat, Ty)) ->
-                  fieldKey rm p ft = BPtr -> p (Builtin.snd ft) = True
-fieldKeyIsPtr rm p (_, t) with (p t)
-  _ | True  = \_ => Refl
-  _ | False = \case Refl impossible
-
-0 fieldKeyNotPtr : {0 al : Align} -> (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> (ft : (Nat, Ty)) ->
-                   fieldKey rm p ft = BScalar al -> not (p (Builtin.snd ft)) = True
-fieldKeyNotPtr rm p (_, t) with (p t)
-  _ | True  = \case Refl impossible
-  _ | False = \_ => Refl
-
 public export
 0 allBoolApp : AllBool q xs -> AllBool q ys -> AllBool q (xs ++ ys)
 allBoolApp ABNil ys = ys
 allBoolApp (ABCons px rs) ys = ABCons px (allBoolApp rs ys)
-
-0 lenConsMid : (xs, ys : List a) -> (x : a) -> length (xs ++ (x :: ys)) = S (length (xs ++ ys))
-lenConsMid []        _  _ = Refl
-lenConsMid (_ :: xs) ys x = cong S (lenConsMid xs ys x)
-
-0 lenAppLift : (xs : List a) -> {0 ys, zs : List a} ->
-               length ys = S (length zs) -> length (xs ++ ys) = S (length (xs ++ zs))
-lenAppLift []        eq = eq
-lenAppLift (_ :: xs) eq = cong S (lenAppLift xs eq)
 
 public export
 0 predPtrFirstConcat : AllBool (\ft => p (Builtin.snd ft)) ps ->
@@ -322,47 +295,34 @@ predPtrFirstConcat ABNil           okS = PPFScalars okS
 predPtrFirstConcat (ABCons okP rs) okS = PPFPtrCons okP (predPtrFirstConcat rs okS)
 
 public export
-record FieldBuckets (0 rm : Nat -> Maybe SumRepr) (0 p : Ty -> Bool) (0 xs : List (Nat, Ty)) where
+record FieldBuckets (0 p : Ty -> Bool) where
   constructor MkFieldBuckets
   ptrs, a8s, a4s, a2s, a1s : List (Nat, Ty)
-  0 lenOk  : length (ptrs ++ a8s ++ a4s ++ a2s ++ a1s) = length xs
   0 ptrAll : AllBool (\ft => p (Builtin.snd ft)) ptrs
   0 a8All  : AllBool (\ft => not (p (Builtin.snd ft))) a8s
   0 a4All  : AllBool (\ft => not (p (Builtin.snd ft))) a4s
   0 a2All  : AllBool (\ft => not (p (Builtin.snd ft))) a2s
   0 a1All  : AllBool (\ft => not (p (Builtin.snd ft))) a1s
 
-consBucket : {0 rm : Nat -> Maybe SumRepr} -> {0 p : Ty -> Bool} -> {0 xs : List (Nat, Ty)} ->
-             (ft : (Nat, Ty)) -> (bk : FieldBucket) -> (0 isB : fieldKey rm p ft = bk) ->
-             FieldBuckets rm p xs -> FieldBuckets rm p (ft :: xs)
-consBucket {rm} {p} ft BPtr eq (MkFieldBuckets ps a8 a4 a2 a1 ln bp b8 b4 b2 b1) =
-  MkFieldBuckets (ft :: ps) a8 a4 a2 a1 (cong S ln) (ABCons (fieldKeyIsPtr rm p ft eq) bp) b8 b4 b2 b1
-consBucket {rm} {p} ft (BScalar A8) eq (MkFieldBuckets ps a8 a4 a2 a1 ln bp b8 b4 b2 b1) =
-  MkFieldBuckets ps (ft :: a8) a4 a2 a1
-    (trans (lenConsMid ps (a8 ++ a4 ++ a2 ++ a1) ft) (cong S ln))
-    bp (ABCons (fieldKeyNotPtr rm p ft eq) b8) b4 b2 b1
-consBucket {rm} {p} ft (BScalar A4) eq (MkFieldBuckets ps a8 a4 a2 a1 ln bp b8 b4 b2 b1) =
-  MkFieldBuckets ps a8 (ft :: a4) a2 a1
-    (trans (lenAppLift ps (lenConsMid a8 (a4 ++ a2 ++ a1) ft)) (cong S ln))
-    bp b8 (ABCons (fieldKeyNotPtr rm p ft eq) b4) b2 b1
-consBucket {rm} {p} ft (BScalar A2) eq (MkFieldBuckets ps a8 a4 a2 a1 ln bp b8 b4 b2 b1) =
-  MkFieldBuckets ps a8 a4 (ft :: a2) a1
-    (trans (lenAppLift ps (lenAppLift a8 (lenConsMid a4 (a2 ++ a1) ft))) (cong S ln))
-    bp b8 b4 (ABCons (fieldKeyNotPtr rm p ft eq) b2) b1
-consBucket {rm} {p} ft (BScalar A1) eq (MkFieldBuckets ps a8 a4 a2 a1 ln bp b8 b4 b2 b1) =
-  MkFieldBuckets ps a8 a4 a2 (ft :: a1)
-    (trans (lenAppLift ps (lenAppLift a8 (lenAppLift a4 (lenConsMid a2 a1 ft)))) (cong S ln))
-    bp b8 b4 b2 (ABCons (fieldKeyNotPtr rm p ft eq) b1)
-
 public export
-partitionFields : (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> (xs : List (Nat, Ty)) -> FieldBuckets rm p xs
-partitionFields _  _ []        = MkFieldBuckets [] [] [] [] [] Refl ABNil ABNil ABNil ABNil ABNil
-partitionFields rm p (x :: xs) = consBucket x (fieldKey rm p x) Refl (partitionFields rm p xs)
+partitionFields : (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> List (Nat, Ty) -> FieldBuckets p
+partitionFields _  _ []        = MkFieldBuckets [] [] [] [] [] ABNil ABNil ABNil ABNil ABNil
+partitionFields rm p (x :: xs) with (partitionFields rm p xs)
+  _ | MkFieldBuckets ps a8 a4 a2 a1 bp b8 b4 b2 b1 with (p (Builtin.snd x)) proof eq
+    _ | True  = MkFieldBuckets (x :: ps) a8 a4 a2 a1 (ABCons eq bp) b8 b4 b2 b1
+    _ | False =
+      let 0 np : (not (p (Builtin.snd x)) = True)
+          np = rewrite eq in Refl
+      in case (tySizeAlignWithReprs rm (Builtin.snd x)).align of
+           A8 => MkFieldBuckets ps (x :: a8) a4 a2 a1 bp (ABCons np b8) b4 b2 b1
+           A4 => MkFieldBuckets ps a8 (x :: a4) a2 a1 bp b8 (ABCons np b4) b2 b1
+           A2 => MkFieldBuckets ps a8 a4 (x :: a2) a1 bp b8 b4 (ABCons np b2) b1
+           A1 => MkFieldBuckets ps a8 a4 a2 (x :: a1) bp b8 b4 b2 (ABCons np b1)
 
 public export
 sortFieldsWithReprs : (Nat -> Maybe SumRepr) -> (Ty -> Bool) -> List (Nat, Ty) -> List (Nat, Ty)
 sortFieldsWithReprs rm p xs = case partitionFields rm p xs of
-  MkFieldBuckets ps a8 a4 a2 a1 _ _ _ _ _ _ => ps ++ a8 ++ a4 ++ a2 ++ a1
+  MkFieldBuckets ps a8 a4 a2 a1 _ _ _ _ _ => ps ++ a8 ++ a4 ++ a2 ++ a1
 
 public export
 packFieldsWith : (Nat -> Maybe SumRepr) -> (Ty -> Bool) -> Nat -> Align -> List (Nat, Ty) -> PackResult
@@ -431,10 +391,10 @@ buildCtorPayload : (Nat -> Maybe SumRepr) -> Nat -> List Ty -> CtorLayout
 buildCtorPayload rm cid fs =
   let isPtr = isHeapDmpPtrWithReprs rm
   in case partitionFields rm isPtr (indexFrom 0 fs) of
-       MkFieldBuckets ps a8 a4 a2 a1 _ bp b8 b4 b2 b1 =>
-         finish (packFieldsWith rm isPtr 8 A8 (ps ++ (a8 ++ a4 ++ a2 ++ a1))) (length ps)
-           (packFieldsWithValid rm isPtr 8 A8 (ps ++ (a8 ++ a4 ++ a2 ++ a1)))
-           (packFieldsWithPtrFirst rm isPtr 8 A8 (ps ++ (a8 ++ a4 ++ a2 ++ a1))
+       MkFieldBuckets ps a8 a4 a2 a1 bp b8 b4 b2 b1 =>
+         finish (packFieldsWith rm isPtr 8 A8 (ps ++ (a8 ++ (a4 ++ (a2 ++ a1))))) (length ps)
+           (packFieldsWithValid rm isPtr 8 A8 (ps ++ (a8 ++ (a4 ++ (a2 ++ a1)))))
+           (packFieldsWithPtrFirst rm isPtr 8 A8 (ps ++ (a8 ++ (a4 ++ (a2 ++ a1))))
              (predPtrFirstConcat bp (allBoolApp b8 (allBoolApp b4 (allBoolApp b2 b1)))))
   where
     finish : (pr : PackResult) -> Nat -> (0 _ : SlotsValid 8 pr.endOff pr.slots) -> (0 _ : SlotsPtrFirst pr.slots) -> CtorLayout
@@ -450,13 +410,13 @@ buildCtorWith _ _ SLZeroWord cid fs = MkCtorLayout cid (CRAtomZero fs)
 buildCtorWith _ _ (SLPureEnum _) cid fs = MkCtorLayout cid (CRAtomNiched fs)
 buildCtorWith z rm (SLPtrNiche _ _) cid fs =
   if ctorAllZero z fs then MkCtorLayout cid (CRAtomNiched fs) else buildCtorPayload rm cid fs
-buildCtorWith z rm sr cid fs = case sr of
-  SLNullPtrOption a _ _ _ => MkCtorLayout cid (if cid == a then CRAtomNiched fs else CRInline fs)
-  SLScalarNiche a _ _ _ _ _ => MkCtorLayout cid (if cid == a then CRAtomNiched fs else CRInline fs)
-  SLInlineOption a _ _ _ => MkCtorLayout cid (if cid == a then CRAtomNiched fs else CRInline fs)
-  SLSingle => if ctorAllZero z fs then MkCtorLayout cid (CRAtomHeader fs) else buildCtorPayload rm cid fs
-  SLTagged => if ctorAllZero z fs then MkCtorLayout cid (CRAtomHeader fs) else buildCtorPayload rm cid fs
-  _ => MkCtorLayout cid (CRInline fs)
+buildCtorWith _ _ (SLNullPtrOption a _ _ _) cid fs = MkCtorLayout cid (if cid == a then CRAtomNiched fs else CRInline fs)
+buildCtorWith _ _ (SLScalarNiche a _ _ _ _ _) cid fs = MkCtorLayout cid (if cid == a then CRAtomNiched fs else CRInline fs)
+buildCtorWith _ _ (SLInlineOption a _ _ _) cid fs = MkCtorLayout cid (if cid == a then CRAtomNiched fs else CRInline fs)
+buildCtorWith z rm sr cid fs =
+  if sumHasHeapCell sr
+    then if ctorAllZero z fs then MkCtorLayout cid (CRAtomHeader fs) else buildCtorPayload rm cid fs
+    else MkCtorLayout cid (CRInline fs)
 
 buildCtorsWith : (Nat -> Bool) -> (Nat -> Maybe SumRepr) -> SumRepr -> Nat -> List (List Ty) -> List CtorLayout
 buildCtorsWith _ _ _ _ [] = []
@@ -773,7 +733,7 @@ classifyOrderedST mod tgt arr adj comps pinned wasmPinned forceTagged = do
 
         tryOption : Nat -> Nat -> List (Nat, Ty) -> (SumRepr, Nat, Bool)
         tryOption atomCid payCid nz =
-          let MkFieldBuckets _ a8 a4 a2 a1 _ _ _ _ _ _ = partitionFields rm (const False) nz
+          let MkFieldBuckets _ a8 a4 a2 a1 _ _ _ _ _ = partitionFields rm (const False) nz
               ordNz = a1 ++ a2 ++ a4 ++ a8
               option = aggregate [TBool] ordNz (SLInlineOption atomCid payCid ordNz)
           in case nz of

@@ -14,6 +14,8 @@
 #include <stdint.h>
 
 #ifdef __cplusplus
+#include <string.h>
+
 extern "C" {
 #endif
 
@@ -49,12 +51,33 @@ inline void prop_drop_big(idris_rt_big b) {
 
 inline void prop_drop_any(const void *o) {
   auto w = reinterpret_cast<uintptr_t>(o);
-  if (w != 0 && (w & 1u) == 0) {
-    auto *h = reinterpret_cast<idris_rt_header *>(w);
-    if (idris_rt_last_cell(h))
-      idris_rt_free_token(h);
-  }
+  if (w != 0 && (w & 1u) == 0)
+    prop_drop_cell(o);
 }
+
+namespace prop {
+
+struct Str {
+  const idris_rt_str *s;
+  explicit Str(const idris_rt_str *p) : s(p) {}
+  ~Str() { prop_drop_cell(s); }
+  Str(const Str &) = delete;
+  Str &operator=(const Str &) = delete;
+  const idris_rt_str *get() const { return s; }
+  const char *bytes() const { return idris_rt_str_bytes(s); }
+  size_t length() const { return s->bytes; }
+};
+
+inline uint32_t refCount(const void *o) {
+  auto w = reinterpret_cast<uintptr_t>(o);
+  if (w == 0 || (w & 1u) != 0)
+    return 0;
+  idris_rt_header h;
+  memcpy(&h, o, sizeof h);
+  return h.count;
+}
+
+} // namespace prop
 #else
 static inline void *prop_cell(size_t bytes, uint32_t tag) {
   idris_rt_header *cell = idris_rt_cell((int64_t)bytes);
@@ -82,11 +105,8 @@ static inline void prop_drop_big(idris_rt_big b) {
 
 static inline void prop_drop_any(const void *o) {
   uintptr_t w = (uintptr_t)o;
-  if (w != 0 && (w & 1u) == 0) {
-    idris_rt_header *h = (idris_rt_header *)w;
-    if (idris_rt_last_cell(h))
-      idris_rt_free_token(h);
-  }
+  if (w != 0 && (w & 1u) == 0)
+    prop_drop_cell(o);
 }
 #endif
 

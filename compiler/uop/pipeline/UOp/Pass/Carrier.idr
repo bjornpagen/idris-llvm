@@ -141,61 +141,29 @@ zeroConstOf _ _ = Nothing
 
 -- A retained field is the only field whose value cannot be reconstructed.
 -- A candidate never loses its original position as nested sums are resolved.
-data Payload : (0 zeros : SM.SortedMap Nat ()) -> List Ty -> Nat -> Ty -> Type where
-  TakeField : (0 live : isJust (zeroConstOf zs t) = False) ->
-              (0 legal : slotElementOk RetainSlot t = True) ->
-              (0 rest : all (Data.Maybe.isJust . zeroConstOf zs) ts = True) ->
-              Payload zs (t :: ts) 0 t
-  SkipField : (0 erased : isJust (zeroConstOf zs t) = True) ->
-              Payload zs ts i u -> Payload zs (t :: ts) (S i) u
-
-0 selectedField : Payload zs ts i t -> listNth i ts = Just t
-selectedField (TakeField _ _ _) = Refl
-selectedField (SkipField _ more) = selectedField more
-
-0 payloadLegal : Payload zs ts i t -> slotElementOk RetainSlot t = True
-payloadLegal (TakeField _ legal _) = legal
-payloadLegal (SkipField _ more) = payloadLegal more
-
-record Choice (0 zs : SM.SortedMap Nat ()) (0 ts : List Ty) where
-  constructor Pick
-  index : Nat
-  ty : Ty
-  0 position : Payload zs ts index ty
-
-findSole : (zs : SM.SortedMap Nat ()) -> (ts : List Ty) -> Maybe (Choice zs ts)
+findSole : SM.SortedMap Nat () -> List Ty -> Maybe (Nat, Ty)
 findSole _ [] = Nothing
-findSole zs (t :: ts) = case decideBool (isJust (zeroConstOf zs t)) of
-  IsTrue erased => do
-    Pick i u more <- findSole zs ts
-    pure (Pick (S i) u (SkipField erased more))
-  IsFalse live => case decideBool (slotElementOk RetainSlot t) of
-    IsFalse _ => Nothing
-    IsTrue legal => case decideBool (all (Data.Maybe.isJust . zeroConstOf zs) ts) of
-      IsTrue rest => Just (Pick 0 t (TakeField live legal rest))
-      IsFalse _ => Nothing
+findSole zs (t :: ts) =
+  if isJust (zeroConstOf zs t)
+    then map (mapFst S) (findSole zs ts)
+    else if slotElementOk RetainSlot t && all (isJust . zeroConstOf zs) ts
+      then Just (0, t)
+      else Nothing
 
-record WrapperInfo (0 zs : SM.SortedMap Nat ()) where
+record WrapperInfo where
   constructor MkWrapperInfo
-  0 fields : List Ty
-  0 original : Ty
   keepIdx : Nat
   targetTy : Ty
-  0 payload : Payload zs fields keepIdx original
-  0 projection : listNth keepIdx fields = Just original
-  0 legalTarget : slotElementOk RetainSlot targetTy = True
 
-Wrappers : (0 zs : SM.SortedMap Nat ()) -> Type
-Wrappers zs = SM.SortedMap Nat (WrapperInfo zs)
+Wrappers : Type
+Wrappers = SM.SortedMap Nat WrapperInfo
 
-newtypeCandidate : (zs : SM.SortedMap Nat ()) -> (Nat, List (List Ty)) -> Maybe (Nat, WrapperInfo zs)
-newtypeCandidate zs (sid, [fs]) = do
-  Pick i t site <- findSole zs fs
-  pure (sid, MkWrapperInfo fs t i t site (selectedField site) (payloadLegal site))
+newtypeCandidate : SM.SortedMap Nat () -> (Nat, List (List Ty)) -> Maybe (Nat, WrapperInfo)
+newtypeCandidate zs (sid, [fs]) = map (\(i, t) => (sid, MkWrapperInfo i t)) (findSole zs fs)
 newtypeCandidate _ _ = Nothing
 
 mutual
-  rewriteTy : Wrappers zs -> Ty -> Ty
+  rewriteTy : Wrappers -> Ty -> Ty
   rewriteTy tbl t@(TSum sid) = maybe t (.targetTy) (SM.lookup sid tbl)
   rewriteTy tbl (TProd ts) = TProd (rewriteTyList tbl ts)
   rewriteTy tbl (TArray r t) = TArray r (rewriteTy tbl t)
@@ -206,7 +174,7 @@ mutual
   rewriteTy tbl (THolePtr t) = THolePtr (rewriteTy tbl t)
   rewriteTy tbl (TVec n t) = TVec n (rewriteTy tbl t)
   rewriteTy _ t = t
-  rewriteTyList : Wrappers zs -> List Ty -> List Ty
+  rewriteTyList : Wrappers -> List Ty -> List Ty
   rewriteTyList _ [] = []
   rewriteTyList tbl (t :: ts) = rewriteTy tbl t :: rewriteTyList tbl ts
 
@@ -219,7 +187,7 @@ wrapperSafe ins = elem (instructionOp ins)
   [ OpField, OpTag, OpWhere, OpCall, OpTailCall, OpReturn, OpJump
   , OpArrayBuild, OpArrayIndex, OpArrayView, OpArrayUpdate, OpLoad, OpStore, OpExchange, OpMemoDelay, OpMemoForce ]
 
-unboxFnST : (zSums : SM.SortedMap Nat ()) -> Wrappers zSums -> FnGraph -> ST s (Either VerifyError FnGraph)
+unboxFnST : SM.SortedMap Nat () -> Wrappers -> FnGraph -> ST s (Either VerifyError FnGraph)
 unboxFnST zSums tbl fg = do
   let selected = \sid => isJust (SM.lookup sid tbl)
       touches = \t => isNothing (inspectTy (Undeclared (const True)) (\sid, _ => toMaybe (not (selected sid)) ()) t ())
@@ -296,10 +264,9 @@ unpack d0 =
         False <- elem i <$> readIdTableOr adj i [] | True => pure act
         Just (sid, info) <- readSTVec arr i | Nothing => pure act
         let target = rewriteTy act info.targetTy
-        pure $ case decideBool (slotElementOk RetainSlot target) of
-          IsFalse _ => act
-          IsTrue ok => if elem sid (collectSumIds target []) || target == TUnit then act
-            else SM.insert sid ({ targetTy := target, legalTarget := ok } info) act) SM.empty comps
+        pure $ if slotElementOk RetainSlot target && not (elem sid (collectSumIds target [])) && target /= TUnit
+                 then SM.insert sid ({ targetTy := target } info) act
+                 else act) SM.empty comps
       if null active then pure (Right Nothing) else do
         let sums' = mapMaybe (\(sid, cs) => if isJust (SM.lookup sid active) then Nothing else Just (sid, map (rewriteTyList active) cs)) m0.sums
         Right fs <- mapCheckedST (unboxFnST zSums active) m0.fns | Left err => pure (Left err)

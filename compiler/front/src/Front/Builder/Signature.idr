@@ -149,25 +149,11 @@ decEqFnInfo (MkFnInfo i1 n1 p1 r1) (MkFnInfo i2 n2 p2 r2) =
     (_, _, No neq, _) => No (\eq => neq (cong (.paramTys) eq))
     (_, _, _, No neq) => No (\eq => neq (cong (.retTy) eq))
 
-||| Proof-carrying `Either` boundary helper.
-public export
-checkE : (x : Either e a) -> Either e (Subset a (\v => x = Right v))
-checkE (Left err) = Left err
-checkE (Right v)  = Right (Element v Refl)
-
 ||| Decide a Boolean predicate into an erased equality proof when true.
 export
 checkTrue : (b : Bool) -> Maybe (b = True)
 checkTrue False = Nothing
 checkTrue True  = Just Refl
-
-||| Find the first element satisfying `p` with its erased `Elem` proof.
-export
-findElem : (p : a -> Bool) -> (xs : List a) -> Maybe (x : a ** (Elem x xs, p x = True))
-findElem _ [] = Nothing
-findElem p (x :: xs) with (p x) proof eq
-  _ | True  = Just (x ** (Here, eq))
-  _ | False = map (\(y ** (el, ok)) => (y ** (There el, ok))) (findElem p xs)
 
 mutual
   public export
@@ -188,11 +174,6 @@ mutual
   smallerAlt th (ConstCase c sc) = ConstCase c <$> smallerTree th sc
   smallerAlt th (DelayCase t a sc) = DelayCase t a <$> smallerTree (Keep (Keep th)) sc
   smallerAlt th (DefaultCase sc) = DefaultCase <$> smallerTree th sc
-
-public export
-data ProjectedTree : Thin ys xs -> CaseTree xs -> CaseTree ys -> Type where
-  KeepTree    : ProjectedTree Refl subject subject
-  ThinnedTree : (0 thinned : smallerTree th raw = Just proj) -> ProjectedTree th raw proj
 
 -- One binding plan supplies both the ABI and the lexical environment.
 -- Unbound slots must have been removed by projection before binding.
@@ -233,56 +214,6 @@ maskToLocalVals [] [] = Just []
 maskToLocalVals (True :: es) ps = (VErased ::) <$> maskToLocalVals es ps
 maskToLocalVals (False :: es) ((u, t) :: ps) = (VRuntime u t ::) <$> maskToLocalVals es ps
 maskToLocalVals _ _ = Nothing
-
-||| Witness tying `VStaticCap` lambda-peeling to the exact captured term and
-||| runtime capture list (zero free `extEnv`/`bodyTm`).
-public export
-record PeeledOut where
-  constructor MkPeeled
-  0 pScope : Scope
-  pEnv     : LocalEnv pScope
-  pBody    : Term pScope
-  pArgs    : List (Term pScope)
-
-weakenTerm : {0 x : Name} -> {0 vs : Scope} -> Term vs -> Term (x :: vs)
-weakenTerm = weaken
-
-public export
-data PeeledCaps : {0 vs : Scope} -> LocalEnv vs -> Term vs -> List (UOpId, Ty) -> List (Term vs) ->
-                  PeeledOut -> Type where
-  PeelNil  : PeeledCaps {vs} env rhs [] actuals (MkPeeled vs env rhs actuals)
-  PeelCons : {0 vs : Scope} -> {0 x : Name} -> {0 env : LocalEnv vs} -> {0 sc : Term (x :: vs)} ->
-             {0 fc, lfc : FC} -> {0 r : RigCount} -> {0 info : PiInfo (Term vs)} -> {0 dom : Term vs} ->
-             {0 rest : List (UOpId, Ty)} -> {0 args : List (Term vs)} -> {0 u : UOpId} -> {0 t : Ty} -> {0 out : PeeledOut} ->
-             PeeledCaps {vs = x :: vs} (LCons {x} (VRuntime u t) env) sc rest (map (weakenTerm {x} {vs}) args) out ->
-             PeeledCaps {vs} env (Bind fc x (Lam lfc r info dom) sc) ((u, t) :: rest) args out
-
-||| Peel captured lambdas with an erased `PeeledCaps` certificate. Refuses
-||| non-empty `caps` against a non-`Lam` body so captures can never be dropped.
-export
-peelCapLamsProof : {0 vars : Scope} -> (lenv : LocalEnv vars) -> (tm : Term vars) ->
-                   (caps : List (UOpId, Ty)) -> (args : List (Term vars)) ->
-                   Maybe (out : PeeledOut ** PeeledCaps lenv tm caps args out)
-peelCapLamsProof lenv tm [] args = Just (MkPeeled vars lenv tm args ** PeelNil)
-peelCapLamsProof lenv (Bind _ x (Lam {}) sc) ((u, t) :: rest) args = do
-  (out ** prf) <- peelCapLamsProof (LCons {x} (VRuntime u t) lenv) sc rest (map (weakenTerm {x} {vs=vars}) args)
-  Just (out ** PeelCons prf)
-peelCapLamsProof _ _ (_ :: _) _ = Nothing
-
-||| Sealed witness tying a reserved worker `FnInfo` to its exact checked
-||| declaration, mode, parameter binding plan, and allocated `FnId`.
-||| Constructible ONLY via `reserveWorker` or from a sealed `Specialized`.
-export
-data SpecializedRef : (0 w : CheckedWorld) -> {0 gd : GlobalDef} ->
-                      (0 decl : Declaration w gd) -> (0 execIO : Bool) ->
-                      (0 binds : List ParamClass) -> (0 info : FnInfo) -> Type where
-  MkSpecRef : SpecializedRef w decl execIO formals worker
-
-public export
-ReservedWorker : {0 w : CheckedWorld} -> {0 gd : GlobalDef} ->
-                 Declaration w gd -> Bool -> List ParamClass -> Ty -> Type
-ReservedWorker {w} decl io ps ret =
-  Subset FnInfo (\i => (SpecializedRef w decl io ps i, i.retTy = ret, i.paramTys = runtimeParams ps))
 
 hexDigit : Nat -> Char
 hexDigit 0  = '0'
@@ -332,12 +263,12 @@ export
 reserveWorker : {0 w : CheckedWorld} -> {0 gd : GlobalDef} ->
                 (decl : Declaration w gd) -> (execIO : Bool) ->
                 (ps : List ParamClass) -> (retTy : Ty) -> (start : Bound Functions) ->
-                (ReservedWorker decl execIO ps retTy, Bound Functions)
+                (FnInfo, Bound Functions)
 reserveWorker decl execIO ps retTy start =
   let (fid, next) = allot start
       mangle = concatMap mangleIdentChar (unpack (show (declarationName decl)))
       name = "idr_" ++ mangle ++ (if execIO then "__io" else "") ++ "__f" ++ show fid
-  in (Element (MkFnInfo fid name (runtimeParams ps) retTy) (MkSpecRef, Refl, Refl), next)
+  in (MkFnInfo fid name (runtimeParams ps) retTy, next)
 
 ||| Unwrap `let`/`plet` chains around an elaborator-inserted `Delay` (`ByElaborator`).
 ||| Explicit source `Delay` (`InSource`) keeps outer `let` bindings eager.

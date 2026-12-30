@@ -25,8 +25,6 @@ import Linear.Bytes
 -- The combinators
 ------------------------------------------------------------------------------
 
--- Where a parse is: past the end, or at a byte, which is the lookahead,
--- at its offset; the handle beside it either way.
 data St : (0 r : Type) -> (0 n : Nat) -> Type where
   AtEnd : (pos : Nat) -> (1 input : Bytes r n) -> St r n
   At : (c : Bits8) -> (pos : Nat) -> (1 input : Bytes r n) -> St r n
@@ -35,12 +33,10 @@ data LRes : (0 r : Type) -> (0 n : Nat) -> Type -> Type where
   LFail : (1 st : St r n) -> LRes r n a
   LOk : a -> (1 st : St r n) -> LRes r n a
 
-data Nullability = Nullable | Consuming
-
 record LP (0 r : Type) (0 n : Nat) (a : Type) where
   constructor MkLP
   firstSet : Bits8 -> Bool
-  emptiness : Nullability
+  nullable : Bool
   runLP : (1 _ : St r n) -> LRes r n a
 
 atByte : (pos : Nat) -> (1 _ : Peeked r n Bits8 pos) -> St r n
@@ -54,42 +50,30 @@ release : (1 _ : St r n) -> Bytes r n
 release (AtEnd _ input) = input
 release (At _ _ input) = input
 
-nullable : Nullability -> Bool
-nullable Nullable = True
-nullable Consuming = False
-
-both : Nullability -> Nullability -> Nullability
-both Nullable Nullable = Nullable
-both _ _ = Consuming
-
-oneOf : Nullability -> Nullability -> Nullability
-oneOf Consuming Consuming = Consuming
-oneOf _ _ = Nullable
-
 satisfyRun : (Bits8 -> Bool) -> (1 _ : St r n) -> LRes r n Bits8
-satisfyRun f (AtEnd pos input) = LFail (AtEnd pos input)
+satisfyRun _ (AtEnd pos input) = LFail (AtEnd pos input)
 satisfyRun f (At c pos input) = if f c then LOk c (advance (S pos) input) else LFail (At c pos input)
 
 satisfy : (Bits8 -> Bool) -> LP r n Bits8
-satisfy f = MkLP f Consuming (satisfyRun f)
+satisfy f = MkLP f False (satisfyRun f)
 
 pureLP : a -> LP r n a
-pureLP x = MkLP (const False) Nullable (LOk x)
+pureLP x = MkLP (const False) True (LOk x)
 
 mapRes : (a -> b) -> (1 _ : LRes r n a) -> LRes r n b
-mapRes f (LFail st) = LFail st
+mapRes _ (LFail st) = LFail st
 mapRes f (LOk x st) = LOk (f x) st
 
 mapLP : (a -> b) -> LP r n a -> LP r n b
-mapLP f p = MkLP p.firstSet p.emptiness (\st => mapRes f (p.runLP st))
+mapLP f p = MkLP p.firstSet p.nullable (\st => mapRes f (p.runLP st))
 
 apRes : LP r n a -> (1 _ : LRes r n (a -> b)) -> LRes r n b
-apRes q (LFail st) = LFail st
+apRes _ (LFail st) = LFail st
 apRes q (LOk f st) = mapRes f (q.runLP st)
 
 ap : LP r n (a -> b) -> LP r n a -> LP r n b
-ap p q = MkLP (\c => p.firstSet c || (nullable p.emptiness && q.firstSet c))
-              (both p.emptiness q.emptiness) (\st => apRes q (p.runLP st))
+ap p q = MkLP (\c => p.firstSet c || (p.nullable && q.firstSet c))
+              (p.nullable && q.nullable) (\st => apRes q (p.runLP st))
 
 seqL : LP r n a -> LP r n b -> LP r n a
 seqL p q = ap (mapLP (\x, _ => x) p) q
@@ -101,30 +85,28 @@ seqR p q = ap (mapLP (\_, y => y) p) q
 -- else the one that accepts nothing.
 altRun : LP r n a -> LP r n a -> (1 _ : St r n) -> LRes r n a
 altRun p q (AtEnd pos input) =
-  if nullable p.emptiness then p.runLP (AtEnd pos input) else q.runLP (AtEnd pos input)
+  (if p.nullable then p.runLP else q.runLP) (AtEnd pos input)
 altRun p q (At c pos input) =
   if p.firstSet c then p.runLP (At c pos input)
   else if q.firstSet c then q.runLP (At c pos input)
-  else if nullable p.emptiness then p.runLP (At c pos input)
-  else q.runLP (At c pos input)
+  else (if p.nullable then p.runLP else q.runLP) (At c pos input)
 
 alt : LP r n a -> LP r n a -> LP r n a
-alt p q = MkLP (\c => p.firstSet c || q.firstSet c) (oneOf p.emptiness q.emptiness) (altRun p q)
+alt p q = MkLP (\c => p.firstSet c || q.firstSet c) (p.nullable || q.nullable) (altRun p q)
 
 mutual
   manyGo : LP r n a -> SnocList a -> (1 _ : St r n) -> LRes r n (List a)
   manyGo p acc (AtEnd pos input) = LOk (acc <>> []) (AtEnd pos input)
   manyGo p acc (At c pos input) =
-    if p.firstSet c
-      then manyStep p acc (p.runLP (At c pos input))
-      else LOk (acc <>> []) (At c pos input)
+    if p.firstSet c then manyStep p acc (p.runLP (At c pos input))
+    else LOk (acc <>> []) (At c pos input)
 
   manyStep : LP r n a -> SnocList a -> (1 _ : LRes r n a) -> LRes r n (List a)
   manyStep p acc (LFail st) = LFail st
   manyStep p acc (LOk x st) = manyGo p (acc :< x) st
 
 many : LP r n a -> LP r n (List a)
-many p = MkLP p.firstSet Nullable (manyGo p [<])
+many p = MkLP p.firstSet True (manyGo p [<])
 
 some : LP r n a -> LP r n (List a)
 some p = ap (mapLP (::) p) (many p)
@@ -141,15 +123,11 @@ between o c p = seqL (seqR o p) c
 
 data JSON = JNull | JBool Bool | JNum Integer | JStr | JArr (List JSON) | JObj (List JSON)
 
--- A line ends at its newline, so a space is any blank but that.
 isBlank : Bits8 -> Bool
 isBlank b = b == 32 || b == 9 || b == 13
 
 isDigitByte : Bits8 -> Bool
 isDigitByte b = b >= 48 && b <= 57
-
-bytesOf : String -> List Bits8
-bytesOf s = map (\ch => cast (ord ch)) (unpack s)
 
 spaces : LP r n ()
 spaces = mapLP (const ()) (many (satisfy isBlank))
@@ -165,18 +143,12 @@ word [] = pureLP ()
 word (c :: cs) = seqR (satisfy (== c)) (word cs)
 
 keyword : String -> a -> LP r n a
-keyword w v = token (mapLP (const v) (word (bytesOf w)))
+keyword w v = token (mapLP (const v) (word (map (\ch => cast (ord ch)) (unpack w))))
 
-digitsValue : List Bits8 -> Integer
-digitsValue = foldl (\acc, d => acc * 10 + cast d - 48) 0
-
-signed : Bool -> Integer -> Integer
-signed neg v = if neg then negate v else v
-
--- A number is read as its value while it is parsed.
 number : LP r n Integer
-number = token (ap (mapLP signed (alt (mapLP (const True) (satisfy (== 45))) (pureLP False)))
-                   (mapLP digitsValue (some (satisfy isDigitByte))))
+number = token (ap (mapLP (\neg, v => if neg then negate v else v)
+                          (alt (mapLP (const True) (satisfy (== 45))) (pureLP False)))
+                   (mapLP (foldl (\acc, d => acc * 10 + cast d - 48) 0) (some (satisfy isDigitByte))))
 
 str : LP r n ()
 str = token (mapLP (const ()) (between (satisfy (== 34)) (satisfy (== 34))
@@ -185,11 +157,9 @@ str = token (mapLP (const ()) (between (satisfy (== 34)) (satisfy (== 34))
 valueFirst : Bits8 -> Bool
 valueFirst c = c == 110 || c == 116 || c == 102 || c == 34 || c == 91 || c == 123 || c == 45 || isDigitByte c
 
--- A recursive parser runs its alternatives inside the function its record
--- holds, so building it does not build itself.
 mutual
   value : LP r n JSON
-  value = MkLP valueFirst Consuming (\st => valueAlternatives.runLP st)
+  value = MkLP valueFirst False (\st => valueAlternatives.runLP st)
 
   valueAlternatives : LP r n JSON
   valueAlternatives =
@@ -213,8 +183,7 @@ exprFirst : Bits8 -> Bool
 exprFirst c = c == 40 || c == 45 || isDigitByte c
 
 applyAll : Integer -> List (Integer -> Integer -> Integer, Integer) -> Integer
-applyAll acc [] = acc
-applyAll acc ((f, y) :: rest) = applyAll (f acc y) rest
+applyAll = foldl (\acc, (f, y) => f acc y)
 
 addop : LP r n (Integer -> Integer -> Integer)
 addop = alt (mapLP (const (+)) (symbol 43)) (mapLP (const (-)) (symbol 45))
@@ -227,7 +196,7 @@ mutual
   expr = ap (mapLP applyAll term) (many (ap (mapLP MkPair addop) term))
 
   inner : LP r n Integer
-  inner = MkLP exprFirst Consuming (\st => expr.runLP st)
+  inner = MkLP exprFirst False (\st => expr.runLP st)
 
   term : LP r n Integer
   term = ap (mapLP applyAll factor) (many (ap (mapLP MkPair mulop) factor))
@@ -247,10 +216,9 @@ numbers (JObj ms) = sum (map numbers ms)
 numbers _ = 0
 
 ------------------------------------------------------------------------------
--- The lines
+-- The lines and input
 ------------------------------------------------------------------------------
 
--- What the lines so far were.
 record Tally where
   constructor MkTally
   jsonLines, nodes, jsonSum, exprLines, exprSum, errorLines : Integer
@@ -261,74 +229,54 @@ jsonLine = seqR spaces value
 exprLine : LP r n Integer
 exprLine = seqR spaces expr
 
--- Every line from `pos` on, into the tally: a JSON value when one spans
--- the line, else an expression when one does, else neither, skipped to
--- its newline. A parse that ends at the newline or the end has spanned
--- its line.
 mutual
   linesFrom : Tally -> Nat -> (1 _ : Bytes r n) -> Res Tally (const (Bytes r n))
   linesFrom s pos input = startLine s pos (peek input pos)
 
   startLine : Tally -> (pos : Nat) -> (1 _ : Peeked r n Bits8 pos) -> Res Tally (const (Bytes r n))
-  startLine s pos (End input) = s # input
+  startLine s _ (End input) = s # input
   startLine s pos (Holds input _ _) = tryJson s pos (jsonLine.runLP (advance pos input))
 
+  runExpr : Tally -> Nat -> (1 _ : St r n) -> Res Tally (const (Bytes r n))
+  runExpr s pos st = tryExpr s pos (exprLine.runLP (advance pos (release st)))
+
   tryJson : Tally -> Nat -> (1 _ : LRes r n JSON) -> Res Tally (const (Bytes r n))
-  tryJson s pos (LOk j (At 10 q input)) = linesFrom (json j s) (S q) input
-  tryJson s pos (LOk j (AtEnd q input)) = linesFrom (json j s) q input
-  tryJson s pos (LOk j st) = tryExpr s pos (exprLine.runLP (advance pos (release st)))
-  tryJson s pos (LFail st) = tryExpr s pos (exprLine.runLP (advance pos (release st)))
+  tryJson s pos (LOk j (At 10 q input)) =
+    linesFrom ({ jsonLines $= (+ 1), nodes $= (+ size j), jsonSum $= (+ numbers j) } s) (S q) input
+  tryJson s pos (LOk j (AtEnd q input)) =
+    linesFrom ({ jsonLines $= (+ 1), nodes $= (+ size j), jsonSum $= (+ numbers j) } s) q input
+  tryJson s pos (LOk _ st) = runExpr s pos st
+  tryJson s pos (LFail st) = runExpr s pos st
+
+  runSkip : Tally -> Nat -> (1 _ : St r n) -> Res Tally (const (Bytes r n))
+  runSkip s pos st = skipLine ({ errorLines $= (+ 1) } s) pos (release st)
 
   tryExpr : Tally -> Nat -> (1 _ : LRes r n Integer) -> Res Tally (const (Bytes r n))
   tryExpr s pos (LOk v (At 10 q input)) = linesFrom ({ exprLines $= (+ 1), exprSum $= (+ v) } s) (S q) input
   tryExpr s pos (LOk v (AtEnd q input)) = linesFrom ({ exprLines $= (+ 1), exprSum $= (+ v) } s) q input
-  tryExpr s pos (LOk v st) = skipLine ({ errorLines $= (+ 1) } s) pos (release st)
-  tryExpr s pos (LFail st) = skipLine ({ errorLines $= (+ 1) } s) pos (release st)
+  tryExpr s pos (LOk _ st) = runSkip s pos st
+  tryExpr s pos (LFail st) = runSkip s pos st
 
   skipLine : Tally -> Nat -> (1 _ : Bytes r n) -> Res Tally (const (Bytes r n))
   skipLine s at input = skipAt s at (peek input at)
 
   skipAt : Tally -> (at : Nat) -> (1 _ : Peeked r n Bits8 at) -> Res Tally (const (Bytes r n))
-  skipAt s at (End input) = s # input
+  skipAt s _ (End input) = s # input
   skipAt s at (Holds input b _) = if b == 10 then linesFrom s (S at) input else skipLine s (S at) input
 
-  json : JSON -> Tally -> Tally
-  json j s = { jsonLines $= (+ 1), nodes $= (+ size j), jsonSum $= (+ numbers j) } s
-
--- The input's bytes, frozen in place for the parse and thawed back after.
 summary : (n : Nat) -> Array [<n] Bits8 -> Tally
 summary n arr = unrestricted (LArray.thaw arr (\buf => let s # buf = LArray.withFrozen buf (\input => linesFrom (MkTally 0 0 0 0 0 0) 0 input) in done s buf))
   where
     done : Tally -> (1 _ : LArray [<n] Bits8) -> !* Tally
     done s buf = let MkBang _ = LArray.freeze buf in MkBang s
 
-------------------------------------------------------------------------------
--- The input
-------------------------------------------------------------------------------
-
--- A non-negative size is a buffer; nothing here asks for a negative one.
 alloc : Int -> IO Buffer
 alloc n = do
-  Just buf <- newBuffer n
-    | Nothing => emptyBuffer
+  Just buf <- newBuffer n | Nothing => emptyBuffer
   pure buf
 
-copyBytes : Buffer -> Buffer -> Int -> IO ()
-copyBytes src dst n = go 0
-  where
-    go : Int -> IO ()
-    go j =
-      if j >= n then pure ()
-      else do
-        b <- getBits8 src j
-        setBits8 dst j b
-        go (j + 1)
-
--- The whole input. A short read is the end; a full buffer is doubled.
 readAll : IO (Buffer, Int)
-readAll = do
-  buf <- alloc 1048576
-  go buf 1048576 0
+readAll = go !(alloc 1048576) 1048576 0
   where
     go : Buffer -> Int -> Int -> IO (Buffer, Int)
     go buf cap len = do
@@ -336,21 +284,18 @@ readAll = do
         | Left _ => pure (buf, len)
       let len' = len + got
       if got == 0 || len' < cap then pure (buf, len')
-        else do
-          let cap' = cap * 2
-          bigger <- alloc cap'
-          copyBytes buf bigger len'
-          go bigger cap' len'
-
-report : Tally -> IO ()
-report s = do
-  putStrLn ("json " ++ show s.jsonLines ++ " size " ++ show s.nodes ++ " sum " ++ show s.jsonSum)
-  putStrLn ("expr " ++ show s.exprLines ++ " sum " ++ show s.exprSum)
-  putStrLn ("error " ++ show s.errorLines)
+      else do
+        let cap' = cap * 2
+        bigger <- alloc cap'
+        copyData buf 0 len' bigger 0
+        go bigger cap' len'
 
 main : IO ()
 main = do
   (buf, len) <- readAll
   let n : Nat = cast len
   arr <- bufferBytes buf n
-  report (summary n arr)
+  let s = summary n arr
+  putStrLn ("json " ++ show s.jsonLines ++ " size " ++ show s.nodes ++ " sum " ++ show s.jsonSum)
+  putStrLn ("expr " ++ show s.exprLines ++ " sum " ++ show s.exprSum)
+  putStrLn ("error " ++ show s.errorLines)

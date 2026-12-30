@@ -30,430 +30,355 @@ from copy import deepcopy
 import json, os, struct, subprocess, sys
 import gpup
 
-_,work,runner=sys.argv
+_, work, runner = sys.argv
 os.chdir(work)
 if not __debug__: raise RuntimeError('assertions must be enabled')
-assert gpup.hash(b'').hex()=='1ac2d450fc3b4205d19da7bfca1b37513c0803577ac7167f06fe2ce1f0ef39e5'
+assert gpup.hash(b'').hex() == '1ac2d450fc3b4205d19da7bfca1b37513c0803577ac7167f06fe2ce1f0ef39e5'
 requests = gpup.hash(b'GPUP host test-only request')
 build = gpup.hash(b'GPUP host test-only producer')
 
-def storage(name,role,size=16,back=1,**other):
-    if back==6:
-        data=Path(other['file']).read_bytes()
-        other.update(file_bytes=len(data),file_key=gpup.hash(data))
-    return dict(id=name,role=role,size=size,align=16,back=back,**other)
+def storage(name, role, size=16, back=1, **other):
+    if back == 6:
+        data = Path(other['file']).read_bytes()
+        other.update(file_bytes=len(data), file_key=gpup.hash(data))
+    return dict(id=name, role=role, size=size, align=16, back=back, **other)
 
-def view(n,access,columns=4,offset=0):
-    return dict(id='v'+str(n)+'_'+str(offset),alloc=n,dtype=1,trans=0,access=access,
-                rank=2,offset=offset,rows=1,cols=columns,rs=4*columns,cs=4)
+def view(n, access, columns=4, offset=0):
+    return dict(id=f'v{n}_{offset}', alloc=n, dtype=1, trans=0, access=access,
+                rank=2, offset=offset, rows=1, cols=columns, rs=4*columns, cs=4)
 
-def kernel(name,code,modes,scratch=0,fp=0):
-    args = [dict(kind=1,dtype=1,access=x,align=4) for x in modes]
-    return dict(entry=name,code=b'#pragma clang fp contract(off)\n'+code,fp=fp,features=0,schedule='strict',width=32,
-                static=0,dynamic=scratch,regs=0,params=args)
+def kernel(name, code, modes, scratch=0, fp=0):
+    args = [dict(kind=1, dtype=1, access=x, align=4) for x in modes]
+    return dict(entry=name, code=b'#pragma clang fp contract(off)\n'+code, fp=fp, features=0,
+                schedule='strict', width=32, static=0, dynamic=scratch, regs=0, params=args)
 
-def dispatch(i,k,args,dynamic=False):
-    grid = [dict(tag=1,value=1) for _ in range(3)]
-    if dynamic: grid[0] = dict(tag=2,extent=0,divisor=4)
-    return dict(id='d'+str(i),kernel=k,abi=2,deps=[i-1] if i else [],
-                grid=grid,x=4,y=1,z=1,args=args,sync=1)
+def dispatch(i, k, args, dynamic=False):
+    grid = [dict(tag=1, value=1) for _ in range(3)]
+    if dynamic: grid[0] = dict(tag=2, extent=0, divisor=4)
+    return dict(id=f'd{i}', kernel=k, abi=2, deps=[i-1] if i else [],
+                grid=grid, x=4, y=1, z=1, args=args, sync=1)
 
-def plan(allocs,views,kernels,calls,outputs):
-    return dict(family=16,profile=1,language=1,flags=0,wire=19,features=0,credits=1,
-                requests=requests,build=build,name='stream',allocs=allocs,views=views,
-                kernels=kernels,dispatches=calls,extents=[],checks=[],
-                exports=[dict(view=x,policy=1) for x in outputs])
+def plan(allocs, views, kernels, calls, outputs):
+    return dict(family=16, profile=1, language=1, flags=0, wire=19, features=0, credits=1,
+                requests=requests, build=build, name='stream', allocs=allocs, views=views,
+                kernels=kernels, dispatches=calls, extents=[], checks=[],
+                exports=[dict(view=x, policy=1) for x in outputs])
 
-def floats(values): return struct.pack('<%df'%len(values),*values)
-def tensor_file(path,**values):
+def floats(values): return struct.pack('<%df' % len(values), *values)
+def tensor_file(path, **values):
     header, data = {}, b''
-    for name,v in values.items():
-        header[name] = dict(shape=[len(v)],dtype='F32',data_offsets=[len(data),len(data)+4*len(v)])
+    for name, v in values.items():
+        header[name] = dict(shape=[len(v)], dtype='F32', data_offsets=[len(data), len(data)+4*len(v)])
         data += floats(v)
     h = json.dumps(header).encode()
-    Path(path).write_bytes(struct.pack('<Q',len(h))+h+data)
+    Path(path).write_bytes(struct.pack('<Q', len(h)) + h + data)
 
-def seal(path,p):
-    key = gpup.write(path,p)
-    assert gpup.read(path)==p
-    return ['--plan',path,'--expect-plan',key]
+def seal(path, p):
+    key = gpup.write(path, p)
+    assert gpup.read(path) == p
+    return ['--plan', path, '--expect-plan', key]
 
 Path('keep').write_bytes(b'sentinel')
-def run(cmd,code=0,reason=''):
-    r = subprocess.run([runner,*cmd],capture_output=True,text=True,timeout=30)
-    assert r.returncode==code and reason in r.stderr,(cmd,r.returncode,r.stderr)
+def run(cmd, code=0, reason=''):
+    r = subprocess.run([runner, *cmd], capture_output=True, text=True, timeout=30)
+    assert r.returncode == code and reason in r.stderr, (cmd, r.returncode, r.stderr)
     if code:
         assert '[receipt] phase=execute' not in r.stdout
-        assert '[call ' not in r.stdout and Path('keep').read_bytes()==b'sentinel'
+        assert '[call ' not in r.stdout and Path('keep').read_bytes() == b'sentinel'
     return r.stdout
 
-def warm(log,n,allocations,compiles,weight,dispatches):
-    assert '[batch] count=%d total_gpu_ms='%n in log and 'total_wall_ms=' in log
-    lines=[s for s in log.splitlines() if s.startswith('[call ')]
-    assert len(lines)==log.count('[receipt] phase=execute ')==n
-    for i,line in enumerate(lines):
-        assert line.startswith('[call %d] allocs=%d '%(i+1,0 if i else allocations)),line
-        assert 'compiles=%d '%(0 if i else compiles) in line
-        assert 'weight_xfer=%d '%(0 if i else weight) in line
-        assert 'dispatches=%d '%dispatches in line
-    print(log,end='')
+def warm(log, n, allocations, compiles, weight, dispatches):
+    assert f'[batch] count={n} total_gpu_ms=' in log and 'total_wall_ms=' in log
+    lines = [s for s in log.splitlines() if s.startswith('[call ')]
+    assert len(lines) == log.count('[receipt] phase=execute ') == n
+    for i, line in enumerate(lines):
+        assert line.startswith(f'[call {i+1}] allocs={0 if i else allocations} '), line
+        assert f'compiles={0 if i else compiles} ' in line
+        assert f'weight_xfer={0 if i else weight} ' in line
+        assert f'dispatches={dispatches} ' in line
+    print(log, end='')
 
 # Same source, two entries. Change dynamic threadgroup bytes from 16 to zero.
 code = b'''#include <metal_stdlib>
 using namespace metal;
-
-kernel void stage1(
-    device const float* x [[buffer(0)]],
-    device const float* w_st [[buffer(1)]],
-    device const float* b_static [[buffer(2)]],
-    device float* tmp [[buffer(3)]],
-    constant uint& n [[buffer(4)]],
-    threadgroup float* tg_buf [[threadgroup(0)]],
-    uint gid [[thread_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]]) {
-  if (gid < n) {
-    tg_buf[tid] = x[gid] * w_st[gid] + b_static[gid];
-    tmp[gid] = tg_buf[tid];
-  }
+kernel void stage1(device const float* x [[buffer(0)]], device const float* w_st [[buffer(1)]],
+    device const float* b_static [[buffer(2)]], device float* tmp [[buffer(3)]],
+    constant uint& n [[buffer(4)]], threadgroup float* tg_buf [[threadgroup(0)]],
+    uint gid [[thread_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {
+  if (gid < n) { tg_buf[tid] = x[gid] * w_st[gid] + b_static[gid]; tmp[gid] = tg_buf[tid]; }
 }
-
-kernel void stage2(
-    device const float* tmp [[buffer(0)]],
-    device const float* w_cli [[buffer(1)]],
-    device float* y [[buffer(2)]],
-    device float* y2 [[buffer(3)]],
-    constant uint& n [[buffer(4)]],
-    constant float& bias [[buffer(5)]],
+kernel void stage2(device const float* tmp [[buffer(0)]], device const float* w_cli [[buffer(1)]],
+    device float* y [[buffer(2)]], device float* y2 [[buffer(3)]],
+    constant uint& n [[buffer(4)]], constant float& bias [[buffer(5)]],
     uint gid [[thread_position_in_grid]]) {
-  if (gid < n) {
-    float out_val = tmp[gid] * w_cli[gid] + bias;
-    y[gid] = out_val;
-    y2[gid] = tmp[gid] - out_val;
-  }
+  if (gid < n) { float out_val = tmp[gid] * w_cli[gid] + bias; y[gid] = out_val; y2[gid] = tmp[gid] - out_val; }
 }'''
-st = [2.0,0.5,4.0,-2.0]
-wc = [0.5,4.0,0.25,-0.5]
-sta = [1.0,2.0,-0.5,0.25]
-alt = [-1.0,0.5,1.5,-0.75]
-tensor_file('weights.st',w_st=st)
-for f,payload in [('bias',sta),('cli',wc),('alternate',alt)]:
-    Path(f).write_bytes(floats(payload))
-xs = [[(i+1)*0.25+j*0.5 for j in range(4)] for i in range(8)]
-Path('stream').write_bytes(b''.join(map(floats,xs)))
-def oracle(i,b=sta):
-    t=[x*w+y for x,w,y in zip(xs[i],st,b)]
-    y=[x*w+0.75 for x,w in zip(t,wc)]
-    return floats(y),floats([a-b for a,b in zip(t,y)])
-for i,x in enumerate(xs): Path('in%d'%i).write_bytes(floats(x))
-ks = [kernel('stage1',code,[1,1,1,2],16),kernel('stage2',code,[1,1,2,2])]
-for k in ks: k['params'].append(dict(kind=3,dtype=8,access=0,align=4))
-ks[1]['params'].append(dict(kind=2,dtype=1,access=0,align=4))
-p = plan([storage('x',3,back=2),storage('b_static',3,back=2),
-          storage('w_st',1,back=6,file='weights.st',tensor='w_st'),
-          storage('w_cli',1,back=2),storage('tmp',5),storage('y',4),storage('y2',4)],
-         [view(i,a) for i,a in enumerate([1,1,1,1,3,2,2])],ks,
-         [dispatch(0,0,[0,2,1,4,0],True),dispatch(1,1,[4,3,5,6,0,0x3f400000],True)],[5,6])
-p['extents']=[dict(name='N',min=0,max=4,multiple=4)]
-p1=seal('two.gpup',p)
-common=['--extent','N=4','--weight','w_cli=cli','--input','b_static=bias']
-stream=['--stream-in','x=stream','--count','8']
-log=run(p1+common+stream+['--stream-out','y=a','--stream-out','y2=b'])
-warm(log,8,7,2,32,2)
+st, wc, sta, alt = [2.0, 0.5, 4.0, -2.0], [0.5, 4.0, 0.25, -0.5], [1.0, 2.0, -0.5, 0.25], [-1.0, 0.5, 1.5, -0.75]
+tensor_file('weights.st', w_st=st)
+for f, payload in [('bias', sta), ('cli', wc), ('alternate', alt)]: Path(f).write_bytes(floats(payload))
+xs = [[(i+1)*0.25 + j*0.5 for j in range(4)] for i in range(8)]
+Path('stream').write_bytes(b''.join(map(floats, xs)))
+def oracle(i, b=sta):
+    t = [x*w + y for x, w, y in zip(xs[i], st, b)]
+    y = [x*w + 0.75 for x, w in zip(t, wc)]
+    return floats(y), floats([a - b for a, b in zip(t, y)])
+for i, x in enumerate(xs): Path(f'in{i}').write_bytes(floats(x))
+ks = [kernel('stage1', code, [1, 1, 1, 2], 16), kernel('stage2', code, [1, 1, 2, 2])]
+for k in ks: k['params'].append(dict(kind=3, dtype=8, access=0, align=4))
+ks[1]['params'].append(dict(kind=2, dtype=1, access=0, align=4))
+p = plan([storage('x', 3, back=2), storage('b_static', 3, back=2),
+          storage('w_st', 1, back=6, file='weights.st', tensor='w_st'),
+          storage('w_cli', 1, back=2), storage('tmp', 5), storage('y', 4), storage('y2', 4)],
+         [view(i, a) for i, a in enumerate([1, 1, 1, 1, 3, 2, 2])], ks,
+         [dispatch(0, 0, [0, 2, 1, 4, 0], True), dispatch(1, 1, [4, 3, 5, 6, 0, 0x3f400000], True)], [5, 6])
+p['extents'] = [dict(name='N', min=0, max=4, multiple=4)]
+p1 = seal('two.gpup', p)
+common = ['--extent', 'N=4', '--weight', 'w_cli=cli', '--input', 'b_static=bias']
+stream = ['--stream-in', 'x=stream', '--count', '8']
+log = run(p1 + common + stream + ['--stream-out', 'y=a', '--stream-out', 'y2=b'])
+warm(log, 8, 7, 2, 32, 2)
 assert 'total_allocs=7 total_compiles=2 total_weight_xfer=32 ' in log
-for j,f in enumerate(['a','b']):
-    assert Path(f).read_bytes()==b''.join(oracle(i)[j] for i in range(8))
-log=run(p1+common+stream+['--stream-out','y=quiet','--prepare','--quiet'])
-assert Path('quiet').read_bytes()==Path('a').read_bytes()
-assert '[prepare] allocs=7 ' in log and '[batch] count=8 ' in log and '[call ' not in log
-assert '[receipt]' not in log
+for j, f in enumerate(['a', 'b']):
+    assert Path(f).read_bytes() == b''.join(oracle(i)[j] for i in range(8))
+log = run(p1 + common + stream + ['--stream-out', 'y=quiet', '--prepare', '--quiet'])
+assert Path('quiet').read_bytes() == Path('a').read_bytes()
+assert '[prepare] allocs=7 ' in log and '[batch] count=8 ' in log and '[call ' not in log and '[receipt]' not in log
 assert 'total_allocs=0 total_compiles=0 total_weight_xfer=16 ' in log
 
-with open('batch','w') as f:
-    print('# Comments and blank lines\n',file=f)
+with open('batch', 'w') as f:
+    print('# Comments and blank lines\n', file=f)
     for i in range(4):
-        extra=['','','\tin:b_static=alternate','\text:N=4'][i]
-        print('in:x=in%d\tout:y=u%d\tout:y2=v%d%s'%(i,i,i,extra),file=f)
-warm(run(p1+common+['--batch-manifest','batch']),4,7,2,32,2)
+        extra = ['', '', '\tin:b_static=alternate', '\text:N=4'][i]
+        print(f'in:x=in{i}\tout:y=u{i}\tout:y2=v{i}{extra}', file=f)
+warm(run(p1 + common + ['--batch-manifest', 'batch']), 4, 7, 2, 32, 2)
 for i in range(4):
-    assert tuple(Path(f+str(i)).read_bytes() for f in ('u','v'))==oracle(i,alt if i==2 else sta)
+    assert tuple(Path(f + str(i)).read_bytes() for f in ('u', 'v')) == oracle(i, alt if i == 2 else sta)
 
-# Two valid shards have equal names, lengths and mtimes. No such observation
-# identifies the bytes accepted by the trusted producer.
-tensor_file('other.st',w_st=wc)
-pair=deepcopy(p)
-pair['allocs'][3]=storage('w_cli',1,back=6,file='other.st',tensor='w_st')
-control=seal('weights.gpup',pair)+['--prepare','--extent','N=4','--input','b_static=bias',
-                                  '--input','x=in0','--calls','2']
-a,b=map(Path,['weights.st','other.st'])
-original,other=a.read_bytes(),b.read_bytes()
-assert len(original)==len(other)
-for first,second in [(original,other),(original[:-1]+bytes([original[-1]^1]),other),
-                     (other,original),(original,other)]:
-    for file,body in [(a,first),(b,second)]:
+# Two valid shards have equal names, lengths and mtimes.
+tensor_file('other.st', w_st=wc)
+pair = deepcopy(p)
+pair['allocs'][3] = storage('w_cli', 1, back=6, file='other.st', tensor='w_st')
+control = seal('weights.gpup', pair) + ['--prepare', '--extent', 'N=4', '--input', 'b_static=bias', '--input', 'x=in0', '--calls', '2']
+a, b = map(Path, ['weights.st', 'other.st'])
+original, other = a.read_bytes(), b.read_bytes()
+assert len(original) == len(other)
+for first, second in [(original, other), (original[:-1]+bytes([original[-1]^1]), other), (other, original), (original, other)]:
+    for file, body in [(a, first), (b, second)]:
         file.write_bytes(body)
-        os.utime(file,(1700000000,1700000000))
-    if first==original:
-        run(control+['--output','y=exact'])
-        assert Path('exact').read_bytes()==oracle(0)[0]
+        os.utime(file, (1700000000, 1700000000))
+    if first == original:
+        run(control + ['--output', 'y=exact'])
+        assert Path('exact').read_bytes() == oracle(0)[0]
     else:
-        assert '[prepare]' not in run(control+['--output','y=keep'],1,'safetensors digest mismatch')
+        assert '[prepare]' not in run(control + ['--output', 'y=keep'], 1, 'safetensors digest mismatch')
 
-# Offsets in two tensors vary each dispatch. One compiled pipeline must suffice.
-step=b'''#include <metal_stdlib>
+# Offsets in two tensors vary each dispatch; one compiled pipeline must suffice.
+step = b'''#include <metal_stdlib>
 using namespace metal;
-
-kernel void affine_step(
-    device const float* inp [[buffer(0)]],
-    device const float* scale [[buffer(1)]],
-    device const float* add [[buffer(2)]],
-    device float* outp [[buffer(3)]],
-    uint gid [[thread_position_in_grid]]) {
-  if (gid < 4u) {
-    outp[gid] = inp[gid] * scale[0] + add[0];
-  }
+kernel void affine_step(device const float* inp [[buffer(0)]], device const float* scale [[buffer(1)]],
+    device const float* add [[buffer(2)]], device float* outp [[buffer(3)]], uint gid [[thread_position_in_grid]]) {
+  if (gid < 4u) outp[gid] = inp[gid] * scale[0] + add[0];
 }'''
-n=90
-tensor_file('dag.st',scales=[1.0]*n,adds=[0.25]*n)
-roots=[storage('x',3,back=2),storage('y',4)]+[
-    storage(key,1,4*n,6,file='dag.st',tensor=key) for key in ('scales','adds')]
-roots+=[storage('s%d'%i,5) for i in range(n-1)]
-vs=[view(0,1),view(1,2)]+[view(i+4,3) for i in range(n-1)]
-calls=[]
+n = 90
+tensor_file('dag.st', scales=[1.0]*n, adds=[0.25]*n)
+roots = [storage('x', 3, back=2), storage('y', 4)] + [storage(k, 1, 4*n, 6, file='dag.st', tensor=k) for k in ('scales', 'adds')]
+roots += [storage(f's{i}', 5) for i in range(n - 1)]
+vs = [view(0, 1), view(1, 2)] + [view(i + 4, 3) for i in range(n - 1)]
+calls = []
 for i in range(n):
-    off=len(vs)
-    vs += [view(2,1,1,4*i),view(3,1,1,4*i)]
-    calls.append(dispatch(i,0,[0 if not i else i+1,off,off+1,1 if i==n-1 else i+2]))
-dag=plan(roots,vs,[kernel('affine_step',step,[1,1,1,2])],calls,[1])
-p3=seal('dag.gpup',dag)
-bad=deepcopy(dag)
-bad['allocs'][3]['file_key']=gpup.hash(b'conflict')
-run(seal('clash.gpup',bad),1,'conflicting safetensors identity')
-empty=plan([storage('out',4,size=0)],[dict(view(0,2),rows=0)],[],[],[0])
-empty_cmd=seal('empty.gpup',empty)
-empty_log=run(empty_cmd+['--prepare','--output','out=empty.bin'])
-assert 'no GPU submission' in empty_log and '[call ' not in empty_log
-assert Path('empty.bin').read_bytes()==b''
-for family,profile in [(26,6),(27,7)]:
-    run(seal('empty-other.gpup',dict(empty,family=family,profile=profile))+['--output','out=keep'],
-        1,'why=device_unsupported')
+    off = len(vs)
+    vs += [view(2, 1, 1, 4*i), view(3, 1, 1, 4*i)]
+    calls.append(dispatch(i, 0, [0 if not i else i + 1, off, off + 1, 1 if i == n - 1 else i + 2]))
+dag = plan(roots, vs, [kernel('affine_step', step, [1, 1, 1, 2])], calls, [1])
+p3 = seal('dag.gpup', dag)
+bad = deepcopy(dag); bad['allocs'][3]['file_key'] = gpup.hash(b'conflict')
+run(seal('clash.gpup', bad), 1, 'conflicting safetensors identity')
+empty = plan([storage('out', 4, size=0)], [dict(view(0, 2), rows=0)], [], [], [0])
+empty_log = run(seal('empty.gpup', empty) + ['--prepare', '--output', 'out=empty.bin'])
+assert 'no GPU submission' in empty_log and '[call ' not in empty_log and Path('empty.bin').read_bytes() == b''
+for family, profile in [(26, 6), (27, 7)]:
+    run(seal('empty-other.gpup', dict(empty, family=family, profile=profile)) + ['--output', 'out=keep'], 1, 'why=device_unsupported')
 # For missing paths the filesystem decides both case and canonical equivalence.
-two=plan([storage(x,4,size=0) for x in ('a','b')],
-         [dict(view(i,2),rows=0) for i in range(2)],[],[],[0,1])
-two_args=seal('no-dispatch.gpup',two)
-for u,v in [('stem','Stem'),('caf\u00e9','cafe\u0301'),('R\u00c9SUM\u00c9','re\u0301sume\u0301')]:
-    Path('probe-'+u).write_bytes(b'x')
-    out=['--output','a='+u,'--output','b='+v]
-    if Path('probe-'+v).exists():
-        run(two_args+out,1,'duplicate --output')
+two_args = seal('no-dispatch.gpup', plan([storage(x, 4, size=0) for x in ('a', 'b')], [dict(view(i, 2), rows=0) for i in range(2)], [], [], [0, 1]))
+for u, v in [('stem', 'Stem'), ('caf\u00e9', 'cafe\u0301'), ('R\u00c9SUM\u00c9', 're\u0301sume\u0301')]:
+    Path('probe-' + u).write_bytes(b'x')
+    out = ['--output', 'a=' + u, '--output', 'b=' + v]
+    if Path('probe-' + v).exists():
+        run(two_args + out, 1, 'duplicate --output')
         assert not Path(u).exists() and not Path(v).exists()
     else:
-        run(two_args+out)
+        run(two_args + out)
         assert Path(u).is_file() and Path(v).is_file() and not Path(u).samefile(v)
 assert not list(Path('.').glob('.idris-ml.*'))
-os.link('keep','same-identity')
-run(two_args+['--output','a=keep','--output','b=same-identity'],1,'duplicate --output')
-os.link('no-dispatch.gpup','same-plan')
-run(two_args+['--output','a=same-plan'],1,'duplicate --output')
-run(seal('exports.gpup',plan([],[],[],[],[])),1,'missing output export')
-subprocess.run(['./decode',gpup.hash(ks[0]['code']).hex()],check=True,timeout=20)
-data=[i*2.0+j*0.5-3 for i in range(4) for j in range(4)]
+os.link('keep', 'same-identity')
+run(two_args + ['--output', 'a=keep', '--output', 'b=same-identity'], 1, 'duplicate --output')
+os.link('no-dispatch.gpup', 'same-plan')
+run(two_args + ['--output', 'a=same-plan'], 1, 'duplicate --output')
+run(seal('exports.gpup', plan([], [], [], [], [])), 1, 'missing output export')
+subprocess.run(['./decode', gpup.hash(ks[0]['code']).hex()], check=True, timeout=20)
+data = [i*2.0 + j*0.5 - 3 for i in range(4) for j in range(4)]
 Path('dagin').write_bytes(floats(data))
-args3=['--stream-in','x=dagin','--stream-out','y=dagout','--count','4']
-warm(run(p3+args3),4,6,1,720,90)
-assert Path('dagout').read_bytes()==floats([x+n*0.25 for x in data])
+args3 = ['--stream-in', 'x=dagin', '--stream-out', 'y=dagout', '--count', '4']
+warm(run(p3 + args3), 4, 6, 1, 720, 90)
+assert Path('dagout').read_bytes() == floats([x + n*0.25 for x in data])
 
-# Safe math alone contracts this pair to -2^-46. The kernel requests reassociation only.
-mul=b'''#include <metal_stdlib>
+# Reassociation-only policy check.
+mul = b'''#include <metal_stdlib>
 using namespace metal;
 kernel void mul(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
-                device float* y [[buffer(2)]], uint i [[thread_position_in_grid]]) {
-  y[i] = x[i] * w[i] - 1.0f;
-}'''
-m=plan([storage('x',3,back=2),storage('w',1,back=2),storage('y',4)],
-       [view(0,1),view(1,1),view(2,2)],[kernel('mul',mul,[1,1,2],fp=2)],
-       [dispatch(0,0,[0,1,2])],[2])
-Path('x').write_bytes(floats([1+2**-23,3,4,0]))
-Path('w').write_bytes(floats([1-2**-23,1,1,2]))
-run(seal('mul.gpup',m)+['--input','x=x','--weight','w=w','--output','y=nonfused'])
-assert Path('nonfused').read_bytes()==floats([0,2,3,-1])
+    device float* y [[buffer(2)]], uint i [[thread_position_in_grid]]) { y[i] = x[i] * w[i] - 1.0f; }'''
+m = plan([storage('x', 3, back=2), storage('w', 1, back=2), storage('y', 4)],
+         [view(0, 1), view(1, 1), view(2, 2)], [kernel('mul', mul, [1, 1, 2], fp=2)],
+         [dispatch(0, 0, [0, 1, 2])], [2])
+Path('x').write_bytes(floats([1+2**-23, 3, 4, 0]))
+Path('w').write_bytes(floats([1-2**-23, 1, 1, 2]))
+run(seal('mul.gpup', m) + ['--input', 'x=x', '--weight', 'w=w', '--output', 'y=nonfused'])
+assert Path('nonfused').read_bytes() == floats([0, 2, 3, -1])
 
-# A trusted dynamic indexed result binds the exact signed row count, even
-# when a test issuer recomputes the complete receipt after changing a slot.
-rows=kernel('rows',b'''#include <metal_stdlib>
+# Dynamic indexed row count binding.
+rows = kernel('rows', b'''#include <metal_stdlib>
 using namespace metal;
 kernel void rows(device float* dst [[buffer(0)]], constant long& n [[buffer(1)]],
-                 uint i [[thread_position_in_grid]]) { dst[i]=float(n)+i; }''',[2])
-rows['params'].append(dict(kind=2,dtype=5,access=0,align=8))
-r=plan([storage('out',4,12)],[dict(view(0,2,1),rows=3)],[rows],
-       [dict(dispatch(0,0,[0,3]),abi=1,x=3)],[0])
-run(seal('rows.gpup',r)+['--output','out=rows'])
-assert Path('rows').read_bytes()==floats([3,4,5])
-r['dispatches'][0]['args'][1]=7
-run(seal('rows7.gpup',r)+['--output','out=keep'],1,'indexed row count mismatch')
+    uint i [[thread_position_in_grid]]) { dst[i] = float(n) + i; }''', [2])
+rows['params'].append(dict(kind=2, dtype=5, access=0, align=8))
+r = plan([storage('out', 4, 12)], [dict(view(0, 2, 1), rows=3)], [rows], [dict(dispatch(0, 0, [0, 3]), abi=1, x=3)], [0])
+run(seal('rows.gpup', r) + ['--output', 'out=rows'])
+assert Path('rows').read_bytes() == floats([3, 4, 5])
+r['dispatches'][0]['args'][1] = 7
+run(seal('rows7.gpup', r) + ['--output', 'out=keep'], 1, 'indexed row count mismatch')
 
-# Two different views of one root bind the same physical storage. Every
-# alias must fit its immediate parent, even when the root would be large enough.
-aliased=deepcopy(m)
-aliased['allocs'][1]=storage('part',3,16,4,parent=0,offset=0)
-run(seal('tied.gpup',aliased)+['--input','x=x','--output','y=tied'])
-assert Path('tied').read_bytes()==floats([2**-22,8,15,-1])
-for fields in [dict(parent=1),dict(offset=16),dict(offset=4,size=12)]:
-    broken=deepcopy(aliased)
-    broken['allocs'][1].update(fields)
-    run(seal('alias.gpup',broken)+['--input','x=x','--output','y=keep'],1,'alias')
+# Alias bounds against immediate parent.
+aliased = deepcopy(m)
+aliased['allocs'][1] = storage('part', 3, 16, 4, parent=0, offset=0)
+run(seal('tied.gpup', aliased) + ['--input', 'x=x', '--output', 'y=tied'])
+assert Path('tied').read_bytes() == floats([2**-22, 8, 15, -1])
+for fields in [dict(parent=1), dict(offset=16), dict(offset=4, size=12)]:
+    broken = deepcopy(aliased); broken['allocs'][1].update(fields)
+    run(seal('alias.gpup', broken) + ['--input', 'x=x', '--output', 'y=keep'], 1, 'alias')
 
-# The semantic obligations must work on every binding, at every call.
-# Neither the plan name nor the view labels identify these integer operands.
-indices=b'''#include <metal_stdlib>
+# Indirect index obligations across single, stream, and batch calls.
+indices = b'''#include <metal_stdlib>
 using namespace metal;
-kernel void indirect(device const long* idx [[buffer(0)]],
-                     device float* dst [[buffer(1)]],
-                     uint i [[thread_position_in_grid]]) { dst[i] = float(idx[i]); }
-'''
-idx=kernel('indirect',indices,[1,2])
-idx['params'][0].update(dtype=5,align=8)
-indexed=plan([storage('42',3,32,5),storage('y',4)],
-             [dict(view(0,1),dtype=5,cs=8,rs=32),view(1,2)],[idx],
-             [dispatch(0,0,[0,1])],[1])
-valid=struct.pack('<4Q',0,1,1,3)
-invalid=struct.pack('<4Q',0,2,1,3)
+kernel void indirect(device const long* idx [[buffer(0)]], device float* dst [[buffer(1)]],
+    uint i [[thread_position_in_grid]]) { dst[i] = float(idx[i]); }'''
+idx = kernel('indirect', indices, [1, 2])
+idx['params'][0].update(dtype=5, align=8)
+indexed = plan([storage('42', 3, 32, 5), storage('y', 4)],
+               [dict(view(0, 1), dtype=5, cs=8, rs=32), view(1, 2)], [idx], [dispatch(0, 0, [0, 1])], [1])
+valid, invalid = struct.pack('<4Q', 0, 1, 1, 3), struct.pack('<4Q', 0, 2, 1, 3)
 Path('42.bin').write_bytes(valid)
-indexed.update(checks=[dict(tag=1,view=0,limit=3)])
-icmd=seal('indices.gpup',indexed)
-run(icmd+['--output','y=indices'])
-assert Path('indices').read_bytes()==floats([0,1,1,3])
-for words in [(1,1,1,3),(0,2,1,3),(0,1,1,2),(0,1,2,4)]:
-    Path('42.bin').write_bytes(struct.pack('<4Q',*words))
-    run(icmd+['--output','y=keep'],1,'invalid indirect indices')
-indexed['checks'][0].update(tag=2,limit=4)
-run(seal('indices.gpup',indexed)+['--output','y=keep'],1,'invalid indirect indices')
-indexed['checks'][0].update(tag=1,limit=3)
-indexed['allocs'][0]['back']=2
-icmd=seal('indices.gpup',indexed)
-Path('series').write_bytes(valid+invalid)
-run(icmd+['--stream-in','42=series','--stream-out','y=keep','--count','2'],1,'invalid indirect indices')
+indexed.update(checks=[dict(tag=1, view=0, limit=3)])
+icmd = seal('indices.gpup', indexed)
+run(icmd + ['--output', 'y=indices'])
+assert Path('indices').read_bytes() == floats([0, 1, 1, 3])
+for words in [(1, 1, 1, 3), (0, 2, 1, 3), (0, 1, 1, 2), (0, 1, 2, 4)]:
+    Path('42.bin').write_bytes(struct.pack('<4Q', *words))
+    run(icmd + ['--output', 'y=keep'], 1, 'invalid indirect indices')
+indexed['checks'][0].update(tag=2, limit=4)
+run(seal('indices.gpup', indexed) + ['--output', 'y=keep'], 1, 'invalid indirect indices')
+indexed['checks'][0].update(tag=1, limit=3); indexed['allocs'][0]['back'] = 2
+icmd = seal('indices.gpup', indexed)
+Path('series').write_bytes(valid + invalid)
+run(icmd + ['--stream-in', '42=series', '--stream-out', 'y=keep', '--count', '2'], 1, 'invalid indirect indices')
 Path('indices.batch').write_text('in:42=good\tout:y=keep\nin:42=bad\n')
-Path('good').write_bytes(valid)
-Path('bad').write_bytes(invalid)
-run(icmd+['--batch-manifest','indices.batch'],1,'invalid indirect indices')
-Path('series').write_bytes(valid+valid)
-run(icmd+['--stream-in','42=series','--stream-out','y=indices2','--count','2'])
-assert Path('indices2').read_bytes()==2*Path('indices').read_bytes()
-indexed['checks']=[]
-run(seal('indices.gpup',indexed)+['--input','42=good','--output','y=keep'],1,'missing index')
+Path('good').write_bytes(valid); Path('bad').write_bytes(invalid)
+run(icmd + ['--batch-manifest', 'indices.batch'], 1, 'invalid indirect indices')
+Path('series').write_bytes(valid + valid)
+run(icmd + ['--stream-in', '42=series', '--stream-out', 'y=indices2', '--count', '2'])
+assert Path('indices2').read_bytes() == 2 * Path('indices').read_bytes()
+indexed['checks'] = []
+run(seal('indices.gpup', indexed) + ['--input', '42=good', '--output', 'y=keep'], 1, 'missing index')
 
-# All calls, payloads and destinations must pass before any output can change.
-for item,reason in [('in:x=stream\text:N=4','16-byte payload'),
-                    ('in:x=in0\tout:y2=./keep','duplicate output'),
-                    ('in:x=in0\text:N=0','empty dispatch'),
-                    ('in:x=in0\text:N=2','declared domain'),
-                    ('bogus:x=in0','unrecognized column')]:
-    Path('badbatch').write_text('in:x=in0\tout:y=keep\n'+item+'\n')
-    run(p1+common+['--batch-manifest','badbatch'],1,reason)
-for extra in ('y=other','y2=./keep'):
-    run(p1+['--output','y=keep','--output',extra],1,'duplicate --output')
-run(p1+common+['--stream-in','x=in0','--stream-out','y=absent','--count','8'],1,'expected a 128-byte stream')
+# Batch, stream, and CLI conflict validation.
+for item, reason in [('in:x=stream\text:N=4', '16-byte payload'), ('in:x=in0\tout:y2=./keep', 'duplicate output'),
+                     ('in:x=in0\text:N=0', 'empty dispatch'), ('in:x=in0\text:N=2', 'declared domain'),
+                     ('bogus:x=in0', 'unrecognized column')]:
+    Path('badbatch').write_text('in:x=in0\tout:y=keep\n' + item + '\n')
+    run(p1 + common + ['--batch-manifest', 'badbatch'], 1, reason)
+for extra in ('y=other', 'y2=./keep'):
+    run(p1 + ['--output', 'y=keep', '--output', extra], 1, 'duplicate --output')
+run(p1 + common + ['--stream-in', 'x=in0', '--stream-out', 'y=absent', '--count', '8'], 1, 'expected a 128-byte stream')
 assert not Path('absent').exists()
-run(p1+stream[:2],2,'requires --count')
-run(p1+stream+['--batch-manifest','batch'],2,'cannot combine --batch-manifest')
-run(p1+stream+['--calls','2'],2,'cannot combine --calls')
+run(p1 + stream[:2], 2, 'requires --count')
+run(p1 + stream + ['--batch-manifest', 'batch'], 2, 'cannot combine --batch-manifest')
+run(p1 + stream + ['--calls', '2'], 2, 'cannot combine --calls')
 
 # Re-hash every semantic mutant and explicitly trust that test fixture.
-def reject(q,reason):
-    run(seal('bad.gpup',q)+common+stream+['--stream-out','y=keep'],1,reason)
-for table,index,change,reason in [
-    ('views',0,dict(rows=2,cols=2,rs=4,cs=8,trans=1),'session requires contiguous'),
-    ('views',0,dict(rows=2,cols=1,rs=12),'session requires contiguous'),
-    ('views',0,dict(trans=1),'session requires contiguous'),
-    ('views',0,dict(cs=-4),'invalid view units'),
-    ('views',0,dict(rs=3),'invalid view units'),
-    ('views',0,dict(offset=4),'view outside storage'),
-    ('views',0,dict(rows=1<<32,rs=1<<32),'view outside storage'),
-    ('views',5,dict(cols=2,rows=2,rs=4,cs=4),'non-injective'),
-    ('allocs',0,dict(align=3),'alignment'),
-    ('allocs',2,dict(tensor='not_a_weight'),'missing tensor'),
-    ('allocs',2,dict(size=12),'safetensors size'),
-    ('allocs',2,dict(file_bytes=12),'safetensors file size'),
-    ('allocs',2,dict(file_key=bytes(32)),'invalid safetensors binding'),
-    ('allocs',1,dict(id='x'),'duplicate name'),
-    ('dispatches',1,dict(deps=[]),'unordered overlapping'),
-    ('dispatches',1,dict(deps=[0,0]),'sorted earlier'),
-    ('dispatches',0,dict(deps=[1]),'sorted earlier'),
-    ('dispatches',0,dict(sync=2),'dispatch completion'),
-    ('dispatches',1,dict(args=[4,3,6,5,0,1<<36]),'unused high scalar bits'),
-    ('kernels',0,dict(fp=4),'invalid numerical policy'),
-    ('kernels',0,dict(width=64),'SIMD width'),
-    ('kernels',1,dict(code=b'#pragma clang fp contract(off)\ninvalid metal'),'why=shader_compile_failed'),
-    ('kernels',0,dict(code=code),'invalid Metal source directive'),
-    ('kernels',0,dict(code=b'// #pragma clang fp contract(off)\n'+code),'invalid Metal source directive'),
-    ('kernels',0,dict(code=code+b'\n#pragma clang fp contract(off)\n'),'invalid Metal source directive'),
-    ('kernels',0,dict(code=b'#pragma clang fp contract(on)\n'+code),'invalid Metal source directive'),
-    ('kernels',0,dict(dynamic=32768*2),'why=threadgroup_exceeded'),
-    ('exports',1,dict(view=5),'duplicate'),
-    ('exports',1,dict(policy=0),'invalid export')]:
-    q=deepcopy(p)
-    q[table][index].update(change)
-    reject(q,reason)
-q=deepcopy(p)
-q['dispatches'][1]['args'][3]=5
-reject(q,'invalid or unwritten output')
-q=deepcopy(p)
-q['kernels'][0]['params'][0]['access']=2
-reject(q,'why=readonly_write_violation')
-q=deepcopy(p)
-q['kernels'][0]['params'][0]['kind']=4
-reject(q,'why=binding_conflict')
-q=deepcopy(p)
-q['kernels'][1]['params'][-1]['dtype']=8
-reject(q,'Metal scalar argument mismatch')
-q=deepcopy(p)
-q['dispatches'][1]['grid'][1]['value']=1<<32
-reject(q,'grid overflow')
-q=deepcopy(p)
-q['dispatches'][0]['grid'][0]['divisor']=0
-reject(q,'zero grid divisor')
-q=deepcopy(dag)
-q['dispatches'][-1]['x']=1025
-run(seal('bad.gpup',q)+['--prepare',*args3[:2],'--stream-out','y=absent',*args3[4:]],
-    1,'why=threadgroup_exceeded')
+def reject(q, reason):
+    run(seal('bad.gpup', q) + common + stream + ['--stream-out', 'y=keep'], 1, reason)
+for table, index, change, reason in [
+    ('views', 0, dict(rows=2, cols=2, rs=4, cs=8, trans=1), 'session requires contiguous'),
+    ('views', 0, dict(rows=2, cols=1, rs=12), 'session requires contiguous'),
+    ('views', 0, dict(trans=1), 'session requires contiguous'),
+    ('views', 0, dict(cs=-4), 'invalid view units'),
+    ('views', 0, dict(rs=3), 'invalid view units'),
+    ('views', 0, dict(offset=4), 'view outside storage'),
+    ('views', 0, dict(rows=1<<32, rs=1<<32), 'view outside storage'),
+    ('views', 5, dict(cols=2, rows=2, rs=4, cs=4), 'non-injective'),
+    ('allocs', 0, dict(align=3), 'alignment'),
+    ('allocs', 2, dict(tensor='not_a_weight'), 'missing tensor'),
+    ('allocs', 2, dict(size=12), 'safetensors size'),
+    ('allocs', 2, dict(file_bytes=12), 'safetensors file size'),
+    ('allocs', 2, dict(file_key=bytes(32)), 'invalid safetensors binding'),
+    ('allocs', 1, dict(id='x'), 'duplicate name'),
+    ('dispatches', 1, dict(deps=[]), 'unordered overlapping'),
+    ('dispatches', 1, dict(deps=[0, 0]), 'sorted earlier'),
+    ('dispatches', 0, dict(deps=[1]), 'sorted earlier'),
+    ('dispatches', 0, dict(sync=2), 'dispatch completion'),
+    ('dispatches', 1, dict(args=[4, 3, 6, 5, 0, 1<<36]), 'unused high scalar bits'),
+    ('kernels', 0, dict(fp=4), 'invalid numerical policy'),
+    ('kernels', 0, dict(width=64), 'SIMD width'),
+    ('kernels', 1, dict(code=b'#pragma clang fp contract(off)\ninvalid metal'), 'why=shader_compile_failed'),
+    ('kernels', 0, dict(code=code), 'invalid Metal source directive'),
+    ('kernels', 0, dict(code=b'// #pragma clang fp contract(off)\n'+code), 'invalid Metal source directive'),
+    ('kernels', 0, dict(code=code+b'\n#pragma clang fp contract(off)\n'), 'invalid Metal source directive'),
+    ('kernels', 0, dict(code=b'#pragma clang fp contract(on)\n'+code), 'invalid Metal source directive'),
+    ('kernels', 0, dict(dynamic=32768*2), 'why=threadgroup_exceeded'),
+    ('exports', 1, dict(view=5), 'duplicate'),
+    ('exports', 1, dict(policy=0), 'invalid export')]:
+    q = deepcopy(p); q[table][index].update(change); reject(q, reason)
+for mut, reason in [
+    (lambda q: q['dispatches'][1]['args'].__setitem__(3, 5), 'invalid or unwritten output'),
+    (lambda q: q['kernels'][0]['params'][0].__setitem__('access', 2), 'why=readonly_write_violation'),
+    (lambda q: q['kernels'][0]['params'][0].__setitem__('kind', 4), 'why=binding_conflict'),
+    (lambda q: q['kernels'][1]['params'][-1].__setitem__('dtype', 8), 'Metal scalar argument mismatch'),
+    (lambda q: q['dispatches'][1]['grid'][1].__setitem__('value', 1<<32), 'grid overflow'),
+    (lambda q: q['dispatches'][0]['grid'][0].__setitem__('divisor', 0), 'zero grid divisor'),
+]:
+    q = deepcopy(p); mut(q); reject(q, reason)
+q = deepcopy(dag); q['dispatches'][-1]['x'] = 1025
+run(seal('bad.gpup', q) + ['--prepare', *args3[:2], '--stream-out', 'y=absent', *args3[4:]], 1, 'why=threadgroup_exceeded')
 assert not Path('absent').exists()
-for family,profile in [(26,6),(27,7)]:
-    q=deepcopy(p)
-    q.update(family=family,profile=profile)
-    reject(q,'why=device_unsupported')
-for change in [dict(family=19,profile=2),dict(profile=0),dict(family=21),dict(profile=2),dict(family=17),dict(language=3),dict(wire=17),dict(wire=18)]:
-    q=deepcopy(p)
-    q.update(change)
-    reject(q,'wrong GPU profile')
-run(p1[:2],2,'--expect-plan')
-for opt in ('--expect-plan','--expect-requests','--expect-build'):
-    for invalid in ('0'*64,'A'*64):
-        run((p1[:2] if opt=='--expect-plan' else p1)+[opt,invalid],2,opt)
-run(p1[:-1]+[('2' if p1[-1][0]=='1' else '1')+p1[-1][1:]],1,'untrusted')
-run(p1+['--expect-plan',p1[-1]],2,'incomplete option')
-run(['--array','two.gpup'],2,'incomplete option')
-raw=Path('two.gpup').read_bytes()
+for family, profile in [(26, 6), (27, 7)]:
+    q = deepcopy(p); q.update(family=family, profile=profile); reject(q, 'why=device_unsupported')
+for change in [dict(family=19, profile=2), dict(profile=0), dict(family=21), dict(profile=2),
+               dict(family=17), dict(language=3), dict(wire=17), dict(wire=18)]:
+    q = deepcopy(p); q.update(change); reject(q, 'wrong GPU profile')
+run(p1[:2], 2, '--expect-plan')
+for opt in ('--expect-plan', '--expect-requests', '--expect-build'):
+    for invalid in ('0'*64, 'A'*64):
+        run((p1[:2] if opt == '--expect-plan' else p1) + [opt, invalid], 2, opt)
+run(p1[:-1] + [('2' if p1[-1][0] == '1' else '1') + p1[-1][1:]], 1, 'untrusted')
+run(p1 + ['--expect-plan', p1[-1]], 2, 'incomplete option')
+run(['--array', 'two.gpup'], 2, 'incomplete option')
+raw = Path('two.gpup').read_bytes()
 def rehash(test):
-    h=gpup.hash(test[:144]+test[176:])
-    return test[:144]+h+test[176:],h.hex()
-def malformed(test,key,reason):
+    h = gpup.hash(test[:144] + test[176:])
+    return test[:144] + h + test[176:], h.hex()
+def malformed(test, key, reason):
     Path('raw').write_bytes(test)
-    run(['--plan','raw','--expect-plan',key,'--output','y=keep'],1,reason)
-for end in [0,1,7,8,15,55,79,143,175,176,len(raw)-1]:
-    malformed(raw[:end],p1[-1],'GPUP')
-malformed(raw+b'x',p1[-1],'GPUP')
-# Replace the sealed storage with the exact retired path + tensor encoding.
-pos=raw.index(b'\x06\x0a\0\0\0weights.st')
-old=bytearray(raw[:pos]+b'\x03'+raw[pos+1:pos+15]+raw[pos+55:])
-for i in (8,16):
-    struct.pack_into('<Q',old,i,struct.unpack_from('<Q',old,i)[0]-40)
-malformed(*rehash(bytes(old)),'unknown backing')
-changed=raw.replace(b'gid < n',b'gid > n',1)
-malformed(changed,p1[-1],'untrusted')
-malformed(*rehash(changed),'code digest mismatch')
-# A newly supplied digest cannot confer the identity of the original artifact.
-q=deepcopy(p)
-q['kernels'][0]['code']=q['kernels'][0]['code'].replace(b'gid < n',b'gid > n')
-malformed(gpup.encode(q),p1[-1],'untrusted')
+    run(['--plan', 'raw', '--expect-plan', key, '--output', 'y=keep'], 1, reason)
+for end in [0, 1, 7, 8, 15, 55, 79, 143, 175, 176, len(raw) - 1]:
+    malformed(raw[:end], p1[-1], 'GPUP')
+malformed(raw + b'x', p1[-1], 'GPUP')
+pos = raw.index(b'\x06\x0a\0\0\0weights.st')
+old = bytearray(raw[:pos] + b'\x03' + raw[pos+1:pos+15] + raw[pos+55:])
+for i in (8, 16): struct.pack_into('<Q', old, i, struct.unpack_from('<Q', old, i)[0] - 40)
+malformed(*rehash(bytes(old)), 'unknown backing')
+changed = raw.replace(b'gid < n', b'gid > n', 1)
+malformed(changed, p1[-1], 'untrusted')
+malformed(*rehash(changed), 'code digest mismatch')
+q = deepcopy(p); q['kernels'][0]['code'] = q['kernels'][0]['code'].replace(b'gid < n', b'gid > n')
+malformed(gpup.encode(q), p1[-1], 'untrusted')
 print('GPUP trusted controls, streaming, batch and 90-dispatch pooling passed')
 PY

@@ -221,11 +221,6 @@ reportFaults _ faults = do
   for_ faults (\f => ignore (fPutStrLn stderr ("parity fault: " ++ f)))
   pure False
 
-parentOf : String -> String
-parentOf path = case break (== '/') (dropWhile (== '/') (reverse (unpack path))) of
-  (_, '/' :: revDir) => let d = pack (reverse revDir) in if d == "" then "/" else d
-  _ => "."
-
 checkRunInterfaces : String -> IO (List String)
 checkRunInterfaces runDir = do
   Right rawPlan <- readFile (runDir ++ "/packages.plan")
@@ -239,7 +234,11 @@ checkRunInterfaces runDir = do
       pkgFaults <- concat <$> for pkgs (\pkg => do
         (out, rc) <- System.run (escapeCmd ["find", base ++ "/prefix", "-name", pkg ++ ".ipkg", "-type", "f"])
         case (rc, filter (not . null) (lines out)) of
-          (0, [meta]) => checkInterfaces (runDir ++ "/" ++ pkg ++ ".interfaces") (parentOf meta)
+          (0, [meta]) =>
+            let dir = case break (== '/') (dropWhile (== '/') (reverse (unpack meta))) of
+                  (_, '/' :: revDir) => let d = pack (reverse revDir) in if d == "" then "/" else d
+                  _ => "."
+            in checkInterfaces (runDir ++ "/" ++ pkg ++ ".interfaces") dir
           _ => pure ["missing installed manifest for " ++ pkg ++ " (" ++ stage ++ ")"])
       pure (front ++ pkgFaults))
 
@@ -249,9 +248,7 @@ checkRun fmt runDir = do
   ifaceFaults <- checkRunInterfaces runDir
   mFailed <- earliestFailure (runDir ++ "/phases.tsv")
   let phaseFaults = maybe [] (\f => ["failed phase in phases.tsv: " ++ f]) mFailed
-      faults = stageFaults ++ ifaceFaults ++ phaseFaults
-  ok <- reportFaults ("parity-check: stage2 == stage3 (" ++ runDir ++ ")") faults
-  pure ok
+  reportFaults ("parity-check: stage2 == stage3 (" ++ runDir ++ ")") (stageFaults ++ ifaceFaults ++ phaseFaults)
 
 fillBytes : Buffer -> Int -> List Bits8 -> IO ()
 fillBytes _ _ [] = pure ()

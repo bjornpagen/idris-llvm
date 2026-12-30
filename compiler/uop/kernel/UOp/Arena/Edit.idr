@@ -1,11 +1,10 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Certified substitutions and the laws of single-function graph edits.
+||| Checked batched add-zero graph substitutions.
 module UOp.Arena.Edit
 
 import Data.List
 import Data.Maybe
-import Data.Nat
 import Data.SortedMap as SM
 import Data.SortedSet as SS
 import UOp.Arena.Body
@@ -21,9 +20,6 @@ import UOp.Types
 
 %default total
 
--- Closed lawful body-edit algebra anchored to verified `CheckedBody`s.
--- Every replacement requires a proved law over the exact old and new graphs —
--- never signature equality alone.
 public export
 record AddZeroRequest where
   constructor MkAddZeroRequest
@@ -42,50 +38,6 @@ rewriteBatchNodes subst (nd :: ns) =
 public export
 applyAddZeroBatch : ById UOpId UOpId -> FnGraph -> FnGraph
 applyAddZeroBatch subst fg = { nodes := rewriteBatchNodes subst fg.nodes } fg
-
-export
-0 addZeroBatchSignature : (subst : ById UOpId UOpId) -> (fg : FnGraph) ->
-                          graphSignature (applyAddZeroBatch subst fg) = graphSignature fg
-addZeroBatchSignature _ (MkFnGraph _ _ _ _ _ _) = Refl
-
-||| Sealed batch certificate minted solely by `admitAddZeroBatchMeasured`.
-export
-data AddZeroBatchSite : (0 ph : Phase) -> (0 ds : Declarations) -> (0 cb : CheckedBody ph ds) -> Type where
-  MkAddZeroBatchSite :
-    {0 ph : Phase} -> {0 ds : Declarations} -> {0 cb : CheckedBody ph ds} ->
-    (subst : ById UOpId UOpId) -> AddZeroBatchSite ph ds cb
-
-||| Closed, sealed family of lawful single-function graph edits.
-||| Constructors are strictly private; callers can build laws only through
-||| composition and `admitAddZeroBatchMeasured` / `admitAddZeroBatch`.
-export
-data BodyLaw : (0 ph : Phase) -> (0 before, after : FnGraph) -> Type where
-  LawRefl         : {0 f : FnGraph} -> BodyLaw ph f f
-  LawSeq          : {0 a, mid, b : FnGraph} ->
-                    (0 first : BodyLaw ph a mid) -> (0 second : BodyLaw ph mid b) ->
-                    BodyLaw ph a b
-  LawAddZeroBatch : {0 ds : Declarations} -> {0 cb : CheckedBody ph ds} ->
-                    (0 subst : ById UOpId UOpId) ->
-                    (0 batch : AddZeroBatchSite ph ds cb) ->
-                    BodyLaw ph (checkedGraph cb) (applyAddZeroBatch subst (checkedGraph cb))
-
-export
-0 lawSeq : {0 ph : Phase} -> {0 a, b, c : FnGraph} ->
-           (0 _ : BodyLaw ph a b) -> (0 _ : BodyLaw ph b c) -> BodyLaw ph a c
-lawSeq = LawSeq
-
-export
-0 lawSignature : {0 ph : Phase} -> {0 f, g : FnGraph} -> BodyLaw ph f g ->
-                 graphSignature g = graphSignature f
-lawSignature LawRefl = Refl
-lawSignature (LawSeq a b) = trans (lawSignature b) (lawSignature a)
-lawSignature (LawAddZeroBatch subst _) = addZeroBatchSignature subst _
-
-public export
-record LawfulGraphEdit (0 ph : Phase) (0 before : FnGraph) where
-  constructor MkLawfulGraphEdit
-  after : FnGraph
-  0 law : BodyLaw ph before after
 
 checkAddZeroSite : {0 ph : Phase} -> {0 ds : Declarations} -> (cb : CheckedBody ph ds) ->
                    (req : AddZeroRequest) -> Either VerifyError (UOpId, UOpId)
@@ -111,34 +63,32 @@ checkAddZeroSite cb req = do
         _ => False
       Nothing => False
 
-record CompressState (0 cap : Nat) where
+record CompressState where
   constructor MkCompressState
   remEdges  : SM.SortedMap UOpId UOpId
   memoMap   : SM.SortedMap UOpId UOpId
   remBudget : Nat
-  0 withinCap : LTE remBudget cap
 
 cacheTrail : List UOpId -> UOpId -> SM.SortedMap UOpId UOpId -> SM.SortedMap UOpId UOpId
 cacheTrail [] _ memo = memo
 cacheTrail (x :: xs) root memo = cacheTrail xs root (SM.insert x root memo)
 
-compressFrom : {0 cap : Nat} -> (rem : SM.SortedMap UOpId UOpId) ->
+compressFrom : (rem : SM.SortedMap UOpId UOpId) ->
                (memo : SM.SortedMap UOpId UOpId) ->
-               (budget : Nat) -> (0 ok : LTE budget cap) ->
+               (budget : Nat) ->
                (active : SS.SortedSet UOpId) -> (trail : List UOpId) -> (u : UOpId) ->
-               Either VerifyError (UOpId, CompressState cap)
-compressFrom rem memo budget ok active trail u =
+               Either VerifyError (UOpId, CompressState)
+compressFrom rem memo budget active trail u =
   case SM.lookup u memo of
-    Just rt => Right (rt, MkCompressState rem (cacheTrail trail rt memo) budget ok)
+    Just rt => Right (rt, MkCompressState rem (cacheTrail trail rt memo) budget)
     Nothing =>
       if SS.contains u active
         then Left (ErrCyclicPureDag u)
         else case SM.lookup u rem of
-          Nothing => Right (u, MkCompressState rem (cacheTrail trail u memo) budget ok)
+          Nothing => Right (u, MkCompressState rem (cacheTrail trail u memo) budget)
           Just next => case budget of
             Z   => Left (ErrCyclicPureDag u)
-            S b => compressFrom (SM.delete u rem) memo b (lteSuccLeft ok)
-                                (SS.insert u active) (u :: trail) next
+            S b => compressFrom (SM.delete u rem) memo b (SS.insert u active) (u :: trail) next
 
 ||| Separate work metrics reported by `admitAddZeroBatchMeasured` so callers
 ||| can distinguish input-edge compression visits and body rebuilds from output
@@ -157,33 +107,29 @@ addBatchMetrics : BatchEditMetrics -> BatchEditMetrics -> BatchEditMetrics
 addBatchMetrics a b = MkBatchEditMetrics (a.inputEdgeVisits + b.inputEdgeVisits) (a.bodyRebuilds + b.bodyRebuilds)
 
 public export
-record MeasuredBatchEdit (0 ph : Phase) (0 before : FnGraph) where
+record MeasuredBatchEdit where
   constructor MkMeasuredBatchEdit
-  edit    : LawfulGraphEdit ph before
+  after   : FnGraph
   metrics : BatchEditMetrics
 
-||| Sole checked batched producer for `LawAddZeroBatch` (shared by HB2 05 and 08).
-||| Validates every request in O(1) against `cb`, compresses the entire mapping
-||| in one shared-budget memoized pass (each edge expanded at most once across
-||| all `k` rows, immediate `SS.SortedSet` cycle refusal), and applies ONE fused
-||| graph traversal (`rewriteBatchNodes`) per touched body.
+||| Checked batched add-zero editor (shared by CPU rewrites 05 and GPU 08).
+||| Validates every request in O(1) against `cb`, compresses the mapping in
+||| one budgeted memoized pass (immediate `SS.SortedSet` cycle refusal), and
+||| applies ONE fused graph traversal (`rewriteBatchNodes`) per touched body.
 export
 admitAddZeroBatchMeasured : {0 ph : Phase} -> {0 ds : Declarations} ->
                             (cb : CheckedBody ph ds) -> (reqs : List AddZeroRequest) ->
-                            Either VerifyError (MeasuredBatchEdit ph (checkedGraph cb))
+                            Either VerifyError MeasuredBatchEdit
 admitAddZeroBatchMeasured cb [] =
-  Right (MkMeasuredBatchEdit (MkLawfulGraphEdit (checkedGraph cb) LawRefl) emptyBatchMetrics)
+  Right (MkMeasuredBatchEdit (checkedGraph cb) emptyBatchMetrics)
 admitAddZeroBatchMeasured cb reqs@(_ :: _) = do
   (ids, edges) <- validateList reqs SM.empty
   let cap = length ids
-      st0 = MkCompressState edges SM.empty cap reflexive
+      st0 = MkCompressState edges SM.empty cap
   (pairs, stFinal) <- compressList st0 ids
   let table = byIdFromPairsWithSize cap pairs
       visits = minus cap stFinal.remBudget
-  Right (MkMeasuredBatchEdit
-          (MkLawfulGraphEdit (applyAddZeroBatch table (checkedGraph cb))
-            (LawAddZeroBatch table (MkAddZeroBatchSite table)))
-          (MkBatchEditMetrics visits 1))
+  Right (MkMeasuredBatchEdit (applyAddZeroBatch table (checkedGraph cb)) (MkBatchEditMetrics visits 1))
   where
     validateList : List AddZeroRequest -> SM.SortedMap UOpId UOpId ->
                    Either VerifyError (List UOpId, SM.SortedMap UOpId UOpId)
@@ -195,16 +141,16 @@ admitAddZeroBatchMeasured cb reqs@(_ :: _) = do
         (rest, edges') <- validateList qs (SM.insert addId keepId edges)
         Right (addId :: rest, edges')
 
-    compressList : {0 cap : Nat} -> CompressState cap -> List UOpId ->
-                   Either VerifyError (List (UOpId, UOpId), CompressState cap)
+    compressList : CompressState -> List UOpId ->
+                   Either VerifyError (List (UOpId, UOpId), CompressState)
     compressList st [] = Right ([], st)
     compressList st (u :: us) = do
-      (rt, st1) <- compressFrom st.remEdges st.memoMap st.remBudget st.withinCap SS.empty [] u
+      (rt, st1) <- compressFrom st.remEdges st.memoMap st.remBudget SS.empty [] u
       (more, st2) <- compressList st1 us
       Right ((u, rt) :: more, st2)
 
 export
 admitAddZeroBatch : {0 ph : Phase} -> {0 ds : Declarations} ->
                     (cb : CheckedBody ph ds) -> (reqs : List AddZeroRequest) ->
-                    Either VerifyError (LawfulGraphEdit ph (checkedGraph cb))
-admitAddZeroBatch cb reqs = map (.edit) (admitAddZeroBatchMeasured cb reqs)
+                    Either VerifyError FnGraph
+admitAddZeroBatch cb reqs = map (.after) (admitAddZeroBatchMeasured cb reqs)

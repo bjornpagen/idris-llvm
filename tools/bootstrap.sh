@@ -367,36 +367,7 @@ ccache_cc() {
   ccache_cc_launcher=$(ccache_launcher "$2") || exit 1
   printf '%s\n' "$1=$(printf '%s' "$ccache_cc_launcher" | tr '\n' ' ') $3"
 }
-# lock_get TOOL KEY: a string of toolchain.lock.json (one field per line).
-lock_get() {
-  awk -v tool="$1" -v key="$2" '
-    /^[ \t]*"[^"]*"[ \t]*:[ \t]*\{/ { split($0, part, "\""); object = part[2]; next }
-    /^[ \t]*\}/ { object = ""; next }
-    object == tool && match($0, "^[ \t]*\"" key "\"[ \t]*:[ \t]*\"") {
-      value = substr($0, RLENGTH + 1); sub(/".*$/, "", value); print value; found = 1; exit
-    }
-    END { exit !found }' "$lock"
-}
-
-lock_value() {
-  if ! lock_value_out=$(lock_get "$1" "$2") || [ -z "$lock_value_out" ]; then
-    die "toolchain.lock.json has no $1.$2"
-  fi
-  printf '%s\n' "$lock_value_out"
-}
-
-# lock_name_key TOOL: the key that names TOOL's pinned revision for people:
-# `tag` for a release, `describe` for a commit no tag names.
-lock_name_key() {
-  if lock_get "$1" tag > /dev/null; then
-    echo tag
-  elif lock_get "$1" describe > /dev/null; then
-    echo describe
-  else
-    die "toolchain.lock.json has neither $1.tag nor $1.describe"
-  fi
-}
-
+# lock_get, lock_value, lock_name_key and stamp_value live in tools/toolchain.sh.
 [ -f "$lock" ] || die "$lock is missing"
 schema=$(sed -n 's/^[[:space:]]*"schema_version"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$lock")
 [ "$schema" = 4 ] || die "toolchain.lock.json has schema ${schema:-none}; tools/bootstrap.sh reads schema 4"
@@ -436,12 +407,6 @@ chez_tag=$(lock_value chez tag) || exit 1
 chez_version=$(lock_value chez version) || exit 1
 
 # --- Stamps and inputs --------------------------------------------------
-
-# stamp_get FILE KEY: a string field of a stamp (tools/toolchain.sh reads
-# them the same way).
-stamp_get() {
-  sed -n "s/^[[:space:]]*\"$2\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p" "$1" 2> /dev/null | head -n 1
-}
 
 # write_stamp FILE KEY VALUE...: the stamp, one string field per line,
 # written whole or not at all.
@@ -492,7 +457,7 @@ current() {
   current_stamp=$(stamp_of "$1")
   [ -f "$current_stamp" ] || return 1
   current_inputs=${2:-$(inputs "$1")} || exit 1
-  [ "$(stamp_get "$current_stamp" inputs)" = "$current_inputs" ] || return 1
+  [ "$(stamp_value "$current_stamp" inputs)" = "$current_inputs" ] || return 1
   case $1 in
     stage2) llvm_stage2_current ;;
     deps) deps_ready ;;
@@ -664,10 +629,11 @@ check_executable() {
     macho)
       mh_pie "$1/bin/llvm-objdump" "$2"
       arm64_only "$1/bin/llvm-objdump" "$2"
-      check_executable_dylibs=$("$1/bin/llvm-objdump" --macho --dylibs-used "$2" |
+      check_executable_raw=$("$1/bin/llvm-objdump" --macho --dylibs-used "$2") || die "$1 cannot read $2"
+      check_executable_dylibs=$(printf '%s\n' "$check_executable_raw" |
         sed -n 's/^[[:space:]]*\([^ ]*\) (compatibility.*/\1/p' |
         grep -v -e '^/usr/lib/' -e '^/System/Library/' -e 'libc++') || true
-      check_executable_cxx=$("$1/bin/llvm-objdump" --macho --dylibs-used "$2" | grep 'libc++') || true
+      check_executable_cxx=$(printf '%s\n' "$check_executable_raw" | grep 'libc++') || true
       [ -z "$check_executable_dylibs$check_executable_cxx" ] ||
         die "$2 links shared libraries that are not the system's, or a shared libc++: $(echo $check_executable_dylibs $check_executable_cxx)"
       ;;
@@ -857,34 +823,32 @@ verify_release() {
   rm -rf "$release_dir"
 }
 
-# install_runtimes PREFIX: the runtimes' tree into a clang's, where its
-# driver finds them beside it, replacing what an earlier install put there
-# (its list is kept in the tree).
-install_runtimes() {
-  install_runtimes_list=$1/.runtimes.files
-  if [ -f "$install_runtimes_list" ]; then
-    while IFS= read -r install_runtimes_file; do rm -f "$1/$install_runtimes_file"; done < "$install_runtimes_list"
+# install_tree SRC DST LIST [EXCLUDE]: copy SRC's files into DST, removing
+# files recorded by an earlier install in LIST.
+install_tree() {
+  install_tree_list=$3
+  mkdir -p "$(dirname "$install_tree_list")"
+  if [ -f "$install_tree_list" ]; then
+    while IFS= read -r install_tree_file; do rm -f "$2/$install_tree_file"; done < "$install_tree_list"
   fi
-  (cd "$runtimes_prefix" && find . \( -type f -o -type l \) ! -name provenance.json | sed 's|^\./||' | sort) \
-    > "$install_runtimes_list.new" || die "cannot list the runtimes in $runtimes_prefix"
-  if [ -s "$install_runtimes_list.new" ]; then
-    (cd "$runtimes_prefix" && tar -cf - -T "$install_runtimes_list.new") | (cd "$1" && tar -xf -) ||
-      die "cannot install the runtimes into $1"
+  if [ $# -ge 4 ]; then
+    (cd "$1" && find . \( -type f -o -type l \) ! -name "$4" | sed 's|^\./||' | sort)
+  else
+    (cd "$1" && find . \( -type f -o -type l \) | sed 's|^\./||' | sort)
+  fi > "$install_tree_list.new" || die "cannot list files in $1"
+  if [ -s "$install_tree_list.new" ]; then
+    (cd "$1" && tar -cf - -T "$install_tree_list.new") | (cd "$2" && tar -xf -) ||
+      die "cannot install $1 into $2"
   fi
-  mv "$install_runtimes_list.new" "$install_runtimes_list"
+  mv "$install_tree_list.new" "$install_tree_list"
 }
 
-# install_staged NAME STAGE: STAGE's files into the sysroot, replacing what
-# NAME installed before (its list is kept next to its stamp).
+install_runtimes() {
+  install_tree "$runtimes_prefix" "$1" "$1/.runtimes.files" provenance.json
+}
+
 install_staged() {
-  mkdir -p "$sysroot/provenance"
-  install_list=$sysroot/provenance/$1.files
-  if [ -f "$install_list" ]; then
-    while IFS= read -r install_file; do rm -f "$sysroot/$install_file"; done < "$install_list"
-  fi
-  (cd "$2" && find . \( -type f -o -type l \) | sed 's|^\./||' | sort) > "$install_list.new"
-  (cd "$2" && tar -cf - .) | (cd "$sysroot" && tar -xf -) || die "cannot copy $1 into $sysroot"
-  mv "$install_list.new" "$install_list"
+  install_tree "$2" "$sysroot" "$sysroot/provenance/$1.files"
 }
 
 # --- Recipes ------------------------------------------------------------

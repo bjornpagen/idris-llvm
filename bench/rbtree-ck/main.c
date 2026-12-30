@@ -5,8 +5,7 @@
    insertion updates a cell in place when the count is one and copies it
    otherwise (copy-on-write), which is what reference counting with reuse
    does in Lean and Koka. */
-#include <stdio.h>
-#include <stdlib.h>
+#include "../common.h"
 
 enum { RED, BLACK };
 
@@ -21,13 +20,6 @@ typedef struct List {
   Node *head;
   struct List *tail;
 } List;
-
-static long read_int(void) {
-  long n = 0;
-  int c;
-  while ((c = getchar()) >= '0' && c <= '9') n = n * 10 + (c - '0');
-  return n;
-}
 
 static void inc(Node *t) { if (t) t->rc++; }
 

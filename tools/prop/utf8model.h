@@ -116,4 +116,15 @@ inline size_t decode(const unsigned char *p, size_t n, uint32_t *out) {
   return count;
 }
 
+template <typename Provider> inline uint32_t scalarOfLength(Provider &p, size_t length) {
+  size_t first = 0;
+  while (table37[first].length != length)
+    ++first;
+  size_t end = first;
+  while (end < rows && table37[end].length == length)
+    ++end;
+  const Row &row = table37[p.template ConsumeIntegralInRange<size_t>(first, end - 1)];
+  return p.template ConsumeIntegralInRange<uint32_t>(row.first, row.last);
+}
+
 } // namespace utf8model

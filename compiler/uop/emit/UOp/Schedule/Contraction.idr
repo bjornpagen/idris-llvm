@@ -455,23 +455,20 @@ inspect kc input = do
       form <- mapFst KernelStorage (classifyProduct kc)
       Right (form, Nothing)
     Just (_, Left err) => Left (NonProduct err)
-    Just (ConstructDenseProduct _ rows cols inner prec layout fp seed, Right (ProductClaim _)) => do
-      form <- mapFst KernelStorage (classifyProduct kc)
-      case form of
-        OtherForm err => Left (NonProduct err)
-        ProductForm _ _ (Left err) => Left (NonProduct err)
-        ProductForm d gotSeed (Right b) => do
-          let ps = densePrecSpec prec
-          unless (rowExtentMatches rows b.rows && b.cols == BoundNat cols && b.inner == BoundNat inner
-                  && d.inputTy == floatTy ps.inDt && d.outTy == floatTy ps.outDt && d.accTy == floatTy ps.accDt
-                  && d.inputRounding == ps.rounding && d.fpContract == fp
-                  && gotSeed == f64BitsToF32Bits seed && rhsLayoutMatches layout b.rhs)
-            (Left (ConstructionMismatch "dense product shape, precision, layout, contract, or seed differs from construction"))
-          Just root <- pure (kcRegion kc fg.root) | Nothing => Left NotClosed
-          (y, row) <- axis root d.mExtent
-          (x, _) <- axis row d.nExtent
-          Right (form, Just (y, x))
-        ArrayForm _ => Left (NonProduct RejectNoContractionNest)
+    Just (ConstructDenseProduct _ rows cols inner prec layout fp seed, Right (ProductClaim (d, gotSeed, y, x))) => do
+      let ps = densePrecSpec prec
+      b <- mapFst NonProduct (directBounds kc d)
+      mapFst KernelStorage (checkProduct planning d b SameWidth)
+      unless (rowExtentMatches rows b.rows && b.cols == BoundNat cols && b.inner == BoundNat inner
+              && d.inputTy == floatTy ps.inDt && d.outTy == floatTy ps.outDt && d.accTy == floatTy ps.accDt
+              && d.inputRounding == ps.rounding && d.fpContract == fp
+              && gotSeed == f64BitsToF32Bits seed && rhsLayoutMatches layout b.rhs)
+        (Left (ConstructionMismatch "dense product shape, precision, layout, contract, or seed differs from construction"))
+      Just root <- pure (kcRegion kc fg.root) | Nothing => Left NotClosed
+      (ry, row) <- axis root d.mExtent
+      (rx, _) <- axis row d.nExtent
+      unless (ry == y && rx == x) (Left (RangeBinding y))
+      Right (ProductForm d gotSeed (Right b), Just (ry, rx))
     Just (spec, Right (ArrayClaim _ _)) => case constructedArray spec of
       Nothing => Left (ConstructionMismatch "claim kind disagrees with kernel construction")
       Just op => mapFst KernelStorage (checkStorage planning op) $> (ArrayForm op, Nothing)
@@ -495,7 +492,6 @@ record Admission (0 order : KernelOrder) (0 checked : KernelChecked) (0 form : K
   0 src : SourceGraph (kernelHardware order) UOp.ExtSym.noImports
   0 input : KernelSource
   0 bound : (src.input.mod = kernelModule (sourceGraph input) [], src.intent.artifact = EmitKernel input order)
-  0 permit : Permission src
   0 plan : ArrayProgram UOp.ExtSym.noImports (kernelHardware order) (subjectOf src)
   0 scheduled : prepareArrays OptNotesOff (kernelHardware order) UOp.ExtSym.noImports (subjectOf src) = Right plan
   0 exact : (arrayModule plan).fns = [kcGraph checked]
@@ -530,10 +526,9 @@ productGrid _ = Nothing
 export
 verifySource : (order : KernelOrder) -> (input : KernelSource) -> (src : SourceGraph (kernelHardware order) UOp.ExtSym.noImports) ->
                (0 bound : (src.input.mod = kernelModule (sourceGraph input) [], src.intent.artifact = EmitKernel input order)) ->
-               (0 permit : Permission src) ->
                Either KernelError (Subset VerifiedKernel (\k =>
                  ((kernelTarget k = kernelHardware order, kernelInput k = input, kernelSource k ~=~ src), kernelOrder k = order)))
-verifySource order input src bound permit with (prepareArrays OptNotesOff (kernelHardware order) UOp.ExtSym.noImports (subjectOf src)) proof scheduled
+verifySource order input src bound with (prepareArrays OptNotesOff (kernelHardware order) UOp.ExtSym.noImports (subjectOf src)) proof scheduled
   _ | Left err = Left (GraphPlan err)
   _ | Right plan with (linkedBodies (arrayLink plan)) proof cbs
     _ | [cb] with (inspect (MkKernelChecked cb) input) proof matched
@@ -541,19 +536,18 @@ verifySource order input src bound permit with (prepareArrays OptNotesOff (kerne
       _ | Right (form, axes) = case decideBool (portModes (fromMaybe [] (checkedGraph cb).rootArgs) form) of
         IsFalse _ => Left BadPorts
         IsTrue owned => Right (Element (Checked order (MkKernelChecked cb) form
-          (Planned src input bound permit plan scheduled
+          (Planned src input bound plan scheduled
             (trans (sym (linkedBodiesGraphs (arrayLink plan))) (cong (map checkedGraph) cbs))
             axes matched) owned) ((Refl, Refl, Refl), Refl))
     _ | _ = Left NotClosed
 
-||| Authorized kernel source carrying an output `Permission` from `UOp.Emit.Delivery`.
+||| Authorized kernel source verified via `UOp.Emit.Delivery.authorizeOutput`.
 public export
 AuthorizedSource : KernelOrder -> KernelSource -> Type
 AuthorizedSource ord input =
   Subset (SourceGraph (kernelHardware ord) UOp.ExtSym.noImports)
-    (\src => ((src.input.mod = kernelModule (sourceGraph input) [],
-               src.intent.artifact = EmitKernel input ord),
-              Permission src))
+    (\src => (src.input.mod = kernelModule (sourceGraph input) [],
+              src.intent.artifact = EmitKernel input ord))
 
 public export
 AuthorizedKernel : KernelOrder -> KernelConstruction -> Type
@@ -597,7 +591,7 @@ Show KernelSourceError where
   show (ManyKernelDecls m n) = "ambiguous declaration: " ++ m ++ "." ++ n
 
 ||| Sole A8 caller of `UOp.Emit.Delivery.authorizeOutput`. Refuses `RequestOnly`
-||| deliveries so every kernel passed to `verifySource` carries an output `Permission`.
+||| deliveries so every kernel passed to `verifySource` has been authorized.
 export
 authorizeAdmittedKernel :
   (ord : KernelOrder) -> {0 input : KernelSource} ->
@@ -605,9 +599,9 @@ authorizeAdmittedKernel :
   {0 world : _} -> String -> AdmittedKernelSource ord input intent world ->
   Build (Either KernelSourceError (AuthorizedSource ord input))
 authorizeAdmittedKernel ord requestPath (Element src prf) = do
-  Just permit <- authorizeOutput (kernelHardware ord) requestPath src
-    | Nothing => pure (Left NeedGenerateCode)
-  pure (Right (Element src (fst prf, permit)))
+  True <- authorizeOutput (kernelHardware ord) requestPath src
+    | False => pure (Left NeedGenerateCode)
+  pure (Right (Element src (fst prf)))
 
 export
 authorizeAdmittedKernelIO :
@@ -626,7 +620,7 @@ kernelIntent :
   Subset (Execution (kernelHardware ord) UOp.ExtSym.noImports)
          (\intent => intent.artifact = EmitKernel (constructKernel spec) ord)
 kernelIntent delivery ord spec =
-  Element (Requested 1 Nothing True False False False [] []
+  Element (Requested 1 Nothing True False False False []
              (EmitKernel (constructKernel spec) ord)
              (sourceGraph (constructKernel spec)).fnName
              delivery

@@ -49,27 +49,16 @@ static float hashInput(uint64_t seed, uint64_t tag, uint64_t idx, float scale) {
 static uint16_t f32ToF16(float x) { return std::bit_cast<uint16_t>(static_cast<_Float16>(x)); }
 static float f16ToF32(uint16_t h) { return static_cast<float>(std::bit_cast<_Float16>(h)); }
 
-static uint32_t orderedF32(float x) {
-  uint32_t u = std::bit_cast<uint32_t>(x);
-  return (u & 0x80000000u) ? (~u + 1u) : (u | 0x80000000u);
+template <class U> static U orderedBits(U u) {
+  constexpr U sign = U(1) << (sizeof(U) * 8 - 1);
+  return (u & sign) ? static_cast<U>(~u + 1u) : static_cast<U>(u | sign);
 }
 
-static uint16_t orderedF16(uint16_t h) {
-  return (h & 0x8000u) ? static_cast<uint16_t>(~h + 1u) : static_cast<uint16_t>(h | 0x8000u);
-}
-
-static uint64_t ulpDistF32(float a, float b) {
-  if (!std::isfinite(a) || !std::isfinite(b)) return UINT64_MAX;
-  if (a == 0.0f && b == 0.0f) return 0;
-  uint32_t oa = orderedF32(a), ob = orderedF32(b);
-  return (oa >= ob) ? uint64_t(oa - ob) : uint64_t(ob - oa);
-}
-
-static uint64_t ulpDistF16(uint16_t a, uint16_t b) {
-  float fa = f16ToF32(a), fb = f16ToF32(b);
+template <class U, class Fn> static uint64_t ulpDistF(U a, U b, Fn toF) {
+  float fa = toF(a), fb = toF(b);
   if (!std::isfinite(fa) || !std::isfinite(fb)) return UINT64_MAX;
   if (fa == 0.0f && fb == 0.0f) return 0;
-  uint16_t oa = orderedF16(a), ob = orderedF16(b);
+  U oa = orderedBits(a), ob = orderedBits(b);
   return (oa >= ob) ? uint64_t(oa - ob) : uint64_t(ob - oa);
 }
 
@@ -153,47 +142,6 @@ class MetalOracleEngine {
     }
   }
 
-  std::string runDecide(const std::string &fnName, uint32_t domainN, uint32_t ptsPerThread,
-                        uint32_t tgSize, const std::string &src) {
-    @autoreleasepool {
-      CompileRec rec = getOrCompile(src, fnName, 40);
-      if (!rec.pso) return "ERR compile: " + rec.error;
-      if (!rec.warning.empty()) return "ERR warning: " + rec.warning;
-
-      if (!domainN || domainN == UINT32_MAX || ptsPerThread != 1 || !fits(rec.pso,tgSize,1))
-        return "ERR invalid reduction dimensions";
-      auto dispatchOnce = [&](uint32_t &word) {
-        auto buf = [dev_ newBufferWithLength:sizeof(word) options:MTLResourceStorageModeShared];
-        if (!buf || !buf.contents) return false;
-        *static_cast<uint32_t *>(buf.contents) = word;
-        auto cb = [queue_ commandBuffer];
-        auto enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:rec.pso];
-        [enc setBuffer:buf offset:0 atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(tgSize,1,1)];
-        if (!complete(cb,enc)) return false;
-        word = *static_cast<const uint32_t *>(buf.contents);
-        return true;
-      };
-      uint32_t r1 = domainN, r2 = 0;
-      if (!dispatchOnce(r1) || !dispatchOnce(r2)) return "ERR first-failure dispatch";
-      const int detOk = r1 == r2 && (r1 == UINT32_MAX || r1 < domainN);
-      decideRuns_ += 1;
-      if (!detOk) detFails_ += 1;
-      const uint32_t th = static_cast<uint32_t>([rec.pso maxTotalThreadsPerThreadgroup]);
-      const uint32_t tm = static_cast<uint32_t>([rec.pso staticThreadgroupMemoryLength]);
-      if (minPsoThreads_ == 0 || th < minPsoThreads_) minPsoThreads_ = th;
-      if (tm > maxTgMem_) maxTgMem_ = tm;
-
-      std::ostringstream os;
-      os << "OK " << r1 << " " << detOk << " "
-         << th << " "
-         << [rec.pso threadExecutionWidth] << " "
-         << tm;
-      return os.str();
-    }
-  }
-
   std::string runTensor(const std::string &kind, const std::string &dtStr, const std::string &fnName,
                         uint32_t M, uint32_t N, uint32_t K, uint64_t seed, double auxA, double auxB,
                         const std::string &chain, uint32_t tgX, uint32_t tgY,
@@ -253,50 +201,29 @@ class MetalOracleEngine {
         std::vector<double> xRef, bRef;
         id<MTLBuffer> bX = fillBuf(N, 1, 2.0f, xRef);
         id<MTLBuffer> bBias = fillBuf(bLen, 2, 0.5f, bRef);
-        outCount = N;
-        outIdx = 2;
-        bufs = {bX, bBias, nil};
+        outCount = N; outIdx = 2; bufs = {bX, bBias, nil};
         const float fa = inF16 ? f16ToF32(f32ToF16(static_cast<float>(auxA))) : static_cast<float>(auxA);
         const float fb = inF16 ? f16ToF32(f32ToF16(static_cast<float>(auxB))) : static_cast<float>(auxB);
 
-
-        // Parse op chain tokens (e.g. "PADSLICE,AFFINE,BCAST,GELU,EXP2,LOG2,RSQRT")
         std::vector<std::string> ops;
         if (!chain.empty() && chain != "-") {
           std::stringstream ss(chain);
-          std::string tok;
-          while (std::getline(ss, tok, ',')) {
-            if (!tok.empty()) ops.push_back(tok);
-          }
+          for (std::string tok; std::getline(ss, tok, ','); ) if (!tok.empty()) ops.push_back(tok);
         }
-        const uint32_t padW = K;
         refOut.resize(N);
         for (uint32_t i = 0; i < N; ++i) {
           double v = xRef[i];
           for (const std::string &op : ops) {
-            if (op == "PADSLICE") {
-              const bool inWin = (i >= padW) && (i + padW < N);
-              const uint32_t srcI = inWin ? (i - padW) : 0u;
-              v = inWin ? xRef[srcI] : 0.0;
-            } else if (op == "AFFINE") {
-              v = static_cast<double>(fa) * v + static_cast<double>(fb);
-            } else if (op == "BCAST") {
-              v = v + bRef[i % bLen];
-            } else if (op == "RELU") {
-              v = std::max(v, 0.0);
-            } else if (op == "SILU") {
-              v = v / (1.0 + std::exp(-v));
-            } else if (op == "GELU") {
-              const double z = 0.7978845608028654 * (v + 0.044715 * v * v * v);
-              v = v / (1.0 + std::exp(-2.0 * z));
-            } else if (op == "EXP2") {
-              // Clamp input gently only if chain grew huge; generator keeps bounded inputs.
-              v = std::exp2(v * 0.25);
-            } else if (op == "LOG2") {
-              v = std::log2(std::fabs(v) + 1.0);
-            } else if (op == "RSQRT") {
-              v = 1.0 / std::sqrt(v * v + 0.25);
-            } else return "ERR unknown element operation";
+            if (op == "PADSLICE") v = (i >= K && i + K < N) ? xRef[i - K] : 0.0;
+            else if (op == "AFFINE") v = static_cast<double>(fa) * v + static_cast<double>(fb);
+            else if (op == "BCAST")  v += bRef[i % bLen];
+            else if (op == "RELU")   v = std::max(v, 0.0);
+            else if (op == "SILU")   v /= (1.0 + std::exp(-v));
+            else if (op == "GELU")   v /= (1.0 + std::exp(-2.0 * 0.7978845608028654 * (v + 0.044715 * v * v * v)));
+            else if (op == "EXP2")   v = std::exp2(v * 0.25);
+            else if (op == "LOG2")   v = std::log2(std::fabs(v) + 1.0);
+            else if (op == "RSQRT")  v = 1.0 / std::sqrt(v * v + 0.25);
+            else return "ERR unknown element operation";
           }
           refOut[i] = v;
         }
@@ -304,117 +231,64 @@ class MetalOracleEngine {
         if (chain != "MIN" && chain != "MAX" && chain != "ADD") return "ERR reduction kind";
         std::vector<double> xRef;
         id<MTLBuffer> bX = fillBuf(size_t(M) * N, 3, 1.5f, xRef);
-        outCount = M;
-        outIdx = 1;
-        bufs = {bX, nil};
-        refOut.resize(M);
+        outCount = M; outIdx = 1; bufs = {bX, nil}; refOut.resize(M);
         for (uint32_t r = 0; r < M; ++r) {
-          if (chain == "MAX") {
-            double acc = -INFINITY;
-            for (uint32_t c = 0; c < N; ++c) acc = std::max(acc, xRef[size_t(r) * N + c]);
-            refOut[r] = acc;
-          } else if (chain == "MIN") {
-            double acc = INFINITY;
-            for (uint32_t c = 0; c < N; ++c) acc = std::min(acc, xRef[size_t(r) * N + c]);
-            refOut[r] = acc;
-          } else {
-            double acc = 0.0;
-            for (uint32_t c = 0; c < N; ++c) acc += xRef[size_t(r) * N + c];
-            refOut[r] = acc;
+          double acc = (chain == "MAX") ? -INFINITY : (chain == "MIN") ? INFINITY : 0.0;
+          for (uint32_t c = 0; c < N; ++c) {
+            double x = xRef[size_t(r) * N + c];
+            acc = (chain == "MAX") ? std::max(acc, x) : (chain == "MIN") ? std::min(acc, x) : (acc + x);
           }
+          refOut[r] = acc;
         }
       } else if (kind == "SOFTMAX") {
         std::vector<double> xRef;
         id<MTLBuffer> bX = fillBuf(size_t(M) * N, 4, 3.0f, xRef);
-        outCount = size_t(M) * N;
-        outIdx = 1;
-        bufs = {bX, nil};
-        refOut.resize(outCount);
+        outCount = size_t(M) * N; outIdx = 1; bufs = {bX, nil}; refOut.resize(outCount);
         for (uint32_t r = 0; r < M; ++r) {
-          double mx = -INFINITY;
+          double mx = -INFINITY, sum = 0.0;
           for (uint32_t c = 0; c < N; ++c) mx = std::max(mx, xRef[size_t(r) * N + c]);
-          double sum = 0.0;
           for (uint32_t c = 0; c < N; ++c) sum += std::exp(xRef[size_t(r) * N + c] - mx);
           for (uint32_t c = 0; c < N; ++c) refOut[size_t(r) * N + c] = std::exp(xRef[size_t(r) * N + c] - mx) / sum;
         }
-      } else if (kind == "LAYERNORM") {
-        std::vector<double> xRef;
-        id<MTLBuffer> bX = fillBuf(size_t(M) * N, 5, 2.0f, xRef);
-        const float epsF = static_cast<float>(auxA);
-        outCount = size_t(M) * N;
-        outIdx = 1;
-        bufs = {bX, nil};
-        refOut.resize(outCount);
-        for (uint32_t r = 0; r < M; ++r) {
-          double mean = 0.0;
-          for (uint32_t c = 0; c < N; ++c) mean += xRef[size_t(r) * N + c];
-          mean /= double(N);
-          double var = 0.0;
-          for (uint32_t c = 0; c < N; ++c) {
-            double d = xRef[size_t(r) * N + c] - mean;
-            var += d * d;
-          }
-          var /= double(N);
-          const double invS = 1.0 / std::sqrt(var + double(epsF));
-          for (uint32_t c = 0; c < N; ++c) refOut[size_t(r) * N + c] = (xRef[size_t(r) * N + c] - mean) * invS;
-        }
-      } else if (kind == "LAYERNORM_AFFINE") {
+      } else if (kind == "LAYERNORM" || kind == "LAYERNORM_AFFINE") {
+        const bool affine = (kind == "LAYERNORM_AFFINE");
         std::vector<double> xRef, gRef, bRef;
-        id<MTLBuffer> bX = fillBuf(size_t(M) * N, 6, 2.0f, xRef);
-        id<MTLBuffer> bG = fillBuf(N, 7, 1.5f, gRef);
-        id<MTLBuffer> bB = fillBuf(N, 8, 0.5f, bRef);
+        id<MTLBuffer> bX = fillBuf(size_t(M) * N, affine ? 6 : 5, 2.0f, xRef);
+        if (affine) {
+          bufs = {bX, fillBuf(N, 7, 1.5f, gRef), fillBuf(N, 8, 0.5f, bRef), nil};
+          outIdx = 3;
+        } else {
+          bufs = {bX, nil};
+          outIdx = 1;
+        }
         const float epsF = static_cast<float>(auxA);
-        outCount = size_t(M) * N;
-        outIdx = 3;
-        bufs = {bX, bG, bB, nil};
-        refOut.resize(outCount);
+        outCount = size_t(M) * N; refOut.resize(outCount);
         for (uint32_t r = 0; r < M; ++r) {
-          double mean = 0.0;
+          double mean = 0.0, var = 0.0;
           for (uint32_t c = 0; c < N; ++c) mean += xRef[size_t(r) * N + c];
           mean /= double(N);
-          double var = 0.0;
-          for (uint32_t c = 0; c < N; ++c) {
-            double d = xRef[size_t(r) * N + c] - mean;
-            var += d * d;
-          }
-          var /= double(N);
-          const double invS = 1.0 / std::sqrt(var + double(epsF));
+          for (uint32_t c = 0; c < N; ++c) { double d = xRef[size_t(r) * N + c] - mean; var += d * d; }
+          const double invS = 1.0 / std::sqrt(var / double(N) + double(epsF));
           for (uint32_t c = 0; c < N; ++c) {
             double norm = (xRef[size_t(r) * N + c] - mean) * invS;
-            refOut[size_t(r) * N + c] = norm * gRef[c] + bRef[c];
+            refOut[size_t(r) * N + c] = affine ? (norm * gRef[c] + bRef[c]) : norm;
           }
         }
-      } else if (kind == "GEMM") {
-        const float scale = 0.5f / std::sqrt(static_cast<float>(std::max(1u, K)));
-        std::vector<double> aRef, bRef;
-        id<MTLBuffer> bA = fillBuf(size_t(M) * K, 9, scale, aRef);
-        id<MTLBuffer> bB = fillBuf(size_t(K) * N, 10, scale, bRef);
-        outCount = size_t(M) * N;
-        outIdx = 2;
-        bufs = {bA, bB, nil};
-        refOut.resize(outCount);
-        for (uint32_t r = 0; r < M; ++r) {
-          for (uint32_t c = 0; c < N; ++c) {
-            double acc = 0.0;
-            for (uint32_t k = 0; k < K; ++k) acc += aRef[size_t(r) * K + k] * bRef[size_t(k) * N + c];
-            refOut[size_t(r) * N + c] = acc;
-          }
-        }
-      } else if (kind == "GEMM_BIAS_RELU") {
+      } else if (kind == "GEMM" || kind == "GEMM_BIAS_RELU") {
+        const bool biasRelu = (kind == "GEMM_BIAS_RELU");
         const float scale = 0.5f / std::sqrt(static_cast<float>(std::max(1u, K)));
         std::vector<double> aRef, bRef, biRef;
-        id<MTLBuffer> bA = fillBuf(size_t(M) * K, 11, scale, aRef);
-        id<MTLBuffer> bB = fillBuf(size_t(K) * N, 12, scale, bRef);
-        id<MTLBuffer> bBi = fillBuf(N, 13, 0.25f, biRef);
-        outCount = size_t(M) * N;
-        outIdx = 2;
-        bufs = {bA, bB, nil, bBi};
+        id<MTLBuffer> bA = fillBuf(size_t(M) * K, biasRelu ? 11 : 9, scale, aRef);
+        id<MTLBuffer> bB = fillBuf(size_t(K) * N, biasRelu ? 12 : 10, scale, bRef);
+        outCount = size_t(M) * N; outIdx = 2;
+        if (biasRelu) bufs = {bA, bB, nil, fillBuf(N, 13, 0.25f, biRef)};
+        else bufs = {bA, bB, nil};
         refOut.resize(outCount);
         for (uint32_t r = 0; r < M; ++r) {
           for (uint32_t c = 0; c < N; ++c) {
             double acc = 0.0;
             for (uint32_t k = 0; k < K; ++k) acc += aRef[size_t(r) * K + k] * bRef[size_t(k) * N + c];
-            refOut[size_t(r) * N + c] = std::max(acc + biRef[c], 0.0);
+            refOut[size_t(r) * N + c] = biasRelu ? std::max(acc + biRef[c], 0.0) : acc;
           }
         }
       } else if (kind == "GEMV") {
@@ -422,10 +296,7 @@ class MetalOracleEngine {
         std::vector<double> wRef, xRef;
         id<MTLBuffer> bW = fillBuf(size_t(M) * K, 14, scale, wRef);
         id<MTLBuffer> bX = fillBuf(K, 15, scale, xRef);
-        outCount = M;
-        outIdx = 2;
-        bufs = {bW, bX, nil};
-        refOut.resize(M);
+        outCount = M; outIdx = 2; bufs = {bW, bX, nil}; refOut.resize(M);
         for (uint32_t r = 0; r < M; ++r) {
           double acc = 0.0;
           for (uint32_t k = 0; k < K; ++k) acc += wRef[size_t(r) * K + k] * xRef[k];
@@ -471,14 +342,13 @@ class MetalOracleEngine {
         uint64_t ulp = 0;
         if (outF16) {
           const uint16_t gotH = static_cast<const uint16_t *>([bOut1 contents])[i];
-          const uint16_t refH = f32ToF16(static_cast<float>(refD));
           gotD = static_cast<double>(f16ToF32(gotH));
-          ulp = ulpDistF16(gotH, refH);
+          ulp = ulpDistF(gotH, f32ToF16(static_cast<float>(refD)), f16ToF32);
         } else {
           const float gotF = static_cast<const float *>([bOut1 contents])[i];
-          const float refF = static_cast<float>(refD);
           gotD = static_cast<double>(gotF);
-          ulp = ulpDistF32(gotF, refF);
+          ulp = ulpDistF(std::bit_cast<uint32_t>(gotF), std::bit_cast<uint32_t>(static_cast<float>(refD)),
+                         [](uint32_t u) { return std::bit_cast<float>(u); });
         }
         if (!std::isfinite(gotD) || !std::isfinite(refD)) {
           nanInfCount += 1;
@@ -512,13 +382,10 @@ class MetalOracleEngine {
       if (minPsoThreads_ == 0 || th < minPsoThreads_) minPsoThreads_ = th;
       if (tm > maxTgMem_) maxTgMem_ = tm;
       if (nanInfCount == 0) {
-        if (outF16) {
-          if (maxUlp > maxF16Ulp_) maxF16Ulp_ = maxUlp;
-          if (maxAbsErr > maxF16Abs_) maxF16Abs_ = maxAbsErr;
-        } else {
-          if (maxUlp > maxF32Ulp_) maxF32Ulp_ = maxUlp;
-          if (maxAbsErr > maxF32Abs_) maxF32Abs_ = maxAbsErr;
-        }
+        auto &u = outF16 ? maxF16Ulp_ : maxF32Ulp_;
+        auto &a = outF16 ? maxF16Abs_ : maxF32Abs_;
+        u = std::max(u, maxUlp);
+        a = std::max(a, maxAbsErr);
       }
 
       std::ostringstream os;
@@ -537,7 +404,6 @@ class MetalOracleEngine {
     std::ostringstream os;
     os << "STATS device=\"" << devName << "\""
        << " tensor_runs=" << tensorRuns_
-       << " decide_runs=" << decideRuns_
        << " elems_verified=" << totalElems_
        << " pso_compiled=" << psoCompiled_
        << " pso_hits=" << psoHits_
@@ -556,7 +422,6 @@ class MetalOracleEngine {
   id<MTLCommandQueue> queue_ = nil;
   std::unordered_map<std::string, CompileRec> cache_;
   uint64_t tensorRuns_ = 0;
-  uint64_t decideRuns_ = 0;
   uint64_t totalElems_ = 0;
   uint64_t psoCompiled_ = 0;
   uint64_t psoHits_ = 0;
@@ -611,19 +476,6 @@ int main(int argc, char **argv) try {
     }
     if (cmd == "STATS") {
       std::cout << engine.statsLine() << "\n" << std::flush;
-      continue;
-    }
-    if (cmd == "DECIDE") {
-      std::string fnName;
-      uint32_t domainN = 0, pts = 8, tg = 256;
-      size_t srcBytes = 0;
-      if (!(iss >> fnName >> domainN >> pts >> tg >> srcBytes) || !iss.eof()) return 1;
-      std::string src;
-      if (!readExactBytes(srcBytes, src)) {
-        std::cout << "ERR truncated DECIDE shader payload\n" << std::flush;
-        return 1;
-      }
-      std::cout << engine.runDecide(fnName, domainN, pts, tg, src) << "\n" << std::flush;
       continue;
     }
     if (cmd == "TENSOR") {

@@ -17,8 +17,8 @@ import UOp.Module
 import UOp.Op
 import UOp.Typed
 import UOp.Types
-import public UOp.Pass.Inline.Util
-import UOp.Pass.Inline.Graph
+import public UOp.Pass.Graph
+import UOp.Pass.Graph
 import public UOp.Pass.STTables
 
 %hide Prelude.(>>)

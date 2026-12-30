@@ -1,20 +1,74 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
 
-//! A descriptor has one offset and one buffer. Switching from a read
-//! to a write returns read-ahead via lseek. On duplex pipes the offsets
-//! are independent, so a direct write leaves unread bytes untouched.
-
 use super::{
-    BUFFER_SIZE, Gathered, Slot, fail, memory, output,
+    BUFFER_SIZE, Gathered, Slot, Str, end, fail, memory,
     platform::{self, OpenFile},
-    slot,
+    slot, strings,
 };
 use core::{
     mem::{self, MaybeUninit},
     ptr,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering, compiler_fence},
 };
+
+static mut OUTPUT: [u8; BUFFER_SIZE] = [0; BUFFER_SIZE];
+static PENDING: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn check_pipe(sent: Result<(), i32>) {
+    if sent == Err(libc::EPIPE) { end::piped(); }
+}
+
+pub(crate) unsafe fn write_pending() -> Result<(), i32> {
+    let n = PENDING.load(Ordering::Relaxed);
+    PENDING.store(0, Ordering::Relaxed);
+    compiler_fence(Ordering::SeqCst);
+    unsafe { platform::write_all(libc::STDOUT_FILENO, (&raw const OUTPUT).cast(), n) }
+}
+
+unsafe fn write_stdout(p: *const u8, n: usize) -> Result<(), i32> {
+    let mut at = PENDING.load(Ordering::Relaxed);
+    if n > BUFFER_SIZE - at {
+        unsafe { write_pending()? };
+        if n >= BUFFER_SIZE { return unsafe { platform::write_all(libc::STDOUT_FILENO, p, n) }; }
+        at = 0;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(p, (&raw mut OUTPUT).cast::<u8>().add(at), n);
+        output_written(n);
+    }
+    Ok(())
+}
+
+pub(super) unsafe fn flush_output() { let _ = unsafe { Stream::Output.flush() }; }
+
+pub(crate) unsafe fn output_room(n: usize) -> *mut u8 {
+    let at = PENDING.load(Ordering::Relaxed);
+    let start = (&raw mut OUTPUT).cast::<u8>();
+    if n <= BUFFER_SIZE - at { return unsafe { start.add(at) }; }
+    unsafe { flush_output(); }
+    start
+}
+
+pub(crate) unsafe fn output_written(n: usize) {
+    let length = PENDING.load(Ordering::Relaxed) + n;
+    compiler_fence(Ordering::Release);
+    PENDING.store(length, Ordering::Relaxed);
+}
+
+pub(crate) unsafe fn put_output(p: *const u8, n: usize) {
+    let _ = unsafe { Stream::Output.write(p, n) };
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn idris_rt_io_put_str(s: *const Str) {
+    unsafe { put_output(Str::data(s), (*s).bytes) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn idris_rt_io_put_char(c: i32) {
+    unsafe { output_written(strings::encode(c, output_room(4))) }
+}
 
 struct State {
     file: OpenFile,
@@ -27,27 +81,13 @@ struct State {
 
 impl State {
     const fn new(file: OpenFile) -> Self {
-        Self {
-            file,
-            writing: false,
-            ended: false,
-            failed: false,
-            pos: 0,
-            len: 0,
-        }
+        Self { file, writing: false, ended: false, failed: false, pos: 0, len: 0 }
     }
 }
 
-pub(super) struct Channel {
-    state: State,
-    data: MaybeUninit<[u8; BUFFER_SIZE]>,
-}
+pub(super) struct Channel { state: State, data: MaybeUninit<[u8; BUFFER_SIZE]> }
 
-static mut INPUT: Channel = Channel {
-    state: State::new(OpenFile::STDIN),
-    data: MaybeUninit::uninit(),
-};
-
+static mut INPUT: Channel = Channel { state: State::new(OpenFile::STDIN), data: MaybeUninit::uninit() };
 static OUTPUT_FAILED: AtomicBool = AtomicBool::new(false);
 static ERROR_FAILED: AtomicBool = AtomicBool::new(false);
 
@@ -59,11 +99,7 @@ impl Channel {
             channel
         }
     }
-
-    pub(super) fn is_pipe(&self) -> bool {
-        self.state.file.is_pipe()
-    }
-
+    pub(super) fn is_pipe(&self) -> bool { self.state.file.is_pipe() }
     pub(super) unsafe fn close(channel: *mut Self) -> Result<i32, i32> {
         unsafe {
             let result = (*channel).send_pending();
@@ -72,34 +108,20 @@ impl Channel {
             result.and(file.close())
         }
     }
-
-    fn data(&mut self) -> *mut u8 {
-        self.data.as_mut_ptr().cast()
-    }
-
-    fn unread(&self) -> usize {
-        if self.state.writing {
-            0
-        } else {
-            self.state.len - self.state.pos
-        }
-    }
+    fn data(&mut self) -> *mut u8 { self.data.as_mut_ptr().cast() }
+    fn unread(&self) -> usize { if self.state.writing { 0 } else { self.state.len - self.state.pos } }
 
     fn send_pending(&mut self) -> Result<(), i32> {
-        if !self.state.writing || self.state.len == 0 {
-            return Ok(());
-        }
+        if !self.state.writing || self.state.len == 0 { return Ok(()); }
         let n = mem::take(&mut self.state.len);
         unsafe { platform::write_all(self.state.file.fd, self.data(), n) }
     }
 
     unsafe fn write(&mut self, p: *const u8, n: usize) -> Result<(), i32> {
-        if !self.state.file.access.writes() {
-            return Err(libc::EBADF);
-        }
+        if !self.state.file.access.writes() { return Err(libc::EBADF); }
         if !self.state.writing {
             let ahead = self.unread();
-            if ahead != 0 && !platform::seek_back(self.state.file.fd, ahead) {
+            if ahead != 0 && unsafe { libc::lseek(self.state.file.fd, -(ahead as i64), libc::SEEK_CUR) } == -1 {
                 return unsafe { platform::write_all(self.state.file.fd, p, n) };
             }
             self.state.writing = true;
@@ -108,29 +130,17 @@ impl Channel {
         }
         if n > BUFFER_SIZE - self.state.len {
             self.send_pending()?;
-            if n >= BUFFER_SIZE {
-                return unsafe { platform::write_all(self.state.file.fd, p, n) };
-            }
+            if n >= BUFFER_SIZE { return unsafe { platform::write_all(self.state.file.fd, p, n) }; }
         }
-        unsafe {
-            ptr::copy_nonoverlapping(p, self.data().add(self.state.len), n);
-        }
+        unsafe { ptr::copy_nonoverlapping(p, self.data().add(self.state.len), n); }
         self.state.len += n;
         Ok(())
     }
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Stream {
-    Channel(*mut Channel),
-    Output,
-    Error,
-    Closed,
-}
+pub(super) enum Stream { Channel(*mut Channel), Output, Error, Closed }
 
-// All calls on a Stream finish before its handle can be closed or
-// reassigned. Never retain a reference to a channel across a flush which
-// may end the program and release the whole table.
 impl Stream {
     pub(super) unsafe fn of(handle: i64) -> Self {
         match unsafe { slot(handle) } {
@@ -138,10 +148,7 @@ impl Stream {
             Slot::Output => Self::Output,
             Slot::Error => Self::Error,
             Slot::File(p) => Self::Channel(p),
-            _ => {
-                fail(libc::EBADF);
-                Self::Closed
-            }
+            _ => { fail(libc::EBADF); Self::Closed }
         }
     }
 
@@ -164,18 +171,12 @@ impl Stream {
     }
 
     pub(super) unsafe fn ended(self) -> bool {
-        if let Self::Channel(c) = self {
-            unsafe { (*c).state.ended }
-        } else {
-            false
-        }
+        matches!(self, Self::Channel(c) if unsafe { (*c).state.ended })
     }
 
     unsafe fn failure(self, code: i32) {
         match self {
-            Self::Channel(c) => unsafe {
-                (*c).state.failed = true;
-            },
+            Self::Channel(c) => unsafe { (*c).state.failed = true; },
             Self::Output => OUTPUT_FAILED.store(true, Ordering::Relaxed),
             Self::Error => ERROR_FAILED.store(true, Ordering::Relaxed),
             Self::Closed => {}
@@ -185,14 +186,8 @@ impl Stream {
 
     unsafe fn sent(self, result: Result<(), i32>) -> bool {
         if let Err(code) = result {
-            // A child may stop reading early. Keep its failure on this
-            // stream so the caller can still wait for the child's status.
-            if !matches!(self, Self::Channel(c) if unsafe { (*c).is_pipe() }) {
-                output::check_pipe(result);
-            }
-            unsafe {
-                self.failure(code);
-            }
+            if !matches!(self, Self::Channel(c) if unsafe { (*c).is_pipe() }) { check_pipe(result); }
+            unsafe { self.failure(code); }
             return false;
         }
         true
@@ -202,7 +197,7 @@ impl Stream {
         unsafe {
             match self {
                 Self::Channel(c) => self.sent((*c).send_pending()),
-                Self::Output => self.sent(output::write_pending()),
+                Self::Output => self.sent(write_pending()),
                 Self::Error => true,
                 Self::Closed => false,
             }
@@ -213,11 +208,8 @@ impl Stream {
         unsafe {
             match self {
                 Self::Channel(c) => self.sent((*c).write(p, n)),
-                Self::Output => self.sent(output::write(p, n)),
-                Self::Error => {
-                    output::flush();
-                    self.sent(platform::write_all(libc::STDERR_FILENO, p, n))
-                }
+                Self::Output => self.sent(write_stdout(p, n)),
+                Self::Error => { flush_output(); self.sent(platform::write_all(libc::STDERR_FILENO, p, n)) }
                 Self::Closed => false,
             }
         }
@@ -235,18 +227,10 @@ impl Stream {
 
     unsafe fn prepare(self) -> Result<*mut Channel, ()> {
         unsafe {
-            let Self::Channel(c) = self else {
-                fail(libc::EBADF);
-                return Err(());
-            };
-            if !(*c).state.file.access.reads() {
-                self.failure(libc::EBADF);
-                return Err(());
-            }
-            if !self.flush() {
-                return Err(());
-            }
-            output::flush();
+            let Self::Channel(c) = self else { fail(libc::EBADF); return Err(()); };
+            if !(*c).state.file.access.reads() { self.failure(libc::EBADF); return Err(()); }
+            if !self.flush() { return Err(()); }
+            flush_output();
             (*c).state.writing = false;
             (*c).state.pos = 0;
             (*c).state.len = 0;
@@ -257,19 +241,12 @@ impl Stream {
     unsafe fn receive(c: *mut Channel, p: *mut u8, n: usize) -> Result<usize, ()> {
         unsafe {
             match platform::read_some((*c).state.file.fd, p, n) {
-                Ok(n) => {
-                    (*c).state.ended = n == 0;
-                    Ok(n)
-                }
-                Err(e) => {
-                    Self::Channel(c).failure(e);
-                    Err(())
-                }
+                Ok(n) => { (*c).state.ended = n == 0; Ok(n) }
+                Err(e) => { Self::Channel(c).failure(e); Err(()) }
             }
         }
     }
 
-    // The returned span belongs to this channel until the next fill.
     pub(super) unsafe fn held(self) -> Result<(*const u8, usize), ()> {
         unsafe {
             let c = match self {
@@ -285,19 +262,13 @@ impl Stream {
     }
 
     pub(super) unsafe fn consume(self, n: usize) {
-        if let Self::Channel(c) = self {
-            unsafe {
-                (*c).state.pos += n;
-            }
-        }
+        if let Self::Channel(c) = self { unsafe { (*c).state.pos += n; } }
     }
 
     pub(super) unsafe fn byte(self) -> Option<u8> {
         unsafe {
             let (p, n) = self.held().ok()?;
-            if n == 0 {
-                return None;
-            }
+            if n == 0 { return None; }
             let byte = *p;
             self.consume(1);
             Some(byte)
@@ -309,7 +280,7 @@ impl Stream {
         unsafe {
             while got < n {
                 let left = n - got;
-                if left >= BUFFER_SIZE && !matches!(self,Self::Channel(c) if (*c).unread() != 0) {
+                if left >= BUFFER_SIZE && !matches!(self, Self::Channel(c) if (*c).unread() != 0) {
                     let Ok(c) = self.prepare() else { break };
                     while got < n {
                         match Self::receive(c, p.add(got), n - got) {
@@ -319,12 +290,8 @@ impl Stream {
                     }
                     break;
                 }
-                let Ok((bytes, available)) = self.held() else {
-                    break;
-                };
-                if available == 0 {
-                    break;
-                }
+                let Ok((bytes, available)) = self.held() else { break };
+                if available == 0 { break; }
                 let step = left.min(available);
                 ptr::copy_nonoverlapping(bytes, p.add(got), step);
                 self.consume(step);
@@ -334,57 +301,27 @@ impl Stream {
         got
     }
 
-    // A complete line in the current fill never needs a temporary copy.
-    // Skipping consumes the same spans but allocates nothing.
-    pub(super) unsafe fn line<T>(
-        self,
-        skip: bool,
-        take: impl FnOnce(*const u8, usize, Ending) -> T,
-    ) -> T {
+    pub(super) unsafe fn line<T>(self, skip: bool, take: impl FnOnce(*const u8, usize, Ending) -> T) -> T {
         let mut collected = Gathered::new();
         loop {
             unsafe {
                 let chunk = self.held();
                 let Ok((p, n @ 1..)) = chunk else {
-                    let p = if collected.len == 0 {
-                        b"".as_ptr()
-                    } else {
-                        collected.data
-                    };
-                    return take(
-                        p,
-                        collected.len,
-                        if chunk.is_err() {
-                            Ending::Failed
-                        } else {
-                            Ending::Eof
-                        },
-                    );
+                    let p = if collected.len == 0 { b"".as_ptr() } else { collected.data };
+                    return take(p, collected.len, if chunk.is_err() { Ending::Failed } else { Ending::Eof });
                 };
                 let lf = libc::memchr(p.cast(), b'\n' as i32, n).cast::<u8>();
-                let width = if lf.is_null() {
-                    n
-                } else {
-                    lf.offset_from_unsigned(p) + 1
-                };
+                let width = if lf.is_null() { n } else { lf.offset_from_unsigned(p) + 1 };
                 self.consume(width);
-                if !lf.is_null() && collected.len == 0 {
-                    return take(p, width, Ending::Line);
-                }
+                if !lf.is_null() && collected.len == 0 { return take(p, width, Ending::Line); }
                 if !skip {
                     ptr::copy_nonoverlapping(p, collected.room(width), width);
                     collected.len += width;
                 }
-                if !lf.is_null() {
-                    return take(collected.data, collected.len, Ending::Line);
-                }
+                if !lf.is_null() { return take(collected.data, collected.len, Ending::Line); }
             }
         }
     }
 }
 
-pub(super) enum Ending {
-    Line,
-    Eof,
-    Failed,
-}
+pub(super) enum Ending { Line, Eof, Failed }

@@ -28,7 +28,8 @@ retrying nos fc env ty elab = MkDelayedElab $ \queue, publish => do
   est <- get EST
   withNoSolveGuard nos $
     catch (do (tm, _) <- elab queue (gnf env ty)
-              publish (mkConstant fc env tm)
+              let (closedTm, amb) = mkConstantCount fc env tm
+              publish amb closedTm
               pure (put EST est))
           (\err => put EST est *> throw err)
 
@@ -327,9 +328,9 @@ retryDelayed' keep p fs undos acc (d@(_, i, hints, elab) :: ds)
              put DLY (the DelayedElabs [])
              oldHints <- localHints <$> get Ctxt
              update Ctxt { localHints := hints }
-             undoEst <- catch (runDelayedElab elab $ \tm => do
+             undoEst <- catch (runDelayedElab elab $ \amb, tm => do
                                  update Ctxt { localHints := oldHints }
-                                 True <- publishDelayedSolution (getLoc tm) i tm
+                                 True <- publishDelayedSolution (getLoc tm) i amb tm
                                    | False => throw (GenericMsg (getLoc tm) "Rejected delayed hole solution")
                                  logTerm "elab.update" 5 ("Resolved delayed hole " ++ show i) tm
                                  logTermNF "elab.update" 5 ("Resolved delayed hole NF " ++ show i) Env.empty tm)

@@ -70,9 +70,6 @@ core =
   , ("Value", 0, 3)
   , ("Eval", 3, 43)
   , ("Props", 0, 0)
-  , ("Proofs", 1, 27)
-  , ("LowerProofs", 0, 2)
-  , ("WireProofs", 1, 3)
   , ("TargetProofs", 10, 48)
   ]
 
@@ -85,7 +82,7 @@ source layer name = "compiler/uop/" ++ layer ++ "/UOp/" ++ name ++ ".idr"
 
 -- Match the imported module itself, before any local alias.
 entries : List String
-entries = map ("UOp.Pass." ++) ["Pipeline", "Layout", "STTables", "Inline.Util", "Inline.Graph",
+entries = map ("UOp.Pass." ++) ["Pipeline", "Layout", "STTables", "Graph",
                                "Tail.Loop", "FrameCycles", "Rewrite.Pure"]
 
 privatePass : String -> Bool
@@ -101,9 +98,9 @@ privateImport _ = False
 graphs : List (String, Nat)
 graphs =
   [ ("ArraysFuse", 1), ("Borrow", 2), ("Counted", 1), ("Dce", 2), ("Defunc", 1), ("Defunc/Collect", 1)
-  , ("Defunc/Graph", 2), ("Defunc/Lift", 4), ("ExpandReuse/Ledger", 1), ("Fold/Worker", 1)
-  , ("FrameCycles", 1), ("Inline", 1), ("Inline/Joins", 1), ("Inline/Caf", 1), ("Inline/Clone", 1), ("Inline/Env", 2), ("Inline/Fold", 1)
-  , ("Inline/Graph", 4), ("Inline/Memo", 1), ("Inline/Util", 1), ("Perceus", 2), ("Pipeline", 2), ("Rewrite", 1)
+  , ("Defunc/Graph", 2), ("Defunc/Lift", 4), ("ExpandReuse/Ledger", 1), ("Fold/Plan", 1)
+  , ("FrameCycles", 1), ("Graph", 5), ("Inline", 1), ("Inline/Caf", 1), ("Inline/Rules", 1)
+  , ("Inline/Specialize", 4), ("Perceus", 2), ("Pipeline", 2), ("Rewrite", 1)
   , ("Rewrite/Pure", 2), ("StaticPromote", 1), ("StrWriter", 1), ("Sweep", 1)
   , ("Tail", 2), ("Tail/Loop", 2) ]
 
@@ -117,8 +114,7 @@ results (l :: ls) = if not (isPrefixOf "export" l || isPrefixOf "public export" 
 
 -- These test-only clients probe internal stages or share evaluator fixtures.
 clients : List String
-clients = map (source "checks") ["Main", "Schedule/Test", "DecideTest", "Pass/Pipeline/Steps",
-                      "Pass/Test/Rewrite", "Pass/Test/Inline", "Pass/Test/Pipeline"]
+clients = map (source "checks") ["Main", "Pass/Pipeline/Steps"]
 
 checkPass : String -> List (Nat, String) -> List Breach
 checkPass path code =
@@ -147,8 +143,7 @@ family name path =
   (elem name ["Arena", "Op"] && isPrefixOf ("compiler/uop/kernel/UOp/" ++ name ++ "/") path)
   where
     layer : String
-    layer = if elem name ["Codec", "Eval", "Proofs", "WireProofs"] then "pipeline"
-            else if name == "LowerProofs" then "checks" else "kernel"
+    layer = if elem name ["Codec", "Eval"] then "pipeline" else "kernel"
 
 record Census where
   constructor Counted

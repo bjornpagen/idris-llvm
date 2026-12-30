@@ -28,7 +28,6 @@ import UOp.Schedule.Spec
 import UOp.TargetProofs
 import UOp.Types
 import UOp.Wire
-import UOp.WireProofs
 
 %default total
 
@@ -172,19 +171,12 @@ encodeConstructionClaim (Just (spec, Right (ProductClaim (d, seed, r, c)))) =
 encodeConstructionClaim (Just (spec, Right (ArrayClaim r c))) =
   3 :: encodeConstruction spec ++ encodeId r ++ encodeId c
 
-public export
-discharge : CarrierOutcome -> List Bits8
-discharge use =
-  let home = (carrierOrigin use).occFn
-      bs = carrierBytes use
-  in encodeId home ++ encodeNat (length bs) ++ bs
-
 encodeKernelSite : KernelSite -> List Bits8
 encodeKernelSite s = encodeLoc s.loc ++ encodeNat s.ordinal ++ encodeProducer s.producer
 
 -- Version the claim independently of `UIRM 19`. Seven length-framed sections
--- separate closure, normalized carrier + kernel site, mandatory equations,
--- physical layout, numerical mode, effects/providers, and process grant.
+-- separate closure, kernel site, optimization flag, physical layout,
+-- numerical mode, effects/providers, and process grant.
 public export
 claimSections : (hw : HwTarget) -> SourceGraph hw imports -> ClaimSections
 claimSections hw src =
@@ -198,8 +190,8 @@ claimSections hw src =
       closureSec =
         encodeList encodeProducer facts.producers ++ encodeString (normalizeOrigin src.origin) ++
         encodeString run.programName ++ encodeRoots src.input.mod.roots
-      carrierSec = encodeList discharge facts.uses ++ encodeMaybe encodeKernelSite facts.kernelOrigin
-      equationsSec = encodeBool run.improve ++ encodeList encodeString run.rules
+      carrierSec = encodeMaybe encodeKernelSite facts.kernelOrigin
+      equationsSec = encodeBool run.improve
       layoutSec =
         concreteTargetCode t :: maybe [] (\p => [gpuProfileCode p]) (executionProfile t) ++
         encodeNat run.units ++ encodeBool run.debug ++ encodeBool run.thin ++ output run.artifact
@@ -243,12 +235,6 @@ requestBytes : (hw : HwTarget) -> SourceGraph hw imports -> List Bits8
 requestBytes hw src = encodeRequestHeader hw src ++ encodeListElems encodeFnBody src.input.mod.fns
 
 public export
-CanonicalCapture : (hw : HwTarget) -> SourceGraph hw imports -> Type
-CanonicalCapture hw src =
-  let m = src.input.mod in
-  (requestBytes hw src = claim hw src ++ encodeModule m, decodeModule (encodeModule m) = Right m)
-
-public export
 foldChunksM : Monad f => (a -> List Bits8) -> (acc -> List Bits8 -> f acc) -> acc -> List a -> f acc
 foldChunksM _ _ acc [] = pure acc
 foldChunksM enc step acc (x :: xs) =
@@ -283,53 +269,6 @@ export
 requestByteLength : (hw : HwTarget) -> SourceGraph hw imports -> Nat
 requestByteLength = foldRequestChunks (\acc, chunk => acc + length chunk) 0
 
-0 lengthAppend : (xs, ys : List a) -> length (xs ++ ys) = length xs + length ys
-lengthAppend [] _ = Refl
-lengthAppend (_ :: xs) ys = cong S (lengthAppend xs ys)
-
--- Both consumers respect concatenation. Prove the traversal once without
--- expanding the body codec or allocating a second list of chunks.
-0 foldMeasure : (enc : a -> List Bits8) -> (step : t -> List Bits8 -> t) ->
-                (0 done : (z : t) -> step z [] = z) ->
-                (0 split : (z : t) -> (xs, ys : List Bits8) -> step z (xs ++ ys) = step (step z xs) ys) ->
-                (z : t) -> (xs : List a) ->
-                runIdentity (foldChunksM {f=Identity} enc (\v, bs => Id (step v bs)) z xs) =
-                step z (encodeListElems enc xs)
-foldMeasure _ _ done _ z [] = sym (done z)
-foldMeasure enc step done split z (x :: xs) =
-  trans (foldMeasure enc step done split (step z (enc x)) xs)
-        (sym (split z (enc x) (encodeListElems enc xs)))
-
-export
-0 foldRequestConcat : (hw : HwTarget) -> (src : SourceGraph hw imports) ->
-                      foldRequestChunks (++) [] hw src = requestBytes hw src
-foldRequestConcat hw src = foldMeasure encodeFnBody (++) appendNilRightNeutral appendAssociative
-                                      (encodeRequestHeader hw src) src.input.mod.fns
-
-export
-0 foldRequestCanonical : (hw : HwTarget) -> (src : SourceGraph hw imports) ->
-                         CanonicalCapture hw src ->
-                         foldRequestChunks (++) [] hw src = claim hw src ++ encodeModule src.input.mod
-foldRequestCanonical hw src (eq, _) = trans (foldRequestConcat hw src) eq
-
-export
-0 requestByteLengthExact : (hw : HwTarget) -> (src : SourceGraph hw imports) ->
-                           requestByteLength hw src = length (requestBytes hw src)
-requestByteLengthExact hw src =
-  trans (foldMeasure encodeFnBody (\n, bs => n + length bs) plusZeroRightNeutral split
-                     (length (encodeRequestHeader hw src)) src.input.mod.fns)
-        (sym (lengthAppend (encodeRequestHeader hw src) (encodeListElems encodeFnBody src.input.mod.fns)))
-  where
-    0 split : (n : Nat) -> (xs, ys : List Bits8) -> n + length (xs ++ ys) = (n + length xs) + length ys
-    split n xs ys = trans (cong (n +) (lengthAppend xs ys)) (plusAssociative n (length xs) (length ys))
-
-export
-0 requestByteLengthCanonical : (hw : HwTarget) -> (src : SourceGraph hw imports) ->
-                               CanonicalCapture hw src ->
-                               requestByteLength hw src = length (claim hw src ++ encodeModule src.input.mod)
-requestByteLengthCanonical hw src (eq, _) =
-  trans (requestByteLengthExact hw src) (cong length eq)
-
 ||| Parsed kernel dispatch order from `UIRQ 22` Section 4.
 public export
 data CheckedKernelOrder
@@ -363,10 +302,8 @@ record CheckedLayoutSection where
 public export
 record CheckedClaimSections where
   constructor MkCheckedClaimSections
-  discharges    : List (FnId, List Bits8)
   hasKernelSite : Bool
   improve       : Bool
-  rules         : List String
   layout        : CheckedLayoutSection
   checked       : Bool
   kernelFp      : Maybe FpContract
@@ -465,33 +402,11 @@ readClosureRoots sec = do
   (roots, []) <- mapFst ErrRequestWire (decodeRoots r3) | _ => Left (ErrMalformedRequestSection 1)
   Right roots
 
+export
 checkPlacements : UIRModule -> Either RequestError ()
 checkPlacements m = case find (\f => fastHasPrefix "idris_batch_" f.fnName || fastHasPrefix "idris_at_home_" f.fnName) m.fns of
   Just f => Left (ErrUnboundPlacement f.fnName)
   Nothing => Right ()
-
-public export
-readDischarge : List Bits8 -> Either RequestError ((FnId, List Bits8), List Bits8)
-readDischarge bs = case mapFst ErrRequestWire (decodeId bs) of
-  Left err => Left err
-  Right (fn, r1) => case readFramed 2 r1 of
-    Left err => Left err
-    Right (payload, rest) => Right ((fn, payload), rest)
-
-public export
-readDischargesGo : Nat -> List Bits8 -> Either RequestError (List (FnId, List Bits8), List Bits8)
-readDischargesGo Z r = Right ([], r)
-readDischargesGo (S k) r = case readDischarge r of
-  Left err => Left err
-  Right (item, r1) => case readDischargesGo k r1 of
-    Left err => Left err
-    Right (items, r2) => Right (item :: items, r2)
-
-public export
-readDischarges : List Bits8 -> Either RequestError (List (FnId, List Bits8), List Bits8)
-readDischarges bs = case mapFst ErrRequestWire (decodeNat bs) of
-  Left err => Left err
-  Right (n, r0) => readDischargesGo n r0
 
 readByte4 : List Bits8 -> Either RequestError (Bits8, List Bits8)
 readByte4 (b :: rest) = Right (b, rest)
@@ -678,11 +593,9 @@ parseLayoutSection bs = do
 
 parseClaimSections : ClaimSections -> Either RequestError CheckedClaimSections
 parseClaimSections secs = do
-  (dischs, cr1) <- readDischarges secs.carrier
-  (mSite, crEnd) <- mapFst ErrRequestWire (decodeMaybe readKernelSite cr1)
+  (mSite, crEnd) <- mapFst ErrRequestWire (decodeMaybe readKernelSite secs.carrier)
   unless (null crEnd) (Left (ErrMalformedRequestSection 2))
-  (imp, eq1) <- mapFst ErrRequestWire (decodeBool secs.equations)
-  (rules, eqEnd) <- mapFst ErrRequestWire (decodeList decodeString eq1)
+  (imp, eqEnd) <- mapFst ErrRequestWire (decodeBool secs.equations)
   unless (null eqEnd) (Left (ErrMalformedRequestSection 3))
   lay <- parseLayoutSection secs.layout
   (chk, num1) <- mapFst ErrRequestWire (decodeBool secs.numeric)
@@ -699,7 +612,7 @@ parseClaimSections secs = do
   unless (null effEnd) (Left (ErrMalformedRequestSection 6))
   (gr, grEnd) <- mapFst ErrRequestWire (decodeMaybe decodeNat secs.grant)
   unless (null grEnd) (Left (ErrMalformedRequestSection 7))
-  Right (MkCheckedClaimSections dischs (maybe False (const True) mSite) imp rules lay chk kFp effs gr)
+  Right (MkCheckedClaimSections (maybe False (const True) mSite) imp lay chk kFp effs gr)
 
 ||| Validate and inspect a `UIRQ 22` byte stream without minting any executable
 ||| graph. Refuses `UIRQ <= 21`, truncated/reordered section frames, malformed
@@ -727,187 +640,3 @@ decodeRequestEnvelope bytes = do
   link <- mapFst ErrRequestVerify (inspectPreDefunc decoded)
   let verified = maybe (VerifiedRustHost decoded) VerifiedNoRust link
   Right (MkRequestEnvelope requestVersion secs.abi claimRoots claims claims.grant secs.grant decoded verified bodyBytes)
-
-0 pushed : (as : List Bits8) -> {0 bs, tail, all : List Bits8} -> bs ++ tail = all -> (as ++ bs) ++ tail = as ++ all
-pushed as {bs} {tail} same = trans (sym (appendAssociative as bs tail)) (cong (as ++) same)
-
-export
-captureProof : (hw : HwTarget) -> (src : SourceGraph hw imports) -> Either RequestError (Proven (CanonicalCapture hw src))
-captureProof hw src = do
-  checkPlacements src.input.mod
-  traverse_ (\s => mapFst ErrRequestWire (const () <$> wireStringRoundtrip s))
-    (normalizeOrigin src.origin :: src.intent.programName :: src.intent.rules ++ src.intent.providers ++ map fst src.interpretation.producers)
-  Because body <- mapFst ErrRequestWire (wireModuleRoundtrip src.input.mod)
-  Right (Because (pushed (claim hw src) {bs = encodeModuleHeader src.input.mod []} $
-    cong (uirModMagic ++) $ pushed (encodeRoots src.input.mod.roots) $
-    pushed (encodeList encodeSumDecl src.input.mod.sums) $ pushed (encodeList encodeClosSig src.input.mod.closures) $
-    pushed (encodeNat (length src.input.mod.fns)) Refl, body))
-
--- 100% erased receipt non-borrowing theorems over the exact `UIRQ 22` bytes.
-0 splitAtAppend : (xs, ys : List a) -> splitAt (length xs) (xs ++ ys) = (xs, ys)
-splitAtAppend [] _ = Refl
-splitAtAppend (x :: xs) ys = rewrite splitAtAppend xs ys in Refl
-
-0 readFramedRoundtrip : (tag : Bits8) -> (body, rest : List Bits8) ->
-                        readFramed tag (encodeNat (length body) ++ (body ++ rest)) = Right (body, rest)
-readFramedRoundtrip tag body rest =
-  rewrite decodeNatLaw (length body) (body ++ rest) in
-  rewrite splitAtAppend body rest in
-  rewrite natEqSelf (length body) in Refl
-
-0 readSectionRoundtrip : (tag : Bits8) -> (0 tagSelf : (tag == tag) = True) -> (body, rest : List Bits8) ->
-                         readSection tag (frameSection tag body ++ rest) = Right (body, rest)
-readSectionRoundtrip tag tagSelf body rest =
-  rewrite tagSelf in
-  rewrite sym (appendAssociative (encodeNat (length body)) body rest) in
-  readFramedRoundtrip tag body rest
-
-0 readAbiRoundtrip : (abi : Maybe (List Bits8)) -> (rest : List Bits8) ->
-                     readAbi (encodeAbi abi ++ rest) = Right (abi, rest)
-readAbiRoundtrip Nothing _ = Refl
-readAbiRoundtrip (Just api) rest =
-  rewrite sym (appendAssociative (encodeNat (length api)) api rest) in
-  rewrite readFramedRoundtrip 0 api rest in Refl
-
-0 frameAppend : (xs, ys, rest : List Bits8) -> (xs ++ ys) ++ rest = xs ++ (ys ++ rest)
-frameAppend xs ys rest = sym (appendAssociative xs ys rest)
-
-0 readAnother : (tag : Bits8) -> (0 ok : (tag == tag) = True) -> (body, more, rest : List Bits8) ->
-                readSection tag ((frameSection tag body ++ more) ++ rest) = Right (body, more ++ rest)
-readAnother tag ok body more rest =
-  trans (cong (readSection tag) (frameAppend (frameSection tag body) more rest))
-        (readSectionRoundtrip tag ok body (more ++ rest))
-
-0 readClaimPrefixRoundtrip : (s : ClaimSections) -> (rest : List Bits8) ->
-                             readClaimPrefix (encodeClaimSections s ++ rest) = Right (s, rest)
-readClaimPrefixRoundtrip (MkClaimSections abi c1 c2 c3 c4 c5 c6 c7) rest =
-  trans (cong (\bytes => readClaimPrefix (uirReqMagic ++ bytes)) (frameAppend (encodeAbi abi) (frameSection 1 c1 ++ (frameSection 2 c2 ++ (frameSection 3 c3 ++ (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7))))))) rest)) $
-     rewrite readAbiRoundtrip abi ((frameSection 1 c1 ++ (frameSection 2 c2 ++ (frameSection 3 c3 ++ (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7))))))) ++ rest) in
-     rewrite readAnother 1 Refl c1 (frameSection 2 c2 ++ (frameSection 3 c3 ++ (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7)))))) rest in
-     rewrite readAnother 2 Refl c2 (frameSection 3 c3 ++ (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7))))) rest in
-     rewrite readAnother 3 Refl c3 (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7)))) rest in
-     rewrite readAnother 4 Refl c4 (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7))) rest in
-     rewrite readAnother 5 Refl c5 (frameSection 6 c6 ++ (frameSection 7 c7)) rest in
-     rewrite readAnother 6 Refl c6 (frameSection 7 c7) rest in
-     rewrite readSectionRoundtrip 7 Refl c7 rest in Refl
-
-0 readDischargeRoundtrip : (fn : FnId) -> (bs, rest : List Bits8) ->
-                           readDischarge (encodeId fn ++ (encodeNat (length bs) ++ (bs ++ rest))) = Right ((fn, bs), rest)
-readDischargeRoundtrip fn bs rest =
-  rewrite decodeIdLaw fn (encodeNat (length bs) ++ (bs ++ rest)) in
-  rewrite readFramedRoundtrip 2 bs rest in Refl
-
-public export
-dischargePayload : CarrierOutcome -> (FnId, List Bits8)
-dischargePayload u = ((carrierOrigin u).occFn, carrierBytes u)
-
-0 readDischargesElemsRoundtrip : (xs : List CarrierOutcome) -> (rest : List Bits8) ->
-                                 readDischargesGo (length xs) (encodeListElems Request.discharge xs ++ rest) =
-                                 Right (map Request.dischargePayload xs, rest)
-readDischargesElemsRoundtrip [] _ = Refl
-readDischargesElemsRoundtrip (u :: xs) rest =
-  rewrite frameAppend (Request.discharge u) (encodeListElems Request.discharge xs) rest in
-  rewrite one (carrierOrigin u).occFn (carrierBytes u) (encodeListElems Request.discharge xs ++ rest) in
-  rewrite readDischargesElemsRoundtrip xs rest in Refl
-  where
-    0 one : (fn : FnId) -> (bs, more : List Bits8) ->
-            readDischarge ((encodeId fn ++ encodeNat (length bs) ++ bs) ++ more) = Right ((fn, bs), more)
-    one fn bs more =
-      rewrite frameAppend (encodeId fn) (encodeNat (length bs) ++ bs) more in
-      rewrite frameAppend (encodeNat (length bs)) bs more in readDischargeRoundtrip fn bs more
-
-0 readDischargesRoundtrip : (xs : List CarrierOutcome) -> (rest : List Bits8) ->
-                            readDischarges (encodeList Request.discharge xs ++ rest) =
-                            Right (map Request.dischargePayload xs, rest)
-readDischargesRoundtrip xs rest =
-  rewrite frameAppend (encodeNat (length xs)) (encodeListElems Request.discharge xs) rest in
-  rewrite decodeNatLaw (length xs) (encodeListElems Request.discharge xs ++ rest) in
-  readDischargesElemsRoundtrip xs rest
-
-0 sameRight : {0 a, b : t} -> the (Either e t) (Right a) = Right b -> a = b
-sameRight Refl = Refl
-
-export
-0 requestBytesInjective : {0 hw1, hw2 : HwTarget} -> {0 i1, i2 : RustRegistry} ->
-                          {0 src1 : SourceGraph hw1 i1} -> {0 src2 : SourceGraph hw2 i2} ->
-                          CanonicalCapture hw1 src1 -> CanonicalCapture hw2 src2 ->
-                          requestBytes hw1 src1 = requestBytes hw2 src2 ->
-                          (claimSections hw1 src1 = claimSections hw2 src2, src1.input.mod = src2.input.mod)
-requestBytesInjective {hw1} {hw2} {src1} {src2} (eq1, dec1) (eq2, dec2) sameBytes =
-  let joined : (claim hw1 src1 ++ encodeModule src1.input.mod = claim hw2 src2 ++ encodeModule src2.input.mod)
-      joined = trans (sym eq1) (trans sameBytes eq2)
-      parsed = cong readClaimPrefix joined
-      both : (the (Either RequestError (ClaimSections, List Bits8))
-                 (Right (claimSections hw1 src1, encodeModule src1.input.mod)) =
-             Right (claimSections hw2 src2, encodeModule src2.input.mod))
-      both = trans (sym (readClaimPrefixRoundtrip (claimSections hw1 src1) (encodeModule src1.input.mod)))
-                   (trans parsed (readClaimPrefixRoundtrip (claimSections hw2 src2) (encodeModule src2.input.mod)))
-  in (cong fst (sameRight both), sameRight (trans (sym dec1) (trans (cong decodeModule (cong snd (sameRight both))) dec2)))
-
-export
-0 changedBodyCannotBorrowReceipt : {0 hw1, hw2 : HwTarget} -> {0 i1, i2 : RustRegistry} ->
-                                   {0 src1 : SourceGraph hw1 i1} -> {0 src2 : SourceGraph hw2 i2} ->
-                                   CanonicalCapture hw1 src1 -> CanonicalCapture hw2 src2 ->
-                                   Not (src1.input.mod = src2.input.mod) ->
-                                   Not (requestBytes hw1 src1 = requestBytes hw2 src2)
-changedBodyCannotBorrowReceipt c1 c2 neq eq = neq (snd (requestBytesInjective c1 c2 eq))
-
-export
-0 reorderedFnsCannotBorrowReceipt : {0 hw1, hw2 : HwTarget} -> {0 i1, i2 : RustRegistry} ->
-                                    {0 src1 : SourceGraph hw1 i1} -> {0 src2 : SourceGraph hw2 i2} ->
-                                    CanonicalCapture hw1 src1 -> CanonicalCapture hw2 src2 ->
-                                    Not (src1.input.mod.fns = src2.input.mod.fns) ->
-                                    Not (requestBytes hw1 src1 = requestBytes hw2 src2)
-reorderedFnsCannotBorrowReceipt c1 c2 neq eq = neq (cong (.fns) (snd (requestBytesInjective c1 c2 eq)))
-
-export
-0 reorderedRootsCannotBorrowReceipt : {0 hw1, hw2 : HwTarget} -> {0 i1, i2 : RustRegistry} ->
-                                      {0 src1 : SourceGraph hw1 i1} -> {0 src2 : SourceGraph hw2 i2} ->
-                                      CanonicalCapture hw1 src1 -> CanonicalCapture hw2 src2 ->
-                                      Not (src1.input.mod.roots = src2.input.mod.roots) ->
-                                      Not (requestBytes hw1 src1 = requestBytes hw2 src2)
-reorderedRootsCannotBorrowReceipt c1 c2 neq eq = neq (cong (.roots) (snd (requestBytesInjective c1 c2 eq)))
-
-export
-0 staleClaimCannotBorrowReceipt : {0 hw1, hw2 : HwTarget} -> {0 i1, i2 : RustRegistry} ->
-                                  {0 src1 : SourceGraph hw1 i1} -> {0 src2 : SourceGraph hw2 i2} ->
-                                  CanonicalCapture hw1 src1 -> CanonicalCapture hw2 src2 ->
-                                  Not (claimSections hw1 src1 = claimSections hw2 src2) ->
-                                  Not (requestBytes hw1 src1 = requestBytes hw2 src2)
-staleClaimCannotBorrowReceipt c1 c2 neq eq = neq (fst (requestBytesInjective c1 c2 eq))
-
-export
-0 staleContractCannotBorrowReceipt : {0 hw1, hw2 : HwTarget} -> {0 i1, i2 : RustRegistry} ->
-                                     {0 src1 : SourceGraph hw1 i1} -> {0 src2 : SourceGraph hw2 i2} ->
-                                     CanonicalCapture hw1 src1 -> CanonicalCapture hw2 src2 ->
-                                     Not ((claimSections hw1 src1).abi = (claimSections hw2 src2).abi) ->
-                                     Not (requestBytes hw1 src1 = requestBytes hw2 src2)
-staleContractCannotBorrowReceipt c1 c2 neq eq = neq (cong (.abi) (fst (requestBytesInjective c1 c2 eq)))
-
-export
-0 staleClosureCannotBorrowReceipt : {0 hw1, hw2 : HwTarget} -> {0 i1, i2 : RustRegistry} ->
-                                    {0 src1 : SourceGraph hw1 i1} -> {0 src2 : SourceGraph hw2 i2} ->
-                                    CanonicalCapture hw1 src1 -> CanonicalCapture hw2 src2 ->
-                                    Not ((claimSections hw1 src1).closure = (claimSections hw2 src2).closure) ->
-                                    Not (requestBytes hw1 src1 = requestBytes hw2 src2)
-staleClosureCannotBorrowReceipt c1 c2 neq eq = neq (cong (.closure) (fst (requestBytesInjective c1 c2 eq)))
-
-export
-0 changedOccurrencesCannotBorrowReceipt : {0 hw1, hw2 : HwTarget} -> {0 i1, i2 : RustRegistry} ->
-                                          {0 src1 : SourceGraph hw1 i1} -> {0 src2 : SourceGraph hw2 i2} ->
-                                          CanonicalCapture hw1 src1 -> CanonicalCapture hw2 src2 ->
-                                          Not (map Request.dischargePayload src1.interpretation.uses =
-                                               map Request.dischargePayload src2.interpretation.uses) ->
-                                          Not (requestBytes hw1 src1 = requestBytes hw2 src2)
-changedOccurrencesCannotBorrowReceipt {hw1} {hw2} {src1} {src2} c1 c2 neq eq =
-  neq (sameUses src1.interpretation.uses src2.interpretation.uses
-    (encodeMaybe encodeKernelSite src1.interpretation.kernelOrigin)
-    (encodeMaybe encodeKernelSite src2.interpretation.kernelOrigin)
-    (cong (.carrier) (fst (requestBytesInjective c1 c2 eq))))
-  where
-    0 sameUses : (xs, ys : List CarrierOutcome) -> (r1, r2 : List Bits8) ->
-                 encodeList Request.discharge xs ++ r1 = encodeList Request.discharge ys ++ r2 ->
-                 map Request.dischargePayload xs = map Request.dischargePayload ys
-    sameUses xs ys r1 r2 prf =
-      cong fst (sameRight (trans (sym (readDischargesRoundtrip xs r1))
-                          (trans (cong readDischarges prf) (readDischargesRoundtrip ys r2))))

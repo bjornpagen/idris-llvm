@@ -1751,6 +1751,53 @@ formatMslFloatBits b =
            expStr = if expVal >= 0 then "p+" ++ show expVal else "p" ++ show expVal
        in lead ++ hexPad 13 (cast {to = Integer} frac64) ++ expStr ++ "f"
 
+-- Erased well-founded accessibility over remaining finite regions.
+data AccLT : Nat -> Type where
+  MkAccLT : {0 k : Nat} -> ((m : Nat) -> (0 _ : LT m k) -> AccLT m) -> AccLT k
+
+0 accWeaken : {0 m, k : Nat} -> (0 _ : LTE m k) -> AccLT k -> AccLT m
+accWeaken le (MkAccLT step) = MkAccLT (\j, lt => step j (transitive lt le))
+
+0 accNat : (k : Nat) -> AccLT k
+accNat Z     = MkAccLT (\_, lt => absurd lt)
+accNat (S k) = MkAccLT (\_, lt => accWeaken (fromLteSucc lt) (accNat k))
+
+record RegionCut (0 xs : List RegionNode) where
+  constructor CutRegion
+  picked    : RegionNode
+  remaining : List RegionNode
+  0 shorter : LT (length remaining) (length xs)
+
+takeRegion : (rid : RegionId) -> (xs : List RegionNode) -> Maybe (RegionCut xs)
+takeRegion _ [] = Nothing
+takeRegion rid (r :: rs) =
+  if r.rgnId == rid then Just (CutRegion r rs (LTESucc reflexive))
+  else do
+    CutRegion found rest lt <- takeRegion rid rs
+    Just (CutRegion found (r :: rest) (LTESucc lt))
+
+record SubRegions (0 bound : List RegionNode) (st : Type) where
+  constructor DoneRegions
+  state : st
+  left  : List RegionNode
+  0 sub : LTE (length left) (length bound)
+
+record StrictSubRegions (0 bound : List RegionNode) (st : Type) where
+  constructor DoneStrict
+  state     : st
+  left      : List RegionNode
+  0 shorter : LT (length left) (length bound)
+
+0 subLT : {0 a, b, c : List RegionNode} ->
+          (0 _ : LTE (length a) (length b)) -> (0 _ : LT (length b) (length c)) ->
+          LT (length a) (length c)
+subLT ab bc = transitive (LTESucc ab) bc
+
+0 subTrans : {0 a, b, c : List RegionNode} ->
+             (0 _ : LTE (length a) (length b)) -> (0 _ : LTE (length b) (length c)) ->
+             LTE (length a) (length c)
+subTrans x y = transitive x y
+
 keepRegions : {rem : List RegionNode} -> s -> SubRegions rem s
 keepRegions st = DoneRegions st rem reflexive
 
@@ -1865,3 +1912,93 @@ demandGpu fault a ready = foldRecipes (artifactSpec a).body.nodes recipe ready (
     recipe : UOpId -> Maybe UOpNode
     recipe u = let ig = indexKernel (artifactSpec a) in
                if kcHasPosition ig.checked u then Nothing else findNodeM ig u
+
+-- 10. Shared Statement, Terminator & Cooperative Reduction Lowering
+
+public export
+record GpuCodegenOps e st ctx binding where
+  constructor MkGpuCodegenOps
+  fault       : DeviceFault -> e
+  loopIds     : ctx -> List RegionId
+  getJoins    : st -> List (PendingJoin binding)
+  markUnit    : UOpId -> st -> st
+  emitExpr    : UOpNode -> ctx -> st -> Either e st
+  emitAlloc   : SharedBuffer -> ctx -> st -> Either e st
+  emitSync    : UOpId -> Sync -> ctx -> st -> Either e st
+  emitShuffle : UOpNode -> ShuffleMode -> UOpId -> UOpId -> ctx -> st -> Either e st
+  emitLoad    : UOpNode -> UOpId -> UOpId -> ctx -> st -> Either e st
+  emitStore   : UOpNode -> UOpId -> UOpId -> UOpId -> ctx -> st -> Either e st
+  emitRange   : UOpNode -> RangeBinding -> UOpId -> RegionId -> UOpId -> ctx -> st -> Either e (StmtAction st ctx)
+  emitReduce  : UOpNode -> Reduction -> UOpId -> ctx -> st -> Either e (StmtAction st ctx)
+  emitReturn  : RegionNode -> UOpNode -> ctx -> st -> Either e (TermAction st ctx)
+  emitSwitch  : UOpNode -> UOpId -> List (RegionId, List Integer) -> RegionId -> ctx -> st -> Either e (TermAction st ctx)
+  emitJump    : RegionId -> GpuJump -> ctx -> st -> Either e (TermAction st ctx)
+
+export
+lowerGpuStmt : {0 b : Type} -> GpuCodegenOps e st ctx b -> GpuArtifact p -> UOpNode -> ctx -> st ->
+               Either e (StmtAction st ctx)
+lowerGpuStmt ops kernel nd ctx ready =
+  let spec = artifactSpec kernel
+      st1 = if nd.ty == TUnit then ops.markUnit nd.nodeId ready else ready
+      badArity = Left (ops.fault (BadArity nd.nodeId nd.op (length nd.src)))
+  in if gpuExpression nd then StmtDone <$> ops.emitExpr nd ctx st1 else case nd.instr of
+    InstAlloc _ => mapFst ops.fault (scratchAt spec nd.nodeId) >>= \buf => StmtDone <$> ops.emitAlloc buf ctx st1
+    InstSync FenceThread => Right (StmtDone st1)
+    InstSync scope => StmtDone <$> ops.emitSync nd.nodeId scope ctx st1
+    InstShuffle sm => case nd.src of
+      [valId, laneId] => StmtDone <$> ops.emitShuffle nd sm valId laneId ctx st1
+      _               => badArity
+    InstLoad => case nd.src of
+      [buf, ix] => StmtDone <$> ops.emitLoad nd buf ix ctx st1
+      _         => badArity
+    InstStore => case nd.src of
+      [buf, ix, val] => StmtDone <$> ops.emitStore nd buf ix val ctx st1
+      _              => badArity
+    InstRange {} => do
+      (binding, ext, body, p0) <- mapFst ops.fault (plannedRange spec nd)
+      ops.emitRange nd binding ext body p0 ctx st1
+    InstReduce {} => do
+      (red, p0) <- mapFst ops.fault (plannedReduction spec nd)
+      ops.emitReduce nd red p0 ctx st1
+    _ => Left (ops.fault (UnsupportedOp nd.nodeId nd.op))
+
+export
+lowerGpuTerm : {0 b : Type} -> GpuCodegenOps e st ctx b -> GpuArtifact p -> RegionNode -> UOpNode -> ctx -> st ->
+               Either e (TermAction st ctx)
+lowerGpuTerm ops kernel rn term ctx st =
+  let ig = indexKernel (artifactSpec kernel)
+  in case term.instr of
+    InstReturn => ops.emitReturn rn term ctx st
+    InstSwitch arms defR => case term.src of
+      [sc] => ops.emitSwitch term sc (gpuArms arms defR) defR ctx st
+      _    => Left (ops.fault (BadArity term.nodeId term.op (length term.src)))
+    InstJump dest => do
+      edge <- mapFst ops.fault (gpuJump ig rn (ops.loopIds ctx) (ops.getJoins st) dest term.src)
+      ops.emitJump dest edge ctx st
+    _ => Left (ops.fault (UnsupportedOp term.nodeId term.op))
+
+public export
+data FoldMerge = SharedPartials | GlobalBlock | RowWarp
+
+public export
+record GpuFoldOps e st where
+  constructor MkGpuFoldOps
+  demand     : List UOpId -> st -> Either e st
+  lookupVar  : st -> UOpId -> Either e String
+  identityOf : FoldIdentity -> Ty -> Either e String
+  runLoop    : FoldMerge -> CooperativeFold -> String -> String -> st -> Either e (String, st)
+  mergeFold  : FoldMerge -> CooperativeFold -> String -> String -> String -> String -> st -> Either e (String, st)
+  bindResult : UOpId -> String -> st -> st
+
+export
+runGpuFold : GpuFoldOps e st -> FoldMerge -> CooperativeFold -> st -> Either e st
+runGpuFold ops merge f st0 = do
+  ready <- ops.demand [f.red.extent, f.red.seed] st0
+  extNm <- ops.lookupVar ready f.red.extent
+  seedNm <- ops.lookupVar ready f.red.seed
+  pad <- case f.padding of
+    ByIdentity i => ops.identityOf i f.red.accTy
+    BySeed       => Right seedNm
+  (acc, body) <- ops.runLoop merge f extNm pad ready
+  (rv, merged) <- ops.mergeFold merge f extNm seedNm pad acc body
+  Right (ops.bindResult f.redId rv merged)

@@ -3,7 +3,6 @@
 module Concurrent.Proof
 
 import Concurrent.Gate
-import Concurrent.Task
 import Data.Nat
 import Data.Nat.Order
 import Data.Maybe
@@ -46,6 +45,12 @@ export
 0 cardinality : Return key live rest -> length live = S (length rest)
 cardinality First = Refl
 cardinality (Later later) = cong S (cardinality later)
+
+public export
+data Verdict = Success | Failure | Cancelled
+
+public export
+data Activity = Active | Retiring Verdict
 
 ||| Histories refine the same ledger as Gate and Task. A claim fixes
 ||| the worker, and decision leaves exactly the outstanding receipts.

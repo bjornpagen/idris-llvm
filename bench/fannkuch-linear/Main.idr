@@ -104,13 +104,8 @@ loop perm1 perm count r idx checksum maxf =
        Done a b => let () = discard a in let () = discard b in let () = discard perm'' in MkBang (checksum', maxf')
        More r' a b => loop a perm'' b r' (idx + 1) checksum' maxf'
 
-readInt : IO Int
-readInt = go 0
-  where
-    go : Int -> IO Int
-    go acc = do
-      c <- getChar
-      if isDigit c then go (acc * 10 + cast (ord c - 48)) else pure acc
+readInt : Int -> IO Int
+readInt a = do c <- getChar; if isDigit c then readInt (a * 10 + cast (ord c - 48)) else pure a
 
 -- The three vectors, each fresh at quantity 1 and threaded through the
 -- loop.
@@ -124,7 +119,7 @@ run n =
 
 main : IO ()
 main = do
-  n <- readInt
+  n <- readInt 0
   let (checksum, maxf) = run (cast n)
   printLn checksum
   putStrLn ("Pfannkuchen(" ++ show n ++ ") = " ++ show maxf)

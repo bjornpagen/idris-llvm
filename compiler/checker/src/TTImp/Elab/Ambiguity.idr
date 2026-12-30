@@ -56,7 +56,7 @@ expandAmbigName {vars} mode nest env orig args (IVar fc x) exp
                             pure $ mkAlt primApp est xr
                           Nothing => do
                             ns <- lookupCtxtName x (gamma defs)
-                            ns' <- filterM (\(_, _, def) => isNothing <$> checkVisibility defs fc def) ns
+                            ns' <- filterM (\(_, _, def) => pure (isNothing (checkVisibility defs fc def))) ns
                             case ns' of
                                [] => pure orig
                                [nalt] =>

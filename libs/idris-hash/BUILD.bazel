@@ -9,7 +9,7 @@ idris_library(
     package_name = "idris-hash",
     version = "0.1.0",
     ipkg = "idris-hash.ipkg",
-    srcs = glob(["Hash/**/*.idr", "Linear/**/*.idr"]),
+    srcs = glob(["Hash/**/*.idr"]),
     deps = [
         "//bazel/stdlib:base",
         "//libs/idris-linear:idris_linear",

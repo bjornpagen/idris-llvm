@@ -12,7 +12,7 @@ import Linear.ST
 import UOp.DisplayName
 import UOp.Effects
 import UOp.Props
-import UOp.Pass.Inline.Graph
+import UOp.Pass.Graph
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Op

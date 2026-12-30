@@ -58,17 +58,12 @@ eval (Val v) = v
 eval (Add l r) = eval l + eval r
 eval (Mul l r) = eval l * eval r
 
-readInt : IO Int
-readInt = go 0
-  where
-    go : Int -> IO Int
-    go acc = do
-      c <- getChar
-      if isDigit c then go (acc * 10 + cast (ord c - 48)) else pure acc
+readInt : Int -> IO Int
+readInt a = do c <- getChar; if isDigit c then readInt (a * 10 + cast (ord c - 48)) else pure a
 
 main : IO ()
 main = do
-  n <- readInt
+  n <- readInt 0
   let e = mkExpr n 1
   let v1 = eval e
   let v2 = eval (cfold (reassoc e))
