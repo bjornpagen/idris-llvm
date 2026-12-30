@@ -21,7 +21,7 @@ empty = NatSet.empty
 
 export %inline
 elem : Var vs -> VarSet vs -> Bool
-elem (MkVar {varIdx} _) = NatSet.elem varIdx
+elem (MkVar (MkIx ix)) = NatSet.elemInt ix
 
 export %inline
 isEmpty : VarSet vs -> Bool
@@ -29,7 +29,7 @@ isEmpty = NatSet.isEmpty
 
 export %inline
 insert : Var vs -> VarSet vs -> VarSet vs
-insert (MkVar {varIdx} _) = NatSet.insert varIdx
+insert (MkVar (MkIx ix)) = NatSet.insertInt ix
 
 -- Pop the zero (whether or not in the set) and shift all the
 -- other positions by -1 (useful when coming back from under

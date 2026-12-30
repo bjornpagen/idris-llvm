@@ -342,12 +342,11 @@ declarationNames _ = []
 
 reportGoals : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
               GoalReporter -> Core ()
-reportGoals report = do
-  defs <- get Ctxt
+reportGoals report =
   for_ (IntMap.toList !getHoles) $ \(i, (fc, name)) =>
-    do Just gd <- lookupCtxtExact (Resolved i) defs.gamma | Nothing => pure ()
-       let Hole n WrittenGoal = gd.definition | _ => pure ()
-       report fc name n gd.type
+    do Just e <- lookupMeta i | Nothing => pure ()
+       when (isOpenWrittenGoal e) $
+         report fc name e.ambient (metaEntryTypeTerm e)
 
 data Discovery = Declared (Maybe FileName) | Visiting | Settled
 data Work = Discover FC (Maybe ModuleIdent) ModuleIdent | Finish PlannedMod

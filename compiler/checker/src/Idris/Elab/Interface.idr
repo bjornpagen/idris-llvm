@@ -149,7 +149,11 @@ argumentsAt n tm target = foldr (\ (r, arg), m => maybe m (\i => SM.insert i arg
     position : {0 inner : Scope} -> Nat -> Term inner -> Maybe Nat
     position d (Bind _ _ (Lam {}) body) = position (S d) body
     position d t = case getFnArgs t of
-      (Local _ _ i _, args) => minus (d + n) (S i) <$ guard (d <= i && i < d + n && length args == d)
+      (Local _ _ (MkIx ix), args) =>
+        let di : Int = cast d
+            ni : Int = cast n
+        in integerToNat (cast (di + ni - 1 - ix)) <$
+             guard (di <= ix && ix < di + ni && cast (length args) == di)
       _ => Nothing
 
 export
