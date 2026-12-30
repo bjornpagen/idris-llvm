@@ -101,13 +101,17 @@ memoizePureCafs {hw} {imports} src mod linked =
                not (unique fg.retTy) && cafBodyOk fg && immutableResultTy ix fg.retTy)) mod.fns
        False <- pure (isNil eligible) | True => pure (Right (Revised (Cached mod linked 0) (unchanged linked)))
        impure <- carriersST (\fg => blocksSharing EvaluateNow fg || anyList (not . cafNodeLocalPure) fg.nodes) mod edges
-       pureFns <- foldListST (\tbl, f => do
-         bad <- memberVisited impure f.fnId
-         pure (if bad then tbl else stInsert f.fnId.ordinal () tbl)) STLeaf mod.fns
-       Just (Element () envClosed) <- pure (checkClosedCafPureEnv mod pureFns)
-         | Nothing => pure (Right (Revised (Cached mod linked 0) (unchanged linked)))
        cafs <- filterListST (map not . memberVisited impure . (.fnId)) eligible
        False <- pure (isNil cafs) | True => pure (Right (Revised (Cached mod linked 0) (unchanged linked)))
+       pureRef <- newSTRef (the (SumTree ()) STLeaf)
+       Right _ <- visitOnceCheckedST end (filter (within end) (map (.fnId) cafs)) (\u => do
+         False <- memberVisited impure u | True => pure []
+         modifySTRef pureRef (stInsert u.ordinal ())
+         map (filter (within end)) (calleesST edges u))
+         | Left _ => pure (Right (Revised (Cached mod linked 0) (unchanged linked)))
+       pureFns <- readSTRef pureRef
+       Just (Element () envClosed) <- pure (checkClosedCafPureEnv mod pureFns)
+         | Nothing => pure (Right (Revised (Cached mod linked 0) (unchanged linked)))
        let selected = factsFrom False end (map (\f => (f.fnId, True)) cafs)
            select : (f : FnGraph) -> ST s (Verdict () (CafAdmissible mod f))
            select = \f => pure $ if factAt selected f.fnId

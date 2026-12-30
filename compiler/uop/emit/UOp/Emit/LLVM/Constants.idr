@@ -622,7 +622,7 @@ internStrConstant mod s = internByteGlobal mod mod.strPoolRef "__idris_str." (\_
       cl = hwCacheLineBytes mod.opts.target.hw
       al = if nb >= cl && cl >= 8 then cl else 8
   in "{ { i32, i32 }, i64, i64, " ++ bt ++ " } { " ++ staticHeaderConst 0
-     ++ ", i64 " ++ show nb ++ ", i64 " ++ show (length (unpack s))
+     ++ ", i64 " ++ show nb ++ ", i64 " ++ show (prim__strLength s)
      ++ ", " ++ bt ++ " " ++ formatLlvmBytes bs ++ " }, align " ++ show al) s
 
 public export

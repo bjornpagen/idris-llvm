@@ -29,8 +29,9 @@ import public UOp.Pass.ExpandReuse.Ledger
 
 record ReuseTx (0 s : Type) (0 ph : Phase) (0 ds : Declarations) where
   constructor MkReuseTx
-  tx    : BodyTx s ph ds
-  users : STMap UOpId s (List UOpId)
+  tx         : BodyTx s ph ds
+  users      : STMap UOpId s (List UOpId)
+  nodesByRgn : STMap RegionId s (List UOpId)
 
 usersOfST : ReuseTx s ph ds -> UOpId -> ST s (List UOpId)
 usersOfST st at = lookupNatMapOr st.users at [] >>= filterListST (\u => map isJust (txNodeST st.tx u))
@@ -41,18 +42,24 @@ unlinkSlot u (Just xs) = Just (filter (\x => not (x == u)) xs)
 
 putNodeST : ReuseTx s ph ds -> UOpNode -> ST s ()
 putNodeST st nd = do
-  Just old <- txNodeST st.tx nd.nodeId | Nothing => indexReaders st.users nd >> txPutNodeST st.tx nd
+  Just old <- txNodeST st.tx nd.nodeId
+    | Nothing => do
+        indexReaders st.users nd
+        consNatMap st.nodesByRgn nd.home nd.nodeId
+        txPutNodeST st.tx nd
   unlessST (old.src == nd.src) $ do
     forEachST old.src (\v => modifyST st.users v (unlinkSlot old.nodeId))
     indexReaders st.users nd
+  unlessST (old.home == nd.home) (consNatMap st.nodesByRgn nd.home nd.nodeId)
   txPutNodeST st.tx nd
 
 initReuseTxST : CheckedBody ph ds -> ST s (ReuseTx s ph ds)
 initReuseTxST cb = do
   tx <- thawBodyST cb
   users <- newSTNatMap !(txNodeBoundST tx)
-  forEachST (checkedGraph cb).nodes (indexReaders users)
-  pure (MkReuseTx tx users)
+  nodesByRgn <- newSTNatMap !(txRgnBoundST tx)
+  forEachST (checkedGraph cb).nodes (\nd => indexReaders users nd >> consNatMap nodesByRgn nd.home nd.nodeId)
+  pure (MkReuseTx tx users nodesByRgn)
 
 numberClone : ReuseTx s ph ds -> STMap UOpId s UOpId -> UOpId -> ST s ()
 numberClone st nm u = do
@@ -67,6 +74,7 @@ freshStmtNodeST st ty home srcs ins {ok} = do
   nid <- txFreshNodeST st.tx
   let nd = (mkStmtNode nid ty home srcs ins {ok}).node
   indexReaders st.users nd
+  consNatMap st.nodesByRgn home nid
   txPutNodeST st.tx nd
   pure nid
 
@@ -77,6 +85,7 @@ freshTermNodeST st home srcs ins {ok} = do
   nid <- txFreshNodeST st.tx
   let nd = (mkTermNode nid home srcs ins {ok}).node
   indexReaders st.users nd
+  consNatMap st.nodesByRgn home nid
   txPutNodeST st.tx nd
   pure nid
 
@@ -102,11 +111,20 @@ subtreeST st cap roots = do
     Left _ => pure Nothing
     Right inside => map (\rs => Just (inside, sortBy (\a, b => compare a.rgnId b.rgnId) rs)) (readSTRef found)
 
-regionNodesST : ReuseTx s ph ds -> VisitedView RegionId s -> ST s (List UOpNode)
-regionNodesST st inside = do
-  live <- txLiveNodesST st.tx
-  inSub <- filterListST (memberVisited inside . (.home)) live
-  pure (sortBy (\a, b => compare a.nodeId b.nodeId) inSub)
+regionNodesST : ReuseTx s ph ds -> List RegionNode -> ST s (List UOpNode)
+regionNodesST st regions = do
+  seen <- newSTRef (the (SS.SortedSet UOpId) SS.empty)
+  out <- newSTVec 16
+  forEachST regions (\r => do
+    uids <- lookupNatMapOr st.nodesByRgn r.rgnId []
+    forEachST uids (\u => do
+      s <- readSTRef seen
+      unlessST (SS.contains u s) $ do
+        Just nd <- txNodeST st.tx u | Nothing => pure ()
+        whenST (nd.home == r.rgnId) $ do
+          writeSTRef seen (SS.insert u s)
+          ignore (pushSTVec out nd)))
+  map (sortBy (\a, b => compare a.nodeId b.nodeId)) (toListSTVec out)
 
 makeCloneBitsST : Bound Definitions -> List UOpId -> List UOpNode -> ST s (STSet UOpId s)
 makeCloneBitsST nCap ids nds = do
@@ -242,31 +260,51 @@ planTailST st rn keep post param = do
       tailDecls = mapMaybe (\(pos, r) => if pos >= cut then Just (minus pos cut, r) else Nothing) rn.decls
       kids = map snd tailDecls ++ concatMap childRegionsOfNode nodes
   cap <- txRgnBoundST st.tx
-  True <- closed moved kids cap nodes | False => pure Nothing
+  kidSet <- newSTBitSet cap
+  forEachST kids (\k => whenST (k /= rn.rgnId && within cap k) (setBitST kidSet k))
+  vis <- newSTBitSet cap
+  dirty <- newSTVec 8
+  True <- closed moved kidSet vis dirty cap nodes | False => pure Nothing
   pure (Just (SealedTail rn.rgnId tailDecls post rn.term nodes kids))
   where
-    below : List RegionId -> Bound Regions -> RegionId -> ST s Bool
-    below kids cap atR =
+    below : STSet RegionId s -> STSet RegionId s -> STVec s RegionId -> Bound Regions -> RegionId -> ST s Bool
+    below kidSet vis dirty cap atR =
       ifST (atR == rn.rgnId) (pure False) $ do
-        vis <- newSTBitSet cap
-        anyListST (\k => ifST (k == rn.rgnId) (pure False)
-          (map (== Right True) (walkParentST (S cap.size) vis (txRegionST st.tx) (pure . Right) (const ()) (const ()) atR k))) kids
+        curRef <- newSTRef atR
+        hitRef <- newSTRef False
+        _ <- whileFuelST (S cap.size) $ do
+          r <- readSTRef curRef
+          ifST (r.ordinal >= cap.size) (pure False) $ do
+            False <- testBitST vis r | True => pure False
+            setBitST vis r
+            ignore (pushSTVec dirty r)
+            ifST !(testBitST kidSet r) (writeSTRef hitRef True >> pure False) $ do
+              Just reg <- txRegionST st.tx r | Nothing => pure False
+              case reg.parent of
+                Nothing => pure False
+                Just p => ifST (p == rn.rgnId) (pure False) (writeSTRef curRef p >> pure True)
+        nD <- lenSTVec dirty
+        forRangeST 0 nD (\i => whenJustST !(readSTVec dirty i) (clearBitST vis))
+        clearSTVec dirty
+        readSTRef hitRef
 
-    checkUses : VisitedView UOpId s -> List RegionId -> Bound Regions -> List UOpId -> ST s Bool
-    checkUses _ _ _ [] = pure True
-    checkUses moved kids cap (u :: us) = do
-      ifST !(memberVisited moved u) (checkUses moved kids cap us) $ do
-        Just user <- txNodeST st.tx u | Nothing => checkUses moved kids cap us
+    checkUses : VisitedView UOpId s -> STSet RegionId s -> STSet RegionId s -> STVec s RegionId ->
+                Bound Regions -> List UOpId -> ST s Bool
+    checkUses _ _ _ _ _ [] = pure True
+    checkUses moved kidSet vis dirty cap (u :: us) = do
+      ifST !(memberVisited moved u) (checkUses moved kidSet vis dirty cap us) $ do
+        Just user <- txNodeST st.tx u | Nothing => checkUses moved kidSet vis dirty cap us
         let False = user.home == rn.rgnId | True => pure False
-        True <- below kids cap user.home | False => pure False
-        checkUses moved kids cap us
+        True <- below kidSet vis dirty cap user.home | False => pure False
+        checkUses moved kidSet vis dirty cap us
 
-    closed : VisitedView UOpId s -> List RegionId -> Bound Regions -> List UOpNode -> ST s Bool
-    closed _ _ _ [] = pure True
-    closed moved kids cap (n :: ns) = do
+    closed : VisitedView UOpId s -> STSet RegionId s -> STSet RegionId s -> STVec s RegionId ->
+             Bound Regions -> List UOpNode -> ST s Bool
+    closed _ _ _ _ _ [] = pure True
+    closed moved kidSet vis dirty cap (n :: ns) = do
       uses <- lookupNatMapOr st.users n.nodeId []
-      True <- checkUses moved kids cap uses | False => pure False
-      closed moved kids cap ns
+      True <- checkUses moved kidSet vis dirty cap uses | False => pure False
+      closed moved kidSet vis dirty cap ns
 
 directReturnTailST : ReuseTx s ph ds -> TailPlan -> UOpId -> ST s (Maybe UOpId)
 directReturnTailST st tail resId =
@@ -278,7 +316,9 @@ directReturnTailST st tail resId =
 
 moveTailToJoinST : TailPlan -> RegionId -> Maybe (UOpId, BlockArg) -> ReuseTx s ph ds -> ST s ()
 moveTailToJoinST plan joinR param st = do
-  forEachST plan.moved (\n => txPutNodeST st.tx (rehomeNode joinR n))
+  forEachST plan.moved (\n => do
+    txPutNodeST st.tx (rehomeNode joinR n)
+    consNatMap st.nodesByRgn joinR n.nodeId)
   forEachST plan.children (\rid => whenJustST !(txRegionST st.tx rid) (\cr => txPutRegionST st.tx ({ parent := Just joinR } cr)))
   whenJustST param (\(old, new) =>
     forEachST !(lookupNatMapOr st.users old []) (\u =>
@@ -384,7 +424,7 @@ findCellST stage layouts st crossCloned crossBudget nCap rCap rn = go [] rn.stmt
       nodes <- lookupNodesST st midIds
       Just (inside, regions) <- subtreeST st rCap (childRegionsOfNode term) | Nothing => pure Nothing
       let True = length regions <= 28 && all (isSafeFlatStmt xId) nodes | False => pure Nothing
-      children <- regionNodesST st inside
+      children <- regionNodesST st regions
       Just ps <- collectMidPuresST st rn.rgnId (resetId :: midIds) | Nothing => pure Nothing
       let sliceCost = S (length nodes + length ps + length children)
       remBudget <- readSTRef crossBudget
@@ -542,12 +582,17 @@ applyCellST layouts st rn reads (PlanDrop dropId x kt pre tail absorbed) = do
   txPutRegionST st.tx (branchAt rn tail kept joinR uniq sw)
   forEachST (dropId :: map dupId absorbed) (txDeleteNodeST st.tx)
 
-splitCellsST : LayoutTable -> ReuseTx s ph ds -> SplitStage -> Nat -> ST s Bool
-splitCellsST _ _ _ Z = pure False
-splitCellsST layouts st stage n = do
+-- Visit regions strictly top-down (dominator / parent-before-child order) so
+-- any `PlanSameRegion` split replaces its `reuseId` with the join `BlockArg`
+-- before descendant regions are inspected for `TakeFields` specialization.
+splitCellsST : LayoutTable -> ReuseTx s ph ds -> RegionId -> SplitStage -> Nat -> ST s Bool
+splitCellsST _ _ _ _ Z = pure False
+splitCellsST layouts st root stage n = do
   crossCloned <- newSTRef (the (SS.SortedSet RegionId) SS.empty)
   crossBudget <- newSTRef (the Nat 256)
-  visit crossCloned crossBudget emptyBound (S n) False
+  cap0 <- txRgnBoundST st.tx
+  let maxEdits = S n
+  visit crossCloned crossBudget (cap0.size + 5 * maxEdits + 1024) maxEdits SS.empty [root] False
   where
     markNew : Nat -> Bound Regions -> SS.SortedSet RegionId -> SS.SortedSet RegionId
     markNew Z _ acc = acc
@@ -560,44 +605,59 @@ splitCellsST layouts st stage n = do
       modifySTRef budget (\b => minus b (S (length ns)))
     markCrossST _ _ _ _ _ = pure ()
 
-    search : STRef s (SS.SortedSet RegionId) -> STRef s Nat -> Bound Definitions -> Bound Regions -> Bound Regions -> Nat ->
-             ST s (Maybe (Bound Regions, RegionNode, CellPlan, STNatMap s UOpId))
-    search _ _ _ _ _ Z = pure Nothing
-    search cloned budget nodes regions at (S rest) = do
-      let (i, next) = allot at
-      Just rn <- txRegionST st.tx i | Nothing => search cloned budget nodes regions next rest
-      Just p <- findCellST stage layouts st cloned budget nodes regions rn | Nothing => search cloned budget nodes regions next rest
-      pure (Just (at, rn, p))
+    childrenOfST : RegionNode -> ST s (List RegionId)
+    childrenOfST rn =
+      foldListST (\acc, u => do
+        Just nd <- txNodeST st.tx u | Nothing => pure acc
+        pure (childRegionsOfNode nd ++ acc)) (map snd rn.decls) (rn.term :: rn.stmts)
 
-    visit : STRef s (SS.SortedSet RegionId) -> STRef s Nat -> Bound Regions -> Nat -> Bool -> ST s Bool
-    visit _ _ _ Z changed = pure changed
-    visit cloned budget first (S k) changed = do
-      cap <- txRgnBoundST st.tx
-      Just (at, rn, p, reads) <- search cloned budget !(txNodeBoundST st.tx) cap first (minus cap.size first.size)
-        | Nothing => pure changed
-      applyCellST layouts st rn reads p
-      newCap <- txRgnBoundST st.tx
-      markCrossST cloned budget cap newCap p
-      visit cloned budget at k True
+    visit : STRef s (SS.SortedSet RegionId) -> STRef s Nat -> Nat -> Nat ->
+            SS.SortedSet RegionId -> List RegionId -> Bool -> ST s Bool
+    visit _ _ Z _ _ _ changed = pure changed
+    visit _ _ _ Z _ _ changed = pure changed
+    visit _ _ _ _ _ [] changed = pure changed
+    visit cloned budget (S fuel) editsLeft done (rid :: work) changed =
+      if SS.contains rid done
+        then visit cloned budget fuel editsLeft done work changed
+        else do
+          Just rn <- txRegionST st.tx rid
+            | Nothing => visit cloned budget fuel editsLeft (SS.insert rid done) work changed
+          cap <- txRgnBoundST st.tx
+          nCap <- txNodeBoundST st.tx
+          mHit <- findCellST stage layouts st cloned budget nCap cap rn
+          case mHit of
+            Just (p, reads) => do
+              applyCellST layouts st rn reads p
+              newCap <- txRgnBoundST st.tx
+              markCrossST cloned budget cap newCap p
+              visit cloned budget fuel (pred editsLeft) done (rid :: work) True
+            Nothing => do
+              kids <- childrenOfST rn
+              visit cloned budget fuel editsLeft (SS.insert rid done) (kids ++ work) changed
 
-countCellOps : List UOpNode -> (Nat, Nat)
-countCellOps [] = (0, 0)
-countCellOps (n :: ns) =
-  let (r, d) = countCellOps ns in
-  case n.instr of
-    InstReset ReleaseFields => (S r, d)
-    InstDrop DropFull       => (r, S d)
-    _                       => (r, d)
+countCellOps : CheckedBody ph ds -> List UOpNode -> (Nat, Nat)
+countCellOps cb = go 0 0
+  where
+    go : Nat -> Nat -> List UOpNode -> (Nat, Nat)
+    go r d [] = (r, d)
+    go r d (n :: ns) = case (n.instr, n.src) of
+      (InstReset ReleaseFields, _) => go (S r) d ns
+      (InstDrop DropFull, [x]) => case bodyDef cb x of
+        Just def => case defTy def of
+          TSum _ => go r (S d) ns
+          _      => go r d ns
+        Nothing => go r d ns
+      _ => go r d ns
 
 editCells : LayoutTable -> CheckedBody ph ds -> Maybe (List UOpNode, List RegionNode)
 editCells layouts cb =
   let f = checkedGraph cb
-      (resets, drops) = countCellOps f.nodes in
+      (resets, drops) = countCellOps cb f.nodes in
   if (drops == 0 && resets == 0) || isNil f.regions then Nothing else runST (\s => do
     st <- initReuseTxST {s} cb
-    expanded <- splitCellsST layouts st ExpandResets resets
+    expanded <- splitCellsST layouts st f.root ExpandResets resets
     n <- if expanded then fullDropsST st else pure drops
-    specialized <- splitCellsST layouts st SpecializeDrops n
+    specialized <- splitCellsST layouts st f.root SpecializeDrops n
     ifST (expanded || specialized)
       (map Just (commitTxST st.tx))
       (pure Nothing))

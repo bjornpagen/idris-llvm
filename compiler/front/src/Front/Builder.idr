@@ -34,9 +34,14 @@ data UnionArmRecipe = UArmZero | UArmBig | UArmChild FnInfo | UArmFin Ty
 public export
 data SynthRecipe
   = RListToStr Loc CtorInfo CtorInfo
+  | RListUnlines Loc CtorInfo CtorInfo
+  | RListJoinByLoop Loc CtorInfo CtorInfo
+  | RListJoinBy Loc CtorInfo CtorInfo FnInfo
   | RStrUnpack Loc CtorInfo CtorInfo
   | RStrIsPrefixLoop Loc
   | RStrIsPrefix Loc FnInfo
+  | RStrIsSuffixLoop Loc
+  | RStrIsSuffix Loc FnInfo
   | RStrCharAt Loc
   | RArrIdx1D Loc CtorInfo Ty
   | RDecEq Loc Ty CtorInfo CtorInfo CtorInfo ClosHandle
@@ -280,6 +285,7 @@ data HookOp
   | OpBufFileIO PlainSym
   | OpNatCmpZero AluOp
   | OpNatMinus
+  | OpNatMinMax Bool
   | OpNatCmp CtorInfo CtorInfo CtorInfo
   | OpNatDivMod PlainSym
 
@@ -322,6 +328,7 @@ Eq HookOp where
   OpBufFileIO a == OpBufFileIO b = a == b
   OpNatCmpZero a == OpNatCmpZero b = a == b
   OpNatMinus == OpNatMinus = True
+  OpNatMinMax a == OpNatMinMax b = a == b
   OpNatCmp a1 a2 a3 == OpNatCmp b1 b2 b3 = eqCtorKey a1 b1 && eqCtorKey a2 b2 && eqCtorKey a3 b3
   OpNatDivMod a == OpNatDivMod b = a == b
   _ == _ = False
@@ -397,6 +404,11 @@ emitHookOp loc op args b = case (op, args) of
   (OpNatMinus, [x, y]) => do
     (d, b1) <- emitBuiltin loc SymBigSub [x, y] b
     emitBuiltin loc SymNatFromBig [d] b1
+  (OpNatMinMax pickMin, [x, y]) => do
+    (ord, s1) <- emitBuiltin loc SymBigCmp [x, y] b
+    let (z32, s2) = emitConst (CBits W32 Signed 0) s1
+    (le, s3) <- emitPrimAlu loc AluSLe TBool [ord, z32] s2
+    if pickMin then emitWhere loc le x y s3 else emitWhere loc le y x s3
   (OpNatCmp cLT cEQ cGT, [x, y]) => do
     (ord, s1) <- emitBuiltin loc SymBigCmp [x, y] b
     let (z32, s2) = emitConst (CBits W32 Signed 0) s1
@@ -430,6 +442,40 @@ buildSynthRecipe recipe info =
         Right (TailTo info [tl, cb'], bb3))
       (defA, b4)  <- switchArmE b3 (\bc => Right (CrashAt CrashNoClauseMatched loc, bc))
       Right (BranchOn tagU [(0, nilA), (1, consA)] defA, b4)
+    (RListUnlines loc _ cCons, [curL, curB]) => do
+      (tagU, b1) <- emitTag loc curL b0
+      (nilA, b2)  <- switchArmE b1 (yieldB . emitBuiltin loc SymStrFreeze [curB])
+      (consA, b3) <- switchArmE b2 (\bb => do
+        (hd, bb1) <- emitField loc cCons 0 curL bb
+        (tl, bb2) <- emitField loc cCons 1 curL bb1
+        (cb1, bb3) <- emitBuiltin loc SymStrPutS [curB, hd] bb2
+        let (nl, bb4) = emitConst (CChar '\n') bb3
+        (cb2, bb5) <- emitBuiltin loc SymStrPutC [cb1, nl] bb4
+        Right (TailTo info [tl, cb2], bb5))
+      (defA, b4)  <- switchArmE b3 (\bc => Right (CrashAt CrashNoClauseMatched loc, bc))
+      Right (BranchOn tagU [(0, nilA), (1, consA)] defA, b4)
+    (RListJoinByLoop loc _ cCons, [sepP, curL, curB]) => do
+      (tagU, b1) <- emitTag loc curL b0
+      (nilA, b2)  <- switchArmE b1 (yieldB . emitBuiltin loc SymStrFreeze [curB])
+      (consA, b3) <- switchArmE b2 (\bb => do
+        (hd, bb1) <- emitField loc cCons 0 curL bb
+        (tl, bb2) <- emitField loc cCons 1 curL bb1
+        (cb1, bb3) <- emitBuiltin loc SymStrPutS [curB, sepP] bb2
+        (cb2, bb4) <- emitBuiltin loc SymStrPutS [cb1, hd] bb3
+        Right (TailTo info [sepP, tl, cb2], bb4))
+      (defA, b4)  <- switchArmE b3 (\bc => Right (CrashAt CrashNoClauseMatched loc, bc))
+      Right (BranchOn tagU [(0, nilA), (1, consA)] defA, b4)
+    (RListJoinBy loc _ cCons loopInfo, [sepP, curL]) => do
+      (tagU, b1) <- emitTag loc curL b0
+      (nilA, b2)  <- switchArmE b1 (\ba => let (eU, ba1) = emitConst (CStr "") ba in Right (YieldValue eU, ba1))
+      (consA, b3) <- switchArmE b2 (\bb => do
+        (hd, bb1) <- emitField loc cCons 0 curL bb
+        (tl, bb2) <- emitField loc cCons 1 curL bb1
+        let (bld0, bb3) = emitBuilder bb2
+        (cb1, bb4) <- emitBuiltin loc SymStrPutS [bld0, hd] bb3
+        Right (TailTo loopInfo [sepP, tl, cb1], bb4))
+      (defA, b4)  <- switchArmE b3 (\bc => Right (CrashAt CrashNoClauseMatched loc, bc))
+      Right (BranchOn tagU [(0, nilA), (1, consA)] defA, b4)
     (RStrUnpack loc cNil cCons, [sP, oP, nP]) => do
       (done, b1) <- emitPrimAlu loc AluSLe TBool [nP, oP] b0
       (doneA, b2) <- switchArmE b1 (yieldB . emitCon loc cNil [])
@@ -461,6 +507,50 @@ buildSynthRecipe recipe info =
       (okA, b4) <- switchArmE b3 (\ba => let (z0, ba1) = emitConst (CBits W64 Signed 0) ba in Right (TailTo loopInfo [pP, sP, z0, pLen], ba1))
       (noA, b5) <- switchArmE b4 (\bb => let (fU, bb1) = emitConst (CBool False) bb in Right (YieldValue fU, bb1))
       Right (BranchOn fits [(1, okA)] noA, b5)
+    (RStrIsSuffixLoop loc, [pP, sP, pOff, sOff, pLen]) => do
+      (done, b1) <- emitPrimAlu loc AluSLe TBool [pLen, pOff] b0
+      (doneA, b2) <- switchArmE b1 (\ba => let (tU, ba1) = emitConst (CBool True) ba in Right (YieldValue tU, ba1))
+      (stepA, b3) <- switchArmE b2 (\bb => do
+        (cp, bb1) <- emitBuiltin loc SymStrScalarAt [pP, pOff] bb
+        (cs, bb2) <- emitBuiltin loc SymStrScalarAt [sP, sOff] bb1
+        (eq, bb3) <- emitPrimAlu loc AluEq TBool [cp, cs] bb2
+        (neA, bb4) <- switchArmE bb3 (\bc => let (fU, bc1) = emitConst (CBool False) bc in Right (YieldValue fU, bc1))
+        (eqA, bb5) <- switchArmE bb4 (\bd => do
+          let (one, bd1) = emitConst (CBits W64 Signed 1) bd
+          (np, bd2) <- emitPrimAlu loc AluAdd ti64 [pOff, one] bd1
+          (ns, bd3) <- emitPrimAlu loc AluAdd ti64 [sOff, one] bd2
+          Right (TailTo info [pP, sP, np, ns, pLen], bd3))
+        Right (BranchOn eq [(1, eqA)] neA, bb5))
+      Right (BranchOn done [(1, doneA)] stepA, b3)
+    (RStrIsSuffix loc loopInfo, [pP, sP]) => do
+      (pBytes, b1) <- emitBuiltin loc SymStrBytesLength [pP] b0
+      (sBytes, b2) <- emitBuiltin loc SymStrBytesLength [sP] b1
+      (fitsB, b3) <- emitPrimAlu loc AluSLe TBool [pBytes, sBytes] b2
+      (noA, b4) <- switchArmE b3 (\ba => let (fU, ba1) = emitConst (CBool False) ba in Right (YieldValue fU, ba1))
+      (okA, b5) <- switchArmE b4 (\bb => do
+        (pSc, bb1) <- emitBuiltin loc SymStrLength [pP] bb
+        (sSc, bb2) <- emitBuiltin loc SymStrLength [sP] bb1
+        (sAscii, bb3) <- emitPrimAlu loc AluEq TBool [sBytes, sSc] bb2
+        (asciiA, bb4) <- switchArmE bb3 (\bc => do
+          (pAscii, bc1) <- emitPrimAlu loc AluEq TBool [pBytes, pSc] bc
+          (goA, bc2) <- switchArmE bc1 (\bd => do
+            (base, bd1) <- emitPrimAlu loc AluSub ti64 [sBytes, pBytes] bd
+            let (z0, bd2) = emitConst (CBits W64 Signed 0) bd1
+            Right (TailTo loopInfo [pP, sP, z0, base, pBytes], bd2))
+          (failA, bc3) <- switchArmE bc2 (\be => let (fU, be1) = emitConst (CBool False) be in Right (YieldValue fU, be1))
+          Right (BranchOn pAscii [(1, goA)] failA, bc3))
+        (utf8A, bb5) <- switchArmE bb4 (\bc => do
+          (fitsSc, bc1) <- emitPrimAlu loc AluSLe TBool [pSc, sSc] bc
+          (cmpA, bc2) <- switchArmE bc1 (\bd => do
+            (start, bd1) <- emitPrimAlu loc AluSub ti64 [sSc, pSc] bd
+            (tailS, bd2) <- emitBuiltin loc SymStrSubstr [sP, start, pSc] bd1
+            (ord, bd3) <- emitBuiltin loc SymStrCmp [tailS, pP] bd2
+            let (z32, bd4) = emitConst (CBits W32 Signed 0) bd3
+            yieldB (emitPrimAlu loc AluEq TBool [ord, z32] bd4))
+          (failA, bc3) <- switchArmE bc2 (\be => let (fU, be1) = emitConst (CBool False) be in Right (YieldValue fU, be1))
+          Right (BranchOn fitsSc [(1, cmpA)] failA, bc3))
+        Right (BranchOn sAscii [(1, asciiA)] utf8A, bb5))
+      Right (BranchOn fitsB [(1, okA)] noA, b5)
     (RStrCharAt loc, [sP, iP]) => do
       (nU, b1)  <- emitBuiltin loc SymStrLength [sP] b0
       (iu, b2)  <- emitCast loc CastBitcast (TInt W64 Unsigned) iP b1

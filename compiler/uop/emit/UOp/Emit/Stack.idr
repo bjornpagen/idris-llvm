@@ -3,6 +3,7 @@
 module UOp.Emit.Stack
 
 import Array.Core
+import Data.Buffer
 import Data.Fin
 import Data.List
 import Data.List1
@@ -232,66 +233,241 @@ mapShardError : ShardError -> CompileError
 mapShardError ShardWrongUnits         = WrongUnits
 mapShardError (ShardEmptyUnits n got) = EmptyUnits n got
 
--- Sealed backend frame-size parsers (linear `StrIter` scan; no O(N^2) indexing).
+-- Zero-allocation ASCII slice helpers used by backend frame-size and symbol parsers.
+isAsciiStr : String -> Bool
+isAsciiStr s = stringByteLength s == prim__strLength s
+
+isAsciiSpace : Char -> Bool
+isAsciiSpace c = c == ' ' || c == '\t' || c == '\f' || c == '\v'
+
+isAsciiDigit : Char -> Bool
+isAsciiDigit c = c >= '0' && c <= '9'
+
+asciiDigitVal : Nat -> Char -> Maybe Nat
+asciiDigitVal base c =
+  if c >= '0' && c <= '9' then Just (cast (ord c - ord '0'))
+  else if base == 16 && c >= 'a' && c <= 'f' then Just (10 + cast (ord c - ord 'a'))
+  else if base == 16 && c >= 'A' && c <= 'F' then Just (10 + cast (ord c - ord 'A'))
+  else Nothing
+
+allAsciiDigitsFrom : String -> Int -> Int -> Nat -> Bool
+allAsciiDigitsFrom _ _ _ Z = True
+allAsciiDigitsFrom s end i (S k) =
+  if i >= end then True
+  else isAsciiDigit (StrIter.strCharAt s i) && allAsciiDigitsFrom s end (i + 1) k
+
+fuelBetween : Int -> Int -> Nat
+fuelBetween start end = if end <= start then Z else cast (end - start)
+
+skipWs : String -> Int -> Int -> Nat -> Int
+skipWs _ _ i Z = i
+skipWs s end i (S k) =
+  if i >= end then end
+  else if isAsciiSpace (StrIter.strCharAt s i) then skipWs s end (i + 1) k
+  else i
+
+scanNonWs : String -> Int -> Int -> Nat -> Int
+scanNonWs _ _ i Z = i
+scanNonWs s end i (S k) =
+  if i >= end then end
+  else if isAsciiSpace (StrIter.strCharAt s i) then i
+  else scanNonWs s end (i + 1) k
+
+nextTok : String -> Int -> Int -> (Int, Int)
+nextTok s pos end =
+  let ts = skipWs s end pos (fuelBetween pos end)
+      te = scanNonWs s end ts (fuelBetween ts end)
+  in (ts, te)
+
+sliceMatchAt : String -> Int -> String -> Int -> Nat -> Bool
+sliceMatchAt _ _ _ _ Z = True
+sliceMatchAt s si lit li (S k) =
+  StrIter.strCharAt s si == StrIter.strCharAt lit li && sliceMatchAt s (si + 1) lit (li + 1) k
+
+sliceEq : String -> Int -> Int -> String -> Bool
+sliceEq s start end lit =
+  let ln : Int = prim__strLength lit
+  in end - start == ln && sliceMatchAt s start lit 0 (cast ln)
+
+sliceStartsWith : String -> Int -> Int -> String -> Bool
+sliceStartsWith s start end pfx =
+  let ln : Int = prim__strLength pfx
+  in end - start >= ln && sliceMatchAt s start pfx 0 (cast ln)
+
+sliceEndsWith : String -> Int -> Int -> String -> Bool
+sliceEndsWith s start end sfx =
+  let ln : Int = prim__strLength sfx
+  in end - start >= ln && sliceMatchAt s (end - ln) sfx 0 (cast ln)
+
+trimRight : String -> Int -> Int -> Nat -> Int
+trimRight _ start end Z = max start end
+trimRight s start end (S k) =
+  if end <= start then start
+  else if isAsciiSpace (StrIter.strCharAt s (end - 1)) then trimRight s start (end - 1) k
+  else end
+
+trimSlice : String -> Int -> Int -> (Int, Int)
+trimSlice s start end =
+  let a = skipWs s end start (fuelBetween start end)
+      b = trimRight s a end (fuelBetween a end)
+  in (a, b)
+
+parseRadixSlice : Nat -> String -> Int -> Int -> Maybe Nat
+parseRadixSlice base s rawStart rawEnd =
+  let (start, endPos) = trimSlice s rawStart rawEnd
+      body = if base == 16 && endPos - start >= 2 && StrIter.strCharAt s start == '0' &&
+                (StrIter.strCharAt s (start + 1) == 'x' || StrIter.strCharAt s (start + 1) == 'X')
+               then start + 2 else start
+  in if body >= endPos then Nothing else go endPos (fuelBetween body endPos) body 0
+  where
+    go : Int -> Nat -> Int -> Nat -> Maybe Nat
+    go _ Z _ acc = Just acc
+    go endPos (S k) i acc =
+      if i >= endPos then Just acc
+      else case asciiDigitVal base (StrIter.strCharAt s i) of
+        Nothing => Nothing
+        Just d  => go endPos k (i + 1) (acc * base + d)
+
+nextLineEnd : String -> Int -> Int -> Nat -> Int
+nextLineEnd _ _ i Z = i
+nextLineEnd s end i (S k) =
+  if i >= end then end
+  else let c = StrIter.strCharAt s i
+       in if c == '\n' || c == '\r' then i else nextLineEnd s end (i + 1) k
+
+skipNewline : String -> Int -> Int -> Int
+skipNewline s i end =
+  if i >= end then end
+  else case StrIter.strCharAt s i of
+    '\r' => if i + 1 < end && StrIter.strCharAt s (i + 1) == '\n' then i + 2 else i + 1
+    '\n' => i + 1
+    _    => i
+
+nextComma : String -> Int -> Int -> Nat -> Int
+nextComma _ _ i Z = i
+nextComma s end i (S k) =
+  if i >= end then end
+  else if StrIter.strCharAt s i == ',' then i else nextComma s end (i + 1) k
+
+-- Sealed backend frame-size parsers (zero-alloc ASCII fast path; StrIter fallback for non-ASCII).
 parseRadixNat : Nat -> String -> Maybe Nat
 parseRadixNat base s =
-  let t = trim s
-      body = if base == 16 && (isPrefixOf "0x" t || isPrefixOf "0X" t)
-               then substr 2 (length t) t else t
-      digit : Char -> Maybe Nat
-      digit = \c => if c >= '0' && c <= '9' then Just (cast (ord c - ord '0'))
-                    else if base == 16 && c >= 'a' && c <= 'f' then Just (10 + cast (ord c - ord 'a'))
-                    else if base == 16 && c >= 'A' && c <= 'F' then Just (10 + cast (ord c - ord 'A'))
-                    else Nothing
-  in case unpack body of
-       [] => Nothing
-       cs => foldlM (\acc, c => map (\d => acc * base + d) (digit c)) 0 cs
+  if isAsciiStr s
+    then parseRadixSlice base s 0 (prim__strLength s)
+    else
+      let t = trim s
+          body = if base == 16 && (isPrefixOf "0x" t || isPrefixOf "0X" t)
+                   then substr 2 (length t) t else t
+      in case unpack body of
+           [] => Nothing
+           cs => foldlM (\acc, c => map (\d => acc * base + d) (asciiDigitVal base c)) 0 cs
 
 public export
 parseDecNat : String -> Maybe Nat
 parseDecNat = parseRadixNat 10
 
--- A warning can straddle any two iterator steps. Before the marker we
--- ignore ordinary diagnostics. Once inside a report it must be complete.
-data ReportCursor = Seeking (List Char) Bool | SizeDigits (Maybe Nat)
-                  | Separator Nat (List Char) | Symbol Nat (List Char)
+-- Constant character jump tables for LLVM's prolog-epilog warning format (zero heap alloc).
+-- "stack frame size (" (18 chars, indices 0..17)
+markerChar : Int -> Char
+markerChar 0  = 's'; markerChar 1  = 't'; markerChar 2  = 'a'; markerChar 3  = 'c'
+markerChar 4  = 'k'; markerChar 5  = ' '; markerChar 6  = 'f'; markerChar 7  = 'r'
+markerChar 8  = 'a'; markerChar 9  = 'm'; markerChar 10 = 'e'; markerChar 11 = ' '
+markerChar 12 = 's'; markerChar 13 = 'i'; markerChar 14 = 'z'; markerChar 15 = 'e'
+markerChar 16 = ' '; markerChar 17 = '('; markerChar _  = '\0'
+
+-- " exceeds limit (0) in function '" (32 chars, indices 0..31)
+sepChar : Int -> Char
+sepChar 0  = ' '; sepChar 1  = 'e'; sepChar 2  = 'x'; sepChar 3  = 'c'
+sepChar 4  = 'e'; sepChar 5  = 'e'; sepChar 6  = 'd'; sepChar 7  = 's'
+sepChar 8  = ' '; sepChar 9  = 'l'; sepChar 10 = 'i'; sepChar 11 = 'm'
+sepChar 12 = 'i'; sepChar 13 = 't'; sepChar 14 = ' '; sepChar 15 = '('
+sepChar 16 = '0'; sepChar 17 = ')'; sepChar 18 = ' '; sepChar 19 = 'i'
+sepChar 20 = 'n'; sepChar 21 = ' '; sepChar 22 = 'f'; sepChar 23 = 'u'
+sepChar 24 = 'n'; sepChar 25 = 'c'; sepChar 26 = 't'; sepChar 27 = 'i'
+sepChar 28 = 'o'; sepChar 29 = 'n'; sepChar 30 = ' '; sepChar 31 = '\''
+sepChar _  = '\0'
+
+-- A warning can straddle any two steps. Before the marker we ignore ordinary
+-- diagnostics. Once inside a report it must be complete.
+data ReportCursor = Seeking Int Bool | SizeDigits (Maybe Nat)
+                  | Separator Nat Int | Symbol Nat (List Char)
 
 parseWarnStackSizes : String -> Either CompileError (StrMap Nat)
-parseWarnStackSizes txt = do
-  (Seeking _ _, rows) <- StrIter.foldl step (Right (initial, smEmpty)) txt
-    | _ => Left (UnreadReport "incomplete stack frame size")
-  pure rows
+parseWarnStackSizes txt =
+  if isAsciiStr txt
+    then let len : Int = prim__strLength txt
+         in seek len (cast len) 0 0 False smEmpty
+    else do
+      (Seeking _ _, rows) <- StrIter.foldl step (Right (Seeking 0 False, smEmpty)) txt
+        | _ => Left (UnreadReport "incomplete stack frame size")
+      pure rows
   where
-    marker : List Char
-    marker = unpack "stack frame size ("
+    mutual
+      seek : Int -> Nat -> Int -> Int -> Bool -> StrMap Nat -> Either CompileError (StrMap Nat)
+      seek _ Z _ _ _ rows = Right rows
+      seek len (S k) i matched priorS rows =
+        if i >= len then Right rows
+        else let c = StrIter.strCharAt txt i
+                 m' = if c == markerChar matched then matched + 1
+                      else if priorS && c == 't' then 2
+                      else if c == 's' then 1
+                      else 0
+             in if m' == 18
+                  then digits len k (i + 1) False 0 rows
+                  else seek len k (i + 1) m' (c == 's') rows
 
-    initial : ReportCursor
-    initial = Seeking marker False
+      digits : Int -> Nat -> Int -> Bool -> Nat -> StrMap Nat -> Either CompileError (StrMap Nat)
+      digits _ Z _ _ _ _ = Left (UnreadReport "incomplete stack frame size")
+      digits len (S k) i hasDigit sz rows =
+        if i >= len then Left (UnreadReport "incomplete stack frame size")
+        else let c = StrIter.strCharAt txt i
+             in if isAsciiDigit c
+                  then digits len k (i + 1) True (sz * 10 + cast (ord c - ord '0')) rows
+                  else if hasDigit && c == ')'
+                         then sep len k (i + 1) sz 0 rows
+                         else Left (UnreadReport "bad stack frame size")
 
-    -- The only proper nonempty prefix that can recur inside the marker
-    -- is 's'. Keep it alive while matching the 's' of 'size'.
+      sep : Int -> Nat -> Int -> Nat -> Int -> StrMap Nat -> Either CompileError (StrMap Nat)
+      sep _ Z _ _ _ _ = Left (UnreadReport "incomplete stack frame size")
+      sep len (S k) i sz idx rows =
+        if i >= len then Left (UnreadReport "incomplete stack frame size")
+        else if StrIter.strCharAt txt i /= sepChar idx
+               then Left (UnreadReport "bad stack frame warning")
+               else if idx == 31
+                      then sym len k (i + 1) sz (i + 1) rows
+                      else sep len k (i + 1) sz (idx + 1) rows
+
+      sym : Int -> Nat -> Int -> Nat -> Int -> StrMap Nat -> Either CompileError (StrMap Nat)
+      sym _ Z _ _ _ _ = Left (UnreadReport "incomplete stack frame size")
+      sym len (S k) i sz start rows =
+        if i >= len then Left (UnreadReport "incomplete stack frame size")
+        else case StrIter.strCharAt txt i of
+          '\'' => if i == start
+                    then Left (UnreadReport "empty function")
+                    else seek len k (i + 1) 0 False (insertMaxStr (prim__strSubstr start (i - start) txt) sz rows)
+          '\n' => Left (UnreadReport "unterminated function")
+          _    => sym len k (i + 1) sz start rows
+
+    -- Non-ASCII fallback: uses StrIter.foldl + jump tables (never unpacks marker/sep).
     advance : ReportCursor -> StrMap Nat -> Char -> Either CompileError (ReportCursor, StrMap Nat)
-    advance (Seeking cs priorS) rows c =
-      let rest = case cs of
-            x :: xs => if x == c then xs else restart
-            [] => restart
-      in Right (case rest of [] => SizeDigits Nothing; _ => Seeking rest (c == 's'), rows)
-      where
-        restart : List Char
-        restart = if priorS && c == 't' then drop 2 marker else if c == 's' then drop 1 marker else marker
+    advance (Seeking matched priorS) rows c =
+      let m' = if c == markerChar matched then matched + 1
+               else if priorS && c == 't' then 2
+               else if c == 's' then 1
+               else 0
+      in Right (if m' == 18 then SizeDigits Nothing else Seeking m' (c == 's'), rows)
     advance (SizeDigits n) rows c =
-      if c >= '0' && c <= '9'
+      if isAsciiDigit c
         then Right (SizeDigits (Just (fromMaybe 0 n * 10 + cast (ord c - ord '0'))), rows)
         else case (n, c) of
-          (Just sz, ')') => Right (Separator sz (unpack " exceeds limit (0) in function '"), rows)
+          (Just sz, ')') => Right (Separator sz 0, rows)
           _ => Left (UnreadReport "bad stack frame size")
-    advance (Separator sz (x :: xs)) rows c =
-      if c /= x then Left (UnreadReport "bad stack frame warning")
-      else Right (if null xs then Symbol sz [] else Separator sz xs, rows)
-    advance (Separator _ []) _ _ = Left (UnreadReport "missing function")
+    advance (Separator sz idx) rows c =
+      if c /= sepChar idx then Left (UnreadReport "bad stack frame warning")
+      else Right (if idx == 31 then Symbol sz [] else Separator sz (idx + 1), rows)
     advance (Symbol sz cs) rows '\'' = case cs of
       [] => Left (UnreadReport "empty function")
-      _ => Right (initial, insertMaxStr (pack (reverse cs)) sz rows)
+      _ => Right (Seeking 0 False, insertMaxStr (pack (reverse cs)) sz rows)
     advance (Symbol _ _) _ '\n' = Left (UnreadReport "unterminated function")
     advance (Symbol sz cs) rows c = Right (Symbol sz (c :: cs), rows)
 
@@ -300,8 +476,54 @@ parseWarnStackSizes txt = do
 
 ||| Parse ELF `llvm-readobj --stack-sizes` output.
 objectFrames : String -> String -> Either CompileError (StrMap Nat)
-objectFrames path txt = entries smEmpty (drop 1 (dropWhile (/= "StackSizes [") (map trim (lines txt))))
+objectFrames path txt =
+  if isAsciiStr txt
+    then let len : Int = prim__strLength txt
+         in seekHeader len (cast len) 0
+    else entries smEmpty (drop 1 (dropWhile (/= "StackSizes [") (map trim (lines txt))))
   where
+    lineOf : Int -> Int -> (Int, Int, Int)
+    lineOf len pos =
+      let le = nextLineEnd txt len pos (fuelBetween pos len)
+          (a, b) = trimSlice txt pos le
+      in (a, b, skipNewline txt le len)
+
+    addNames : Nat -> Int -> Int -> Nat -> StrMap Nat -> StrMap Nat
+    addNames _ _ _ Z acc = acc
+    addNames bytes start end (S k) acc =
+      let ce = nextComma txt end start (fuelBetween start end)
+          (ns, ne) = trimSlice txt start ce
+          acc' = insertMaxStr (prim__strSubstr ns (ne - ns) txt) bytes acc
+      in if ce >= end then acc' else addNames bytes (ce + 1) end k acc'
+
+    entriesFast : Int -> Nat -> Int -> StrMap Nat -> Either CompileError (StrMap Nat)
+    entriesFast _ Z _ _ = Left (CutFrames path)
+    entriesFast len (S k) pos acc =
+      if pos >= len then Left (CutFrames path)
+      else let (ls, le, next1) = lineOf len pos
+           in if sliceEq txt ls le "]" then Right acc
+              else if sliceEq txt ls le "Entry {" then
+                if next1 >= len then Left (CutFrames path)
+                else let (ns, ne, next2) = lineOf len next1
+                     in if next2 >= len then Left (CutFrames path)
+                        else let (ss, se, next3) = lineOf len next2
+                             in if next3 >= len then Left (CutFrames path)
+                                else let (cs, ce, next4) = lineOf len next3
+                                     in if not (sliceEq txt cs ce "}") then Left (UnreadFrames path (prim__strSubstr cs (ce - cs) txt))
+                                        else if not (sliceStartsWith txt ns ne "Functions: [" && sliceEndsWith txt ns ne "]")
+                                          then Left (UnreadFrames path (prim__strSubstr ns (ne - ns) txt))
+                                        else case (if sliceStartsWith txt ss se "Size:" then parseRadixSlice 16 txt (ss + 5) se else Nothing) of
+                                          Nothing => Left (UnreadFrames path (prim__strSubstr ss (se - ss) txt))
+                                          Just bytes => entriesFast len k next4 (addNames bytes (ns + 12) (ne - 1) (S (fuelBetween (ns + 12) (ne - 1))) acc)
+              else Left (UnreadFrames path (prim__strSubstr ls (le - ls) txt))
+
+    seekHeader : Int -> Nat -> Int -> Either CompileError (StrMap Nat)
+    seekHeader _ Z _ = Right smEmpty
+    seekHeader len (S k) pos =
+      if pos >= len then Right smEmpty
+      else let (ls, le, next) = lineOf len pos
+           in if sliceEq txt ls le "StackSizes [" then entriesFast len k next smEmpty else seekHeader len k next
+
     entries : StrMap Nat -> List String -> Either CompileError (StrMap Nat)
     entries acc ("]" :: _) = Right acc
     entries acc ("Entry {" :: names :: size :: "}" :: rest) =
@@ -323,13 +545,49 @@ export
 machineRows : String -> Either CompileError MachineRows
 machineRows text = do
   warnings <- parseWarnStackSizes text
-  allRows <- foldlM parse smEmpty (lines text)
+  allRows <- if isAsciiStr text
+               then let len : Int = prim__strLength text
+                    in scanLines len (cast len) 0 smEmpty
+               else foldlM parseUnicode smEmpty (lines text)
   for_ (smEntries warnings) $ \(name, bytes) =>
     unless (smLookup name allRows == Just bytes) (Left (UnreadFrames name "inconsistent backend report"))
   pure (Observed allRows)
   where
-    parse : StrMap Nat -> String -> Either CompileError (StrMap Nat)
-    parse rows line = scan (words line)
+    scanLine : Int -> Int -> Nat -> Int -> Bool -> Int -> Int -> StrMap Nat -> Either CompileError (StrMap Nat)
+    scanLine _ _ Z _ _ _ _ rows = Right rows
+    scanLine ls le (S k) pos hasPrev prevS prevE rows =
+      let (ts, te) = nextTok text pos le
+      in if ts >= te then Right rows
+         else if hasPrev && sliceEq text ts te "stack" then
+           let (t2s, t2e) = nextTok text te le
+           in if sliceEq text t2s t2e "bytes" then
+                let (t3s, t3e) = nextTok text t2e le
+                in if sliceEq text t3s t3e "in" then
+                     let (t4s, t4e) = nextTok text t3e le
+                     in if sliceEq text t4s t4e "function" then
+                          let (ss, se) = nextTok text t4e le
+                          in if ss >= se then Left (UnreadReport (prim__strSubstr ls (le - ls) text))
+                             else case parseRadixSlice 10 text prevS prevE of
+                               Nothing => Left (UnreadReport (prim__strSubstr ls (le - ls) text))
+                               Just size =>
+                                 if se - ss > 2 && StrIter.strCharAt text ss == '\'' && StrIter.strCharAt text (se - 1) == '\''
+                                   then Right (insertMaxStr (prim__strSubstr (ss + 1) (se - ss - 2) text) size rows)
+                                   else Left (UnreadReport (prim__strSubstr ls (le - ls) text))
+                        else scanLine ls le k te True ts te rows
+                   else scanLine ls le k te True ts te rows
+              else scanLine ls le k te True ts te rows
+         else scanLine ls le k te True ts te rows
+
+    scanLines : Int -> Nat -> Int -> StrMap Nat -> Either CompileError (StrMap Nat)
+    scanLines _ Z _ rows = Right rows
+    scanLines len (S k) pos rows =
+      if pos >= len then Right rows
+      else let le = nextLineEnd text len pos (fuelBetween pos len)
+               next = skipNewline text le len
+           in scanLine pos le (S (fuelBetween pos le)) pos False 0 0 rows >>= scanLines len k next
+
+    parseUnicode : StrMap Nat -> String -> Either CompileError (StrMap Nat)
+    parseUnicode rows line = scan (words line)
       where
         scan : List String -> Either CompileError (StrMap Nat)
         scan (n :: "stack" :: "bytes" :: "in" :: "function" :: rest) = do
@@ -356,23 +614,64 @@ data SymbolCensus
 export
 classifyObjectSymbols : ObjectOwner -> List RustPackage -> StackPlan -> String -> SymbolCensus
 classifyObjectSymbols owner imports plan@(Components tp _ _ _ _ _ _) report =
-  let (owned, bad) = foldl step ([], []) (lines report)
+  let (owned, bad) = if isAsciiStr report
+                       then let len : Int = prim__strLength report
+                            in scanLines len (cast len) 0 [] []
+                       else foldl step ([], []) (lines report)
   in case bad of
        [] => AllOwned (reverse owned)
        _  => UnownedSymbols (reverse bad)
   where
-    stripSym : String -> String
-    stripSym sym = if tp.isDarwin && isPrefixOf "_" sym then substr 1 (length sym) sym else sym
-
-    sectionLabel : String -> Bool
-    sectionLabel raw = case unpack raw of
-      'l' :: 't' :: 'm' :: 'p' :: d :: ds => tp.isDarwin && all isDigit (d :: ds)
-      _ => False
+    sectionLabelSlice : Int -> Int -> Bool
+    sectionLabelSlice s e =
+      tp.isDarwin && e - s > 4 &&
+      StrIter.strCharAt report s == 'l' &&
+      StrIter.strCharAt report (s + 1) == 't' &&
+      StrIter.strCharAt report (s + 2) == 'm' &&
+      StrIter.strCharAt report (s + 3) == 'p' &&
+      allAsciiDigitsFrom report e (s + 4) (fuelBetween (s + 4) e)
 
     belongs : String -> Bool
     belongs sym = case owner of
       ProgramTask => ownsFrame imports plan sym
       RuntimeTask _ => not (ownsFrame imports plan sym)
+
+    scanLines : Int -> Nat -> Int -> List String -> List String -> (List String, List String)
+    scanLines _ Z _ os bs = (os, bs)
+    scanLines len (S k) pos os bs =
+      if pos >= len then (os, bs)
+      else let le = nextLineEnd report len pos (fuelBetween pos len)
+               next = skipNewline report le len
+               (t0s, t0e) = nextTok report pos le
+           in if t0s >= t0e then scanLines len k next os bs
+              else let (t1s, t1e) = nextTok report t0e le
+                       (t2s, t2e) = nextTok report t1e le
+                       (t3s, t3e) = nextTok report t2e le
+                       (t4s, t4e) = nextTok report t3e le
+                   in if t3s < t3e && t4s >= t4e then
+                        let isCode = t1e - t1s == 1 &&
+                                     let c = StrIter.strCharAt report t1s
+                                     in (c == 'T' || c == 'W' || (c == 't' && not (sectionLabelSlice t0s t0e)))
+                        in if not isCode then scanLines len k next os bs
+                           else let sStart = if tp.isDarwin && StrIter.strCharAt report t0s == '_' then t0s + 1 else t0s
+                                    sym = prim__strSubstr sStart (t0e - sStart) report
+                                in if belongs sym then scanLines len k next (sym :: os) bs
+                                   else scanLines len k next os (sym :: bs)
+                      else scanLines len k next os (prim__strSubstr pos (le - pos) report :: bs)
+
+    stripSym : String -> String
+    stripSym sym = if tp.isDarwin && isPrefixOf "_" sym then substr 1 (length sym) sym else sym
+
+    sectionLabel : String -> Bool
+    sectionLabel raw =
+      tp.isDarwin &&
+      let len : Int = prim__strLength raw
+      in len > 4 && isAsciiStr raw &&
+         StrIter.strCharAt raw 0 == 'l' &&
+         StrIter.strCharAt raw 1 == 't' &&
+         StrIter.strCharAt raw 2 == 'm' &&
+         StrIter.strCharAt raw 3 == 'p' &&
+         allAsciiDigitsFrom raw len 4 (fuelBetween 4 len)
 
     step : (List String, List String) -> String -> (List String, List String)
     step acc@(os, bs) row = case words row of
@@ -385,11 +684,12 @@ classifyObjectSymbols owner imports plan@(Components tp _ _ _ _ _ _) report =
 
 export
 sizesFor : MachineRows -> List String -> Either CompileError String
-sizesFor (Observed rows) ns = unlines <$> traverse entry ns
+sizesFor (Observed rows) ns = go [] ns
   where
-    entry : String -> Either CompileError String
-    entry n = case smLookup n rows of
-      Just size => Right (show size ++ " stack bytes in function '" ++ n ++ "'")
+    go : List String -> List String -> Either CompileError String
+    go acc [] = Right (fastConcat (reverse acc))
+    go acc (n :: rest) = case smLookup n rows of
+      Just size => go ((show size ++ " stack bytes in function '" ++ n ++ "'\n") :: acc) rest
       Nothing => Left (MissingFrameReceipt n)
 
 -- ELF carries the measurements in the object itself. Require every
@@ -413,6 +713,24 @@ captureCodegen txt = do
 export
 captureElfReadObj : String -> String -> Either CompileError FrameCapture
 captureElfReadObj path txt = MkFrameCapture <$> objectFrames path txt
+
+export
+captureFreshObject : ObjectOwner -> MachineRows -> List String -> Either CompileError FrameCapture
+captureFreshObject owner (Observed rows) ns = go smEmpty ns
+  where
+    go : StrMap Nat -> List String -> Either CompileError FrameCapture
+    go kept [] = Right (MkFrameCapture $ case owner of
+      ProgramTask => kept
+      RuntimeTask _ => smEmpty)
+    go kept (n :: rest) = case smLookup n rows of
+      Just sz => go (insertMaxStr n sz kept) rest
+      Nothing => Left (MissingFrameReceipt n)
+
+export
+captureElfObject : ObjectOwner -> String -> String -> List String -> Either CompileError FrameCapture
+captureElfObject owner path txt names = do
+  rows <- objectFrames path txt
+  captureFreshObject owner (Observed rows) names
 
 export
 captureLinkedObject : ObjectOwner -> List String -> String -> Either CompileError FrameCapture

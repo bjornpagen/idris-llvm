@@ -189,41 +189,49 @@ transportEvidence (CrossingAt UnverifiedTransfer _ env from to) =
 
 casting : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
           FC -> (basis : Basis) -> TransportEvidence -> ClosedTerm -> (s : Ty) -> ClosedTerm -> (d : Ty) -> Core (Either FrontErr (CastPlan s d))
-casting fc basis ev srcTm srcTy dstTm dstTy = do
-  src <- evaluated srcTm; dst <- evaluated dstTm
-  -- Changing which arguments exist at runtime contradicts the function
-  -- type even when its domain and codomain would each transport.
-  let compatible = case (src, dst) of
-        (Bind _ _ (Pi _ r _ _) _, Bind _ _ (Pi _ s _ _) _) =>
-          isErased r == isErased s && termCompat src dst
-        _ => termCompat src dst
-      same = decEqTy srcTy dstTy
-      direct = case same of
-        Yes eq => toMaybe (compatible && (not (byWitness basis) || sameIndex Transporting src dst)) eq
-        No _ => Nothing
-  Nothing <- pure direct | Just eq => ok (KeepValue SameType eq)
-  Right s <- demands fc src srcTy | Left err => failE err
-  Right d <- demands fc dst dstTy | Left err => failE err
-  let slotsIfSum : Core NatSet
-      slotsIfSum = if byWitness basis && compatible && isTSum srcTy && isTSum dstTy
-                     then snd <$> analyzeTransport False ev s.payload d.payload
-                     else pure NatSet.empty
-  case (same, compatible, s.bounds, d.bounds) of
-    (Yes eq, False, Inspect, InLayout) =>
-      if byWitness basis && srcTy == TBig && integerToNat d.payload s.payload
-        then ok (KeepValue basis eq)
-        else ok (CheckValue ConflictingIndices s d NatSet.empty)
-    (Yes eq, True, sB, dB) =>
-      if isInLayout sB && isInLayout dB
-        then ok (KeepValue basis eq)
-        else case (sB, dB) of
-          (Inspect, Inspect) => do
-            (sameRoles, unchanged) <- analyzeTransport True ev s.payload d.payload
-            ok (if sameRoles then KeepValue basis eq else CheckValue CompatibleIndices s d unchanged)
-          _ => CheckValue CompatibleIndices s d <$> slotsIfSum >>= ok
-    _ => do
-      unchanged <- slotsIfSum
-      ok (CheckValue (if compatible then CompatibleIndices else ConflictingIndices) s d unchanged)
+casting fc basis ev srcTm srcTy dstTm dstTy =
+  case decEqTy srcTy dstTy of
+    Yes eq =>
+      if not (computes srcTm) && sameIndex Transporting srcTm dstTm
+        then ok (KeepValue SameType eq)
+        else evalAndCheck (Yes eq)
+    No neq => evalAndCheck (No neq)
+  where
+    evalAndCheck : Dec (srcTy = dstTy) -> Core (Either FrontErr (CastPlan srcTy dstTy))
+    evalAndCheck same = do
+      src <- evaluated srcTm; dst <- evaluated dstTm
+      -- Changing which arguments exist at runtime contradicts the function
+      -- type even when its domain and codomain would each transport.
+      let compatible = case (src, dst) of
+            (Bind _ _ (Pi _ r _ _) _, Bind _ _ (Pi _ s _ _) _) =>
+              isErased r == isErased s && termCompat src dst
+            _ => termCompat src dst
+          direct = case same of
+            Yes eq => toMaybe (compatible && (not (byWitness basis) || sameIndex Transporting src dst)) eq
+            No _ => Nothing
+      Nothing <- pure direct | Just eq => ok (KeepValue SameType eq)
+      Right s <- demands fc src srcTy | Left err => failE err
+      Right d <- demands fc dst dstTy | Left err => failE err
+      let slotsIfSum : Core NatSet
+          slotsIfSum = if byWitness basis && compatible && isTSum srcTy && isTSum dstTy
+                         then snd <$> analyzeTransport False ev s.payload d.payload
+                         else pure NatSet.empty
+      case (same, compatible, s.bounds, d.bounds) of
+        (Yes eq, False, Inspect, InLayout) =>
+          if byWitness basis && srcTy == TBig && integerToNat d.payload s.payload
+            then ok (KeepValue basis eq)
+            else ok (CheckValue ConflictingIndices s d NatSet.empty)
+        (Yes eq, True, sB, dB) =>
+          if isInLayout sB && isInLayout dB
+            then ok (KeepValue basis eq)
+            else case (sB, dB) of
+              (Inspect, Inspect) => do
+                (sameRoles, unchanged) <- analyzeTransport True ev s.payload d.payload
+                ok (if sameRoles then KeepValue basis eq else CheckValue CompatibleIndices s d unchanged)
+              _ => CheckValue CompatibleIndices s d <$> slotsIfSum >>= ok
+        _ => do
+          unchanged <- slotsIfSum
+          ok (CheckValue (if compatible then CompatibleIndices else ConflictingIndices) s d unchanged)
 
 layoutMismatch : FC -> Ty -> Ty -> Core (Either FrontErr a)
 layoutMismatch fc actTy expTy = failE (refuse RefType fc
@@ -744,7 +752,7 @@ withInlineCallSite : {auto ls : Ref LSt (LowerState world)} -> FC -> GlobalDef -
 withInlineCallSite fc gdef act = do
   st <- get LSt
   let prev = st.activeFn
-  if not (isUserFC st.userMods gdef.location) && isUserFC st.userMods fc
+  if not (isUserFCSet st.userModSet gdef.location) && isUserFCSet st.userModSet fc
     then do put LSt ({ activeFn := { userCallFc := Just fc } prev } st); v <- act; update LSt { activeFn := prev }; pure v
     else act
 
@@ -761,7 +769,7 @@ lowerPrimApp : {0 world : CheckedWorld} -> (m : CallDest) -> LowerCallbacks worl
                LocalEnv vars -> Ty -> FnBuilder -> LowerM {world} (CallOut m)
 lowerPrimApp m cb fc fullN BelieveMe args lenv expTy b0 = do
   st <- get LSt
-  if isUserSite st.userMods st.activeFn.inUserCode fc || st.activeFn.inDecEqCore
+  if isUserSiteSet st.userModSet st.activeFn.inUserCode fc || st.activeFn.inDecEqCore
     then failE (refuse RefEscapeHatch fc "prim__believe_me is forbidden in the strict subset" "remove believe_me from the program")
     else believeArgs args
   where
@@ -936,18 +944,16 @@ lowerExecWithUnit : {0 world : CheckedWorld} -> (m : CallDest) -> LowerCallbacks
                     Ty -> FnBuilder -> LowerM {world} (CallOut m)
 lowerExecWithUnit m cb fc lenv unitTm innerTm actTm extra expTy b0 =
   bindL (lowerExprU cb fc lenv unitTm TUnit b0) $ \(_, b1) =>
-    case m of
+    let fallback : (d : CallDest) -> Core (Either FrontErr (CallOut d))
+        fallback d = bindL (supplied cb fc lenv (lowerExecIOU cb fc lenv) innerTm actTm extra b1) $ \v =>
+                       map (liftCallOut d) <$> asResult fc expTy v
+    in case m of
+      DestExpr => fallback DestExpr
       DestTail => case extra of
         [] =>
           bindL (lowerTypeTerm fc (substStaticEnv lenv innerTm)) $ \aTy =>
-            if aTy == expTy
-              then cb.lowerTail fc lenv actTm (TargetIOReturn expTy) b1
-              else bindL (supplied cb fc lenv (lowerExecIOU cb fc lenv) innerTm actTm [] b1) $ \v =>
-                     map (liftCallOut DestTail) <$> asResult fc expTy v
-        _ => bindL (supplied cb fc lenv (lowerExecIOU cb fc lenv) innerTm actTm extra b1) $ \v =>
-               map (liftCallOut DestTail) <$> asResult fc expTy v
-      DestExpr => bindL (supplied cb fc lenv (lowerExecIOU cb fc lenv) innerTm actTm extra b1) $ \v =>
-                    map (liftCallOut DestExpr) <$> asResult fc expTy v
+            if aTy == expTy then cb.lowerTail fc lenv actTm (TargetIOReturn expTy) b1 else fallback DestTail
+        _ => fallback DestTail
 
 lowerUnitAction : {0 world : CheckedWorld} -> (m : CallDest) -> LowerCallbacks world ->
                   FC -> SourceCall world -> List (Term vars) ->
@@ -994,19 +1000,17 @@ lowerMonoCall m cb fc call callArgs extraArgs params rtTerms lenv expTy b0 =
   let gdef = call.callee in
   bindL (cb.cbEnsureFn fc call params lenv callArgs) $ \fnInfo =>
   bindL (lowerRtArgList cb fc rtTerms (map fst fnInfo.paramTys) b0) $ \(aUids, raw) =>
-  case m of
-    DestTail => case extraArgs of
-      [] => finishCall DestTail fc lenv gdef callArgs fnInfo aUids (TargetReturn expTy) raw
-      _ =>
-        bindL (pure (emitCall (fcToLoc fc) fnInfo aUids raw)) $ \(resUid, b2) =>
-        bindL (applyClosureArgs cb fc lenv resUid fnInfo.retTy extraArgs b2) $ \(appU, appTy, b3) =>
-        bindL (coerceUnionVal fc appU appTy expTy b3) $ \out =>
-          Right <$> noteTransport DestTail gdef.location gdef callArgs lenv (liftCallOut DestTail out)
-    DestExpr =>
-      bindL (pure (emitCall (fcToLoc fc) fnInfo aUids raw)) $ \(resUid, b2) =>
-      bindL (applyClosureArgs cb fc lenv resUid fnInfo.retTy extraArgs b2) $ \(appU, appTy, b3) =>
-      bindL (coerceUnionVal fc appU appTy expTy b3) $ \out =>
-        Right <$> noteTransport DestExpr gdef.location gdef callArgs lenv (liftCallOut DestExpr out)
+    let evalCall : (d : CallDest) -> Core (Either FrontErr (CallOut d))
+        evalCall d =
+          bindL (pure (emitCall (fcToLoc fc) fnInfo aUids raw)) $ \(resUid, b2) =>
+          bindL (applyClosureArgs cb fc lenv resUid fnInfo.retTy extraArgs b2) $ \(appU, appTy, b3) =>
+          bindL (coerceUnionVal fc appU appTy expTy b3) $ \out =>
+            Right <$> noteTransport d gdef.location gdef callArgs lenv (liftCallOut d out)
+    in case m of
+      DestExpr => evalCall DestExpr
+      DestTail => case extraArgs of
+        [] => finishCall DestTail fc lenv gdef callArgs fnInfo aUids (TargetReturn expTy) raw
+        _  => evalCall DestTail
 
 ||| Post-partition ordinary PMDef lowering shared by over-app and `lowerExecMode` fallbacks.
 export
@@ -1138,7 +1142,7 @@ lowerResolvedFuncApp m cb callFc refFc call args lenv expTy b0 = do
       known   = knownCall call
   case known of
     Just FnCoercion =>
-      if isUserSite st.userMods st.activeFn.inUserCode rawFc || st.activeFn.inDecEqCore
+      if isUserSiteSet st.userModSet st.activeFn.inUserCode rawFc || st.activeFn.inDecEqCore
         then failE (refuse RefEscapeHatch rawFc ("escape hatch " ++ show fullN ++ " is forbidden in the strict subset")
                       "remove unchecked casts and linearity overrides")
         else case (expTy, !(exitOperand call lenv args)) of
@@ -1146,12 +1150,12 @@ lowerResolvedFuncApp m cb callFc refFc call args lenv expTy b0 = do
             map (liftCallOut m) <$> lowerHook cb loc exitCall [code] lenv expTy b0
           _ => dispatchRegular True rawFc args
     Just FnAssertion =>
-      if isUserSite st.userMods st.activeFn.inUserCode rawFc
+      if isUserSiteSet st.userModSet st.activeFn.inUserCode rawFc
         then failE (refuse RefEscapeHatch rawFc (show fullN ++ " is forbidden in user code")
                       ("prove termination structurally instead of using " ++ show fullN))
         else dispatchRegular True rawFc args
     Just FnUnsafePerformIO =>
-      if isUserSite st.userMods st.activeFn.inUserCode rawFc
+      if isUserSiteSet st.userModSet st.activeFn.inUserCode rawFc
         then failE (refuse RefLibrary rawFc "PrimIO.unsafePerformIO is forbidden in the strict subset"
                       "keep IO actions inside IO instead of escaping with unsafePerformIO")
         else case args of
@@ -1179,6 +1183,15 @@ lowerResolvedFuncApp m cb callFc refFc call args lenv expTy b0 = do
       bindL (tryLowerNatDecEq cb userLoc dk fullN args lenv expTy b0) $ \case
         Just r  => ok (liftCallOut m r)
         Nothing => dispatchRegular True userLoc args
+    Just (FnFastFold fk) =>
+      bindL (planFastFold userLoc fk args lenv) $ \case
+        Just (FFDirectListToStr xsTm) =>
+          bindL (lowerListToStr cb userLoc StringType TStr xsTm lenv b0) $ \(u, b1) =>
+            map (liftCallOut m) <$> coerceUnionVal userLoc u TStr expTy b1
+        Just (FFRewrite tm) => case m of
+          DestExpr => lowerExprU cb userLoc lenv tm expTy b0
+          DestTail => cb.lowerTail userLoc lenv tm (TargetReturn expTy) b0
+        Nothing => dispatchRegular True userLoc args
     _ => dispatchRegular True userLoc args
   where
     rawFc : FC
@@ -1195,9 +1208,7 @@ lowerResolvedFuncApp m cb callFc refFc call args lenv expTy b0 = do
           let ar = length pmArgs
               lowerSat : List (Term vars) -> List (Term vars) -> Core (Either FrontErr (CallOut m))
               lowerSat actuals extra = do
-                carrier <- if ar == 2 || ar == 3
-                             then map (\(f, d, _) => (f, d)) . carrierShapeOf ar <$> (unfoldPiSpine Env.empty call.callee.type >>= toFullNames)
-                             else pure Nothing
+                carrier <- carrierShapeFor fullN ar call.callee.type
                 transfer <- passage fullN call.callee
                 Right Nothing <- tryCarrierIdentityCall carrier call.callee call.origin actuals
                   | Left rej => failE (refuseSequenceRep fc rej)
@@ -1209,7 +1220,7 @@ lowerResolvedFuncApp m cb callFc refFc call args lenv expTy b0 = do
                 Nothing <- pure transfer
                   | Just path =>
                       let decl = call.callee.location
-                          blame = if isUserFC site.userMods decl then decl else fc
+                          blame = if isUserFCSet site.userModSet decl then decl else fc
                       in lowerPassage m cb blame call path actuals extra lenv expTy b0
                 let ordinary : Core (Either FrontErr (CallOut m))
                     ordinary =

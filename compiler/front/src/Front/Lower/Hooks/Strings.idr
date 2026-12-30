@@ -3,14 +3,19 @@
 ||| String bulk operations (fastConcat, fastPack, fastUnpack) and Nat arithmetic hooks.
 module Front.Lower.Hooks.Strings
 
+import Algebra
+import Core.Case.CaseTree
 import Core.Context
 import Core.Env
 import Core.FC
 import Core.Name
 import Core.Name.Ident
+import Core.Primitives.Names
 import Core.TT.Binder
 import Core.TT.Primitive
 import Core.TT.Term
+import Core.TT.Term.Subst
+import Core.TT.Var
 import Data.DPair
 import Data.List
 import Data.Maybe
@@ -20,8 +25,10 @@ import Front.Diag
 import Front.Lower.Env
 import Front.Lower.FnSig
 import Front.Lower.Hooks.Util
+import Front.Lower.RelParam
 import Front.Lower.State
 import Front.Lower.SumType
+import Front.Lower.Types
 import Front.Prims.Hooks
 import Front.Prims.Types
 import Libraries.Data.IntMap
@@ -60,6 +67,30 @@ ensureListToStrFn loc listSid elemTy =
     ensureRecipeFn ("__idr_list_to_str[" ++ show listSid ++ "," ++ show elemTy ++ "]") "list_to_str"
       [(TSum listSid, Owned), (TBuilder, Owned)] TStr (RListToStr loc cNil cCons)
 
+||| Single-pass O(N) `Data.String.{unlines,fastUnlines}` lowered to a `TBuilder` tail loop.
+ensureListUnlinesFn : Loc -> Nat -> LowerM FnInfo
+ensureListUnlinesFn loc listSid =
+  bindL (needNamedCtor loc listSid "Nil" 0) $ \cNil =>
+  bindL (needNamedCtor loc listSid "::" 1) $ \cCons =>
+    ensureRecipeFn ("__idr_list_unlines[" ++ show listSid ++ "]") "list_unlines"
+      [(TSum listSid, Owned), (TBuilder, Owned)] TStr (RListUnlines loc cNil cCons)
+
+||| Single-pass O(N) `Data.String.joinBy` lowered to a `TBuilder` tail loop (no `intersperse` list).
+ensureListJoinByLoopFn : Loc -> Nat -> LowerM FnInfo
+ensureListJoinByLoopFn loc listSid =
+  bindL (needNamedCtor loc listSid "Nil" 0) $ \cNil =>
+  bindL (needNamedCtor loc listSid "::" 1) $ \cCons =>
+    ensureRecipeFn ("__idr_list_join_by_go[" ++ show listSid ++ "]") "list_join_by_go"
+      [(TStr, Borrow), (TSum listSid, Owned), (TBuilder, Owned)] TStr (RListJoinByLoop loc cNil cCons)
+
+ensureListJoinByFn : Loc -> Nat -> LowerM FnInfo
+ensureListJoinByFn loc listSid =
+  bindL (needNamedCtor loc listSid "Nil" 0) $ \cNil =>
+  bindL (needNamedCtor loc listSid "::" 1) $ \cCons =>
+  bindL (ensureListJoinByLoopFn loc listSid) $ \loopInfo =>
+    ensureRecipeFn ("__idr_list_join_by[" ++ show listSid ++ "]") "list_join_by"
+      [(TStr, Borrow), (TSum listSid, Owned)] TStr (RListJoinBy loc cNil cCons loopInfo)
+
 ||| O(N) forward UTF-8 string unpacker lowered to a zero-stack TRMC destination loop.
 ensureStrUnpackFn : Loc -> Nat -> LowerM FnInfo
 ensureStrUnpackFn loc listSid =
@@ -80,6 +111,18 @@ ensureStrIsPrefixFn loc =
     ensureRecipeFn "__idr_str_is_prefix" "str_is_prefix"
       [(TStr, Borrow), (TStr, Borrow)] TBool (RStrIsPrefix loc loopInfo)
 
+||| Zero-allocation ASCII / UTF-8 scalar-exact suffix predicate (`Data.String.isSuffixOf`).
+ensureStrIsSuffixLoopFn : Loc -> LowerM FnInfo
+ensureStrIsSuffixLoopFn loc =
+  ensureRecipeFn "__idr_str_is_suffix_go" "str_is_suffix_go"
+    [(TStr, Borrow), (TStr, Borrow), (ti64, Owned), (ti64, Owned), (ti64, Owned)] TBool (RStrIsSuffixLoop loc)
+
+ensureStrIsSuffixFn : Loc -> LowerM FnInfo
+ensureStrIsSuffixFn loc =
+  bindL (ensureStrIsSuffixLoopFn loc) $ \loopInfo =>
+    ensureRecipeFn "__idr_str_is_suffix" "str_is_suffix"
+      [(TStr, Borrow), (TStr, Borrow)] TBool (RStrIsSuffix loc loopInfo)
+
 ||| Total bounds-checked scalar lookup lowering `Linear.String.Iterator.strCharAt`
 ||| directly to `idris_rt_str_index` without intermediate substring allocation.
 ensureStrCharAtFn : Loc -> LowerM FnInfo
@@ -96,6 +139,7 @@ lowerTwo cb fc aTy bTy lenv (aTm :: bTm :: _) b0 f =
   bindL (lowerExprU cb fc lenv aTm aTy b0) $ \(aU, b1) => bindL (lowerExprU cb fc lenv bTm bTy b1) $ \(bU, b2) => pure (f aU bU b2)
 lowerTwo _ fc _ _ _ _ _ _ = failE (refuse RefPrimitive fc "binary primitive expects 2 arguments" "apply to 2 arguments")
 
+public export
 lowerListToStr : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> PrimType -> Ty -> Term vars -> LocalEnv vars -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)
 lowerListToStr cb fc pt elemTy xsTm lenv b0 =
   bindL (ensureNamedSum fc ["Prelude", "Basics"] "List" [PrimVal fc (PrT pt)]) $ \lsid =>
@@ -107,6 +151,15 @@ lowerStrNatHook : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> StrN
                   LocalEnv vars -> Ty -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)
 lowerStrNatHook cb fc StrFastConcat (xsTm :: _) lenv _ b0 = lowerListToStr cb fc StringType TStr xsTm lenv b0
 lowerStrNatHook cb fc StrFastPack   (xsTm :: _) lenv _ b0 = lowerListToStr cb fc CharType TChar xsTm lenv b0
+lowerStrNatHook cb fc StrUnlines    (xsTm :: _) lenv _ b0 =
+  bindL (ensureNamedSum fc ["Prelude", "Basics"] "List" [PrimVal fc (PrT StringType)]) $ \lsid =>
+  bindL (lowerExprU cb fc lenv xsTm (TSum lsid) b0) $ \(xsU, b1) =>
+  bindL (ensureListUnlinesFn (fcToLoc fc) lsid) $ \info =>
+    let (bld0, b2) = emitBuilder b1 in pure (emitCall (fcToLoc fc) info [xsU, bld0] b2)
+lowerStrNatHook cb fc StrJoinBy args lenv _ b0 =
+  bindL (ensureNamedSum fc ["Prelude", "Basics"] "List" [PrimVal fc (PrT StringType)]) $ \lsid =>
+  bindL (ensureListJoinByFn (fcToLoc fc) lsid) $ \info =>
+    lowerTwo cb fc TStr (TSum lsid) lenv args b0 (\sep, xs => emitCall (fcToLoc fc) info [sep, xs])
 lowerStrNatHook cb fc StrFastUnpack (sTm :: _) lenv _ b0 =
   bindL (ensureNamedSum fc ["Prelude", "Basics"] "List" [PrimVal fc (PrT CharType)]) $ \lsid =>
   bindL (lowerExprU cb fc lenv sTm TStr b0) $ \(sU, b1) => bindL (ensureStrUnpackFn (fcToLoc fc) lsid) $ \info =>
@@ -115,6 +168,8 @@ lowerStrNatHook cb fc StrFastUnpack (sTm :: _) lenv _ b0 =
       let (z0, b3) = emitConst (CBits W64 Signed 0) b2
       emitCall (fcToLoc fc) info [sU, z0, blen] b3
 lowerStrNatHook cb fc StrIsPrefixOf args lenv _ b0 = bindL (ensureStrIsPrefixFn (fcToLoc fc)) $ \info =>
+  lowerTwo cb fc TStr TStr lenv args b0 (\p, s => emitCall (fcToLoc fc) info [p, s])
+lowerStrNatHook cb fc StrIsSuffixOf args lenv _ b0 = bindL (ensureStrIsSuffixFn (fcToLoc fc)) $ \info =>
   lowerTwo cb fc TStr TStr lenv args b0 (\p, s => emitCall (fcToLoc fc) info [p, s])
 lowerStrNatHook cb fc StrCharAt args lenv _ b0 = bindL (ensureStrCharAtFn (fcToLoc fc)) $ \info =>
   lowerTwo cb fc TStr ti64 lenv args b0 (\s, i => emitCall (fcToLoc fc) info [s, i])
@@ -125,6 +180,219 @@ lowerStrNatHook cb fc NatCmp   args lenv (TSum ordSid) b0 = do
     (Left e, _, _) => failE e; (_, Left e, _) => failE e; (_, _, Left e) => failE e
 lowerStrNatHook _ fc _ _ _ _ _ =
   failE (refuse RefPrimitive fc "string/Nat primitive received unexpected arity or type" "check primitive arguments")
+
+||| Action planned by `planFastFold` for standard `Foldable`/`Monoid` instances.
+public export
+data FastFoldAction : Scope -> Type where
+  FFDirectListToStr : Term vars -> FastFoldAction vars
+  FFRewrite         : Term vars -> FastFoldAction vars
+
+isExactStdName : List String -> String -> Name -> Bool
+isExactStdName expectedNs expectedLeaf n = case splitLeaf n of
+  Just (ns, leaf) => leaf.text == expectedLeaf && map (.text) ns == expectedNs
+  Nothing => False
+
+etaDropAll : {0 xs : Scope} -> Term xs -> Maybe (Term xs)
+etaDropAll (Bind _ _ (Lam {}) body) = etaDropAll body >>= etaDrop
+etaDropAll tm = Just tm
+
+applyList : FC -> Term vars -> List (Term vars) -> Term vars
+applyList fc = foldl (App fc)
+
+trailingParamRange : Nat -> List (Term vs) -> Bool
+trailingParamRange _ [] = True
+trailingParamRange i (Local _ _ j _ :: rest) = i == j && trailingParamRange (S i) rest
+trailingParamRange _ _ = False
+
+freeAbove : Nat -> Term vs -> Bool
+freeAbove bound tm = any (>= bound) (freeIndicesTerm 0 tm)
+
+unfoldForwardFn : {auto c : Ref Ctxt Defs} -> Nat -> (Name -> Bool) -> ClosedTerm -> Core Bool
+unfoldForwardFn fuel target raw = do
+  Just fn <- pure (etaDropAll raw) | Nothing => pure False
+  let (Ref _ Func n, fixed) = unwindApp fn | _ => pure False
+  full <- toFullNames n
+  defs <- get Ctxt
+  Just gd <- lookupCtxtExact full defs.gamma | Nothing => pure False
+  Just flags <- pure (binderMask (length fixed) gd.type) | Nothing => pure False
+  True <- pure (all id flags) | False => pure False
+  False <- pure (target full) | True => pure True
+  case (fuel, gd.definition) of
+    (S k, PMDef _ ps body) =>
+      let m = length fixed
+          totalP = length ps
+      in if m > totalP then pure False
+           else let extra = minus totalP m in
+             case substEnvFor ps (fixed ++ List.replicate extra (Erased EmptyFC Placeholder)) of
+               Just (sub, []) => walkTree body $ \leaf, tree => case tree of
+                 STerm _ rhs => do
+                   rhsTm <- leafTerm leaf rhs
+                   let scoped : Term ps = replace {p = Term} (Data.List.appendNilRightNeutral ps) rhsTm
+                   if extra == 0
+                     then unfoldForwardFn k target (instantiateAll sub scoped)
+                     else
+                       let (h, rhsArgs) = unwindApp scoped
+                           keep = minus (length rhsArgs) extra
+                       in if length rhsArgs < extra then pure False
+                            else let (pre, tailArgs) = splitAt keep rhsArgs
+                                     prefixTm = applyList EmptyFC h pre
+                                 in if trailingParamRange m tailArgs && not (freeAbove m prefixTm)
+                                      then unfoldForwardFn k target (instantiateAll sub prefixTm)
+                                      else pure False
+                 _ => pure False
+               _ => pure False
+    _ => pure False
+
+unfoldEmptyStr : {auto c : Ref Ctxt Defs} -> Nat -> ClosedTerm -> Core Bool
+unfoldEmptyStr _ (PrimVal _ (Str "")) = pure True
+unfoldEmptyStr (S k) raw = do
+  let (Ref _ Func n, fixed) = unwindApp raw | _ => pure False
+  full <- toFullNames n
+  defs <- get Ctxt
+  Just gd <- lookupCtxtExact full defs.gamma | Nothing => pure False
+  Just flags <- pure (binderMask (length fixed) gd.type) | Nothing => pure False
+  True <- pure (all id flags) | False => pure False
+  PMDef _ ps body <- pure gd.definition | _ => pure False
+  Just (sub, []) <- pure (substEnvFor ps fixed) | _ => pure False
+  walkTree body $ \leaf, tree => case tree of
+    STerm _ rhs => do
+      rhsTm <- leafTerm leaf rhs
+      unfoldEmptyStr k (instantiateAll sub (replace {p = Term} (Data.List.appendNilRightNeutral ps) rhsTm))
+    _ => pure False
+unfoldEmptyStr _ _ = pure False
+
+isStdMonoidStr : {auto c : Ref Ctxt Defs} -> LocalEnv vars -> Term vars -> Core Bool
+isStdMonoidStr lenv dict = do
+  False <- hasRuntimeArg lenv dict | True => pure False
+  Just (_, obj) <- formedConstructor [] (substStaticEnv lenv dict) | Nothing => pure False
+  let (Ref _ (DataCon _ _) mkMon, [_, semTm, neutTm]) = unwindApp obj | _ => pure False
+  True <- isExactStdName ["Interfaces", "Prelude"] "MkMonoid" <$> toFullNames mkMon | False => pure False
+  True <- unfoldEmptyStr 3 neutTm | False => pure False
+  Just (_, semObj) <- formedConstructor [] semTm | Nothing => pure False
+  let (Ref _ (DataCon _ _) mkSem, [_, opTm]) = unwindApp semObj | _ => pure False
+  True <- isExactStdName ["Interfaces", "Prelude"] "MkSemigroup" <$> toFullNames mkSem | False => pure False
+  unfoldForwardFn 3 (\n => isExactStdName ["String", "Types", "Prelude"] "++" n
+                        || isExactStdName [] "prim__strAppend" n) opTm
+
+isStdMonoidList : {auto c : Ref Ctxt Defs} -> LocalEnv vars -> Term vars -> Core Bool
+isStdMonoidList lenv dict = do
+  False <- hasRuntimeArg lenv dict | True => pure False
+  Just (_, obj) <- formedConstructor [] (substStaticEnv lenv dict) | Nothing => pure False
+  let (Ref _ (DataCon _ _) mkMon, [_, semTm, neutTm]) = unwindApp obj | _ => pure False
+  True <- isExactStdName ["Interfaces", "Prelude"] "MkMonoid" <$> toFullNames mkMon | False => pure False
+  Just (_, neutObj) <- formedConstructor [] neutTm | Nothing => pure False
+  let (Ref _ (DataCon 0 1) nilN, [_]) = unwindApp neutObj | _ => pure False
+  True <- isExactStdName ["Basics", "Prelude"] "Nil" <$> toFullNames nilN | False => pure False
+  Just (_, semObj) <- formedConstructor [] semTm | Nothing => pure False
+  let (Ref _ (DataCon _ _) mkSem, [_, opTm]) = unwindApp semObj | _ => pure False
+  True <- isExactStdName ["Interfaces", "Prelude"] "MkSemigroup" <$> toFullNames mkSem | False => pure False
+  unfoldForwardFn 3 (isExactStdName ["List", "Types", "Prelude"] "++") opTm
+
+isStdFoldable : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
+                Bool -> LocalEnv vars -> Term vars -> Core Bool
+isStdFoldable isList lenv dict = do
+  False <- hasRuntimeArg lenv dict | True => pure False
+  Just (_, obj) <- formedConstructor [] (substStaticEnv lenv dict) | Nothing => pure False
+  let (Ref _ (DataCon _ _) mkFold, [_, _, _, _, _, _, foldMapTm]) = unwindApp obj | _ => pure False
+  True <- isExactStdName ["Interfaces", "Prelude"] "MkFoldable" <$> toFullNames mkFold | False => pure False
+  Just fm <- pure (etaDropAll foldMapTm) | Nothing => pure False
+  let (Ref _ Func fmN, fixed) = unwindApp fm | _ => pure False
+  fmFull <- toFullNames fmN
+  defs <- get Ctxt
+  Just gd <- lookupCtxtExact fmFull defs.gamma | Nothing => pure False
+  Just flags <- pure (binderMask (length fixed) gd.type) | Nothing => pure False
+  True <- pure (all id flags) | False => pure False
+  st <- get LSt
+  False <- pure (isUserFCSet st.userModSet gd.location) | True => pure False
+  pure $ case map (.text) (nameNS fmFull) of
+    ["Types", "Prelude"] => isList
+    ["SnocList", "Data"] => not isList
+    _ => False
+
+isIdentityFn : {auto c : Ref Ctxt Defs} -> LocalEnv vars -> Term vars -> Core Bool
+isIdentityFn lenv tm = case tm of
+  Bind _ _ (Lam {}) (Local _ _ 0 _) => pure True
+  _ => if !(hasRuntimeArg lenv tm) then pure False
+       else unfoldForwardFn 2 (isExactStdName ["Basics", "Prelude"] "id") (substStaticEnv lenv tm)
+
+lookupStdPm : {auto c : Ref Ctxt Defs} -> List String -> String -> Nat -> Core (Maybe Name)
+lookupStdPm nsParts leaf arity = do
+  ns <- mkNS nsParts
+  idn <- intern leaf
+  defs <- get Ctxt
+  Just gd <- lookupCtxtExact (NS ns (UN (Basic idn))) defs.gamma | Nothing => pure Nothing
+  PMDef _ ps _ <- pure gd.definition | _ => pure Nothing
+  pure (toMaybe (length ps == arity) gd.fullname)
+
+lookupStdDCon : {auto c : Ref Ctxt Defs} -> List String -> String -> Int -> Nat -> Core (Maybe Name)
+lookupStdDCon nsParts leaf tag arity = do
+  ns <- mkNS nsParts
+  idn <- intern leaf
+  defs <- get Ctxt
+  Just gd <- lookupCtxtExact (NS ns (UN (Basic idn))) defs.gamma | Nothing => pure Nothing
+  DCon t ar _ <- pure gd.definition | _ => pure Nothing
+  pure (toMaybe (t == tag && ar == arity) gd.fullname)
+
+||| Sound dictionary-verified fast path replacing quadratic left-fold `Foldable List.foldMap`
+||| on standard `(List, String)`, `(List, List b)`, and `(SnocList, String)` instances.
+||| Custom or non-standard `Monoid`/`Foldable` dictionaries always return `Nothing`.
+public export
+planFastFold : {0 world : CheckedWorld} -> {0 vars : Scope} -> FC -> FastFoldKind -> List (Term vars) ->
+               LocalEnv vars -> LowerM {world} (Maybe (FastFoldAction vars))
+planFastFold fc fk args lenv = case extractArgs fk args of
+  Nothing => ok Nothing
+  Just (mTm, tTm, monDict, foldDict, mFun, xsTm) => do
+    tCl <- normaliseHead (substStaticEnv lenv tTm)
+    Ref _ (TyCon _) tn <- pure (fst (unwindApp tCl)) | _ => ok Nothing
+    tFull <- toFullNames tn
+    let isListT = isExactListName tFull
+        isSnocT = isSnocListTyCon tFull
+    True <- pure (isListT || isSnocT) | False => ok Nothing
+    mCl <- normaliseHead (substStaticEnv lenv mTm)
+    case mCl of
+      PrimVal _ (PrT StringType) => do
+        True <- isStdMonoidStr lenv monDict | False => ok Nothing
+        True <- isStdFoldable isListT lenv foldDict | False => ok Nothing
+        case (isListT, mFun) of
+          (True, Nothing) => ok (Just (FFDirectListToStr xsTm))
+          (True, Just (aTm, fTm)) => do
+            True <- isIdentityFn lenv fTm
+              | False => do
+                  Just mapN <- lookupStdPm ["Prelude", "Types", "List"] "mapImpl" 4 | Nothing => ok Nothing
+                  ok (Just (FFDirectListToStr (applyList fc (Ref fc Func mapN) [aTm, PrimVal fc (PrT StringType), fTm, xsTm])))
+            ok (Just (FFDirectListToStr xsTm))
+          -- Keep exact right-to-left evaluation order on `SnocList.concatMap`; rewrite `concat` only.
+          (False, Nothing) => do
+            Just chipsN <- lookupStdPm ["Prelude", "Types", "SnocList"] "<>>" 3 | Nothing => ok Nothing
+            Just nilN   <- lookupStdDCon ["Prelude", "Basics"] "Nil" 0 1 | Nothing => ok Nothing
+            let strTy = PrimVal fc (PrT StringType)
+            ok (Just (FFDirectListToStr (applyList fc (Ref fc Func chipsN)
+                        [strTy, xsTm, App fc (Ref fc (DataCon 0 1) nilN) strTy])))
+          (False, Just _) => ok Nothing
+      App {} => do
+        True <- pure isListT | False => ok Nothing
+        let (Ref _ (TyCon _) mn, [elemCl]) = unwindApp mCl | _ => ok Nothing
+        True <- isExactListName <$> toFullNames mn | False => ok Nothing
+        True <- isStdMonoidList lenv monDict | False => ok Nothing
+        True <- isStdFoldable True lenv foldDict | False => ok Nothing
+        Just bindN <- lookupStdPm ["Prelude", "Types"] "listBindOnto" 5 | Nothing => ok Nothing
+        Just nilN  <- lookupStdDCon ["Prelude", "Basics"] "Nil" 0 1 | Nothing => ok Nothing
+        let elemW = weakenClosed lenv elemCl
+            nilTm = App fc (Ref fc (DataCon 0 1) nilN) elemW
+        case mFun of
+          Just (aTm, fTm) =>
+            ok (Just (FFRewrite (applyList fc (Ref fc Func bindN) [aTm, elemW, fTm, nilTm, xsTm])))
+          Nothing =>
+            let idLam = Bind fc (MN (known Kx) 0) (Lam fc top Explicit mTm) (Local fc Nothing 0 First)
+            in ok (Just (FFRewrite (applyList fc (Ref fc Func bindN) [mTm, elemW, idLam, nilTm, xsTm])))
+      _ => ok Nothing
+  where
+    extractArgs : FastFoldKind -> List (Term vars) ->
+                  Maybe (Term vars, Term vars, Term vars, Term vars, Maybe (Term vars, Term vars), Term vars)
+    extractArgs FastConcat    [aTm, tTm, monD, foldD, xsTm]          = Just (aTm, tTm, monD, foldD, Nothing, xsTm)
+    extractArgs FastConcatMap [mTm, tTm, aTm, monD, foldD, fTm, xsTm] = Just (mTm, tTm, monD, foldD, Just (aTm, fTm), xsTm)
+    extractArgs FastFoldMap   [tTm, foldD, mTm, aTm, monD, fTm, xsTm] = Just (mTm, tTm, monD, foldD, Just (aTm, fTm), xsTm)
+    extractArgs _ _ = Nothing
 
 bindM : Core (Either FrontErr (Maybe a)) -> (a -> Core (Either FrontErr (Maybe b))) -> Core (Either FrontErr (Maybe b))
 bindM m k = bindL m (maybe (ok Nothing) k)

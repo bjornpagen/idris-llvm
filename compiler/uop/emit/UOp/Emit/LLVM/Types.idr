@@ -9,6 +9,7 @@ import Control.Monad.Identity
 import Array
 import Front
 import Data.Bits
+import Data.Buffer
 import Data.DPair
 import Data.Fin
 import Data.List
@@ -343,9 +344,19 @@ escapeBytes = pack . concatMap escape
       then [chr (cast b)]
       else ['\\', hexNibble (shiftR b 4), hexNibble (b .&. 15)]
 
+needsLlvmEscape : String -> Nat -> Int -> Bool
+needsLlvmEscape _ Z _ = False
+needsLlvmEscape s (S k) i =
+  let o = ord (StrIter.strCharAt s i)
+  in (o < 0x20 || o >= 0x7F || o == 0x22 || o == 0x5C) || needsLlvmEscape s k (i + 1)
+
 public export
 escapeLlvmString : String -> String
-escapeLlvmString = escapeBytes . utf8Bytes
+escapeLlvmString s =
+  let n : Int = prim__strLength s
+  in if stringByteLength s == n && not (needsLlvmEscape s (cast n) 0)
+       then s
+       else escapeBytes (utf8Bytes s)
 
 export
 formatModuleHeader : ConcreteTarget -> String -> String
@@ -356,10 +367,13 @@ formatModuleHeader tid srcName = fastUnlines
 
 
 isBareLlvmIdent : String -> Bool
-isBareLlvmIdent s = snd (StrIter.foldl step (True, True) s)
+isBareLlvmIdent s =
+  let n : Int = prim__strLength s
+  in stringByteLength s == n && go (cast n) 0
   where
-    step : (Bool, Bool) -> Char -> (Bool, Bool)
-    step (first, ok) c = (False, ok && isBareIdentChar first c)
+    go : Nat -> Int -> Bool
+    go Z _ = True
+    go (S k) i = isBareIdentChar (i == 0) (StrIter.strCharAt s i) && go k (i + 1)
 
 public export
 llvmIdent : String -> String
@@ -1125,7 +1139,10 @@ ctxFromPlanIndex opts image work ix@(IndexedPlan _ _ _ us st _) shard assigned =
   attrGroupMapRef <- newSTRef (the (StrMap Nat) smEmpty)
   attrGroupList <- newSTVec 16
   uniqueCounterRef <- newSTRef (the Nat 0)
-  pure (MkModCtx opts image ix shard assigned LinkInternal
+  let helperLink = case shard.role of
+        ShardSingle => LinkInternal
+        _           => LinkHidden
+  pure (MkModCtx opts image ix shard assigned helperLink
     (MkBuffers (targetBaseFnAttrs opts) unsized definedSeenRef externSeenRef externDecls globals helperFns
       strPoolRef textPoolRef atomPool sumReleaseKnown sumReleaseChildDone releases
       cafGlobals mdPoolRef mdList mDbg attrGroupMapRef attrGroupList uniqueCounterRef errRef scratch))

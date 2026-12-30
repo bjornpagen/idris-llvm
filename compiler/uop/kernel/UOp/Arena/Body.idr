@@ -492,25 +492,102 @@ data CallCheck : (0 old, new : Callees) -> Type where
   RecheckCalls : CallCheck old new
   KeepCalls : (0 same : new = old) -> CallCheck old new
 
-recheckOne : {ph1 : Phase} -> (ds : Declarations) -> (newCallees : Callees) ->
-             (g : FnGraph) -> {0 ys : List FnGraph} ->
-             (verifyTail : Lazy (Either VerifyError (Subset (List (CheckedBody ph1 ds))
-               (\out => (map UOp.Arena.Body.checkedGraph out = ys,
-                         All (checkBodyOk ph1 ds) out,
-                         firstResult (checkDefinition ph1 ds newCallees) ys = Right ()))))) ->
-             Either VerifyError (Subset (List (CheckedBody ph1 ds))
-               (\out => (map UOp.Arena.Body.checkedGraph out = g :: ys,
-                         All (checkBodyOk ph1 ds) out,
-                         firstResult (checkDefinition ph1 ds newCallees) (g :: ys) = Right ())))
-recheckOne ds newCallees g verifyTail with (checkChecked ph1 ds newCallees g) proof hChk
+0 DeltaRowOk : (ph1 : Phase) -> (ds : Declarations) -> (newCallees : Callees) ->
+              List FnGraph -> List (CheckedBody ph1 ds) -> Type
+DeltaRowOk ph1 ds newCallees ys out =
+  (map UOp.Arena.Body.checkedGraph out = ys,
+   All (checkBodyOk ph1 ds) out,
+   firstResult (checkDefinition ph1 ds newCallees) ys = Right ())
+
+verifyDeltaGo : {0 ph0 : Phase} -> {ph1 : Phase} -> (tr : DeltaTransition ph0 ph1) ->
+                (ds : Declarations) -> (0 oldCallees : Callees) -> (newCallees : Callees) ->
+                (sameC : CallCheck oldCallees newCallees) ->
+                {0 ys0 : List FnGraph} ->
+                {0 xs : List FnGraph} -> (ys : List FnGraph) ->
+                DeltaRow xs ys ->
+                (old : List (CheckedBody ph0 ds)) ->
+                (0 oldEq : map UOp.Arena.Body.checkedGraph old = xs) ->
+                (0 oldOk : All (checkBodyOk ph0 ds) old) ->
+                (0 oldChecks : firstResult (checkDefinition ph0 ds oldCallees) xs = Right ()) ->
+                (rev : List (CheckedBody ph1 ds)) ->
+                (0 finish : (zs : List (CheckedBody ph1 ds)) ->
+                            DeltaRowOk ph1 ds newCallees ys zs ->
+                            DeltaRowOk ph1 ds newCallees ys0 (reverseOnto zs rev)) ->
+                Either VerifyError (Subset (List (CheckedBody ph1 ds)) (DeltaRowOk ph1 ds newCallees ys0))
+verifyDeltaGo _ _ _ _ _ [] DeltaNil _ _ _ _ rev finish =
+  Right (Element (reverseOnto [] rev) (finish [] (Refl, [], Refl)))
+verifyDeltaGo tr ds oldCallees newCallees sameC ys (DeltaDrop rest) (_ :: old) oldEq (_ :: oldOk) oldChecks rev finish =
+  verifyDeltaGo tr ds oldCallees newCallees sameC ys rest old (consTail oldEq) oldOk (firstResultTail oldChecks) rev finish
+verifyDeltaGo tr ds oldCallees newCallees sameC (f :: ys) (DeltaKeep rest) (cb :: old) oldEq (ok :: oldOk) oldChecks rev finish
+  with (tr.canCarry cb) proof carryOk
+  _ | False with (checkChecked ph1 ds newCallees f) proof hChk
+    _ | Left err = Left err
+    _ | Right (Element cb' gEq) =
+      verifyDeltaGo tr ds oldCallees newCallees sameC ys rest old (consTail oldEq) oldOk (firstResultTail oldChecks) (cb' :: rev)
+        (\zs, outOk => finish (cb' :: zs)
+          (cong2 (::) gEq (fst outOk),
+           checkCheckedBodyOk hChk :: fst (snd outOk),
+           snd (snd outOk)))
+  _ | True = keepCarried sameC
+  where
+    finishKept :
+      (0 headDef : checkDefinition ph1 ds newCallees f = Right ()) ->
+      Either VerifyError (Subset (List (CheckedBody ph1 ds)) (DeltaRowOk ph1 ds newCallees ys0))
+    finishKept headDef =
+      let 0 cb'Ok : checkBodyOk ph1 ds (tr.carryBody cb)
+          cb'Ok = tr.carryBodyOk cb carryOk ok
+          0 headEq : (checkedGraph (tr.carryBody cb) = f)
+          headEq = trans (tr.carryGraph cb) (consHead oldEq)
+      in verifyDeltaGo tr ds oldCallees newCallees sameC ys rest old (consTail oldEq) oldOk (firstResultTail oldChecks) (tr.carryBody cb :: rev)
+           (\zs, outOk => finish (tr.carryBody cb :: zs)
+             (cong2 (::) headEq (fst outOk),
+              cb'Ok :: fst (snd outOk),
+              firstResultCons {pred = checkDefinition ph1 ds newCallees} {xs = ys} headDef (snd (snd outOk))))
+
+    keepCheckCalls :
+      Either VerifyError (Subset (List (CheckedBody ph1 ds)) (DeltaRowOk ph1 ds newCallees ys0))
+    keepCheckCalls with (traverse_ (checkCall newCallees) (checkedCalls cb)) proof callsOk
+      _ | Left err = Left (ErrInFunction (checkedGraph cb).fnName err)
+      _ | Right () =
+            let 0 cb'Ok : checkBodyOk ph1 ds (tr.carryBody cb)
+                cb'Ok = tr.carryBodyOk cb carryOk ok
+                0 headEq : (checkedGraph (tr.carryBody cb) = f)
+                headEq = trans (tr.carryGraph cb) (consHead oldEq)
+                0 headDef : (checkDefinition ph1 ds newCallees f = Right ())
+                headDef = replace {p = \g => checkDefinition ph1 ds newCallees g = Right ()} headEq
+                            (checkCallOnlyOk (tr.carryBody cb) cb'Ok (rewrite tr.carryCalls cb in callsOk))
+            in finishKept headDef
+
+    keepCarried :
+      CallCheck oldCallees newCallees ->
+      Either VerifyError (Subset (List (CheckedBody ph1 ds)) (DeltaRowOk ph1 ds newCallees ys0))
+    keepCarried (KeepCalls cEq) =
+      let 0 headOld : (checkDefinition ph0 ds oldCallees (checkedGraph cb) = Right ())
+          headOld = replace {p = \g => checkDefinition ph0 ds oldCallees g = Right ()}
+                      (sym (consHead oldEq)) (firstResultHead {pred = checkDefinition ph0 ds oldCallees} oldChecks)
+          0 headDef : (checkDefinition ph1 ds newCallees f = Right ())
+          headDef = rewrite cEq in
+                    replace {p = \g => checkDefinition ph1 ds oldCallees g = Right ()}
+                      (consHead oldEq) (tr.carryDefOk cb carryOk headOld)
+      in finishKept headDef
+    keepCarried RecheckCalls = keepCheckCalls
+verifyDeltaGo tr ds oldCallees newCallees sameC (g :: ys) (DeltaReplace rest) (_ :: old) oldEq (_ :: oldOk) oldChecks rev finish
+  with (checkChecked ph1 ds newCallees g) proof hChk
   _ | Left err = Left err
-  _ | Right (Element cb gEq) =
-        case verifyTail of
-          Left err => Left err
-          Right (Element out outPrf) =>
-            let 0 headOk : checkBodyOk ph1 ds cb
-                headOk = checkCheckedBodyOk hChk
-            in Right (Element (cb :: out) (cong2 (::) gEq (fst outPrf), headOk :: fst (snd outPrf), snd (snd outPrf)))
+  _ | Right (Element cb' gEq) =
+    verifyDeltaGo tr ds oldCallees newCallees sameC ys rest old (consTail oldEq) oldOk (firstResultTail oldChecks) (cb' :: rev)
+      (\zs, outOk => finish (cb' :: zs)
+        (cong2 (::) gEq (fst outOk),
+         checkCheckedBodyOk hChk :: fst (snd outOk),
+         snd (snd outOk)))
+verifyDeltaGo _ ds _ newCallees _ added DeltaAdd _ _ _ _ rev finish
+  with (collectChecked {proj = \x => x} (checkChecked ph1 ds newCallees) (\_, h => checkCheckedBodyOk h) added)
+  _ | Left err = Left err
+  _ | Right (Element cbs ok) =
+    Right (Element (reverseOnto cbs rev) (finish cbs (trans (fst ok) (mapId added), snd ok)))
+verifyDeltaGo _ _ _ _ _ _ (DeltaKeep _) [] oldEq _ _ _ _ = void (noHead oldEq)
+verifyDeltaGo _ _ _ _ _ _ (DeltaReplace _) [] oldEq _ _ _ _ = void (noHead oldEq)
+verifyDeltaGo _ _ _ _ _ _ (DeltaDrop _) [] oldEq _ _ _ _ = void (noHead oldEq)
 
 export
 verifyDeltaWith : {0 ph0 : Phase} -> {ph1 : Phase} -> (tr : DeltaTransition ph0 ph1) ->
@@ -526,75 +603,8 @@ verifyDeltaWith : {0 ph0 : Phase} -> {ph1 : Phase} -> (tr : DeltaTransition ph0 
                     (\out => (map UOp.Arena.Body.checkedGraph out = ys,
                               All (checkBodyOk ph1 ds) out,
                               firstResult (checkDefinition ph1 ds newCallees) ys = Right ())))
-verifyDeltaWith _ _ _ _ _ [] DeltaNil _ _ _ _ = Right (Element [] (Refl, [], Refl))
-verifyDeltaWith tr ds oldCallees newCallees sameC ys (DeltaDrop rest) (_ :: old) oldEq (_ :: oldOk) oldChecks =
-  verifyDeltaWith tr ds oldCallees newCallees sameC ys rest old (consTail oldEq) oldOk (firstResultTail oldChecks)
-verifyDeltaWith tr ds oldCallees newCallees sameC (f :: ys) (DeltaKeep rest) (cb :: old) oldEq (ok :: oldOk) oldChecks
-  with (tr.canCarry cb) proof carryOk
-  _ | False = recheckOne ds newCallees f (verifyDeltaWith tr ds oldCallees newCallees sameC ys rest old (consTail oldEq) oldOk (firstResultTail oldChecks))
-  _ | True  = keepCarried sameC
-  where
-    finishKept :
-      (0 headDef : checkDefinition ph1 ds newCallees f = Right ()) ->
-      Either VerifyError (Subset (List (CheckedBody ph1 ds))
-        (\out => (map UOp.Arena.Body.checkedGraph out = f :: ys,
-                  All (checkBodyOk ph1 ds) out,
-                  firstResult (checkDefinition ph1 ds newCallees) (f :: ys) = Right ())))
-    finishKept headDef =
-      let 0 cb'Ok : checkBodyOk ph1 ds (tr.carryBody cb)
-          cb'Ok = tr.carryBodyOk cb carryOk ok
-      in case verifyDeltaWith tr ds oldCallees newCallees sameC ys rest old (consTail oldEq) oldOk (firstResultTail oldChecks) of
-           Left err => Left err
-           Right (Element out outPrf) =>
-             let 0 headEq : (checkedGraph (tr.carryBody cb) = f)
-                 headEq = trans (tr.carryGraph cb) (consHead oldEq)
-             in Right (Element (tr.carryBody cb :: out)
-                  (cong2 (::) headEq (fst outPrf),
-                   cb'Ok :: fst (snd outPrf),
-                   firstResultCons {pred = checkDefinition ph1 ds newCallees} {xs = ys} headDef (snd (snd outPrf))))
-
-    keepCheckCalls :
-      Either VerifyError (Subset (List (CheckedBody ph1 ds))
-        (\out => (map UOp.Arena.Body.checkedGraph out = f :: ys,
-                  All (checkBodyOk ph1 ds) out,
-                  firstResult (checkDefinition ph1 ds newCallees) (f :: ys) = Right ())))
-    keepCheckCalls with (traverse_ (checkCall newCallees) (checkedCalls cb)) proof callsOk
-      _ | Left err = Left (ErrInFunction (checkedGraph cb).fnName err)
-      _ | Right () =
-            let 0 cb'Ok : checkBodyOk ph1 ds (tr.carryBody cb)
-                cb'Ok = tr.carryBodyOk cb carryOk ok
-                0 headEq : (checkedGraph (tr.carryBody cb) = f)
-                headEq = trans (tr.carryGraph cb) (consHead oldEq)
-                0 headDef : (checkDefinition ph1 ds newCallees f = Right ())
-                headDef = replace {p = \g => checkDefinition ph1 ds newCallees g = Right ()} headEq
-                            (checkCallOnlyOk (tr.carryBody cb) cb'Ok (rewrite tr.carryCalls cb in callsOk))
-            in finishKept headDef
-
-    keepCarried :
-      CallCheck oldCallees newCallees ->
-      Either VerifyError (Subset (List (CheckedBody ph1 ds))
-        (\out => (map UOp.Arena.Body.checkedGraph out = f :: ys,
-                  All (checkBodyOk ph1 ds) out,
-                  firstResult (checkDefinition ph1 ds newCallees) (f :: ys) = Right ())))
-    keepCarried (KeepCalls cEq) =
-      let 0 headOld : (checkDefinition ph0 ds oldCallees (checkedGraph cb) = Right ())
-          headOld = replace {p = \g => checkDefinition ph0 ds oldCallees g = Right ()}
-                      (sym (consHead oldEq)) (firstResultHead {pred = checkDefinition ph0 ds oldCallees} oldChecks)
-          0 headDef : (checkDefinition ph1 ds newCallees f = Right ())
-          headDef = rewrite cEq in
-                    replace {p = \g => checkDefinition ph1 ds oldCallees g = Right ()}
-                      (consHead oldEq) (tr.carryDefOk cb carryOk headOld)
-      in finishKept headDef
-    keepCarried RecheckCalls = keepCheckCalls
-verifyDeltaWith tr ds oldCallees newCallees sameC (g :: ys) (DeltaReplace rest) (_ :: old) oldEq (_ :: oldOk) oldChecks =
-  recheckOne ds newCallees g (verifyDeltaWith tr ds oldCallees newCallees sameC ys rest old (consTail oldEq) oldOk (firstResultTail oldChecks))
-verifyDeltaWith _ ds _ newCallees _ added DeltaAdd _ _ _ _
-  with (collectChecked {proj = \x => x} (checkChecked ph1 ds newCallees) (\_, h => checkCheckedBodyOk h) added)
-  _ | Left err = Left err
-  _ | Right (Element cbs ok) = Right (Element cbs (trans (fst ok) (mapId added), snd ok))
-verifyDeltaWith _ _ _ _ _ _ (DeltaKeep _) [] oldEq _ _ = void (noHead oldEq)
-verifyDeltaWith _ _ _ _ _ _ (DeltaReplace _) [] oldEq _ _ = void (noHead oldEq)
-verifyDeltaWith _ _ _ _ _ _ (DeltaDrop _) [] oldEq _ _ = void (noHead oldEq)
+verifyDeltaWith tr ds oldCallees newCallees sameC ys delta old oldEq oldOk oldChecks =
+  verifyDeltaGo tr ds oldCallees newCallees sameC ys delta old oldEq oldOk oldChecks [] (\_, suffix => suffix)
 
 ||| The checked rows have exactly these graphs and all their calls resolve.
 public export

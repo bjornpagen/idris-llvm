@@ -170,19 +170,10 @@ replace reg fg edit n = do
 -- whereas the owning binder can have a gap. A failure stops the suffix.
 prepare : Registry s -> Nat -> (fns : List FnGraph) ->
           ST s (Either VerifyError (outFns : List FnGraph ** (DeltaRow fns outFns, List FnId)))
-prepare _ _ [] = pure (Right ([] ** (DeltaNil, [])))
-prepare reg i (f :: fs) =
-  if allClosed Suspensions f then do
-    Right (rest ** (delta, chg)) <- prepare reg (S i) fs | Left err => pure (Left err)
-    pure (Right (f :: rest ** (DeltaKeep delta, chg)))
-  else do
-    Right g <- closeBody | Left err => pure (Left (ErrInFunction f.fnName err))
-    Right (rest ** (delta, chg)) <- prepare reg (S i) fs | Left err => pure (Left err)
-    let chg' = if graphSignature g == graphSignature f then chg else f.fnId :: chg
-    pure (Right (g :: rest ** (DeltaReplace delta, chg')))
+prepare reg startIdx origFns = go startIdx origFns (\ys, d, chg => (ys ** (d, chg)))
   where
-    closeBody : ST s (Either VerifyError FnGraph)
-    closeBody = do
+    closeBody : Nat -> FnGraph -> ST s (Either VerifyError FnGraph)
+    closeBody i f = do
       let env = closing reg
       Right ret <- closeType env f.retTy | Left err => pure (Left err)
       Right rows <- closeRegions env f.regions | Left err => pure (Left err)
@@ -195,6 +186,20 @@ prepare reg i (f :: fs) =
         Just xs <- lookupST edit.before u | _ => pure [u]
         pure (xs ++ [u]))) rows
       pure (Right (MkFnGraph f.fnId f.fnName ret f.root (ns ++ added) rs))
+
+    go : Nat -> (rem : List FnGraph) ->
+         ((ys : List FnGraph) -> DeltaRow rem ys -> List FnId ->
+          (outFns : List FnGraph ** (DeltaRow origFns outFns, List FnId))) ->
+         ST s (Either VerifyError (outFns : List FnGraph ** (DeltaRow origFns outFns, List FnId)))
+    go _ [] resume = pure (Right (resume [] DeltaNil []))
+    go i (f :: fs) resume =
+      if allClosed Suspensions f then
+        go (S i) fs (\ys, d, chg => resume (f :: ys) (DeltaKeep d) chg)
+      else do
+        Right g <- closeBody i f | Left err => pure (Left (ErrInFunction f.fnName err))
+        if graphSignature g == graphSignature f
+          then go (S i) fs (\ys, d, chg => resume (g :: ys) (DeltaReplace d) chg)
+          else go (S i) fs (\ys, d, chg => resume (g :: ys) (DeltaReplace d) (f.fnId :: chg))
 
 -- The entry takes the payload that was read. Cache hits do no writes.
 -- On a miss, install Running before the evaluator can observe this cell
@@ -252,7 +257,13 @@ closeSuspensions hw m checked = runST (\s => do
     (do blocked <- carriersST (blocksSharing OnFirstForce) m !(callEdgesST m)
         pure (Just (linkedDeclarations checked, blocked))) (pure Nothing)
   let reg = RegistryOf top groups supply sites
-  Right sums <- mapCheckedST (closeSum (closing reg)) m.sums | Left err => pure (Left err)
+  sumsChangedRef <- newSTRef False
+  Right sums <- mapCheckedST (\row@(_, cs) =>
+    ifST (allList (closedTys Suspensions) cs)
+      (pure (Right row))
+      (do Right out <- closeSum (closing reg) row | Left err => pure (Left err)
+          writeSTRef sumsChangedRef True
+          pure (Right out))) m.sums | Left err => pure (Left err)
   Right (closedFns ** (prepDelta, chg)) <- prepare reg 0 m.fns | Left err => pure (Left err)
   families <- readSTRef groups
   -- Every conversion of a memo registers a family, including types in sums.
@@ -270,7 +281,8 @@ closeSuspensions hw m checked = runST (\s => do
     let shapes = map (map fst . capParams) fam.sites
     pure ((f.sid, [] :: [f.answer] :: shapes), the (List FnGraph) [entryPoint f, body])) entries
   sup <- readSTRef supply
+  sumsChg <- readSTRef sumsChangedRef
   let addedSums = map fst helpers
       extra = concatMap snd helpers ++ impl
       delta = appendDelta {extra} (composeDelta prepDelta liftDelta)
-  pure (Right (ClosedDelaysTo (MkClosedSuspensions (ClosedRows sup (sums ++ addedSums) (fs ++ extra)) (sums /= m.sums) addedSums delta chg))))
+  pure (Right (ClosedDelaysTo (MkClosedSuspensions (ClosedRows sup (sums ++ addedSums) (fs ++ extra)) sumsChg addedSums delta chg))))

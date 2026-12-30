@@ -23,7 +23,10 @@ import UOp.Id.Numbered
 import UOp.Literal
 import UOp.Module
 import UOp.Op
+import UOp.Pass.Carrier
+import UOp.Pass.Inline
 import UOp.Pass.Layout
+import UOp.Pass.OptNotes
 import UOp.Pass.Pipeline.Steps
 import UOp.Props
 import UOp.Target
@@ -197,6 +200,158 @@ checkLinkage = do
                  && either (const Nothing) (Just . fst) (numbered (image root 3 rows)) == (if whole then Just read else Nothing)) $
            Left (Broken ("linkage of entry " ++ show root ++ ", end " ++ show end ++ ", calls " ++ show rows))
 
+checkInlineIncremental : Tested (List String)
+checkInlineIncremental = do
+  let m10  = mkInlineMod 10
+      m200 = mkInlineMod 200
+  (ok10, done10) <- runOne "inline(K=10)" m10
+  (ok200, done200) <- runOne "inline(K=200)" m200
+  let w10  = done10.inlinedWork
+      w200 = done200.inlinedWork
+      s10  = done10.inlinedStats
+      s200 = done200.inlinedStats
+  r1 <- assertEq "multi-round convergence (rounds >= 2, specs >= 2, calls >= 3)"
+          True (w10.roundsRun >= 2 && s10.specsCreated >= 2 && s10.callsInlined >= 3 && s10 == s200)
+  r2 <- assertEq "single final checkModuleDelta admission (links == 1) and 0 unchanged round scans"
+          (the (List Nat) [1, 1, 0, 0]) [w10.linkAdmissions, w200.linkAdmissions, w10.unchangedRoundScans, w200.unchangedRoundScans]
+  r3 <- assertEq "O(0) unchanged-island scaling across K=10 vs K=200 (dirtyVisits, rechecked, kept+190)"
+          (w10.dirtyRoundVisits, w10.recheckedBodies, w10.keptBodies + 190)
+          (w200.dirtyRoundVisits, w200.recheckedBodies, w200.keptBodies)
+  r4 <- assertEq "cross-round callCount 2->1 invalidation retires step2 into untouched hold_step2"
+          (True, True) (isNothing (linkedBody done10.inlinedLink 2), isNothing (linkedBody done200.inlinedLink 2))
+  r5 <- assertEq "untouched island CheckedBody graph preserved across delta admission"
+          True
+          (isJust (linkedBody ok10 5) && isJust (linkedBody ok200 5)
+           && map checkedGraph (linkedBody ok10 5) == map checkedGraph (linkedBody done10.inlinedLink 5)
+           && map checkedGraph (linkedBody ok200 5) == map checkedGraph (linkedBody done200.inlinedLink 5))
+  eBefore <- evalEntry "before(K=10)" m10
+  eAfter10 <- evalEntry "after(K=10)" done10.inlinedModule
+  eAfter200 <- evalEntry "after(K=200)" done200.inlinedModule
+  hBefore <- evalSumFn "hold before" m10 3 0 11
+  hAfter <- evalSumFn "hold after" done10.inlinedModule 3 0 11
+  iBefore <- evalSumFn "island_0 before" m10 5 0 7
+  iAfter <- evalSumFn "island_0 after" done10.inlinedModule 5 0 7
+  r6 <- assertEq "UOp.Eval semantic equivalence (entry=251, hold=111, island_0=107)"
+          (the (List Integer) [251, 251, 251, 111, 111, 107, 107])
+          [eBefore, eAfter10, eAfter200, hBefore, hAfter, iBefore, iAfter]
+  Right [r1, r2, r3, r4, r5, r6]
+  where
+    mkInlineMod : Nat -> UIRModule
+    mkInlineMod k =
+      let i64 : Ty
+          i64 = TInt W64 Signed
+          u32 : Ty
+          u32 = TInt W32 Unsigned
+          sum1 : Ty
+          sum1 = TSum 1
+          sumDecl : SumRows
+          sumDecl = [(1, [[i64], [i64], [i64]])]
+          fnEntry : FnGraph
+          fnEntry = MkFnGraph 0 "entry" i64 0
+            [ allocatedNode 0 i64 0 [] (InstConst (CBits W64 Signed 10))
+            , allocatedNode 1 sum1 0 [0] (InstCon 1 0 FreshCell)
+            , allocatedNode 2 sum1 0 [1] (InstCall 1)
+            , allocatedNode 3 i64 0 [2] (InstCall 2)
+            , (mkTermNode 4 0 [3] InstReturn).node
+            ]
+            [MkRegionNode 0 Nothing RgnFnBody [] [] [1, 2, 3] 4]
+          fnStep1 : FnGraph
+          fnStep1 = MkFnGraph 1 "step1" sum1 0
+            [ allocatedNode 0 i64 0 [] (InstConst (CBits W64 Signed 0))
+            , allocatedNode 1 i64 0 [0] (InstCall 4)
+            , allocatedNode 2 u32 0 [15] InstTag
+            , (mkTermNode 3 0 [2] (InstSwitch [(0, 1), (1, 2)] 3)).node
+            , allocatedNode 4 i64 1 [15] (InstField 1 0 0)
+            , allocatedNode 5 i64 1 [] (InstConst (CBits W64 Signed 1))
+            , allocatedNode 6 i64 1 [4, 5] (InstAlu AluAdd)
+            , allocatedNode 7 sum1 1 [6] (InstCon 1 1 FreshCell)
+            , (mkTermNode 8 1 [7] InstReturn).node
+            , allocatedNode 9 i64 2 [15] (InstField 1 1 0)
+            , allocatedNode 10 sum1 2 [9] (InstCon 1 2 FreshCell)
+            , (mkTermNode 11 2 [10] InstReturn).node
+            , allocatedNode 12 i64 3 [15] (InstField 1 2 0)
+            , allocatedNode 13 sum1 3 [12] (InstCon 1 2 FreshCell)
+            , (mkTermNode 14 3 [13] InstReturn).node
+            ]
+            [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 15 sum1 Owned] [] [1, 2] 3
+            , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [4, 7] 8
+            , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [9, 10] 11
+            , MkRegionNode 3 (Just 0) RgnSwitchArm [] [] [12, 13] 14
+            ]
+          mkBranchFn : FnId -> String -> FnGraph
+          mkBranchFn fid nm = MkFnGraph fid nm i64 0
+            [ allocatedNode 0 i64 0 [] (InstConst (CBits W64 Signed 0))
+            , allocatedNode 1 i64 0 [0] (InstCall 4)
+            , allocatedNode 2 u32 0 [16] InstTag
+            , (mkTermNode 3 0 [2] (InstSwitch [(0, 1), (1, 2)] 3)).node
+            , allocatedNode 4 i64 1 [16] (InstField 1 0 0)
+            , allocatedNode 5 i64 1 [] (InstConst (CBits W64 Signed 100))
+            , allocatedNode 6 i64 1 [4, 5] (InstAlu AluAdd)
+            , (mkTermNode 7 1 [6] InstReturn).node
+            , allocatedNode 8 i64 2 [16] (InstField 1 1 0)
+            , allocatedNode 9 i64 2 [] (InstConst (CBits W64 Signed 240))
+            , allocatedNode 10 i64 2 [8, 9] (InstAlu AluAdd)
+            , (mkTermNode 11 2 [10] InstReturn).node
+            , allocatedNode 12 i64 3 [16] (InstField 1 2 0)
+            , allocatedNode 13 i64 3 [] (InstConst (CBits W64 Signed 300))
+            , allocatedNode 14 i64 3 [12, 13] (InstAlu AluAdd)
+            , (mkTermNode 15 3 [14] InstReturn).node
+            ]
+            [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 16 sum1 Owned] [] [1, 2] 3
+            , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [4] 7
+            , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [8] 11
+            , MkRegionNode 3 (Just 0) RgnSwitchArm [] [] [12] 15
+            ]
+          fnStep2 : FnGraph
+          fnStep2 = mkBranchFn 2 "step2"
+          fnHold : FnGraph
+          fnHold = MkFnGraph 3 "hold_step2" i64 0
+            [ allocatedNode 0 i64 0 [2] (InstCall 2)
+            , (mkTermNode 1 0 [0] InstReturn).node
+            ]
+            [MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 2 sum1 Owned] [] [0] 1]
+          fnOpaque : FnGraph
+          fnOpaque = MkFnGraph 4 "opaque_id" i64 0
+            [(mkTermNode 0 0 [1] InstReturn).node]
+            [MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 1 i64 Owned] [] [] 0]
+          idxs : List Nat
+          idxs = if k == 0 then [] else [0 .. minus k 1]
+          islandIds : List FnId
+          islandIds = map (\j => idAt (5 + j)) idxs
+          islands : List FnGraph
+          islands = map (\j => mkBranchFn (idAt (5 + j)) ("island_" ++ show j)) idxs
+      in MkUIRModule (0 ::: (3 :: 4 :: islandIds)) (boundAt (5 + k)) sumDecl [] (fnEntry :: fnStep1 :: fnStep2 :: fnHold :: fnOpaque :: islands)
+
+    runOne : String -> (m : UIRModule) -> Tested (LinkedProof PhPostDefunc UOp.ExtSym.noImports m, Inlined UOp.ExtSym.noImports m.roots)
+    runOne lbl m with (openProgram PhPostDefunc noImports m) proof opened
+      _ | Left err = Left (Refused (lbl ++ " open") err)
+      _ | Right prog = do
+            let 0 eqM = openedGraph PhPostDefunc noImports m opened
+            ok0 <- assertOk (lbl ++ " link") (linkProgram prog)
+            done <- assertOk (lbl ++ " inline") (runInlining OptNotesOff prog (observeCalls (programModule prog)) (callsGraph (programModule prog)) ok0)
+            let okM = replace {p = \g => LinkedProof PhPostDefunc noImports g} eqM ok0
+                doneM = replace {p = \rs => Inlined noImports rs} (trans (sym (programRoots prog)) (cong (.roots) eqM)) done
+            Right (okM, doneM)
+
+    evalI64 : String -> List FnGraph -> FnGraph -> List Val -> Heap -> Tested Integer
+    evalI64 lbl fns fn args h = case runFn 1000 fns fn args h of
+      OutReturned (TInt W64 Signed ** v) _ => Right (number v)
+      OutReturned _ _ => Left (Broken (lbl ++ ": unexpected return type"))
+      OutFault _ _ => Left (Broken (lbl ++ ": machine fault"))
+      OutCrashed _ _ _ => Left (Broken (lbl ++ ": crash"))
+      OutExited _ _ => Left (Broken (lbl ++ ": exited"))
+
+    evalEntry : String -> UIRModule -> Tested Integer
+    evalEntry lbl m = do
+      fn <- entryGraph m
+      evalI64 lbl m.fns fn [] emptyHeap
+
+    evalSumFn : String -> UIRModule -> FnId -> Nat -> Integer -> Tested Integer
+    evalSumFn lbl m fid cid x = do
+      Just fn <- pure (find (\f => f.fnId == fid) m.fns) | Nothing => Left (Broken (lbl ++ ": missing fn"))
+      let (addr, h0) = allocCell 1 cid [mkVBits W64 Signed x] emptyHeap
+      evalI64 lbl m.fns fn [(TSum 1 ** VCell addr)] h0
+
 run : Maybe Nat -> List (Lazy (Tested (List String))) -> IO ()
 run Nothing [] = exitFailure
 run (Just count) [] = putStrLn ("ALL " ++ show count ++ " UOP CONTRACT CHECKS PASSED")
@@ -222,4 +377,5 @@ main = do
     , Delay checkWire
     , Delay runHardwareChecks
     , Delay checkLinkage
+    , Delay checkInlineIncremental
     ]

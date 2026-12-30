@@ -487,7 +487,8 @@ record CafAdmissible (0 mod : UIRModule) (0 fg : FnGraph) where
 
 export checkClosedCafPureEnv : (mod : UIRModule) -> (pureFns : SumTree ()) -> Maybe (Subset () (\_ => ClosedCafPureEnv mod pureFns))
 checkClosedCafPureEnv mod pureFns =
-  let byOrd = treeByKey (.fnId.ordinal) mod.fns
+  let byOrd = foldl (\m, g => if isJust (stLookup g.fnId.ordinal pureFns)
+                                then stInsert g.fnId.ordinal g m else m) STLeaf mod.fns
   in if checkTreeBool (\ord, () => maybe False (\g => g.fnId.ordinal == ord && all (cafNodePureWith (\c => isJust (stLookup c.ordinal pureFns))) g.nodes) (stLookup ord byOrd)) pureFns
      then Just (Element () MkClosedCafPureEnv) else Nothing
 
@@ -620,21 +621,21 @@ wrapPureCaf {plain} fg wit = if not (anyList ((== OpTailCall) . (.op)) fg.nodes)
 -- ---------------------------------------------------------------------------
 
 export
-data RewriteRow : (0 hw : HwTarget) -> (0 source : UIRModule) -> (0 before, after : FnGraph) -> Type where
-  RwKeep : RewriteRow hw source f f
-  RwSpine : (0 edit : Maybe (SpineEdit (SpineOptimize (plainAt Nothing hw source) (rewritePermissions source) (constructorRows source.sums)) f)) ->
-            (0 exact : g = fst (dceAndCompact (rewritePermissions source) (installOps f edit).graph)) -> RewriteRow hw source f g
+data RewriteRow : (0 hw : HwTarget) -> (0 layoutSrc, source : UIRModule) -> (0 before, after : FnGraph) -> Type where
+  RwKeep : RewriteRow hw layoutSrc source f f
+  RwSpine : (0 edit : Maybe (SpineEdit (SpineOptimize (plainAt Nothing hw layoutSrc) (rewritePermissions source) (constructorRows source.sums)) f)) ->
+            (0 exact : g = fst (dceAndCompact (rewritePermissions source) (installOps f edit).graph)) -> RewriteRow hw layoutSrc source f g
 
-public export 0 rwKeep : RewriteRow hw source f f
+public export 0 rwKeep : RewriteRow hw layoutSrc source f f
 rwKeep = RwKeep
 export 0 rwSpine : {0 plain : List Nat} -> {0 facts : CallPermissions ShareAndDiscard} -> {0 rows : ConstructorRows} ->
-                   (0 _ : plain = plainAt Nothing hw source) -> (0 _ : facts = rewritePermissions source) -> (0 _ : rows = constructorRows source.sums) ->
+                   (0 _ : plain = plainAt Nothing hw layoutSrc) -> (0 _ : facts = rewritePermissions source) -> (0 _ : rows = constructorRows source.sums) ->
                    (0 edit : Maybe (SpineEdit (SpineOptimize plain facts rows) f)) ->
-                   (0 exact : g = fst (dceAndCompact facts (installOps f edit).graph)) -> RewriteRow hw source f g
+                   (0 exact : g = fst (dceAndCompact facts (installOps f edit).graph)) -> RewriteRow hw layoutSrc source f g
 rwSpine Refl Refl Refl = RwSpine
 
-public export 0 RewriteRows : HwTarget -> UIRModule -> List FnGraph -> List FnGraph -> Type
-RewriteRows hw source = All2 (\f, g => RewriteRow hw source f g)
+public export 0 RewriteRows : HwTarget -> UIRModule -> UIRModule -> List FnGraph -> List FnGraph -> Type
+RewriteRows hw layoutSrc source = All2 (\f, g => RewriteRow hw layoutSrc source f g)
 
 export defuncIdle : UIRModule -> Bool
 defuncIdle m = null m.closures && allList (allList (closedTys Functions) . snd) m.sums && allList ready m.fns where
@@ -667,8 +668,9 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Pass
   PromoteStatic : (0 allowed : SumTree ()) -> (0 _ : LinkedProof PhPostArrays imports before) -> (0 _ : LinkedProof PhPostArrays imports after) ->
                   (0 _ : after.roots = before.roots) -> (0 _ : after.nextFn = before.nextFn) -> (0 _ : after.sums = before.sums) -> (0 _ : after.closures = before.closures) ->
                   (0 _ : ClosedPromoSums before allowed) -> (0 _ : All2 (FnPromoProof allowed) before.fns after.fns) -> Revision src Nothing Nothing PhPostArrays PhPostArrays before after
-  RewritePass : (0 _ : LinkedProof PhPostArrays imports before) -> (0 _ : LinkedProof PhPostArrays imports (MkUIRModule before.roots before.nextFn before.sums before.closures outFns)) ->
-                (0 _ : RewriteRows hw before before.fns outFns) -> Revision src Nothing Nothing PhPostArrays PhPostArrays before (MkUIRModule before.roots before.nextFn before.sums before.closures outFns)
+  RewritePass : {0 layoutSrc : UIRModule} -> (0 _ : layoutSrc.sums = before.sums) ->
+                (0 _ : LinkedProof PhPostArrays imports before) -> (0 _ : LinkedProof PhPostArrays imports (MkUIRModule before.roots before.nextFn before.sums before.closures outFns)) ->
+                (0 _ : RewriteRows hw layoutSrc before before.fns outFns) -> Revision src Nothing Nothing PhPostArrays PhPostArrays before (MkUIRModule before.roots before.nextFn before.sums before.closures outFns)
   SplitPass : (0 _ : SplitExecution before after) -> (0 _ : LinkedProof PhPostArrays imports before) -> (0 _ : LinkedProof PhPostArrays imports after) -> Revision src Nothing Nothing PhPostArrays PhPostArrays before after
   RevCarrier : (0 _ : LinkedProof PhPostDefunc imports x) -> (0 _ : LinkedProof PhPostDefunc imports y) -> (0 _ : CarrierStep x y) -> Revision src Nothing Nothing PhPostDefunc PhPostDefunc x y
   RevLiftedFunctions : {0 liftOut : ClosedImage} -> {0 liftStats : DefuncStats} -> (0 _ : liftFunctions src.input = Right (liftOut, liftStats)) -> (0 _ : programModule p = installClosed src.input.mod liftOut) -> Revision src Nothing Nothing PhPreDefunc PhPostDefunc src.input.mod (programModule p)
@@ -706,7 +708,7 @@ revisionRoots (NoPulls _ _) = Refl
 revisionRoots (CompleteArrays prev _) = revisionRoots prev
 revisionRoots (CrossLayout _ _ _ _) = Refl
 revisionRoots (PromoteStatic _ _ _ sameRoots _ _ _ _ _) = sameRoots
-revisionRoots (RewritePass _ _ _) = Refl
+revisionRoots (RewritePass _ _ _ _) = Refl
 revisionRoots (SplitPass exec _ _) = cong (.roots) (splitShape exec)
 revisionRoots (RevCarrier _ _ step) = carrierRoots step
 revisionRoots (RevLiftedFunctions _ opened) = cong (.roots) opened
@@ -723,7 +725,7 @@ revisionRoots (RevFramed _ _ loans _ _) = frameRoots loans
 
 export 0 unchanged : (0 _ : LinkedProof p imports m) -> Revision src pl pl p p m m
 unchanged = Still
-export 0 admitRewriteRound : (0 _ : LinkedProof PhPostArrays imports before) -> (0 _ : LinkedProof PhPostArrays imports (MkUIRModule before.roots before.nextFn before.sums before.closures outFns)) -> (0 _ : RewriteRows hw before before.fns outFns) -> Revision src Nothing Nothing PhPostArrays PhPostArrays before (MkUIRModule before.roots before.nextFn before.sums before.closures outFns)
+export 0 admitRewriteRound : {0 layoutSrc : UIRModule} -> (0 _ : layoutSrc.sums = before.sums) -> (0 _ : LinkedProof PhPostArrays imports before) -> (0 _ : LinkedProof PhPostArrays imports (MkUIRModule before.roots before.nextFn before.sums before.closures outFns)) -> (0 _ : RewriteRows hw layoutSrc before before.fns outFns) -> Revision src Nothing Nothing PhPostArrays PhPostArrays before (MkUIRModule before.roots before.nextFn before.sums before.closures outFns)
 admitRewriteRound = RewritePass
 export 0 admitSplitPass : (0 _ : SplitExecution before after) -> (0 _ : LinkedProof PhPostArrays imports before) -> (0 _ : LinkedProof PhPostArrays imports after) -> Revision src Nothing Nothing PhPostArrays PhPostArrays before after
 admitSplitPass = SplitPass

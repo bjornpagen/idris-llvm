@@ -294,6 +294,7 @@ lowerAccumInFnST : Basis -> FnGraph -> ST s (Maybe (AccumOp, FnGraph))
 lowerAccumInFnST basis fg = do
   let True = case fg.retTy of TInt _ _ => True; TBig => True; _ => False
       | False => pure Nothing
+  let True = anyList (\n => n.instr == InstCall fg.fnId) fg.nodes | False => pure Nothing
   let False = hasLoopBlockingOps fg | True => pure Nothing
   Just (arena, body, nCap, rCap, uses, returns) <- openAccumArenaST fg | Nothing => pure Nothing
   Just (op, arms) <- selectArmsST arena basis uses returns fg.nodes (length body.args) fg.regions
@@ -345,19 +346,38 @@ closeFold wanted seed g = do
 -- Progress analysis: prove which recursive calls return and which reads can move across them.
 
 -- A discardable query of the world can still change across a call.
-immutableValuesST : UIRModule -> ST s (Ty -> Bool)
+immutableValuesST : UIRModule -> ST s (KeyIndex Nat)
 immutableValuesST m = do
   let reuseDeps = \sm => inspectSum (FirstOrder SharedCall) (\sid, ids => Just (sid :: ids)) sm []
   good <- filterListST !(closedSumsST reuseDeps (moduleTypeEnvOf m) []) (map fst m.sums)
-  let keys = ranks id good
-  pure (\t => isJust (inspectTy (FirstOrder SharedCall) (\sid, _ => () <$ lookupKey sid keys) t ()))
+  pure (ranks id good)
 
 safeBuiltin : BuiltinSym -> Bool
-safeBuiltin b = elem b
-  [ SymBigAdd, SymBigSub, SymBigMul, SymBigNeg, SymBigAnd, SymBigOr, SymBigXor, SymBigCmp
-  , SymBigPred, SymNatFromBig, SymBigFromIntS, SymBigFromIntU, SymBigToInt, SymBigToDouble
-  , SymBigFromStr, SymSmallWord, SymStrLength, SymStrBytesLength, SymStrScalarBytes, SymStrCmp
-  , SymStrConcat, SymStrReverse, SymStrToInt, SymStrToDouble ]
+safeBuiltin SymBigAdd         = True
+safeBuiltin SymBigSub         = True
+safeBuiltin SymBigMul         = True
+safeBuiltin SymBigNeg         = True
+safeBuiltin SymBigAnd         = True
+safeBuiltin SymBigOr          = True
+safeBuiltin SymBigXor         = True
+safeBuiltin SymBigCmp         = True
+safeBuiltin SymBigPred        = True
+safeBuiltin SymNatFromBig     = True
+safeBuiltin SymBigFromIntS    = True
+safeBuiltin SymBigFromIntU    = True
+safeBuiltin SymBigToInt       = True
+safeBuiltin SymBigToDouble    = True
+safeBuiltin SymBigFromStr     = True
+safeBuiltin SymSmallWord      = True
+safeBuiltin SymStrLength      = True
+safeBuiltin SymStrBytesLength = True
+safeBuiltin SymStrScalarBytes = True
+safeBuiltin SymStrCmp         = True
+safeBuiltin SymStrConcat      = True
+safeBuiltin SymStrReverse     = True
+safeBuiltin SymStrToInt       = True
+safeBuiltin SymStrToDouble    = True
+safeBuiltin _                 = False
 
 data Mobility = StableRead | ReadsState | LocalCredits
 
@@ -406,7 +426,7 @@ descending rows@(first :: _) = anyListST column (indexFrom 0 first.params)
     step : STIdTable Nat s (List Nat) -> Nat -> Transfers s -> UOpId -> Nat ->
            (Nat, List UOpId) -> ST s Bool
     step same k row p sid (dest, inputs) = do
-      let u :: _ = drop k inputs | [] => pure False
+      let Just u = listNth k inputs | Nothing => pure False
       let False = u == p
             | True => ifST (row.source == dest) (pure False) (modifyIdTable same row.source (dest ::) >> pure True)
       Just nd <- lookupST row.nodes u | Nothing => pure False
@@ -419,7 +439,7 @@ descending rows@(first :: _) = anyListST column (indexFrom 0 first.params)
       let TSum _ = a.argTy | _ => pure False
       same <- newSTIdTable (length rows) (the (List Nat) [])
       True <- allListST (\row => do
-        let b :: _ = drop k row.params | [] => pure False
+        let Just b = listNth k row.params | Nothing => pure False
         let TSum sid = b.argTy | _ => pure False
         allListST (step same k row b.argId sid) row.calls) rows | False => pure False
       ifST (null (drop 1 rows)) (pure True)
@@ -438,21 +458,47 @@ finiteTransfers f = not (any (\r => r.kind == RgnLoop) f.regions) &&
 
 data Motion : Type -> Type where
   NoFolds : Motion s
-  Summary : (Ty -> Bool) -> STIdTable FnId s Progress -> Motion s
+  Summary : UIRModule -> STRef s (Maybe (KeyIndex Nat)) -> STIdTable FnId s Progress -> Motion s
+
+plainTyST : UIRModule -> STRef s (Maybe (KeyIndex Nat)) -> ST s (Ty -> Bool)
+plainTyST mod ref = do
+  mKeys <- readSTRef ref
+  keys <- case mKeys of
+    Just ks => pure ks
+    Nothing => do
+      ks <- immutableValuesST mod
+      writeSTRef ref (Just ks)
+      pure ks
+  pure (\t => isJust (inspectTy (FirstOrder SharedCall) (\sid, _ => () <$ lookupKey sid keys) t ()))
 
 computeMotionST : UIRModule -> STCallGraph s -> ST s (Motion s)
 computeMotionST mod cg = do
-  let True = any (\f => f.retTy == TBool && any (\n => n.instr == InstCall f.fnId) f.nodes) mod.fns
-        | False => pure NoFolds
-  facts <- newSTIdTable mod.nextFn Unproven
+  let seeds = map (.fnId) $ filter (\f =>
+        f.retTy == TBool
+        && not (anyList (\r => r.kind == RgnLoop || isValueSubRgnKind r.kind) f.regions)
+        && not (anyList (\n => n.op == OpHole || n.op == OpFrameOp || n.op == OpTailCall) f.nodes)
+        && anyList (\n => n.instr == InstCall f.fnId) f.nodes) mod.fns
+  let False = null seeds | True => pure NoFolds
   bodies <- indexFnsST mod
-  forEachST cg.sccs $ \ids => do
-    Just fs <- mapStrictST (lookupST bodies) ids | Nothing => pure ()
-    let group = indexFrom 0 fs
-    forEachST group (\(k, f) => writeIdTable facts f.fnId (Inside k))
-    answer <- solve facts StableRead [] group
-    forEachST ids (\id => writeIdTable facts id answer)
-  pure (Summary !(immutableValuesST mod) facts)
+  Right needed <- visitOnceCheckedST mod.nextFn (filter (\fn => fn.ordinal < mod.nextFn.size) seeds) (\fn => do
+    Just f <- lookupST bodies fn | Nothing => pure []
+    ns <- newSTVec 4
+    forEachST f.nodes (\nd => whenJustST (directCall nd) (\ct =>
+      whenST (ct.callee.ordinal < mod.nextFn.size) (ignore (pushSTVec ns ct.callee))))
+    toListSTVec ns)
+    | Left _ => pure NoFolds
+  facts <- newSTIdTable mod.nextFn Unproven
+  forEachST cg.sccs $ \ids => case ids of
+    [] => pure ()
+    (firstId :: _) => do
+      True <- memberVisited needed firstId | False => pure ()
+      Just fs <- mapStrictST (lookupST bodies) ids | Nothing => pure ()
+      let group = indexFrom 0 fs
+      forEachST group (\(k, f) => writeIdTable facts f.fnId (Inside k))
+      answer <- solve facts StableRead [] group
+      forEachST ids (\id => writeIdTable facts id answer)
+  plainRef <- newSTRef (the (Maybe (KeyIndex Nat)) Nothing)
+  pure (Summary mod plainRef facts)
   where
     scan : STIdTable FnId s Progress -> Mobility -> List (Nat, List UOpId) ->
            List UOpNode -> ST s (Maybe (Mobility, List (Nat, List UOpId)))
@@ -483,12 +529,16 @@ computeMotionST mod cg = do
 moveAcrossCallST : Motion s -> FnGraph -> RegionNode ->
                    ST s (Maybe (Bool, STSet RegionId s -> UOpNode -> ST s Bool))
 moveAcrossCallST NoFolds _ _ = pure Nothing
-moveAcrossCallST (Summary plain totalFns) fg body = do
+moveAcrossCallST (Summary mod plainRef totalFns) fg body = do
   reads <- returned totalFns fg.fnId
-  let safe = case reads of
-        Nothing => False
-        Just LocalCredits => allList (\a => a.argMode == Borrow || plain a.argTy) body.args
-        _ => True
+  safe <- case reads of
+    Nothing => pure False
+    Just LocalCredits =>
+      if allList (\a => a.argMode == Borrow) body.args then pure True
+      else do
+        plain <- plainTyST mod plainRef
+        pure (allList (\a => a.argMode == Borrow || plain a.argTy) body.args)
+    _ => pure True
   let True = safe || finiteTransfers fg | False => pure Nothing
   let permit : Maybe Mobility -> Bool
       permit Nothing = False
@@ -735,12 +785,14 @@ lowerSingleST f an slots = do
 -- Peel the entry and carry (root, destination) through the tail worker.
 -- Opening a field changes statements only, so the original region order
 -- still lists every exit. Fetch the current header including its new args.
-lowerSplitST : STRef s (SortedSet String) -> STRef s (Bound Functions) ->
+lowerSplitST : UIRModule -> STRef s (Maybe (SortedSet String)) -> STRef s (Bound Functions) ->
                (f : FnGraph) -> TrmcPlan s f -> ST s (FnGraph, FnGraph)
-lowerSplitST labels next f an = do
-  used <- readSTRef labels
+lowerSplitST mod1 labels next f an = do
+  used <- case !(readSTRef labels) of
+    Just s  => pure s
+    Nothing => pure (moduleLabels mod1)
   let label = freshLabel used ("__trmc_" ++ f.fnName)
-  writeSTRef labels (insert label used)
+  writeSTRef labels (Just (insert label used))
   writer <- allotST next
   openArms an.arena an.arms (Enter writer)
   entry <- compactFnArenaST an.arena an.removed
@@ -815,7 +867,7 @@ runTailPassWithNotes cfg layouts mod1 = runST (\s => do
       _ :: _ :: _ => forEachST scc (setBitST multi)
       _ => pure ())
     motion <- computeMotionST mod1 cg
-    labels <- newSTRef (moduleLabels mod1)
+    labels <- newSTRef (the (Maybe (SortedSet String)) Nothing)
     next <- newSTRef mod1.nextFn
     workers <- newSTRef (the (List FnGraph) [])
     stats <- newSTRef (MkTailStats cg.tailTransfers 0 0 0)
@@ -825,7 +877,8 @@ runTailPassWithNotes cfg layouts mod1 = runST (\s => do
           let emit : (TailStats -> TailStats) -> FnGraph -> ST s (Maybe FnGraph)
               emit bump g = modifySTRef stats bump >> pure (Just g)
           inMulti <- testBitST multi f.fnId
-          plan <- ifST inMulti (pure Nothing) (planTrmcST noteLog layouts f)
+          let hasDirectSelf = anyList (\n => n.instr == InstCall f.fnId) f.nodes
+          plan <- ifST (inMulti || not hasDirectSelf) (pure Nothing) (planTrmcST noteLog layouts f)
           case plan of
             Just an => do
               g <- case an.shape of
@@ -834,15 +887,17 @@ runTailPassWithNotes cfg layouts mod1 = runST (\s => do
                   emitOptNoteST noteLog PassTrmc f.fnName SubjFn (OptApplied AppTrmcLoop)
                   pure loop
                 TrmcSplitWorker => do
-                  (entry, worker) <- lowerSplitST labels next f an
+                  (entry, worker) <- lowerSplitST mod1 labels next f an
                   emitOptNoteST noteLog PassTrmc f.fnName SubjFn (OptApplied AppTrmcWorker)
                   modifySTRef workers (worker ::)
                   pure entry
               emit ({ trmcLoopsLowered $= S }) g
             Nothing => do
               False <- pure inMulti | True => pure Nothing
-              Nothing <- lowerAccumInFnST CountedResult f | Just (_, g) => emit ({ accumLoopsLowered $= S }) g
-              Nothing <- lowerBoolAccumInFnST layouts motion f | Just g => emit ({ accumLoopsLowered $= S }) g
+              Nothing <- ifST hasDirectSelf (lowerAccumInFnST CountedResult f) (pure Nothing)
+                | Just (_, g) => emit ({ accumLoopsLowered $= S }) g
+              Nothing <- ifST hasDirectSelf (lowerBoolAccumInFnST layouts motion f) (pure Nothing)
+                | Just g => emit ({ accumLoopsLowered $= S }) g
               maybe (pure Nothing) (emit ({ selfLoopsLowered $= S })) !(lowerSelfST f edge)
         walk : (fs : List FnGraph) -> ST s (Either VerifyError (outFns : List FnGraph ** DeltaRow fs outFns))
         walk [] = do

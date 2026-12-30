@@ -64,6 +64,26 @@ Show InlineStats where
         ++ ",specs=" ++ show s.specsCreated ++ ",memos=" ++ show s.memosInlined
         ++ ",cafs=" ++ show s.cafsMemoized ++ ",joins=" ++ show s.joinsSimplified ++ ")"
 
+public export
+record InlineWorkCounts where
+  constructor MkInlineWorkCounts
+  roundsRun, linkAdmissions, keptBodies, recheckedBodies, unchangedRoundScans, dirtyRoundVisits : Nat
+
+public export emptyInlineWork : InlineWorkCounts
+emptyInlineWork = MkInlineWorkCounts 0 0 0 0 0 0
+
+public export
+Eq InlineWorkCounts where
+  a == b = a.roundsRun == b.roundsRun && a.linkAdmissions == b.linkAdmissions
+        && a.keptBodies == b.keptBodies && a.recheckedBodies == b.recheckedBodies
+        && a.unchangedRoundScans == b.unchangedRoundScans && a.dirtyRoundVisits == b.dirtyRoundVisits
+
+public export
+Show InlineWorkCounts where
+  show w = "inlineWork(rounds=" ++ show w.roundsRun ++ ",links=" ++ show w.linkAdmissions
+        ++ ",kept=" ++ show w.keptBodies ++ ",rechecked=" ++ show w.recheckedBodies
+        ++ ",unchangedScans=" ++ show w.unchangedRoundScans ++ ",dirtyVisits=" ++ show w.dirtyRoundVisits ++ ")"
+
 public export OrigConId : Type
 OrigConId = (FnId, UOpId)
 public export
@@ -526,24 +546,499 @@ export baseOrigin : FnGraph -> SpecOrigin
 baseOrigin f = baseOriginOf f.fnId (maybe 0 (length . (.args)) (fastRootRegion f))
 
 data DemandUse = Inspect | ForwardAtom
-data ConsumerSlot = PlainSlot BlockArg | ObservedSlot DemandUse BlockArg Nat OwnershipMode
+export data ConsumerSlot = PlainSlot BlockArg | ObservedSlot DemandUse BlockArg Nat OwnershipMode
 isActiveSlot : ConsumerSlot -> Bool; isActiveSlot (PlainSlot _) = False; isActiveSlot _ = True
 
 export data Reservation = RetiredSpec | LiveSpec FnId
 public export SpecCache : Type
 SpecCache = SM.SortedMap SpecKey Reservation
-carrySpec : FnFacts (Maybe (FnGraph, Bool)) -> Reservation -> Reservation
-carrySpec _ RetiredSpec = RetiredSpec; carrySpec bodies live@(LiveSpec fn) = maybe RetiredSpec (const live) (factAt bodies fn)
 
-record Planner (0 s : Type) (rows : ConstructorRows) (env : TypeEnv) where
-  constructor Search
-  nameFor : FnId -> String
-  originals : FnFacts (Maybe (FnGraph, Bool))
-  promised : VisitedView FnId s
-  consumers : STMap FnId s (Maybe (List ConsumerSlot))
-  emit : STRef s (SpecCache, List FnGraph, Bound Functions, InlineStats, SM.SortedMap FnId SpecOrigin, SM.SortedMap FnId (SM.SortedMap UOpId OrigConId))
-  optNotes : OptNoteLog s
-  error : STRef s (Maybe InlineFailure)
+export hasLocalMemo : FnGraph -> Bool
+hasLocalMemo fg = anyList (\n => case n.instr of InstMemoDelay False _ => True; _ => False) fg.nodes
+
+export countCallees : List UOpNode -> SM.SortedMap FnId Nat
+countCallees = foldl (\m, n => maybe m (\ct => SM.insert ct.callee (S (fromMaybe 0 (SM.lookup ct.callee m))) m) (directCall n)) SM.empty
+
+hasUniqueRgn : FnGraph -> Bool
+hasUniqueRgn f = any (\r => any (\a => a.argMode == Unique) r.args) f.regions
+
+public export
+record DirtySet (k : Type) (0 s : Type) where
+  constructor MkDirtySet
+  marks : STMap k s ()
+  queue : STVec s k
+
+export newDirtyFnSetST : Bound Functions -> ST s (DirtySet FnId s)
+newDirtyFnSetST cap = pure (MkDirtySet !(newSTTable cap) !(newSTVec 16))
+
+export newDirtyNatSetST : Nat -> ST s (DirtySet Nat s)
+newDirtyNatSetST cap = pure (MkDirtySet !(newSTNatMap cap) !(newSTVec 8))
+
+export markDirtyST : Key k => DirtySet k s -> k -> ST s ()
+markDirtyST ds k = unlessST !(containsST ds.marks k) (insertST ds.marks k () >> ignore (pushSTVec ds.queue k))
+
+export takeDirtyST : Key k => DirtySet k s -> ST s (List k)
+takeDirtyST ds = do
+  xs <- toListSTVec ds.queue
+  clearSTVec ds.queue
+  forEachST xs (deleteST ds.marks)
+  pure xs
+
+export dirtyCountST : DirtySet k s -> ST s Nat
+dirtyCountST ds = lenSTVec ds.queue
+
+public export
+record InlineSession (0 s : Type) where
+  constructor MkInlineSession
+  originals       : Bound Functions
+  origIds         : List FnId
+  sumFactor       : Nat
+  rows            : ConstructorRows
+  typeEnv         : TypeEnv
+  usedLabels      : STRef s (SS.SortedSet String)
+  fixed           : STSet FnId s
+  modified        : STSet FnId s
+  rankOf          : STMap FnId s Nat
+  nextRank        : STRef s Nat
+  nextFn          : STRef s (Bound Functions)
+  addedOrder      : STVec s FnId
+  bodies          : STMap FnId s FnGraph
+  conOrigins      : STMap FnId s (SM.SortedMap UOpId OrigConId)
+  origins         : STMap FnId s SpecOrigin
+  calleeMult      : STMap FnId s (SM.SortedMap FnId Nat)
+  callers         : STMap FnId s (SM.SortedMap FnId Nat)
+  callCount       : STMap FnId s Nat
+  extCallCount    : STMap FnId s Nat
+  infoTbl         : STMap FnId s FnInlineInfo
+  consumers       : STMap FnId s (Maybe (List ConsumerSlot))
+  hasUniqSum      : STMap FnId s ()
+  hasUniqRgn      : STMap FnId s ()
+  uniqSumSeeds    : STRef s (SM.SortedMap FnId ())
+  uniqRgnSeeds    : STRef s (SM.SortedMap FnId ())
+  retainedBase    : STMap FnId s ()
+  retainedBaseSet : STRef s (SM.SortedMap FnId ())
+  promised        : STMap FnId s ()
+  promisedSet     : STRef s (SM.SortedMap FnId ())
+  pinned          : STMap FnId s ()
+  recursive       : STMap FnId s ()
+  sccOf           : STMap FnId s Nat
+  sccMembers      : STNatMap s (List FnId)
+  nextSccId       : STRef s Nat
+  scratchIdx      : STMap FnId s Nat
+  depWoken        : STMap FnId s ()
+  prepDirty       : DirtySet FnId s
+  inlineDirty     : DirtySet FnId s
+  specDirty       : DirtySet FnId s
+  memoDirty       : DirtySet FnId s
+  deadQueue       : DirtySet FnId s
+  dirtySccs       : DirtySet Nat s
+  deadSccQueue    : DirtySet Nat s
+  carrierDirty    : STRef s Bool
+  specCache       : STRef s SpecCache
+  spentInlines    : STRef s (SM.SortedMap InlineKey ())
+  novelRound      : STRef s Nat
+  anyEdit         : STRef s Bool
+  statsRef        : STRef s InlineStats
+  workRef         : STRef s InlineWorkCounts
+  optNotes        : OptNoteLog s
+
+export isFixedSessST : InlineSession s -> FnId -> ST s Bool
+isFixedSessST sess i = ifST (within sess.originals i) (testBitST sess.fixed i) (pure False)
+
+export isRetainedSessST : InlineSession s -> FnId -> ST s Bool
+isRetainedSessST sess i =
+  ifST !(isFixedSessST sess i) (pure True)
+    (ifST !(containsST sess.retainedBase i) (pure True) (containsST sess.pinned i))
+
+export markDepWakeST : InlineSession s -> FnId -> ST s ()
+markDepWakeST sess fn = insertST sess.depWoken fn ()
+
+export recordDirtyVisitST : InlineSession s -> FnId -> Bool -> ST s ()
+recordDirtyVisitST sess fn countVisit = whenST countVisit $ do
+  modifySTRef sess.workRef ({ dirtyRoundVisits $= S })
+  whenST (within sess.originals fn) $ do
+    isMod <- testBitST sess.modified fn
+    woken <- containsST sess.depWoken fn
+    unlessST (isMod || woken) (modifySTRef sess.workRef ({ unchangedRoundScans $= S }))
+
+export forEachLiveCallerSkip : InlineSession s -> Maybe FnId -> FnId -> (FnId -> ST s ()) -> ST s ()
+forEachLiveCallerSkip sess skip target act = do
+  cs <- lookupNatMapOr sess.callers target SM.empty
+  forEachST (SM.toList cs) (\(c, _) => do
+    False <- pure (skip == Just c) | True => pure ()
+    True <- containsST sess.bodies c | False => pure ()
+    act c)
+
+mergeRankedTR : List (Nat, FnId) -> List (Nat, FnId) -> List (Nat, FnId) -> List (Nat, FnId)
+mergeRankedTR acc [] ys = reverseOnto ys acc
+mergeRankedTR acc xs [] = reverseOnto xs acc
+mergeRankedTR acc xs@((r1, f1) :: t1) ys@((r2, f2) :: t2) =
+  if r1 <= r2 then mergeRankedTR ((r1, f1) :: acc) t1 ys else mergeRankedTR ((r2, f2) :: acc) xs t2
+
+mergePairsTR : List (List (Nat, FnId)) -> List (List (Nat, FnId)) -> List (List (Nat, FnId))
+mergePairsTR acc (a :: b :: rest) = mergePairsTR (mergeRankedTR [] a b :: acc) rest
+mergePairsTR acc [a] = reverse (a :: acc)
+mergePairsTR acc [] = reverse acc
+
+sortRanked : List (Nat, FnId) -> List FnId
+sortRanked [] = []
+sortRanked xs = map snd (go (length xs) (map (\p => [p]) xs)) where
+  go : Nat -> List (List (Nat, FnId)) -> List (Nat, FnId)
+  go _ [] = []
+  go _ [one] = one
+  go Z (first :: _) = first
+  go (S k) runs = go k (mergePairsTR [] runs)
+
+export sortByRankST : InlineSession s -> List FnId -> ST s (List FnId)
+sortByRankST _ [] = pure []
+sortByRankST _ [x] = pure [x]
+sortByRankST sess xs = do
+  ranked <- mapListST (\fn => map (, fn) (lookupNatMapOr sess.rankOf fn 0)) xs
+  pure (sortRanked ranked)
+
+export dirtyComponentsST : InlineSession s -> List FnId -> ST s (List (List FnId))
+dirtyComponentsST _ [] = pure []
+dirtyComponentsST _ [x] = pure [[x]]
+dirtyComponentsST sess xs@(first :: _ :: _) = do
+  let d = length xs
+  revArr <- newSTIdTable d first
+  adj <- newSTIdTable d (the (List Nat) [])
+  let indexed = indexFrom 0 xs
+  forEachST indexed (\(i, fn) => insertST sess.scratchIdx fn i >> writeIdTable revArr i fn)
+  forEachST indexed (\(i, fn) => do
+    cm <- lookupNatMapOr sess.calleeMult fn SM.empty
+    forEachST (SM.toList cm) (\(cal, _) =>
+      whenJustST !(lookupST sess.scratchIdx cal) (\j => modifyIdTable adj i (j ::))))
+  forEachST xs (deleteST sess.scratchIdx)
+  comps <- strongComponentsST adj
+  mapListST (mapListST (\i => map (fromMaybe first) (readIdTable revArr i))) comps
+
+export addCallEdgeST : InlineSession s -> FnId -> FnId -> Nat -> ST s ()
+addCallEdgeST _ _ _ Z = pure ()
+addCallEdgeST sess u v delta = do
+  modifyST sess.calleeMult u (\mm => let m = fromMaybe SM.empty mm in Just (SM.insert v (fromMaybe 0 (SM.lookup v m) + delta) m))
+  modifyST sess.callers v (\mm => let m = fromMaybe SM.empty mm in Just (SM.insert u (fromMaybe 0 (SM.lookup u m) + delta) m))
+  modifyST sess.callCount v (Just . (+ delta) . fromMaybe 0)
+  if u == v
+    then insertST sess.recursive u ()
+    else modifyST sess.extCallCount v (Just . (+ delta) . fromMaybe 0)
+  whenST (!(containsST sess.retainedBase v) || !(containsST sess.promised v)) (writeSTRef sess.carrierDirty True)
+
+export removeCallEdgeST : InlineSession s -> Maybe FnId -> FnId -> FnId -> Nat -> ST s ()
+removeCallEdgeST _ _ _ _ Z = pure ()
+removeCallEdgeST sess skipCaller u v delta = do
+  oldCm <- lookupNatMapOr sess.calleeMult u SM.empty
+  let prevEdge = fromMaybe 0 (SM.lookup v oldCm)
+      remEdge = minus prevEdge delta
+  if remEdge == 0
+    then insertST sess.calleeMult u (SM.delete v oldCm)
+    else insertST sess.calleeMult u (SM.insert v remEdge oldCm)
+  oldCs <- lookupNatMapOr sess.callers v SM.empty
+  let remCaller = minus (fromMaybe 0 (SM.lookup u oldCs)) delta
+  if remCaller == 0
+    then insertST sess.callers v (SM.delete u oldCs)
+    else insertST sess.callers v (SM.insert u remCaller oldCs)
+  oldCnt <- lookupNatMapOr sess.callCount v 0
+  let newCnt = minus oldCnt delta
+  insertST sess.callCount v newCnt
+  if u == v
+    then whenST (remEdge == 0) $ do
+      Nothing <- lookupST sess.sccOf u | Just _ => pure ()
+      True <- containsST sess.recursive u | False => pure ()
+      deleteST sess.recursive u
+      forEachLiveCallerSkip sess skipCaller u (\c => markDepWakeST sess c >> markDirtyST sess.inlineDirty c)
+    else do
+      oldExt <- lookupNatMapOr sess.extCallCount v 0
+      let newExt = minus oldExt delta
+      insertST sess.extCallCount v newExt
+      whenST (remEdge == 0) $ do
+        mSidV <- lookupST sess.sccOf v
+        mSidU <- lookupST sess.sccOf u
+        case mSidV of
+          Just sidV =>
+            if mSidU == Just sidV
+              then markDirtyST sess.dirtySccs sidV
+              else markDirtyST sess.deadSccQueue sidV
+          Nothing => whenST (newExt == 0) $ do
+            True <- containsST sess.bodies v | False => pure ()
+            False <- isRetainedSessST sess v | True => pure ()
+            markDirtyST sess.deadQueue v
+  whenST (remEdge == 0) $ do
+    inR <- containsST sess.retainedBase u
+    inP <- containsST sess.promised u
+    whenST (inR || inP) (writeSTRef sess.carrierDirty True)
+  whenST (oldCnt > 1 && newCnt == 1) $ do
+    True <- containsST sess.bodies v | False => pure ()
+    forEachLiveCallerSkip sess skipCaller v (\c => markDepWakeST sess c >> markDirtyST sess.inlineDirty c)
+
+export diffEdgeMultST : InlineSession s -> Maybe FnId -> FnId -> SM.SortedMap FnId Nat -> SM.SortedMap FnId Nat -> ST s ()
+diffEdgeMultST sess skipCaller u oldMult newMult = do
+  forEachST (SM.toList newMult) (\(k, newN) => do
+    let oldN = fromMaybe 0 (SM.lookup k oldMult)
+    whenST (newN > oldN) (addCallEdgeST sess u k (minus newN oldN)))
+  forEachST (SM.toList oldMult) (\(k, oldN) => do
+    let newN = fromMaybe 0 (SM.lookup k newMult)
+    whenST (oldN > newN) (removeCallEdgeST sess skipCaller u k (minus oldN newN)))
+
+recomputeCarrierST : InlineSession s -> STRef s (SM.SortedMap FnId ()) -> STMap FnId s () ->
+                     STRef s (SM.SortedMap FnId ()) -> ST s (List FnId)
+recomputeCarrierST sess seedsRef markTbl setRef = do
+  oldMap <- readSTRef setRef
+  let oldList = map fst (SM.toList oldMap)
+  forEachST oldList (deleteST markTbl)
+  seeds <- filterListST (containsST sess.bodies) (map fst (SM.toList !(readSTRef seedsRef)))
+  ifST (null seeds) (writeSTRef setRef SM.empty >> pure oldList) $ do
+    stk <- newSTVec (max 4 (length seeds))
+    newRef <- newSTRef (the (SM.SortedMap FnId ()) SM.empty)
+    let offer : FnId -> ST s ()
+        offer u = do
+          True <- containsST sess.bodies u | False => pure ()
+          False <- containsST markTbl u | True => pure ()
+          insertST markTbl u ()
+          modifySTRef newRef (SM.insert u ())
+          ignore (pushSTVec stk u)
+    forEachST seeds offer
+    cap <- readSTRef sess.nextFn
+    whileFuelST (S cap.size) $ do
+      Just u <- popSTVec stk | Nothing => pure False
+      cs <- lookupNatMapOr sess.callers u SM.empty
+      forEachST (SM.toList cs) (\(c, _) => offer c)
+      pure True
+    newMap <- readSTRef newRef
+    writeSTRef setRef newMap
+    pure (filter (\u => isNothing (SM.lookup u newMap)) oldList)
+
+export refreshCarriersST : InlineSession s -> ST s ()
+refreshCarriersST sess = whenST !(readSTRef sess.carrierDirty) $ do
+  writeSTRef sess.carrierDirty False
+  droppedRet <- recomputeCarrierST sess sess.uniqSumSeeds sess.retainedBase sess.retainedBaseSet
+  forEachST droppedRet (\u => do
+    True <- containsST sess.bodies u | False => pure ()
+    False <- isRetainedSessST sess u | True => pure ()
+    forEachLiveCallerSkip sess Nothing u (\c => markDepWakeST sess c >> markDirtyST sess.inlineDirty c)
+    case !(lookupST sess.sccOf u) of
+      Just sid => markDirtyST sess.deadSccQueue sid
+      Nothing => do
+        ext <- lookupNatMapOr sess.extCallCount u 0
+        whenST (ext == 0) (markDirtyST sess.deadQueue u))
+  droppedProm <- recomputeCarrierST sess sess.uniqRgnSeeds sess.promised sess.promisedSet
+  forEachST droppedProm (\u => do
+    True <- containsST sess.bodies u | False => pure ()
+    forEachLiveCallerSkip sess Nothing u (\c => markDepWakeST sess c >> markDirtyST sess.specDirty c))
+
+export refreshCyclesST : InlineSession s -> ST s ()
+refreshCyclesST sess = do
+  sids <- takeDirtyST sess.dirtySccs
+  forEachST sids (\sid => do
+    Just members <- lookupST sess.sccMembers sid | Nothing => pure ()
+    deleteST sess.sccMembers sid
+    live <- filterListST (\u => do
+      ok <- containsST sess.bodies u
+      mSid <- lookupST sess.sccOf u
+      whenST (mSid == Just sid) (deleteST sess.sccOf u)
+      pure ok) members
+    comps <- dirtyComponentsST sess live
+    forEachST comps $ \case
+      [] => pure ()
+      [u] => do
+        cm <- lookupNatMapOr sess.calleeMult u SM.empty
+        ifST (isJust (SM.lookup u cm)) (insertST sess.recursive u ()) $ do
+          wasRec <- containsST sess.recursive u
+          whenST wasRec $ do
+            deleteST sess.recursive u
+            forEachLiveCallerSkip sess Nothing u (\c => markDepWakeST sess c >> markDirtyST sess.inlineDirty c)
+        ext <- lookupNatMapOr sess.extCallCount u 0
+        whenST (ext == 0) $ do
+          ret <- isRetainedSessST sess u
+          unlessST ret (markDirtyST sess.deadQueue u)
+      comp@(_ :: _ :: _) => do
+        newSid <- readSTRef sess.nextSccId
+        writeSTRef sess.nextSccId (S newSid)
+        insertST sess.sccMembers newSid comp
+        forEachST comp (\u => insertST sess.sccOf u newSid >> insertST sess.recursive u ())
+        markDirtyST sess.deadSccQueue newSid)
+
+export retireBodyST : InlineSession s -> FnId -> Maybe FnId -> ST s ()
+retireBodyST sess ci skipCaller = do
+  True <- containsST sess.bodies ci | False => pure ()
+  deleteST sess.bodies ci
+  deleteST sess.infoTbl ci
+  deleteST sess.consumers ci
+  deleteST sess.conOrigins ci
+  deleteST sess.recursive ci
+  deleteST sess.pinned ci
+  writeSTRef sess.anyEdit True
+  hSum <- containsST sess.hasUniqSum ci
+  inRet <- containsST sess.retainedBase ci
+  whenST (hSum || inRet) $ do
+    deleteST sess.hasUniqSum ci
+    modifySTRef sess.uniqSumSeeds (SM.delete ci)
+    writeSTRef sess.carrierDirty True
+  hRgn <- containsST sess.hasUniqRgn ci
+  inProm <- containsST sess.promised ci
+  whenST (hRgn || inProm) $ do
+    deleteST sess.hasUniqRgn ci
+    modifySTRef sess.uniqRgnSeeds (SM.delete ci)
+    writeSTRef sess.carrierDirty True
+  whenJustST !(lookupST sess.sccOf ci) (\sid => deleteST sess.sccOf ci >> markDirtyST sess.dirtySccs sid)
+  outEdges <- lookupNatMapOr sess.calleeMult ci SM.empty
+  forEachST (SM.toList outEdges) (\(k, mult) => removeCallEdgeST sess skipCaller ci k mult)
+  deleteST sess.calleeMult ci
+  deleteST sess.callCount ci
+  deleteST sess.extCallCount ci
+  deleteST sess.callers ci
+
+export drainDeadST : InlineSession s -> ST s ()
+drainDeadST sess = do
+  cap <- readSTRef sess.nextFn
+  whileFuelST (S (cap.size * 2 + 16)) $ do
+    n1 <- dirtyCountST sess.deadQueue
+    n2 <- dirtyCountST sess.dirtySccs
+    n3 <- dirtyCountST sess.deadSccQueue
+    ifST (n1 == 0 && n2 == 0 && n3 == 0) (pure False) $ do
+      whenST (n1 > 0) $ do
+        dead <- takeDirtyST sess.deadQueue
+        forEachST dead (\u => do
+          True <- containsST sess.bodies u | False => pure ()
+          Nothing <- lookupST sess.sccOf u | Just _ => pure ()
+          0 <- lookupNatMapOr sess.extCallCount u 0 | _ => pure ()
+          False <- isRetainedSessST sess u | True => pure ()
+          retireBodyST sess u Nothing)
+      n2' <- dirtyCountST sess.dirtySccs
+      whenST (n2' > 0) (refreshCyclesST sess)
+      n3' <- dirtyCountST sess.deadSccQueue
+      whenST (n3' > 0) $ do
+        sids <- takeDirtyST sess.deadSccQueue
+        forEachST sids (\sid => whenJustST !(lookupST sess.sccMembers sid) (\members => do
+          live <- filterListST (containsST sess.bodies) members
+          ifST (null live) (deleteST sess.sccMembers sid) $ do
+            kept <- anyListST (isRetainedSessST sess) live
+            unlessST kept $ do
+              hasExt <- anyListST (\m => do
+                cs <- lookupNatMapOr sess.callers m SM.empty
+                anyListST (\(c, _) => do
+                  True <- containsST sess.bodies c | False => pure False
+                  map (/= Just sid) (lookupST sess.sccOf c)) (SM.toList cs)) live
+              unlessST hasExt $ do
+                deleteST sess.sccMembers sid
+                forEachST live (deleteST sess.sccOf)
+                forEachST live (\m => retireBodyST sess m Nothing)))
+      pure True
+
+syncCarrierSeedsST : InlineSession s -> FnId -> FnGraph -> ST s ()
+syncCarrierSeedsST sess fn g = do
+  let newSum = hasUniqueSumParam g
+      newRgn = hasUniqueRgn g
+  oldSum <- containsST sess.hasUniqSum fn
+  oldRgn <- containsST sess.hasUniqRgn fn
+  whenST (oldSum /= newSum) $ do
+    if newSum then insertST sess.hasUniqSum fn () >> modifySTRef sess.uniqSumSeeds (SM.insert fn ())
+              else deleteST sess.hasUniqSum fn >> modifySTRef sess.uniqSumSeeds (SM.delete fn)
+    writeSTRef sess.carrierDirty True
+  whenST (oldRgn /= newRgn) $ do
+    if newRgn then insertST sess.hasUniqRgn fn () >> modifySTRef sess.uniqRgnSeeds (SM.insert fn ())
+              else deleteST sess.hasUniqRgn fn >> modifySTRef sess.uniqRgnSeeds (SM.delete fn)
+    writeSTRef sess.carrierDirty True
+
+export replaceBodyST : InlineSession s -> FnId -> FnGraph -> SM.SortedMap UOpId OrigConId -> Bool -> ST s ()
+replaceBodyST sess fn g carriedCons markPrep = do
+  oldMult <- lookupNatMapOr sess.calleeMult fn SM.empty
+  let newMult = countCallees g.nodes
+  insertST sess.bodies fn g
+  if null carriedCons then deleteST sess.conOrigins fn else insertST sess.conOrigins fn carriedCons
+  whenST (within sess.originals fn) (setBitST sess.modified fn)
+  writeSTRef sess.anyEdit True
+  deleteST sess.consumers fn
+  syncCarrierSeedsST sess fn g
+  diffEdgeMultST sess Nothing fn oldMult newMult
+  insertST sess.infoTbl fn !(classifyFnST (lookupST sess.bodies) g)
+  whenST markPrep (markDirtyST sess.prepDirty fn)
+  markDirtyST sess.inlineDirty fn
+  markDirtyST sess.specDirty fn
+  whenST (hasLocalMemo g) (markDirtyST sess.memoDirty fn)
+  forEachLiveCallerSkip sess (Just fn) fn (\c =>
+    markDepWakeST sess c >> markDirtyST sess.inlineDirty c >> markDirtyST sess.specDirty c)
+
+export finishSpliceBodyST : InlineSession s -> FnId -> FnGraph -> SM.SortedMap UOpId OrigConId -> ST s ()
+finishSpliceBodyST sess fn g carriedCons = do
+  oldMult <- lookupNatMapOr sess.calleeMult fn SM.empty
+  let newMult = countCallees g.nodes
+  insertST sess.bodies fn g
+  if null carriedCons then deleteST sess.conOrigins fn else insertST sess.conOrigins fn carriedCons
+  whenST (within sess.originals fn) (setBitST sess.modified fn)
+  writeSTRef sess.anyEdit True
+  deleteST sess.consumers fn
+  syncCarrierSeedsST sess fn g
+  diffEdgeMultST sess (Just fn) fn oldMult newMult
+  insertST sess.infoTbl fn !(classifyFnST (lookupST sess.bodies) g)
+  markDirtyST sess.specDirty fn
+  whenST (hasLocalMemo g) (markDirtyST sess.memoDirty fn)
+  forEachLiveCallerSkip sess (Just fn) fn (\c =>
+    markDepWakeST sess c >> markDirtyST sess.inlineDirty c >> markDirtyST sess.specDirty c)
+
+addSpecBodyST : InlineSession s -> FnId -> FnGraph -> SM.SortedMap UOpId OrigConId -> SpecOrigin -> FnId -> ST s ()
+addSpecBodyST sess fn g carriedCons origin parentFn = do
+  rk <- readSTRef sess.nextRank
+  writeSTRef sess.nextRank (S rk)
+  insertST sess.rankOf fn rk
+  ignore (pushSTVec sess.addedOrder fn)
+  insertST sess.bodies fn g
+  unlessST (null carriedCons) (insertST sess.conOrigins fn carriedCons)
+  insertST sess.origins fn origin
+  writeSTRef sess.anyEdit True
+  syncCarrierSeedsST sess fn g
+  let newMult = countCallees g.nodes
+  forEachST (SM.toList newMult) (\(k, mult) => addCallEdgeST sess fn k mult)
+  whenJustST !(lookupST sess.sccOf parentFn) (\sid => do
+    insertST sess.sccOf fn sid
+    insertST sess.recursive fn ()
+    modifyST sess.sccMembers sid (\ms => Just (fn :: fromMaybe [] ms))
+    markDirtyST sess.dirtySccs sid)
+  insertST sess.infoTbl fn !(classifyFnST (lookupST sess.bodies) g)
+  markDirtyST sess.prepDirty fn
+  markDirtyST sess.inlineDirty fn
+  markDirtyST sess.specDirty fn
+  whenST (hasLocalMemo g) (markDirtyST sess.memoDirty fn)
+
+export initInlineSessionST : OptNotesConfig -> UIRModule -> ST s (InlineSession s)
+initInlineSessionST cfg m0 = do
+  let cap = m0.nextFn
+      sumFac = S (foldl (\n, (_, cs) => n + S (length cs)) 0 m0.sums)
+  fixed <- newSTBitSet cap
+  forEachST (forget m0.roots) (setBitST fixed)
+  sess <- pure (MkInlineSession
+    cap (map (.fnId) m0.fns) sumFac (constructorRows m0.sums) (moduleTypeEnvOf m0)
+    !(newSTRef (moduleLabels m0)) fixed !(newSTBitSet cap) !(newSTTable cap) !(newSTRef (length m0.fns))
+    !(newSTRef cap) !(newSTVec 16) !(newSTTable cap) !(newSTTable cap) !(newSTTable cap)
+    !(newSTTable cap) !(newSTTable cap) !(newSTTable cap) !(newSTTable cap)
+    !(newSTTable cap) !(newSTTable cap) !(newSTTable cap) !(newSTTable cap)
+    !(newSTRef SM.empty) !(newSTRef SM.empty) !(newSTTable cap) !(newSTRef SM.empty)
+    !(newSTTable cap) !(newSTRef SM.empty) !(newSTTable cap) !(newSTTable cap)
+    !(newSTTable cap) !(newSTNatMap (the Nat 8)) !(newSTRef (the Nat 0)) !(newSTTable cap) !(newSTTable cap)
+    !(newDirtyFnSetST cap) !(newDirtyFnSetST cap) !(newDirtyFnSetST cap) !(newDirtyFnSetST cap)
+    !(newDirtyFnSetST cap) !(newDirtyNatSetST 8) !(newDirtyNatSetST 8)
+    !(newSTRef False) !(newSTRef SM.empty) !(newSTRef SM.empty) !(newSTRef (the Nat 0)) !(newSTRef False)
+    !(newSTRef emptyInlineStats) !(newSTRef emptyInlineWork) !(newOptNoteLog cfg))
+  forEachST (indexFrom 0 m0.fns) (\(rk, fg) => do
+    let fn = fg.fnId
+    insertST sess.rankOf fn rk
+    insertST sess.bodies fn fg
+    let cm0 = foldl (\cm, nd => if isJust (matchConOrAtom nd) then SM.insert nd.nodeId (fn, nd.nodeId) cm else cm) SM.empty fg.nodes
+    unlessST (null cm0) (insertST sess.conOrigins fn cm0)
+    whenST (hasUniqueSumParam fg) (insertST sess.hasUniqSum fn () >> modifySTRef sess.uniqSumSeeds (SM.insert fn ()))
+    whenST (hasUniqueRgn fg) (insertST sess.hasUniqRgn fn () >> modifySTRef sess.uniqRgnSeeds (SM.insert fn ()))
+    whenST (hasLocalMemo fg) (markDirtyST sess.memoDirty fn)
+    let em = countCallees fg.nodes
+    unlessST (null em) $ do
+      insertST sess.calleeMult fn em
+      forEachST (SM.toList em) (\(k, mult) => do
+        modifyST sess.callers k (\mm => Just (SM.insert fn mult (fromMaybe SM.empty mm)))
+        modifyST sess.callCount k (Just . (+ mult) . fromMaybe 0)
+        if k == fn then insertST sess.recursive fn ()
+                   else modifyST sess.extCallCount k (Just . (+ mult) . fromMaybe 0)))
+  unlessST (null !(readSTRef sess.uniqSumSeeds)) $ ignore (recomputeCarrierST sess sess.uniqSumSeeds sess.retainedBase sess.retainedBaseSet)
+  unlessST (null !(readSTRef sess.uniqRgnSeeds)) $ ignore (recomputeCarrierST sess sess.uniqRgnSeeds sess.promised sess.promisedSet)
+  pure sess
 
 data SlotUse = Watching Nat Nat Nat (Maybe DemandUse)
 
@@ -584,9 +1079,9 @@ openingNode scope use n = case (n.instr, n.src) of
   (InstConst (CAtom _ _), _) => pure (Just n)
   _ => pure $ case use of Inspect => Just n; ForwardAtom => Nothing
 
-argument : {rows : ConstructorRows} -> {env : TypeEnv} -> Planner s rows env -> String -> CallScope s ->
-           SM.SortedMap UOpId OrigConId -> UOpNode -> ((ConsumerSlot, (FormalPath, List OrigConId)), UOpId) -> ST s ParamArg
-argument st callerNm scope callerCons site ((ObservedSlot use a sid am, (_, ancSites)), u) = do
+argumentST : InlineSession s -> String -> CallScope s ->
+             SM.SortedMap UOpId OrigConId -> UOpNode -> ((ConsumerSlot, (FormalPath, List OrigConId)), UOpId) -> ST s ParamArg
+argumentST sess callerNm scope callerCons site ((ObservedSlot use a sid am, (_, ancSites)), u) = do
   let pass = PassArg a u
   Just om <- pure (openMode am) | Nothing => pure pass
   Just actual <- lookupST scope.nodes u | Nothing => pure pass
@@ -595,97 +1090,83 @@ argument st callerNm scope callerCons site ((ObservedSlot use a sid am, (_, ancS
   True <- pure (n.home == site.home) | False => pure pass
   Just uses <- readIdTable scope.uses u | Nothing => pure pass
   Just origSite <- pure (SM.lookup n.nodeId callerCons) | Nothing => pure pass
-  case checkPayload rows env om sid n uses of
-    Left mWhy => maybe (pure ()) (\why => emitOptNoteST st.optNotes PassClosureSpec callerNm (SubjNode n.nodeId) (OptDeclined why)) mWhy >> pure pass
+  case checkPayload sess.rows sess.typeEnv om sid n uses of
+    Left mWhy => maybe (pure ()) (\why => emitOptNoteST sess.optNotes PassClosureSpec callerNm (SubjNode n.nodeId) (OptDeclined why)) mWhy >> pure pass
     Right pay => pure (if admitConOpening origSite ancSites then OpenArg a sid origSite pay else pass)
-argument _ _ _ _ _ ((PlainSlot a, _), u) = pure (PassArg a u)
+argumentST _ _ _ _ _ ((PlainSlot a, _), u) = pure (PassArg a u)
 
-hasUniqueRgn : FnGraph -> Bool; hasUniqueRgn f = any (\r => any (\a => a.argMode == Unique) r.args) f.regions
+keepsPromisesST : InlineSession s -> FnGraph -> FnGraph -> ST s Bool
+keepsPromisesST sess orig spec =
+  ifST !(map not (containsST sess.promised orig.fnId)) (pure True) $ do
+    needed <- foldListST (\acc, n => do
+      Just ct <- pure (directCall n) | Nothing => pure acc
+      if !(containsST sess.promised ct.callee) then pure (SM.insert ct.callee () acc) else pure acc) SM.empty orig.nodes
+    pure (null needed || null (foldl (\acc, n => maybe acc (\ct => SM.delete ct.callee acc) (directCall n)) needed spec.nodes))
 
-keepsPromises : Planner s rows env -> FnGraph -> FnGraph -> ST s Bool
-keepsPromises st orig spec = do
-  needed <- foldListST (\acc, n => do
-    Just ct <- pure (directCall n) | Nothing => pure acc
-    if !(memberVisited st.promised ct.callee) then pure (SM.insert ct.callee () acc) else pure acc) SM.empty orig.nodes
-  pure (null needed || null (foldl (\acc, n => maybe acc (\ct => SM.delete ct.callee acc) (directCall n)) needed spec.nodes))
-
-requestSpec : Planner s rows env -> FnGraph -> List ParamArg -> ST s (Maybe FnId)
-requestSpec st body args = do
+requestSpecST : InlineSession s -> STRef s Nat -> STRef s (Maybe InlineFailure) -> FnGraph -> List ParamArg -> ST s (Maybe FnId)
+requestSpecST sess specsRef errRef body args = do
   let slotOps = map argOpening args
   True <- pure (any isJust slotOps) | False => pure Nothing
-  (sel, ws, end, sts, origs, conMap) <- readSTRef st.emit
-  let calOrigin = fromMaybe (baseOrigin body) (SM.lookup body.fnId origs)
-      newPat = mergeSpecPatPositional calOrigin.pat calOrigin.slotPaths slotOps
+  calOrigin <- map (fromMaybe (baseOrigin body)) (lookupST sess.origins body.fnId)
+  let newPat = mergeSpecPatPositional calOrigin.pat calOrigin.slotPaths slotOps
       key = (calOrigin.origFn, newPat)
-  case SM.lookup key sel of
-    Just (LiveSpec w) => pure (Just w)
-    _ => do
-      let (fn, next) = allot end
-          calCons = fromMaybe SM.empty (SM.lookup body.fnId conMap)
-      Right (made, madeCons) <- specializeST fn (st.nameFor fn) body args calCons | Left err => writeSTRef st.error (Just err) >> pure Nothing
+  cache <- readSTRef sess.specCache
+  reuse <- case SM.lookup key cache of
+    Just (LiveSpec w) => ifST !(containsST sess.bodies w) (pure (Just w)) (pure Nothing)
+    _ => pure Nothing
+  case reuse of
+    Just w => pure (Just w)
+    Nothing => do
+      (fn, next) <- map allot (readSTRef sess.nextFn)
+      used <- readSTRef sess.usedLabels
+      let nm = freshLabel used ("__idris_demand_" ++ show fn.ordinal)
+      calCons <- lookupNatMapOr sess.conOrigins body.fnId SM.empty
+      Right (made, madeCons) <- specializeST fn nm body args calCons | Left err => writeSTRef errRef (Just err) >> pure Nothing
       let MkCompactedMap f carriedCons = compactInlineMap madeCons made
           newOrigin = MkSpecOrigin calOrigin.origFn newPat (extendSlotPositional calOrigin.slotPaths slotOps)
-      if not !(keepsPromises st body f) then pure Nothing
-        else writeSTRef st.emit (SM.insert key (LiveSpec fn) sel, f :: ws, next, { specsCreated $= S } sts, SM.insert fn newOrigin origs, SM.insert fn carriedCons conMap) $> Just fn
+      if not !(keepsPromisesST sess body f) then pure Nothing else do
+        writeSTRef sess.nextFn next
+        writeSTRef sess.usedLabels (SS.insert nm used)
+        writeSTRef sess.specCache (SM.insert key (LiveSpec fn) cache)
+        modifySTRef specsRef S
+        modifySTRef sess.statsRef ({ specsCreated $= S })
+        addSpecBodyST sess fn f carriedCons newOrigin body.fnId
+        pure (Just fn)
 
-planBody : {rows : ConstructorRows} -> {env : TypeEnv} -> Planner s rows env -> CallEdges s m -> STRef s Bool ->
-           {ds : Declarations} -> Function PhPostDefunc ds -> ST s (Function PhPostDefunc ds)
-planBody st edges editedRef held = do
-  let f = held.graph
-  False <- pure (null !(calleesST edges f.fnId) || isGpuKernelFn f) | True => pure held
-  (_, _, _, _, known, sites) <- readSTRef st.emit
-  Just callerCons <- pure (SM.lookup f.fnId sites) | Nothing => pure held
-  False <- pure (null callerCons) | True => pure held
+planBodySpecST : InlineSession s -> Bool -> STRef s Nat -> STRef s (Maybe InlineFailure) -> FnId -> ST s ()
+planBodySpecST sess countVisit specsRef errRef fn = do
+  Just f <- lookupST sess.bodies fn | Nothing => pure ()
+  recordDirtyVisitST sess fn countVisit
+  cm <- lookupNatMapOr sess.calleeMult fn SM.empty
+  False <- pure (null cm || isGpuKernelFn f) | True => pure ()
+  Just callerCons <- lookupST sess.conOrigins fn | Nothing => pure ()
+  False <- pure (null callerCons) | True => pure ()
   scope <- indexScope f; changed <- newSTRef False
   visitCalls scope f (\site, _ => do
+    Nothing <- readSTRef errRef | Just _ => pure ()
     Just ct <- pure (directCall site) | Nothing => pure ()
-    Just (cal, True) <- pure (factAt st.originals ct.callee) | _ => pure ()
-    mc <- lookupST st.consumers cal.fnId >>= maybe (consumerST cal >>= (\c => insertST st.consumers cal.fnId c >> pure c)) pure
+    Just cal <- lookupST sess.bodies ct.callee | Nothing => pure ()
+    False <- isFixedSessST sess cal.fnId | True => pure ()
+    False <- containsST sess.hasUniqRgn cal.fnId | True => pure ()
+    mc <- lookupST sess.consumers cal.fnId >>= maybe (consumerST cal >>= (\c => insertST sess.consumers cal.fnId c >> pure c)) pure
     whenJustST mc (\calSlots => whenST (length site.src == length calSlots) $ do
-      let calOrigin = fromMaybe (baseOrigin cal) (SM.lookup cal.fnId known)
+      calOrigin <- map (fromMaybe (baseOrigin cal)) (lookupST sess.origins cal.fnId)
       whenST (length calOrigin.slotPaths == length calSlots) $ do
-        args <- mapListST (argument st f.fnName scope callerCons site) (zip (zip calSlots calOrigin.slotPaths) site.src)
-        whenJustST !(requestSpec st cal args) (\fn =>
-          emitOptNoteST st.optNotes PassClosureSpec f.fnName (SubjCallee cal.fnName) (OptApplied AppClosureSpecialized) >>
-          writeSTRef changed True >> insertST scope.nodes site.nodeId (retargetCall site fn (actuals args)))))
-  True <- readSTRef changed | False => pure held
-  writeSTRef editedRef True
+        args <- mapListST (argumentST sess f.fnName scope callerCons site) (zip (zip calSlots calOrigin.slotPaths) site.src)
+        whenJustST !(requestSpecST sess specsRef errRef cal args) (\newFn =>
+          emitOptNoteST sess.optNotes PassClosureSpec f.fnName (SubjCallee cal.fnName) (OptApplied AppClosureSpecialized) >>
+          writeSTRef changed True >> insertST scope.nodes site.nodeId (retargetCall site newFn (actuals args)))))
+  Nothing <- readSTRef errRef | Just _ => pure ()
+  True <- readSTRef changed | False => pure ()
   ns <- mapListST (\n => lookupNatMapOr scope.nodes n.nodeId n) f.nodes
-  (sel, ws, end, sts, origs, conMap) <- readSTRef st.emit
   let MkCompactedMap c carried = compactInlineMap callerCons ({ nodes := ns } f)
-  writeSTRef st.emit (sel, ws, end, sts, origs, SM.insert f.fnId carried conMap)
-  pure (fresh c)
+  replaceBodyST sess fn c carried True
 
-export
-planWorkersWith : ((q : Program PhPostDefunc imports) -> LinkedProof PhPostDefunc imports (programModule q) ->
-                   (0 pinned : q.roots = roots) -> ConstructorRows -> InlineStats -> Bound Functions ->
-                   List FnId -> SM.SortedMap FnId SpecOrigin -> SM.SortedMap FnId (SM.SortedMap UOpId OrigConId) ->
-                   SpecCache -> plan) ->
-                  OptNotesConfig -> SM.SortedMap FnId SpecOrigin ->
-                  SM.SortedMap FnId (SM.SortedMap UOpId OrigConId) -> SpecCache ->
-                  (p : Program PhPostDefunc imports) -> (demands : Demands) ->
-                  (0 observed : demandProgram demands = programModule p) ->
-                  LinkedProof PhPostDefunc imports (programModule p) -> (0 pinned : p.roots = roots) ->
-                  Either InlineFailure (plan, List OptNote)
-planWorkersWith make cfg priorOrigins priorCons priorSpecs p demands _ valid pinned = runST (\s => do
-  let m = programModule p
-      used = moduleLabels m
-      label = \fn => freshLabel used ("__idris_demand_" ++ show fn.ordinal)
-      rows = constructorRows m.sums
-  edges <- callEdgesST {s} m; promised <- carriersST hasUniqueRgn m edges
-  (targets, fixed) <- foldListST (\(ts, roots), f => let local = privateBoundary demands f.fnId in
-    pure ((f.fnId, Just (f, local && not (hasUniqueRgn f))) :: ts, if local then roots else f.fnId :: roots)) ([], []) m.fns
-  err <- newSTRef (the (Maybe InlineFailure) Nothing)
-  let current = factsFrom Nothing m.nextFn targets
-  st <- pure (Search {rows} {env = moduleTypeEnvOf m} label current promised !(newSTTable m.nextFn)
-    !(newSTRef (map (carrySpec current) priorSpecs, [], m.nextFn, emptyInlineStats, priorOrigins, priorCons)) !(newOptNoteLog cfg) err)
-  editedRef <- newSTRef False
-  bodies <- mapListST (planBody st edges editedRef) p.bodies
-  Nothing <- readSTRef err | Just e => pure (Left e)
-  (specs, ws, end, stats, origins, conMap) <- readSTRef st.emit
-  if not !(readSTRef editedRef)
-    then pure (Right (make p valid pinned rows stats m.nextFn fixed origins conMap specs, !(readOptNotesST st.optNotes)))
-    else do
-      let updated = bodies ++ map fresh (reverse ws)
-      Right ok' <- pure (linkProgram (withBodies p end updated)) | Left e => pure (Left (PlanFailure e))
-      pure (Right (make (withBodies p end updated) ok' pinned rows stats m.nextFn fixed origins conMap specs, !(readOptNotesST st.optNotes))))
+export planWorkersRoundST : InlineSession s -> Bool -> Bool -> ST s (Either InlineFailure Nat)
+planWorkersRoundST sess initial countVisit = do
+  specsRef <- newSTRef (the Nat 0)
+  errRef <- newSTRef (the (Maybe InlineFailure) Nothing)
+  candidates <- if initial then pure sess.origIds else takeDirtyST sess.specDirty >>= sortByRankST sess
+  forEachST candidates (\fn => whenST (isNothing !(readSTRef errRef)) (planBodySpecST sess countVisit specsRef errRef fn))
+  Nothing <- readSTRef errRef | Just err => pure (Left err)
+  map Right (readSTRef specsRef)

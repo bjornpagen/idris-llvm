@@ -20,11 +20,14 @@ import UOp.Types
 %default total
 
 public export
-data StrNatHook = StrFastConcat | StrFastPack | StrFastUnpack | StrIsPrefixOf | StrCharAt | NatCmp
+data StrNatHook
+  = StrFastConcat | StrFastPack | StrFastUnpack
+  | StrIsPrefixOf | StrIsSuffixOf | StrUnlines | StrJoinBy | StrCharAt | NatCmp
 
 public export
 strNatArity : StrNatHook -> Nat
-strNatArity StrIsPrefixOf = 2; strNatArity StrCharAt = 2; strNatArity NatCmp = 2; strNatArity _ = 1
+strNatArity StrIsPrefixOf = 2; strNatArity StrIsSuffixOf = 2; strNatArity StrJoinBy = 2
+strNatArity StrCharAt = 2; strNatArity NatCmp = 2; strNatArity _ = 1
 
 public export
 data FinHook = FinToBig | FinWeaken Nat | FinLast | FinShift | FinFromNat | FinNatToFin | FinStrengthen
@@ -45,6 +48,10 @@ data KnownControl
 public export
 data DecEqKind = DecEqCore | DecEqStd | DecEqFin | FastArrIdx1D
 
+||| Dictionary-verified fast-path overrides for `Prelude.Interfaces.{concat,concatMap,foldMap}`.
+public export
+data FastFoldKind = FastConcat | FastConcatMap | FastFoldMap
+
 ||| Recognized runtime external primitives vs trust-gated and refused names.
 ||| Simple fixed-arity hooks carry their `Front.Builder.HookOp` directly.
 public export
@@ -58,7 +65,7 @@ data ExternalHook
 
 ||| Closed boundary classification of any recognized Idris function `Name`.
 public export
-data KnownFn = FnControl KnownControl | FnDecEq DecEqKind | FnHook ExternalHook
+data KnownFn = FnControl KnownControl | FnDecEq DecEqKind | FnFastFold FastFoldKind | FnHook ExternalHook
              | FnCoercion | FnAssertion | FnUnsafePerformIO
 
 refuseFin, refuseRaw, refuseThr, refuseProc, refuseSig : ExternalHook
@@ -181,6 +188,11 @@ classifyExact [b, a] leaf = case a.text of
       "onCollectAny" => hk refuseFin; "onCollect" => hk refuseFin
       "prim__getString" => hk HookHandleGetString; "prim__fork" => hk refuseThr; "fork" => hk refuseThr
       "prim__threadWait" => hk refuseThr; "threadWait" => hk refuseThr; _ => Nothing
+    "Interfaces" => case leaf.text of
+      "concat" => Just (FnFastFold FastConcat)
+      "concatMap" => Just (FnFastFold FastConcatMap)
+      "foldMap" => Just (FnFastFold FastFoldMap)
+      _ => Nothing
     "Types" => case leaf.text of
       "either" => ctrl CtrlEither; "maybe" => ctrl CtrlMaybe
       "fastConcat" => hk (HookStrNat StrFastConcat); "fastPack" => hk (HookStrNat StrFastPack); "pack" => hk (HookStrNat StrFastPack)
@@ -200,9 +212,17 @@ classifyExact [b, a] leaf = case a.text of
                "!!" => Just (FnDecEq FastArrIdx1D); _ => Nothing
              else Nothing
   "Data" => case b.text of
-    "String" => if leaf.text == "isPrefixOf" then hk (HookStrNat StrIsPrefixOf) else Nothing
+    "String" => case leaf.text of
+      "isPrefixOf"  => hk (HookStrNat StrIsPrefixOf)
+      "isSuffixOf"  => hk (HookStrNat StrIsSuffixOf)
+      "unlines"     => hk (HookStrNat StrUnlines)
+      "fastUnlines" => hk (HookStrNat StrUnlines)
+      "joinBy"      => hk (HookStrNat StrJoinBy)
+      _             => Nothing
     "Nat" => case leaf.text of
       "lte" => pureOp (OpNatCmpZero AluSLe) [TBig, TBig]
+      "minimum" => pureOp (OpNatMinMax True) [TBig, TBig]
+      "maximum" => pureOp (OpNatMinMax False) [TBig, TBig]
       "divNatNZ" => simple (OpNatDivMod (plainSym SymBigDiv)) [TBig, TBig] False True
       "modNatNZ" => simple (OpNatDivMod (plainSym SymBigMod)) [TBig, TBig] False True; _ => Nothing
     "Buffer" => classifyBufLeaf leaf.text
@@ -275,7 +295,9 @@ public export
 Eq StrNatHook where
   StrFastConcat == StrFastConcat = True; StrFastPack == StrFastPack = True
   StrFastUnpack == StrFastUnpack = True; StrIsPrefixOf == StrIsPrefixOf = True
-  StrCharAt == StrCharAt = True; NatCmp == NatCmp = True; _ == _ = False
+  StrIsSuffixOf == StrIsSuffixOf = True; StrUnlines == StrUnlines = True
+  StrJoinBy == StrJoinBy = True; StrCharAt == StrCharAt = True
+  NatCmp == NatCmp = True; _ == _ = False
 
 public export
 Eq FinHook where
@@ -303,6 +325,11 @@ Eq DecEqKind where
   FastArrIdx1D == FastArrIdx1D = True; _ == _ = False
 
 public export
+Eq FastFoldKind where
+  FastConcat == FastConcat = True; FastConcatMap == FastConcatMap = True
+  FastFoldMap == FastFoldMap = True; _ == _ = False
+
+public export
 Eq ExternalHook where
   HookDirectRt a == HookDirectRt b = a == b; HookPureRt a == HookPureRt b = a == b
   HookSimple o1 t1 i1 c1 == HookSimple o2 t2 i2 c2 = o1 == o2 && t1 == t2 && i1 == i2 && c1 == c2
@@ -317,7 +344,8 @@ Eq ExternalHook where
 
 public export
 Eq KnownFn where
-  FnControl a == FnControl b = a == b; FnDecEq a == FnDecEq b = a == b; FnHook a == FnHook b = a == b
+  FnControl a == FnControl b = a == b; FnDecEq a == FnDecEq b = a == b
+  FnFastFold a == FnFastFold b = a == b; FnHook a == FnHook b = a == b
   FnCoercion == FnCoercion = True; FnAssertion == FnAssertion = True; FnUnsafePerformIO == FnUnsafePerformIO = True
   _ == _ = False
 

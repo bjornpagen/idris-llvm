@@ -102,17 +102,28 @@ withdraw (Copies n) (Copies (S k)) =
 record Balance where
   constructor Credits
   owned     : SM.SortedMap UOpId Credit
-  pinned    : List UOpId
+  pinned    : SS.SortedSet UOpId
   freshLoad : Maybe UOpId
   fact      : CellFact
 
+sameOwnedMap : SM.SortedMap UOpId Credit -> SM.SortedMap UOpId Credit -> Bool
+sameOwnedMap a b = case (SM.leftMost a, SM.leftMost b) of
+  (Nothing, Nothing) => True
+  (Just x, Just y) => x == y && SM.toList a == SM.toList b
+  _ => False
+
+samePinnedSet : SS.SortedSet UOpId -> SS.SortedSet UOpId -> Bool
+samePinnedSet a b =
+  if null a && null b then True
+  else if null a || null b then False
+  else a == b
+
 Eq Balance where
-  a == b = SM.toList a.owned == SM.toList b.owned &&
-           a.pinned == b.pinned &&
-           a.freshLoad == b.freshLoad && a.fact == b.fact
+  a == b = a.fact == b.fact && a.freshLoad == b.freshLoad &&
+           samePinnedSet a.pinned b.pinned && sameOwnedMap a.owned b.owned
 
 emptyBalance : Balance
-emptyBalance = Credits SM.empty [] Nothing NoCellFact
+emptyBalance = Credits SM.empty SS.empty Nothing NoCellFact
 
 deposit : Credit -> UOpId -> Balance -> Balance
 deposit amount u b =
@@ -246,9 +257,12 @@ record Values where
 valuesAt : FrameRights -> LayoutTable -> FnGraph -> Values
 valuesAt rights layouts fg =
   let cap = definitionCapacity fg
-      nodeRows = map (\n => let d = Result n in (n.nodeId, (d, support d))) fg.nodes
-      argRows = concatMap (\r => map (\a => let d = Argument r.rgnId a in (a.argId, (d, support d))) r.args) fg.regions
-  in IndexedValues cap.size (byIdFromPairs (nodeRows ++ argRows))
+      withArgs : List (UOpId, (Definition, Backing))
+      withArgs = foldl (\acc, r => foldl (\xs, a =>
+        let d = Argument r.rgnId a in (a.argId, (d, support d)) :: xs) acc r.args) [] fg.regions
+      allRows : List (UOpId, (Definition, Backing))
+      allRows = foldl (\acc, n => let d = Result n in (n.nodeId, (d, support d)) :: acc) withArgs fg.nodes
+  in IndexedValues cap.size (byIdFromPairs allRows)
   where
     support : Definition -> Backing
     support (Argument _ a) = if a.argMode /= Borrow && requiresCredit layouts a.argTy
@@ -264,9 +278,21 @@ backingAt values credit u = case atId u values.slots of
   Just (_, Pinned) => Pinned
   Just (_, support) => if credit u then Pinned else support
 
+-- Fast path avoids allocating `SS.SortedSet` when operands resolve directly
+-- to `Pinned` or an active credit (scalars, immortal constants, live owners).
 readValues : Values -> (UOpId -> Bool) -> List UOpId -> Either OwnershipError ()
-readValues values credit us =
-  map (const ()) (checkReads values.depth (backingAt values credit) SS.empty SS.empty us)
+readValues values credit = fast
+  where
+    fast : List UOpId -> Either OwnershipError ()
+    fast [] = Right ()
+    fast (u :: rest) = case backingAt values credit u of
+      Pinned => fast rest
+      Spent => Left (ErrUseAfterConsume u)
+      Through v vs => case values.depth of
+        Z => Left (ErrUseAfterConsume u)
+        S shorter => do
+          done <- checkReads shorter (backingAt values credit) (SS.singleton u) SS.empty (v :: vs)
+          map (const ()) (checkReads values.depth (backingAt values credit) SS.empty (SS.insert u done) rest)
 
 export
 data SplitReads : (0 table : LayoutTable) -> (0 g : FnGraph) -> Type where
@@ -300,14 +326,14 @@ definedAt l u = map fst (atId u l.values.slots)
 receive : Ledger -> UOpId -> Balance -> Balance
 receive l u b = case SM.lookup u l.frames.received of
   Nothing => grant u b
-  Just Nothing => {pinned $= (u ::)} b
+  Just Nothing => {pinned $= SS.insert u} b
   Just (Just k) => deposit k u b
 
 slot : Ledger -> UOpId -> Maybe SlotKey
 slot l u = (definedAt l u >>= projection) <|> SM.lookup u l.frames.origins.fields
 
 borrowable : Balance -> UOpId -> Bool
-borrowable b u = isJust (SM.lookup u b.owned) || elem u b.pinned
+borrowable b u = isJust (SM.lookup u b.owned) || SS.contains u b.pinned
 
 spend : Ledger -> Credit -> Balance -> UOpId -> Own Balance
 spend l amount b u = do
@@ -525,7 +551,7 @@ finish : RegionId -> Balance -> Own ()
 finish rid b = if null b.owned then Right () else Left (ErrLeakAtTerminator (leaks b) rid)
 
 capture : Balance -> Balance
-capture b = {pinned := map fst (SM.toList b.owned) ++ b.pinned} emptyBalance
+capture b = {pinned := foldl (flip SS.insert) b.pinned (SM.keys b.owned)} emptyBalance
 
 walk : {0 history : Type} -> Observe history -> Ledger -> Nat -> Headers -> RegionId ->
        Balance -> Seen history -> Own (Seen history)

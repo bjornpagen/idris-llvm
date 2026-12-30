@@ -69,6 +69,9 @@ releaseFnTier : ReleaseKind -> SumLayoutInfo -> FnOptTier
 releaseFnTier RelAcyclic si = if length si.ctors >= 8 then OptColdSize else OptCold
 releaseFnTier _          si = if length si.ctors >= 8 then OptSize else OptHot
 
+releaseChildTier : SumLayoutInfo -> FnOptTier
+releaseChildTier si = if length si.ctors >= 8 then OptColdSize else OptCold
+
 releaseDeclAttrs : FnOptTier -> String
 releaseDeclAttrs tier = fmtAttrs ((True, "nounwind") :: tierFnAttrs tier True)
 
@@ -382,7 +385,7 @@ ensureSumReleaseChildrenHelper mod si = do
   let nm = sumReleaseChildName si.sumId
   fresh <- claimSymbol mod mod.sumReleaseChildDone si.sumId
   whenST fresh $ do
-    let tier = if length si.ctors >= 8 then OptColdSize else OptCold
+    let tier = releaseChildTier si
     ignore $ emitHelperFn mod nm lVoid "" [MkAbiSlot lPtr ExtNone (cellArgAttrs 8)] CCC tier True (\ctx, _, args => case args of
       [cur] => do
         exitBB <- mkBB ctx "exit"
@@ -691,7 +694,9 @@ emitSumReleases mod = do
         (RelAcyclic, [cell])       => emitSumRelease si ctx cell
         (RelSpine _, [cell])       => emitSumSpineRelease defs si ctx cell
         (RelStepped c, [cell, dp]) => emitSumSccStep defs c (stepShape mod.layouts g) si ctx cell dp
-        _ => recordHelperError mod (sumReleaseName si.sumId))))
+        _ => recordHelperError mod (sumReleaseName si.sumId))
+    whenST (mod.shardRole /= ShardSingle && si.releasesFields) $
+      ensureSumReleaseChildrenHelper defs si))
 
 public export emitReset : EmitCtx s -> LlvmVal -> Ty -> ST s LlvmVal
 emitReset ctx cell (TSum sid) = do
@@ -700,7 +705,13 @@ emitReset ctx cell (TSum sid) = do
     uniq <- emitIsUniqueFast ctx cell
     emitIfElseValue ctx uniq "reset"
       (do whenST si.releasesFields $ do
-            ensureSumReleaseChildrenHelper ctx.mod si
+            case ctx.mod.shardRole of
+              ShardSingle => ensureSumReleaseChildrenHelper ctx.mod si
+              _ => do
+                fresh <- claimSymbol ctx.mod ctx.mod.sumReleaseChildDone si.sumId
+                whenST fresh $ do
+                  let (cc, args) = releaseABI RelAcyclic
+                  ignore (declareHiddenExtern ctx.mod (MkExternDecl (sumReleaseChildName si.sumId) (plainAbi lVoid) args (releaseDeclAttrs (releaseChildTier si)) True cc))
             emitReleaseCall ctx (ChildRelease si.sumId) cell
           pure cell)
       (emitUnshareFast ctx cell >> pure nullPtr)

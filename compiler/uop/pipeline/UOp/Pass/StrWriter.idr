@@ -466,17 +466,18 @@ lowerStringWriters m = runST (\s => do
         writeSTRef names (Just (insert label used))
         writeSTRef state (next, worker :: added, counts)
         pure (Just wrapper)
-      walk : (fs : List FnGraph) -> ST s (outFns : List FnGraph ** DeltaRow fs outFns)
-      walk [] = do
+      walk : (fs : List FnGraph) ->
+             ((ys : List FnGraph) -> DeltaRow fs ys -> (outFns : List FnGraph ** DeltaRow m.fns outFns)) ->
+             ST s (outFns : List FnGraph ** DeltaRow m.fns outFns)
+      walk [] resume = do
         (_, added, _) <- readSTRef state
-        pure (reverse added ** DeltaAdd)
-      walk (fg :: rest) = do
+        pure (resume (reverse added) DeltaAdd)
+      walk (fg :: rest) resume = do
         mWrapped <- visit fg
-        (ys ** delta) <- walk rest
         case mWrapped of
-          Nothing => pure (fg :: ys ** DeltaKeep delta)
-          Just w  => pure (w :: ys ** DeltaReplace delta)
-  (outFns ** delta) <- walk m.fns
+          Nothing => walk rest (\ys, d => resume (fg :: ys) (DeltaKeep d))
+          Just w  => walk rest (\ys, d => resume (w :: ys) (DeltaReplace d))
+  (outFns ** delta) <- walk m.fns (\ys, d => (ys ** d))
   (end, added, stats) <- readSTRef state
   pure $ case added of
     [] => WritersUnchanged m Refl

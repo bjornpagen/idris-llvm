@@ -253,7 +253,10 @@ lookupCtxtExactI n ctxt
 -- encloses the name is walked at most once, so there are as many rounds as
 -- such namespaces, the first of them the name's own.
 lookupUnimported : Name -> Context -> Core (Maybe ContextEntry)
-lookupUnimported n@(NS ns _) ctxt = rounds (allParents ns)
+lookupUnimported n@(NS ns _) ctxt = do
+  Nothing <- rounds (allParents ns)
+    | Just entry => pure (Just entry)
+  walkWaves 1024
   where
     rounds : List Namespace -> Core (Maybe ContextEntry)
     rounds [] = unimportedEntry n <$> coreLift (readIORef ctxt.unimported)
@@ -266,6 +269,19 @@ lookupUnimported n@(NS ns _) ctxt = rounds (allParents ns)
              walked <- coreLift walk
              coreLift (modifyIORef ctxt.unimported (applyWalked walked))
              rounds more
+
+    walkWaves : Nat -> Core (Maybe ContextEntry)
+    walkWaves Z = unimportedEntry n <$> coreLift (readIORef ctxt.unimported)
+    walkWaves (S k)
+        = do u <- coreLift (readIORef ctxt.unimported)
+             let Nothing = unimportedEntry n u | Just entry => pure (Just entry)
+             let (walks, u') = takeAllUnwalked u
+             case walks of
+                  [] => pure Nothing
+                  _ => do coreLift (writeIORef ctxt.unimported u')
+                          traverse_ (\w => do walked <- coreLift w
+                                              coreLift (modifyIORef ctxt.unimported (applyWalked walked))) walks
+                          walkWaves k
 lookupUnimported _ _ = pure Nothing
 
 -- Only an unchanged, visible file row answers a projection. Do not start

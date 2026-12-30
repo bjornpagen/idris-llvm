@@ -124,17 +124,36 @@ data StaticArg
 -- inside the bucket uses exact operands, capture layouts, origin and mode.
 -- A pending reservation and its completed body use the same immutable key.
 public export
+data SpecOperandKind = OpErased | OpUnbound | OpRuntime | OpSingleton | OpStatic | OpClosure
+
+specOperandKindCode : SpecOperandKind -> Bits8
+specOperandKindCode OpErased    = 0
+specOperandKindCode OpUnbound   = 1
+specOperandKindCode OpRuntime   = 2
+specOperandKindCode OpSingleton = 3
+specOperandKindCode OpStatic    = 4
+specOperandKindCode OpClosure   = 5
+
+public export
+Eq SpecOperandKind where
+  a == b = specOperandKindCode a == specOperandKindCode b
+
+public export
+Ord SpecOperandKind where
+  compare a b = compare (specOperandKindCode a) (specOperandKindCode b)
+
+public export
 Operand : Type
-Operand = (String, List Ty, List KeyNode)
+Operand = (SpecOperandKind, List Ty, List KeyNode)
 
 public export
 operand : StaticArg -> Operand
-operand SAErased = ("erased", [], [])
-operand SAUnbound = ("unbound", [], [])
-operand (SARuntime Nothing) = ("runtime", [], [])
-operand (SARuntime (Just t)) = ("singleton", [], termKey t)
-operand (SAStatic t) = ("static", [], termKey t)
-operand (SACap t fields) = ("closure", fields, termKey t)
+operand SAErased = (OpErased, [], [])
+operand SAUnbound = (OpUnbound, [], [])
+operand (SARuntime Nothing) = (OpRuntime, [], [])
+operand (SARuntime (Just t)) = (OpSingleton, [], termKey t)
+operand (SAStatic t) = (OpStatic, [], termKey t)
+operand (SACap t fields) = (OpClosure, fields, termKey t)
 
 public export
 SpecInputs : Type
@@ -202,16 +221,21 @@ record ConstructorDecl where
 public export
 record Family where
   constructor MkFamily
-  kind      : Maybe SpecialTyCon
-  isInterface : Maybe Bool
-  functions : Maybe NatSet
-  mayHide   : Maybe Bool
-  hides     : SortedMap TypeArguments (Maybe Bool)
-  relevant  : SortedMap (RelevanceMode, List (Nat, List KeyNode)) NatSet
-  scans     : SortedMap TypeArguments (List ClosedTerm, List ScanStep)
-  written   : Maybe Nat
+  kind           : Maybe SpecialTyCon
+  isInterface    : Maybe Bool
+  functions      : Maybe NatSet
+  mayHide        : Maybe Bool
+  hides          : SortedMap TypeArguments (Maybe Bool)
+  relevant       : SortedMap (RelevanceMode, List (Nat, List KeyNode)) NatSet
+  relevantNoHo   : Maybe NatSet
+  declaredNoHo   : Maybe NatSet
+  nullarySum     : Maybe Nat
+  plainPrefix    : Maybe Nat
+  scans          : SortedMap TypeArguments (List ClosedTerm, List ScanStep)
+  written        : Maybe Nat
 
 -- What a literal is compared by. A type of 256 values ends by itself, as do the primitive types.
+export total
 literalSize : Constant -> Nat
 literalSize (I n)   = cast (abs n)
 literalSize (I8 _)  = 0
@@ -231,21 +255,39 @@ export
 largest : Nat -> List KeyNode -> Nat
 largest = foldl (\most => \case Literal c => max most (literalSize c); _ => most)
 
+coversLit : Maybe Nat -> KeyNode -> KeyNode -> Bool
+coversLit _ (Literal _) (Literal (PrT _)) = False
+coversLit written (Literal x) (Literal y) = maybe False (\most => max most (literalSize x) < literalSize y) written
+coversLit _ _ _ = False
+
+embedsOne : Maybe Nat -> List KeyNode -> List KeyNode -> Maybe Bool
+embedsOne written = go False
+  where
+    go : Bool -> List KeyNode -> List KeyNode -> Maybe Bool
+    go diff [] [] = Just diff
+    go _ [] (_ :: _) = Just True
+    go _ (_ :: _) [] = Nothing
+    go diff (x :: xs) (y :: ys) =
+      if x == y then go diff xs ys
+      else if coversLit written x y then go True xs ys
+      else go True (x :: xs) ys
+
+export total
+growsKey : Maybe Nat -> List KeyNode -> List KeyNode -> Bool
+growsKey written before after = embedsOne written before after == Just True
+
 ||| `before` is left when nodes are dropped from `after`. A literal past `written`, if given,
 ||| also stands for every smaller one. No path of types is endless without two such steps.
 export total
 grows : (written : Maybe Nat) -> TypeArguments -> TypeArguments -> Bool
-grows written before after = before /= after && length before == length after && all id (zipWith embeds before after)
+grows written = go False
   where
-    covers : KeyNode -> KeyNode -> Bool
-    covers (Literal x) (Literal y@(PrT _)) = x == y
-    covers (Literal x) (Literal y) = x == y || maybe False (\most => max most (literalSize x) < literalSize y) written
-    covers x y = x == y
-
-    embeds : List KeyNode -> List KeyNode -> Bool
-    embeds [] _ = True
-    embeds _ [] = False
-    embeds (x :: xs) (y :: ys) = if covers x y then embeds xs ys else embeds (x :: xs) ys
+    go : Bool -> TypeArguments -> TypeArguments -> Bool
+    go diff [] [] = diff
+    go diff (b :: bs) (a :: as) = case embedsOne written b a of
+      Nothing => False
+      Just changed => go (diff || changed) bs as
+    go _ _ _ = False
 
 -- An input container can hold a tree whose children use the same
 -- container at a larger type. The first embedding records that change.
@@ -465,6 +507,7 @@ record LowerState (0 world : CheckedWorld) where
   installSupport : BuiltBody -> Core ()
   specStack   : SpecStack
   userMods    : List ModuleIdent
+  userModSet  : SortedSet ModuleIdent
   activeFn    : FnScope
   families    : NameMap Family
   openings    : NameMap Opening
@@ -487,6 +530,7 @@ record LowerState (0 world : CheckedWorld) where
   inlineActions : NameMap ActionFacts
   constructors : NameMap (Maybe ConstructorDecl)
   passages : NameMap (Maybe Passage)
+  carrierShapes : NameMap (Maybe (Name, BoundaryDirection))
   seqCache : SortedMap (DeclHandle world) (SeqCacheEntry world)
   castShapes : (Nat, SortedMap (Ty, List KeyNode) (Nat, ClosedTerm))
 
@@ -496,11 +540,11 @@ initialLowerState : (world : CheckedWorld) -> Buffer -> List ModuleIdent -> Bool
                     (BuiltBody -> Core ()) -> LowerState world
 initialLowerState world buf mods tracing imports providers installSupport =
   MkLowerState world Refl buf emptySumRegistry (NameMap.empty, NameMap.empty) emptyClosTable emptyBound StringMap.empty NameMap.empty
-    empty empty installSupport NameMap.empty mods (MkFnScope Nothing True False Nothing Nothing Nothing [] 0 [])
+    empty empty installSupport NameMap.empty mods (SSet.fromList mods) (MkFnScope Nothing True False Nothing Nothing Nothing [] 0 [])
     NameMap.empty NameMap.empty NameMap.empty NameMap.empty empty emptyClosureLedger tracing
     empty empty empty [] SSet.empty
     imports providers NameMap.empty NameMap.empty NameMap.empty
-    NameMap.empty NameMap.empty NameMap.empty NameMap.empty SortedMap.empty (0, empty)
+    NameMap.empty NameMap.empty NameMap.empty NameMap.empty NameMap.empty SortedMap.empty (0, empty)
 
 ||| Pure O(1) incremental worklist helpers for polymorphic dispatch sites.
 export total
@@ -598,17 +642,26 @@ knownCall call = do
   Element (LibraryHook meaning) _ <- call.selection | _ => Nothing
   Just meaning
 
+newFamily : Name -> Family
+newFamily fullN = MkFamily (classifyTyConName fullN) Nothing Nothing Nothing empty empty Nothing Nothing Nothing Nothing empty Nothing
+
 export
 family : {0 world : CheckedWorld} -> {auto ls : Ref LSt (LowerState world)} -> Name -> Core Family
 family fullN = do
-  let Nothing = NameMap.lookup fullN (!(get LSt)).families | Just known => pure known
-  let new = MkFamily (classifyTyConName fullN) Nothing Nothing Nothing empty empty empty Nothing
-  update LSt { families $= NameMap.insert fullN new }
-  pure new
+  st <- get LSt
+  case NameMap.lookup fullN st.families of
+    Just known => pure known
+    Nothing => do
+      let new = newFamily fullN
+      put LSt ({ families $= NameMap.insert fullN new } st)
+      pure new
 
 export
 note : {0 world : CheckedWorld} -> {auto ls : Ref LSt (LowerState world)} -> Name -> (Family -> Family) -> Core ()
-note fullN f = family fullN >>= \fam => update LSt { families $= NameMap.insert fullN (f fam) }
+note fullN f = do
+  st <- get LSt
+  let fam = fromMaybe (newFamily fullN) (NameMap.lookup fullN st.families)
+  put LSt ({ families $= NameMap.insert fullN (f fam) } st)
 
 ||| An answer that is worked out when it is first asked for.
 export
@@ -773,9 +826,10 @@ settled : {auto c : Ref Ctxt Defs} -> Term vars -> Core (Maybe Bool)
 settled tm = do
   let False = opens tm | True => pure Nothing
       Just (toName, fns) = partsOf False tm (False, []) | Nothing => pure Nothing
-  gam <- (.gamma) <$> get Ctxt
-  reduced <- anyM (\n => maybe False (\d => case d.definition of PMDef info _ _ => info.alwaysReduce; _ => False) <$> lookupCtxtExact n gam) fns
-  pure (toMaybe (not reduced) toName)
+  if isNil fns then pure (Just toName) else do
+    gam <- (.gamma) <$> get Ctxt
+    reduced <- anyM (\n => maybe False (\d => case d.definition of PMDef info _ _ => info.alwaysReduce; _ => False) <$> lookupCtxtExact n gam) fns
+    pure (toMaybe (not reduced) toName)
   where
     opens : Term vs -> Bool
     opens (TDelayed _ _ t) = opens t
@@ -799,6 +853,10 @@ readBy red env tm = evaluateIn red env tm >>= quoteCleared !(get Ctxt) env >>= t
 ||| A closed type with its head opened. At `ReturnsReducing`, as read inside another type.
 export
 readTypeBy : {auto c : Ref Ctxt Defs} -> LookupScope -> ClosedTerm -> Core ClosedTerm
+readTypeBy _ tm@(PrimVal _ (PrT _))    = pure tm
+readTypeBy _ tm@(Erased _ Placeholder) = pure tm
+readTypeBy _ tm@(TType _ (Resolved _)) = toFullNames tm
+readTypeBy _ tm@(TType _ _)            = pure tm
 readTypeBy red tm = settled tm >>= \case
   Just False => pure tm
   Just True  => toFullNames tm
@@ -881,6 +939,14 @@ public export total
 isUserFC : List ModuleIdent -> FC -> Bool
 isUserFC umods = isUserSite umods False
 
+public export total
+isUserSiteSet : SortedSet ModuleIdent -> Bool -> FC -> Bool
+isUserSiteSet umods inUser fc = maybe inUser (\mi => SSet.contains mi umods) (fcModuleIdent fc)
+
+public export total
+isUserFCSet : SortedSet ModuleIdent -> FC -> Bool
+isUserFCSet umods = isUserSiteSet umods False
+
 isDecEqCoreNS : Name -> Bool
 isDecEqCoreNS n = case nameNS n of [c, b, a] => a.text == "Decidable" && b.text == "Equality" && c.text == "Core"; _ => False
 
@@ -895,8 +961,8 @@ isFromEqEscape fullN = case nameNS fullN of [b, a] => a.text == "Decidable" && b
 export
 sourceAt : {0 world : CheckedWorld} -> LowerState world -> FC -> GlobalDef -> CallOrigin
 sourceAt st fc def =
-  let user = isUserFC st.userMods def.location
-      userCall = isUserFC st.userMods fc
+  let user = isUserFCSet st.userModSet def.location
+      userCall = isUserFCSet st.userModSet fc
       crash = if user then Nothing else if userCall then Just fc else st.activeFn.userCallFc
       diag  = if user then Nothing else if userCall then Just fc else maybe st.activeFn.diagCallFc Just st.activeFn.userCallFc
   in MkCallOrigin user crash diag
@@ -905,40 +971,47 @@ export
 functionScope : Name -> GlobalDef -> CallOrigin -> ClosedTerm -> Nat -> FnScope
 functionScope n def origin ty arity =
   let partialFn = case def.totality.isCovering of IsCovering => Nothing; _ => Just n
-  in MkFnScope (Just n) origin.inUser (isDecEqCoreNS n) origin.crashFc origin.diagFc partialFn (names ty) arity (collect [] arity ty)
+      (ns, sels) = walk [] arity ty
+  in MkFnScope (Just n) origin.inUser (isDecEqCoreNS n) origin.crashFc origin.diagFc partialFn ns arity sels
   where
-    names : Term vars -> List Name
-    names (Bind _ x (Pi {}) sc) = x :: names sc
-    names _ = []
-
-    collect : (ps : Scope) -> Nat -> Term ps -> List (xs : Scope ** Term xs)
-    collect ps (S k) (Bind _ x (Pi _ rig _ dom) sc) =
-      let rest = collect (x :: ps) k sc in
-        if isErased rig && not (NatSet.isEmpty (freeIndicesSet 0 dom))
-          then case getFn dom of
-            Ref _ (TyCon _) _ => (ps ** dom) :: rest
-            _ => rest
-          else rest
-    collect _ _ _ = []
+    walk : (ps : Scope) -> Nat -> Term ps -> (List Name, List (xs : Scope ** Term xs))
+    walk ps k (Bind _ x (Pi _ rig _ dom) sc) =
+      let (ns, sels) = walk (x :: ps) (minus k 1) sc
+          sels' = case k of
+            Z => sels
+            S _ => if isErased rig then case getFn dom of
+                     Ref _ (TyCon _) _ => if NatSet.isEmpty (freeIndicesSet 0 dom) then sels else (ps ** dom) :: sels
+                     _ => sels
+                   else sels
+      in (x :: ns, sels')
+    walk _ _ _ = ([], [])
 
 public export total
 pickCallFc : {0 world : CheckedWorld} -> LowerState world -> FC -> FC -> FC
-pickCallFc st fc rfc = if rfc == EmptyFC || (isUserFC st.userMods fc && not (isUserFC st.userMods rfc)) then fc else rfc
+pickCallFc st fc rfc = if rfc == EmptyFC || (isUserFCSet st.userModSet fc && not (isUserFCSet st.userModSet rfc)) then fc else rfc
 
 ||| Index the active path by exact name. Within a name each slot keeps
 ||| the longest chain, even when a nearer embedding has a shorter one.
 public export total
 enterSpecialization : (written : Maybe Nat) -> Name -> List (StaticArg, Operand) -> SpecStack ->
                       Either (Nat, (StaticArg, Nat), (StaticArg, Nat)) SpecStack
-enterSpecialization written nm sArgs stack = do
-  let active = fromMaybe [] (NameMap.lookup nm stack)
-  row <- slots 0 sArgs active
-  Right (NameMap.insert nm (row :: active) stack)
+enterSpecialization written nm sArgs stack =
+  case NameMap.lookup nm stack of
+    Just active@(_ :: _) => do
+      row <- slots 0 sArgs active
+      Right (NameMap.insert nm (row :: active) stack)
+    _ => Right (NameMap.insert nm [map initSlot sArgs] stack)
   where
+    initSlot : (StaticArg, Operand) -> ArgGrowth
+    initSlot (SAErased, _)    = FixedArg
+    initSlot (SAUnbound, _)   = FixedArg
+    initSlot (SARuntime _, _) = FixedArg
+    initSlot (a, _, _, key)   = Chain a key 0
+
     choose : List KeyNode -> ArgGrowth -> List ArgGrowth -> ArgGrowth
     choose key best (p@(Chain _ old d) :: _) =
       let deeper = case best of FixedArg => True; Chain _ _ depth => d > depth
-       in if deeper && grows written [old] [key] then p else best
+       in if deeper && growsKey written old key then p else best
     choose _ best _ = best
 
     slots : Nat -> List (StaticArg, Operand) -> List (List ArgGrowth) ->
@@ -958,4 +1031,4 @@ enterSpecialization written nm sArgs stack = do
 public export
 crashLoc : {0 world : CheckedWorld} -> LowerState world -> FC -> Loc
 crashLoc st fc =
-  if not (isUserFC st.userMods fc) then fcToLoc (fromMaybe fc st.activeFn.userCallFc) else fcToLoc fc
+  if not (isUserFCSet st.userModSet fc) then fcToLoc (fromMaybe fc st.activeFn.userCallFc) else fcToLoc fc

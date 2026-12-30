@@ -227,21 +227,18 @@ checkNodePhaseUpgrade (UpgradeRefl _) _ eq = eq
 checkNodePhaseUpgrade UpgradeArrays nd eq with (allowedInPhase PhPostDefunc nd.op) proof h0
   _ | False = case eq of {}
   _ | True =
-    let w = (opSpec nd.op).window
-    in rewrite opAllowedMono PhPostDefunc PhPostArrays nd.op (loArrays w.minPh) (hiArrays w) h0 in
-       checkPhaseGateUpgrade UpgradeArrays nd (phaseGate nd.instr) eq
+    rewrite opAllowedMono PhPostDefunc PhPostArrays nd.op (loArrays (opSpec nd.op).window.minPh) (hiArrays (opSpec nd.op).window) h0 in
+    checkPhaseGateUpgrade UpgradeArrays nd (phaseGate nd.instr) eq
 checkNodePhaseUpgrade UpgradeTRMC nd eq with (allowedInPhase PhPostMemory nd.op) proof h0
   _ | False = case eq of {}
   _ | True =
-    let w = (opSpec nd.op).window
-    in rewrite opAllowedMono PhPostMemory PhPostTRMC nd.op (loTRMC w.minPh) (hiTRMC w) h0 in
-       checkPhaseGateUpgrade UpgradeTRMC nd (phaseGate nd.instr) eq
+    rewrite opAllowedMono PhPostMemory PhPostTRMC nd.op (loTRMC (opSpec nd.op).window.minPh) (hiTRMC (opSpec nd.op).window) h0 in
+    checkPhaseGateUpgrade UpgradeTRMC nd (phaseGate nd.instr) eq
 checkNodePhaseUpgrade UpgradeFrames nd eq with (allowedInPhase PhPostTRMC nd.op) proof h0
   _ | False = case eq of {}
   _ | True =
-    let w = (opSpec nd.op).window
-    in rewrite opAllowedMono PhPostTRMC PhPostFrames nd.op (loFrames w.minPh) (hiFrames w) h0 in
-       checkPhaseGateUpgrade UpgradeFrames nd (phaseGate nd.instr) eq
+    rewrite opAllowedMono PhPostTRMC PhPostFrames nd.op (loFrames (opSpec nd.op).window.minPh) (hiFrames (opSpec nd.op).window) h0 in
+    checkPhaseGateUpgrade UpgradeFrames nd (phaseGate nd.instr) eq
 
 0 checkPhaseGateMemoryMono : (nd : UOpNode) -> (g : PhaseGate) ->
                              checkPhaseGate PhPostArrays nd g = Right () ->

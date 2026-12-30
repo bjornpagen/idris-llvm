@@ -13,6 +13,7 @@ import Data.List.Elem
 import Data.String
 import Linear.ST
 import System.File
+import System.File.Buffer
 import UOp.Arena
 import UOp.TargetProofs
 import UOp.Pass.Pipeline
@@ -103,11 +104,26 @@ export
 unitPath : String -> CguShard m lays -> String -> String
 unitPath dir sh suffix = dir ++ "/module.cgu" ++ show sh.shardIdx ++ suffix
 
--- Stream IR chunks directly to disk and verify final byte count via fstat
--- (zero max-chunk buffer allocation and zero 1-byte newline readback loop).
+irBufCap : Int
+irBufCap = 262144
+
+flushIrBuf : File -> Buffer -> (off, rem : Nat) -> IO (Either FileError ())
+flushIrBuf file buf off rem = go rem off rem
+  where
+    go : (fuel, pos, left : Nat) -> IO (Either FileError ())
+    go _ _ Z = pure (Right ())
+    go Z _ (S _) = pure (Left FileWriteError)
+    go (S f) pos left = case !(writeBufferData file buf (cast pos) (cast left)) of
+      Right () => pure (Right ())
+      Left (err, wrote) =>
+        if wrote <= 0 || cast wrote >= left then pure (Left err)
+        else go f (pos + cast wrote) (minus left (cast wrote))
+
+-- Batch IR chunks into a reusable 256 KiB buffer before writing to disk and
+-- verify final byte count via fstat (zero per-chunk fPutStr overhead).
 putIr : (path : String) -> (ir : List String) -> Exists (\done : Type => Build (Proven done))
 putIr path ir = Evidence (WrittenIr path ir) $ onFile (WriteScratch path) $ do
-  Right written <- withFile path WriteTruncate pure (\file => write file 0 ir) | Left err => pure (Left err)
+  Right written <- withFile path WriteTruncate pure (\file => writeAll file ir) | Left err => pure (Left err)
   withFile path Read pure $ \file => do
     Right size <- fileSize file | Left err => pure (Left err)
     if size == written
@@ -117,11 +133,30 @@ putIr path ir = Evidence (WrittenIr path ir) $ onFile (WriteScratch path) $ do
     data WrittenIr : String -> List String -> Type where [noHints]
       MkWrittenIr : (0 size : Int) -> WrittenIr path ir
 
-    write : File -> Int -> List String -> IO (Either FileError Int)
-    write _ acc [] = pure (Right acc)
-    write file acc (chunk :: rest) = do
-      Right () <- fPutStr file chunk | Left err => pure (Left err)
-      write file (acc + stringByteLength chunk) rest
+    write : File -> Buffer -> Int -> Int -> List String -> IO (Either FileError Int)
+    write file buf used acc [] =
+      if used == 0 then pure (Right acc)
+      else map (map (const acc)) (flushIrBuf file buf 0 (cast used))
+    write file buf used acc (chunk :: rest) =
+      let len = stringByteLength chunk
+      in if len == 0 then write file buf used acc rest
+         else if used + len <= irBufCap
+           then setString buf used chunk >>= \_ =>
+                  write file buf (used + len) (acc + len) rest
+           else do
+             let flushStep : IO (Either FileError ())
+                 flushStep = if used == 0 then pure (Right ()) else flushIrBuf file buf 0 (cast used)
+             Right () <- flushStep | Left err => pure (Left err)
+             if len <= irBufCap
+               then setString buf 0 chunk >>= \_ =>
+                      write file buf len (acc + len) rest
+               else do Right () <- fPutStr file chunk | Left err => pure (Left err)
+                       write file buf 0 (acc + len) rest
+
+    writeAll : File -> List String -> IO (Either FileError Int)
+    writeAll file chunks = do
+      Just buf <- newBuffer irBufCap | Nothing => pure (Left FileWriteError)
+      write file buf 0 0 chunks
 
 -- Each occurrence carries its exact rendering and matching write receipt.
 export

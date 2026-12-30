@@ -110,10 +110,10 @@ cycleRoot n = floatingRecipe n && not (isNil n.src)
 
 buildNodeMap : FnGraph -> Either VerifyError NodeMap
 buildNodeMap fg =
-  let resRows = map (\nd => (nd.nodeId, Result nd)) fg.nodes
-      argRows = concatMap (\r => map (\a => (a.argId, Argument r.rgnId a)) r.args) fg.regions
-      rows = resRows ++ argRows
-  in buildById (length rows) ErrDuplicateNodeId rows
+  let (cnt0, revRes) = foldl (\(n, acc), nd => (S n, (nd.nodeId, Result nd) :: acc)) (0, []) fg.nodes
+      (cnt, revAll) = foldl (\st, r =>
+        foldl (\(n, acc), a => (S n, (a.argId, Argument r.rgnId a) :: acc)) st r.args) (cnt0, revRes) fg.regions
+  in buildById cnt ErrDuplicateNodeId (reverse revAll)
 
 buildRgnMap : List RegionNode -> Either VerifyError RgnMap
 buildRgnMap rs = buildById (length rs) ErrDuplicateRegionId (map (\rn => (rn.rgnId, rn)) rs)
@@ -386,11 +386,24 @@ recordStmtFact inventory nodes facts n = case (n.instr, n.src) of
     Just ({knownTags $= SS.insert (subj, maskBits W32 i)} facts)
   _ => facts
 
+data SwitchFactsView
+  = SWDefaultOnly
+  | SWSingleArm RegionId Integer RegionId SwitchFact
+  | SWMap (SM.SortedMap RegionId SwitchFact)
+
+lookupSwitchFact : SwitchFactsView -> RegionId -> Maybe SwitchFact
+lookupSwitchFact SWDefaultOnly _ = Nothing
+lookupSwitchFact (SWSingleArm armR k defR defFact) child =
+  if child == armR then Just (SoleKey k)
+  else if child == defR then Just defFact
+  else Nothing
+lookupSwitchFact (SWMap m) child = SM.lookup child m
+
 record SwitchContext where
   constructor MkSwitchContext
   scrutinee : UOpId
   implied   : Maybe (UOpId, Integer)
-  entryMap  : SM.SortedMap RegionId SwitchFact
+  entryView : SwitchFactsView
   tagInfo   : Maybe (UOpId, Ranked (Ranked Ty), Maybe Integer)
   defArm    : RegionId
 
@@ -398,7 +411,12 @@ buildSwitchContext : List UOpNode -> Declarations -> NodeMap -> UOpId -> Maybe S
 buildSwitchContext inventory ix nodes termId = do
   tn <- nodeAt termId nodes
   ([v], InstSwitch arms def) <- pure (tn.src, tn.instr) | _ => Nothing
-  let entryMap = SM.fromList (switchEntries arms def)
+  let entryView = case arms of
+        [] => SWDefaultOnly
+        [(k, armR)] =>
+          if armR == def then SWDefaultOnly
+          else SWSingleArm armR k def (if k == 0 then ExcludesZero else AnyKey)
+        _ => SWMap (SM.fromList (switchEntries arms def))
       tagInfo = do
         tagNd <- nodeAt v nodes
         guard (tagNd.instr == InstTag)
@@ -408,12 +426,12 @@ buildSwitchContext inventory ix nodes termId = do
         ctors <- constructorsAt ix sid
         let defC = map cast (defaultCtor (rankCount ctors) arms def)
         Just (subj, ctors, defC)
-  Just (MkSwitchContext v (nonZeroUpperBound inventory nodes v) entryMap tagInfo def)
+  Just (MkSwitchContext v (nonZeroUpperBound inventory nodes v) entryView tagInfo def)
 
 applySwitchFacts : Maybe SwitchContext -> RegionId -> GuardFacts -> GuardFacts
 applySwitchFacts Nothing _ facts = facts
 applySwitchFacts (Just sc) child facts =
-  let f1 = case SM.lookup child sc.entryMap of
+  let f1 = case lookupSwitchFact sc.entryView child of
              Just (SoleKey k) =>
                let f0 = if k /= 0 then recordSet sc.scrutinee sc.implied facts else facts
                in if k >= 0 then recordUpper sc.scrutinee (k + 1) f0 else f0
@@ -424,7 +442,7 @@ applySwitchFacts (Just sc) child facts =
        Just (subj, ctors, defC) =>
          let mTag : Maybe Integer
              mTag = if child == sc.defArm then defC
-                    else case SM.lookup child sc.entryMap of
+                    else case lookupSwitchFact sc.entryView child of
                       Just (SoleKey k) => map (\(Element c _) => cast c) (constructorKey (rankCount ctors) k)
                       _ => Nothing
          in case mTag of
@@ -456,7 +474,8 @@ checkDemands isPre ix nodes slots bodies scope inventory rn factsIn kids = do
   let (isoRev, byPos, exitRev) = foldl addChild ([], SM.empty, []) kids
   (_, seen, endFacts, remPending, readyRev) <- foldlM stepStmt (0, SS.empty, factsIn, byPos, []) rn.stmts
   _ <- execute AtExit True seen endFacts rn.term
-  let remKids = concatMap (map (, endFacts) . reverse . snd) (SM.toList remPending)
+  let remKids = reverse $ foldl (\acc, (_, cs) =>
+        foldl (\a, c => (c, endFacts) :: a) acc (reverse cs)) [] (SM.toList remPending)
       swCtx = buildSwitchContext inventory ix nodes rn.term
       exitKids = map (\c => (c, applySwitchFacts swCtx c.rgnId endFacts)) (reverse exitRev)
       isoKids = map (, emptyGuardFacts) (reverse isoRev)

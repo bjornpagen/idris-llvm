@@ -570,8 +570,13 @@ mutual
   carries : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> {auto rb : Ref RelBatch Dependencies} ->
             Bool -> List (Nat, ClosedTerm) -> Nat -> Term vs -> Core Bool
   carries observing _ i (Local _ _ j _) = pure (not observing && i == j)
-  carries observing hb i tm = do
-    True <- pure (NatSet.elem i (freeIndicesSet 0 tm)) | False => pure False
+  carries observing hb i tm =
+    if not (NatSet.elem i (freeIndicesSet 0 tm)) then pure False else carriesGo observing hb i tm
+
+  carriesGo : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> {auto rb : Ref RelBatch Dependencies} ->
+              Bool -> List (Nat, ClosedTerm) -> Nat -> Term vs -> Core Bool
+  carriesGo observing _ i (Local _ _ j _) = pure (not observing && i == j)
+  carriesGo observing hb i tm = do
     let (h, args) = getFnArgs tm
     -- Applying t observes t itself. Whether it also observes its argument
     -- depends on the very same t throughout the recursive dependency graph.
@@ -641,21 +646,51 @@ mutual
           (_, args) => collectAll k args acc
         _ => pure acc
 
-  treeKeys : {0 t : Scoped} -> {0 vs : Scope} -> Leaves t -> CaseTree' t vs -> Core (List KeyNode)
-  treeKeys leaf (STerm _ rhs) = termKey <$> leafTerm leaf rhs
-  treeKeys leaf (Case _ _ _ alts) = concat <$> traverse (\alt => ((case alt of ConstCase c _ => [Literal c]; _ => []) ++) <$>
-                                                               withAltTree 0 alt (\_, sc => treeKeys leaf sc)) alts
-  treeKeys _ _ = pure []
+  scanTermWritten : {0 vs : Scope} -> (Nat, List Name) -> Term vs -> (Nat, List Name)
+  scanTermWritten acc (Ref _ Bound _) = acc
+  scanTermWritten (most, refs) (Ref _ _ g) = (most, g :: refs)
+  scanTermWritten (most, refs) (PrimVal _ c) = (max most (literalSize c), refs)
+  scanTermWritten acc (Meta _ _ _ xs) = foldl scanTermWritten acc xs
+  scanTermWritten acc (App _ f x) = scanTermWritten (scanTermWritten acc f) x
+  scanTermWritten acc (As _ _ a t) = scanTermWritten (scanTermWritten acc a) t
+  scanTermWritten acc (TDelayed _ _ t) = scanTermWritten acc t
+  scanTermWritten acc (TDelay _ _ ty x) = scanTermWritten (scanTermWritten acc ty) x
+  scanTermWritten acc (TForce _ _ t) = scanTermWritten acc t
+  scanTermWritten acc (Erased _ (Dotted t)) = scanTermWritten acc t
+  scanTermWritten acc (Bind _ _ b sc) = scanTermWritten (scanBinderWritten acc b) sc
+    where
+      scanPi : {0 ws : Scope} -> (Nat, List Name) -> PiInfo (Term ws) -> (Nat, List Name)
+      scanPi a (DefImplicit t) = scanTermWritten a t
+      scanPi a _ = a
+
+      scanBinderWritten : {0 ws : Scope} -> (Nat, List Name) -> Binder (Term ws) -> (Nat, List Name)
+      scanBinderWritten a (Pi _ _ p t)   = scanTermWritten (scanPi a p) t
+      scanBinderWritten a (Lam _ _ p t)  = scanTermWritten (scanPi a p) t
+      scanBinderWritten a (Let _ _ x t)  = scanTermWritten (scanTermWritten a x) t
+      scanBinderWritten a (PLet _ _ x t) = scanTermWritten (scanTermWritten a x) t
+      scanBinderWritten a (PVar _ _ p t) = scanTermWritten (scanPi a p) t
+      scanBinderWritten a (PVTy _ _ t)   = scanTermWritten a t
+  scanTermWritten acc _ = acc
+
+  scanTreeWritten : {0 t : Scoped} -> {0 vs : Scope} -> Leaves t -> (Nat, List Name) -> CaseTree' t vs -> Core (Nat, List Name)
+  scanTreeWritten leaf acc (STerm _ rhs) = scanTermWritten acc <$> leafTerm leaf rhs
+  scanTreeWritten leaf acc (Case _ _ _ alts) = foldlC step acc alts
+    where
+      step : (Nat, List Name) -> CaseAlt' t vs -> Core (Nat, List Name)
+      step (most, refs) alt =
+        let acc0 = case alt of ConstCase c _ => (max most (literalSize c), refs); _ => (most, refs)
+        in withAltTree 0 alt (\_, sc => scanTreeWritten leaf acc0 sc)
+  scanTreeWritten _ acc _ = pure acc
 
   -- The largest literal in all constructors and functions that a name reaches.
   writtenIn : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> Nat -> List Name -> NameMap () -> Core Nat
   writtenIn most [] _ = pure most
   writtenIn most (n :: ns) done = if isJust (NameMap.lookup n done) then writtenIn most ns done else do
-    keys <- lookupDefExact n (!(get Ctxt)).gamma >>= \case
-      Just (TCon _ _ _ _ _ (Just dcons) _) => concatMap (maybe [] termKey) <$> traverse constructorType dcons
-      Just (PMDef _ _ body) => walkTree body (\leaf, tree => treeKeys leaf tree)
-      _ => pure []
-    writtenIn (largest most keys) (mapMaybe (\case GlobalRef _ Bound => Nothing; GlobalRef g _ => Just g; _ => Nothing) keys ++ ns) (NameMap.insert n () done)
+    (most', ns') <- lookupDefExact n (!(get Ctxt)).gamma >>= \case
+      Just (TCon _ _ _ _ _ (Just dcons) _) => foldlC (\acc, cn => maybe acc (scanTermWritten acc) <$> constructorType cn) (most, ns) dcons
+      Just (PMDef _ _ body) => walkTree body (\leaf, tree => scanTreeWritten leaf (most, ns) tree)
+      _ => pure (most, ns)
+    writtenIn most' ns' (NameMap.insert n () done)
 
   -- Fewer literals grow as `written` rises, so where both ends show the same verdict every bound
   -- gives it. Only elsewhere is the program read for the literals that it could still match.
@@ -756,8 +791,8 @@ mutual
     let (declared, exact) = case policy of Right p => p; Left _ => (True, False)
     let (retArgs, recursive, fields) = peelCtorRet 0 cTy
     let barePairs = mapMaybe (\(i, b, _, _) => map (i,) b) retArgs
-    let bound = map snd barePairs
-    let allPairs = barePairs ++ concatMap (\(i, _, bs, _) => map (i,) (filter (not . flip elem bound) bs)) retArgs
+    let boundSet = foldl (\s, (_, b) => NatSet.insert b s) NatSet.empty barePairs
+    let allPairs = barePairs ++ concatMap (\(i, _, bs, _) => map (i,) (filter (not . flip NatSet.elem boundSet) bs)) retArgs
     let fieldMode = \p => if exact && (elem p barePairs || not (elem p recursive)) then FinField else FinNever
     acc' <- walkCtorBinders barePairs (map (\p => (p, fieldMode p)) allPairs) 0 cTy acc
     -- A forwarded index can include erased offsets or payloads already
@@ -765,8 +800,8 @@ mutual
     -- flows through allPairs, including bounds on stored Fin values.
     let forwarded = \i, bs =>
           let child = \p => elem (i, p) recursive
-              payload = \p => maybe False (maybe True (flip elem bound)) (lookup p fields)
-              ps = filter (not . flip elem bound) bs
+              payload = \p => maybe False (maybe True (flip NatSet.elem boundSet)) (lookup p fields)
+              ps = filter (not . flip NatSet.elem boundSet) bs
            in any child ps && all (\p => child p || payload p) ps
     withWritten <- case policy of
       Right _ => pure (foldl (\s, (i, b, _, h) => case h of
@@ -816,23 +851,28 @@ mutual
                             mapMaybe (binderPos d) (freeIndicesTerm 0 a), returnHead a)) [0 .. length args] args, [], [])
 
       checkPairsInDom : Nat -> Term vs -> List (Nat, Nat) -> List ((Nat, Nat), FinMode) -> NatSet -> Core NatSet
-      checkPairsInDom pos dom bareP pairs acc = go pairs acc
+      checkPairsInDom pos dom bareP pairs acc =
+        let domFree = freeIndicesSet 0 dom in
+        if NatSet.isEmpty domFree then pure acc else go domFree pairs acc
         where
           hb : List (Nat, ClosedTerm)
-          hb = mapMaybe (\(i, b) => if b < pos then map (minus (minus pos 1) b,) (lookup i instArgs)
+          hb = if isNil instArgs then [] else
+               mapMaybe (\(i, b) => if b < pos then map (minus (minus pos 1) b,) (lookup i instArgs)
                                                else Nothing) bareP
 
-          go : List ((Nat, Nat), FinMode) -> NatSet -> Core NatSet
-          go [] a = pure a
-          go (((argIdx, bPos), mode) :: ps) a =
+          go : NatSet -> List ((Nat, Nat), FinMode) -> NatSet -> Core NatSet
+          go _ [] a = pure a
+          go domFree (((argIdx, bPos), mode) :: ps) a =
             if NatSet.elem argIdx a || bPos >= pos
-              then go ps a
-              else do
-                let i = minus (minus pos 1) bPos
-                rel <- case policy of
-                  Left observing => carries observing hb i dom
-                  Right _ => isRelevantInTypeWith mode [] hb i dom
-                go ps (if rel then NatSet.insert argIdx a else a)
+              then go domFree ps a
+              else let i = minus (minus pos 1) bPos in
+                if not (NatSet.elem i domFree)
+                  then go domFree ps a
+                  else do
+                    rel <- case policy of
+                      Left observing => carriesGo observing hb i dom
+                      Right _ => isRelevantInTypeWith mode [] hb i dom
+                    go domFree ps (if rel then NatSet.insert argIdx a else a)
 
       walkCtorBinders : List (Nat, Nat) -> List ((Nat, Nat), FinMode) -> Nat -> Term vs -> NatSet -> Core NatSet
       walkCtorBinders bareP allP pos (Bind _ _ (Pi _ rig _ dom) sc) acc =
@@ -1074,6 +1114,15 @@ settle query = do
   let Just _ = SortedMap.pop (!(get RelBatch)).pending | Nothing => pure result
   runRelBatchFixpoint >> settle query
 
+relevantFor declared fullN [] = do
+  fam <- family fullN
+  case (if declared then fam.declaredNoHo else fam.relevantNoHo) of
+    Just cached => pure cached
+    Nothing => do
+      rb <- newRef RelBatch ({ declared := declared } freshBatch)
+      res <- settle (family fullN >>= \f => discoverRelPos (Right (declared, True)) fullN f [])
+      note fullN (if declared then { declaredNoHo := Just res } else { relevantNoHo := Just res })
+      pure res
 relevantFor declared fullN instArgs = do
   rb <- newRef RelBatch ({ declared := declared } freshBatch)
   settle (family fullN >>= \fam => discoverRelPos (Right (declared, True)) fullN fam instArgs)
@@ -1213,9 +1262,10 @@ analyzeTransport checkInv ev src dst = do
 public export
 isRelevantInType : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                    Nat -> Term vars -> Core Bool
-isRelevantInType idx tm = do
-  rb <- newRef RelBatch freshBatch
-  settle (isRelevantInTypeWith FinSpine [] [] idx tm)
+isRelevantInType idx tm =
+  if not (NatSet.elem idx (freeIndicesSet 0 tm)) then pure False else do
+    rb <- newRef RelBatch freshBatch
+    settle (isRelevantInTypeWith FinSpine [] [] idx tm)
 
 public export
 fnRelevantParamPos : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
@@ -1242,19 +1292,22 @@ argSlots fn = cachedNameMap (.argSlotMap) (\f, s => { argSlotMap $= f } s) fn $
 mutual
   -- Whether lowering this term lays out a type that depends on variable `i`.
   readsType : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> Nat -> Term vars -> Core Bool
-  readsType i tm = if not (NatSet.elem i (freeIndicesSet 0 tm)) then pure False else case tm of
+  readsType i tm = if not (NatSet.elem i (freeIndicesSet 0 tm)) then pure False else readsTypeGo i tm
+
+  readsTypeGo : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> Nat -> Term vars -> Core Bool
+  readsTypeGo i tm = case tm of
     Bind _ _ (Pi {}) _ => pure False
-    Bind _ _ b sc => if isErased (multiplicity b) then readsType (S i) sc else
-      anyM id [isRelevantInType i (binderType b), maybe (pure False) (readsType i) (letValue b), readsType (S i) sc]
-    TDelay _ _ ty a => anyM id [isRelevantInType i ty, readsType i a]
-    TForce _ _ a => readsType i a
-    As _ _ _ a => readsType i a
+    Bind _ _ b sc => if isErased (multiplicity b) then readsTypeGo (S i) sc else
+      anyM id [isRelevantInType i (binderType b), maybe (pure False) (readsTypeGo i) (letValue b), readsTypeGo (S i) sc]
+    TDelay _ _ ty a => anyM id [isRelevantInType i ty, readsTypeGo i a]
+    TForce _ _ a => readsTypeGo i a
+    As _ _ _ a => readsTypeGo i a
     App {} => case getFnArgs tm of
       (Ref _ (TyCon _) _, _) => isRelevantInType i tm
       (Ref _ _ fn, args) => do
         name <- toFullNames fn
         arguments name 0 !(argSlots name) args
-      (h, args) => anyM (readsType i) (h :: args)
+      (h, args) => anyM (readsTypeGo i) (h :: args)
     _ => pure False
     where
       letValue : Binder (Term vars) -> Maybe (Term vars)
@@ -1264,10 +1317,10 @@ mutual
 
       arguments : Name -> Nat -> List ArgSlot -> List (Term vars) -> Core Bool
       arguments _ _ _ [] = pure False
-      arguments _ _ [] rest = anyM (readsType i) rest
+      arguments _ _ [] rest = anyM (readsTypeGo i) rest
       arguments name j (slot :: ss) (a :: as) = do
         used <- case slot of
-          Runs => readsType i a
+          Runs => readsTypeGo i a
           InType => isRelevantInType i a
           Omitted => if !(isRelevantInType i a) then readsInBody name j else pure False
         if used then pure True else arguments name (S j) ss as
@@ -1323,13 +1376,26 @@ mutual
     -- a field that is an argument.
     own <- noted fam.mayHide (\b => { mayHide := Just b }) fullN $
              (/= Just False) <$> settleExistential True fullN (replicate (length args) unknown)
-    let True = own || !(givesType def.type args) | False => pure (Just False)
+    mayArg <- if own || isNil args then pure own else do
+      plain <- noted (!(family fullN)).plainPrefix (\k => { plainPrefix := Just k }) fullN (plainParamsCount 0 def.type)
+      if length args <= plain then pure False else givesType def.type args
+    let True = mayArg | False => pure (Just False)
     normArgs <- traverse normaliseHead args
     let key = map termKey normArgs
     let Nothing = lookup key (!(family fullN)).hides | Just answer => pure answer
     res <- settleExistential False fullN normArgs
     note fullN { hides $= insert key res }
     pure res
+    where
+      plainParamsCount : Nat -> ClosedTerm -> Core Nat
+      plainParamsCount k ty = case !(normaliseHead ty) of
+        Bind _ _ (Pi _ _ _ dom) sc => case getFn !(normaliseHead dom) of
+          Ref _ (TyCon _) _ => if NatSet.elem 0 (freeIndicesSet 0 sc) then pure (S k)
+                               else plainParamsCount (S k) (subst (Erased EmptyFC Placeholder) sc)
+          PrimVal _ _ => if NatSet.elem 0 (freeIndicesSet 0 sc) then pure (S k)
+                         else plainParamsCount (S k) (subst (Erased EmptyFC Placeholder) sc)
+          _ => pure k
+        _ => pure k
 
   -- Whether an argument may be a type that hides one, read off the arguments
   -- as they stand: a value of a data type is none, however large.

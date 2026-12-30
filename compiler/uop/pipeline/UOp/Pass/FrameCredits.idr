@@ -22,6 +22,7 @@ import UOp.Pass.Destination
 import UOp.Pass.ExpandReuse
 import UOp.Pass.FrameCycles
 import UOp.Pass.Layout
+import UOp.Pass.STTables
 
 %hide Linear.ST.(>>)
 %default total
@@ -74,9 +75,9 @@ record Route where
   params : List UOpId
 
 route : {0 table : LayoutTable} -> {0 ph : Phase} ->
-        (linked : LinkedProof ph imports m) -> SM.SortedMap FnId (SM.SortedMap Integer RegionId) ->
+        (linked : LinkedProof ph imports m) -> Maybe (SM.SortedMap Integer RegionId) ->
         Activation table -> Maybe Route
-route linked cases a = do
+route linked mCases a = do
   caller <- linkedBody linked a.caller
   disp <- linkedBody linked a.dispatch
   let dg = checkedGraph disp
@@ -87,7 +88,7 @@ route linked cases a = do
   [ptr] <- frameSrc disp selector FrameFieldLoad 0 | _ => Nothing
   relBase disp top wordBytes ptr
   sw <- bodyNode disp entry.term
-  dCases <- SM.lookup a.dispatch cases
+  dCases <- mCases
   guard (ret.argMode == Owned && sw.src == [selector] && SM.lookup (cast a.tag) dCases == Just a.arm)
   arm <- bodyRegion disp a.arm
   out <- bodyNode disp arm.term
@@ -148,9 +149,6 @@ record Coverage where
 emptyCov : Coverage
 emptyCov = Covered SS.empty noFrameRights Nothing localOnly
 
-Claims : Type
-Claims = SM.SortedMap FnId Coverage
-
 putBy : Ord k => (v -> v -> Bool) -> (k -> OwnershipError) -> k -> v -> SM.SortedMap k v -> Check (SM.SortedMap k v)
 putBy same err k v m = case SM.lookup k m of
   Nothing => Right (SM.insert k v m)
@@ -165,20 +163,14 @@ putAllUnique err ((k, v) :: rest) m = putUnique err k v m >>= putAllUnique err r
 
 -- Consume the derived obligations exactly once. A repeated site cannot
 -- stand in for a missing site with the same grant.
-matchSites : Eq a => (UOpId -> OwnershipError) -> List (UOpId, a) -> List (UOpId, a) ->
+matchSites : Eq a => (UOpId -> OwnershipError) -> SM.SortedMap UOpId a -> List (UOpId, a) ->
              Check (SM.SortedMap UOpId a)
 matchSites err expected actual = do
-  table <- foldlM add SM.empty expected
-  rest <- foldlM takeSite table actual
+  rest <- foldlM takeSite expected actual
   case SM.toList rest of
-    [] => Right table
+    [] => Right expected
     (u, _) :: _ => Left (err u)
   where
-    add : SM.SortedMap UOpId a -> (UOpId, a) -> Check (SM.SortedMap UOpId a)
-    add table (u, value) = case SM.lookup u table of
-      Just _ => Left (err u)
-      Nothing => Right (SM.insert u value table)
-
     takeSite : SM.SortedMap UOpId a -> (UOpId, a) -> Check (SM.SortedMap UOpId a)
     takeSite table (u, value) =
       if SM.lookup u table == Just value then Right (SM.delete u table) else Left (err u)
@@ -188,11 +180,29 @@ setAgree _ Nothing v = Right (Just v)
 setAgree site (Just prev) v =
   if prev == v then Right (Just prev) else Left (ErrUnverifiedCredit site CFBrokenFrameDestination)
 
-claim : FnId -> (Coverage -> Check Coverage) -> Claims -> Check Claims
-claim fn f m = map (\c => SM.insert fn c m) (f (fromMaybe emptyCov (SM.lookup fn m)))
+claimST : STMap FnId s Coverage -> FnId -> (Coverage -> Check Coverage) -> ST s (Check ())
+claimST tbl fn f = do
+  cur <- lookupNatMapOr tbl fn emptyCov
+  case f cur of
+    Left err => pure (Left err)
+    Right next => do insertST tbl fn next; pure (Right ())
 
-claimPure : FnId -> (Coverage -> Coverage) -> Claims -> Claims
-claimPure fn f m = SM.insert fn (f (fromMaybe emptyCov (SM.lookup fn m))) m
+claimPureST : STMap FnId s Coverage -> FnId -> (Coverage -> Coverage) -> ST s ()
+claimPureST tbl fn f = do
+  cur <- lookupNatMapOr tbl fn emptyCov
+  insertST tbl fn (f cur)
+
+forEachOkST : (a -> ST s (Check ())) -> List a -> ST s (Check ())
+forEachOkST _ [] = pure (Right ())
+forEachOkST f (x :: xs) = do
+  Right () <- f x | Left err => pure (Left err)
+  forEachOkST f xs
+
+0 tailEq : {0 u, v : FnGraph} -> {0 us, vs : List FnGraph} -> (u :: us) = (v :: vs) -> us = vs
+tailEq Refl = Refl
+
+0 nilNeqCons : {0 x : FnGraph} -> {0 xs : List FnGraph} -> [] = (x :: xs) -> Void
+nilNeqCons Refl impossible
 
 markSeen : List UOpId -> Coverage -> Coverage
 markSeen us c = {checked $= \s => foldl (flip SS.insert) s us} c
@@ -330,32 +340,33 @@ rebindActivation layouts origCb a params = do
           putUnique bad u actual saved
       Right (revVia', tags', fields', tagOf', saved')
 
-destinations : {0 table : LayoutTable} -> Ty -> SM.SortedMap FnId (FnId, FnId) ->
-               Activation table -> Route -> Claims -> Check Claims
-destinations result targets a r all = case (a.continuation, a.destinations) of
+destinationsST : {0 table : LayoutTable} -> STMap FnId s Coverage ->
+                 Ty -> Maybe (FnId, FnId) -> Activation table -> Route -> ST s (Check ())
+destinationsST claims result exits a r = case (a.continuation, a.destinations) of
   (Sentinel worker, []) => do
-    let exits = SM.lookup a.original targets
-    s1 <- claim worker (setDest a.site Nothing exits (Just result) Nothing) all
+    Right () <- claimST claims worker (setDest a.site Nothing exits (Just result) Nothing)
+      | Left err => pure (Left err)
     case (exits, a.loads) of
-      (Nothing, _) => Right s1
-      (Just ends, [value]) => claim a.caller (setDest a.site Nothing (Just ends) Nothing (Just (a.site, value))) s1
-      _ => bad
-  (Continue fn, []) => claim fn (setDest a.site Nothing Nothing (Just result) Nothing) all
-  (Inlined, []) => Right all
+      (Nothing, _) => pure (Right ())
+      (Just ends, [value]) => claimST claims a.caller (setDest a.site Nothing (Just ends) Nothing (Just (a.site, value)))
+      _ => pure bad
+  (Continue fn, []) => claimST claims fn (setDest a.site Nothing Nothing (Just result) Nothing)
+  (Inlined, []) => pure (Right ())
   (Continue fn, [(owner, cursor)]) => do
-    Just ends <- pure (SM.lookup a.original targets) | Nothing => bad
+    Just ends <- pure exits | Nothing => pure bad
     let move : List UOpId -> Maybe (UOpId, UOpId)
         move ids = let ren = zip (map (.source) a.fields) ids in [| MkPair (lookup owner ren) (lookup cursor ren) |]
-    Just pair <- pure (move a.actuals) | Nothing => bad
-    Just (_, h) <- pure (move a.loads) | Nothing => bad
-    Just incoming <- pure (move r.params) | Nothing => bad
-    s1 <- claim a.caller (\c => map (\m => {passed.saved := m} c)
-            (putUnique (\k => ErrUnverifiedCredit k CFBrokenFrameDestination) a.site pair c.passed.saved)) all
-    claim fn (setDest a.site (Just incoming) (Just ends) (Just result) Nothing)
-      (claimPure a.dispatch (\c => {passed.restored $= (h ::)} c) s1)
-  _ => bad
+    Just pair <- pure (move a.actuals) | Nothing => pure bad
+    Just (_, h) <- pure (move a.loads) | Nothing => pure bad
+    Just incoming <- pure (move r.params) | Nothing => pure bad
+    Right () <- claimST claims a.caller (\c => map (\mp => {passed.saved := mp} c)
+                  (putUnique (\k => ErrUnverifiedCredit k CFBrokenFrameDestination) a.site pair c.passed.saved))
+      | Left err => pure (Left err)
+    claimPureST claims a.dispatch (\c => {passed.restored $= (h ::)} c)
+    claimST claims fn (setDest a.site (Just incoming) (Just ends) (Just result) Nothing)
+  _ => pure bad
   where
-    bad : Check Claims
+    bad : Check ()
     bad = Left (ErrUnverifiedCredit a.site CFBrokenFrameDestination)
 
 auditFrames : {0 sigs : Callees} -> (layouts : LayoutTable) ->
@@ -363,98 +374,172 @@ auditFrames : {0 sigs : Callees} -> (layouts : LayoutTable) ->
               (prior : LinkedProof PhPostTRMC imports original) -> (m : UIRModule) ->
               (linked : LinkedProof PhPostFrames imports m) ->
               FrameLoans layouts sigs original counted m -> Check ()
-auditFrames layouts counted prior m linked loans = do
+auditFrames layouts counted prior m linked loans = runST $ \s => do
   let rows = activations loans
-      suspends = \a => case a.continuation of Sentinel _ => False; _ => True
-      suspended = SS.fromList (map (.original) (filter suspends rows))
-      (sources, origSigsUnchanged) = foldCounted counted (SM.empty, True) $ \(saved, same), g, paid =>
-        ( if SS.contains g.fnId suspended then SM.insert g.fnId (g ** paid) saved else saved
-        , same && sameSig (lookupCallee g.fnId (linkedSignatures prior))
-                          (lookupCallee g.fnId (linkedSignatures linked)) )
-      dispCases = SM.fromList (mapMaybe (\fn => do
-        cb <- linkedBody linked fn
-        rn <- bodyRegion cb (checkedGraph cb).root
-        Just (InstSwitch arms _) <- pure (map (.instr) (bodyNode cb rn.term)) | _ => Nothing
-        pure (fn, SM.fromList arms)) (Prelude.toList (SS.fromList (map (.dispatch) rows))))
-      targets = mapMaybe (\a => do
-        Sentinel worker <- pure a.continuation | _ => Nothing
-        cb <- linkedBody linked a.caller
-        _ <- workerPair (checkedGraph cb)
-        pure (a.site, a.original, worker, a.dispatch)) rows
-  tgtMap <- foldlM (\mp, (site, orig, pair) => putUnique (\_ => ErrUnverifiedCredit site CFBrokenFrameDestination) orig pair mp) SM.empty targets
-  claimsAndMaps <- foldlM (recordSite sources tgtMap dispCases) (SM.empty, SM.empty, SM.empty) rows
-  let (claims, expPinsMap, expViaMap) = claimsAndMaps
-  firstResult (\f => mapFst (ErrOwnershipInFunction f.graph.fnName)
-                            (audit origSigsUnchanged claims expPinsMap expViaMap (linkedSignatures linked) f))
-              (fragments loans)
+  suspended <- newSTTable {s} {a = ()} m.nextFn
+  forEachST rows (\a => case a.continuation of
+    Sentinel _ => pure ()
+    _ => insertST suspended a.original ())
+  sourcesTbl <- newSTTable {s} {a = (g : FnGraph ** CallCredits layouts sigs g)} m.nextFn
+  origSameRef <- newSTRef True
+  forCountedST counted (\g, paid => do
+    whenST !(containsST suspended g.fnId) (insertST sourcesTbl g.fnId (g ** paid))
+    whenST !(readSTRef origSameRef) $
+      unlessST (sameSig (lookupCallee g.fnId (linkedSignatures prior))
+                        (lookupCallee g.fnId (linkedSignatures linked)))
+        (writeSTRef origSameRef False))
+  origSigsUnchanged <- readSTRef origSameRef
+  dispCasesTbl <- newSTTable {s} {a = SM.SortedMap Integer RegionId} m.nextFn
+  forEachST rows (\a => unlessST !(containsST dispCasesTbl a.dispatch) $ do
+    let mArms = do
+          cb <- linkedBody linked a.dispatch
+          rn <- bodyRegion cb (checkedGraph cb).root
+          Just (InstSwitch arms _) <- pure (map (.instr) (bodyNode cb rn.term)) | _ => Nothing
+          pure (SM.fromList arms)
+    whenJustST mArms (insertST dispCasesTbl a.dispatch))
+  tgtTbl <- newSTTable {s} {a = (FnId, FnId)} m.nextFn
+  Right () <- forEachOkST (\a => case a.continuation of
+    Sentinel worker => case linkedBody linked a.caller >>= workerPair . checkedGraph of
+      Nothing => pure (Right ())
+      Just _ => do
+        let pair = (worker, a.dispatch)
+        case !(lookupST tgtTbl a.original) of
+          Nothing => do insertST tgtTbl a.original pair; pure (Right ())
+          Just prev => if prev == pair then pure (Right ())
+                       else pure (Left (ErrUnverifiedCredit a.site CFBrokenFrameDestination))
+    _ => pure (Right ())) rows | Left err => pure (Left err)
+  claimsTbl <- newSTTable {s} {a = Coverage} m.nextFn
+  expPinsTbl <- newSTTable {s} {a = SM.SortedMap UOpId (List UOpId)} m.nextFn
+  expViaTbl <- newSTTable {s} {a = SM.SortedMap UOpId (UOpId, List UOpId)} m.nextFn
+  Right () <- forEachOkST (recordSiteST sourcesTbl tgtTbl dispCasesTbl claimsTbl expPinsTbl expViaTbl) rows
+    | Left err => pure (Left err)
+  auditRowsST origSigsUnchanged claimsTbl expPinsTbl expViaTbl (linkedSignatures linked)
+              (fragments loans) (frameGraphsExact loans) (frameDelta loans)
   where
     sameSig : Maybe FnSig -> Maybe FnSig -> Bool
     sameSig (Just a) (Just b) = a.fnId == b.fnId && a.params == b.params && a.retTy == b.retTy
     sameSig Nothing Nothing   = True
     sameSig _ _               = False
 
-    PinMap : Type
-    PinMap = SM.SortedMap FnId (List (UOpId, List UOpId))
+    addCallerSiteST : {0 s : Type} -> STMap FnId s (SM.SortedMap UOpId (List UOpId)) -> FnId -> UOpId -> List UOpId -> ST s (Check ())
+    addCallerSiteST tbl fn u val = do
+      cur <- lookupNatMapOr tbl fn SM.empty
+      case SM.lookup u cur of
+        Just _  => pure (Left (ErrUnverifiedCredit u CFUnmatchedFrameOp))
+        Nothing => do insertST tbl fn (SM.insert u val cur); pure (Right ())
 
-    ViaMap : Type
-    ViaMap = SM.SortedMap FnId (List (UOpId, (UOpId, List UOpId)))
+    addSharedSiteST : {0 s : Type} -> Eq a => (UOpId -> OwnershipError) -> STMap FnId s (SM.SortedMap UOpId a) ->
+                      FnId -> UOpId -> a -> ST s (Check ())
+    addSharedSiteST err tbl fn u val = do
+      cur <- lookupNatMapOr tbl fn SM.empty
+      case putUnique err u val cur of
+        Left e => pure (Left e)
+        Right next => do insertST tbl fn next; pure (Right ())
 
-    recordSite : SM.SortedMap FnId (g : FnGraph ** CallCredits layouts sigs g) ->
-                 SM.SortedMap FnId (FnId, FnId) -> SM.SortedMap FnId (SM.SortedMap Integer RegionId) ->
-                 (Claims, PinMap, ViaMap) -> Activation layouts -> Check (Claims, PinMap, ViaMap)
-    recordSite sources tgtMap dispCases (all, expPins, expVia) a = do
+    recordSiteST : {0 s : Type} -> STMap FnId s (g : FnGraph ** CallCredits layouts sigs g) ->
+                   STMap FnId s (FnId, FnId) -> STMap FnId s (SM.SortedMap Integer RegionId) ->
+                   STMap FnId s Coverage ->
+                   STMap FnId s (SM.SortedMap UOpId (List UOpId)) ->
+                   STMap FnId s (SM.SortedMap UOpId (UOpId, List UOpId)) ->
+                   Activation layouts -> ST s (Check ())
+    recordSiteST sourcesTbl tgtTbl dispCasesTbl claimsTbl expPinsTbl expViaTbl a = do
       let named = maybe id (\cb => ErrOwnershipInFunction (checkedGraph cb).fnName) (linkedBody linked a.caller)
-      Just r <- pure (route linked dispCases a)
-        | Nothing => Left (named (ErrUnverifiedCredit a.site CFInvalidFrameRoute))
+      mCases <- lookupST dispCasesTbl a.dispatch
+      Just r <- pure (route linked mCases a)
+        | Nothing => pure (Left (named (ErrUnverifiedCredit a.site CFInvalidFrameRoute)))
       Just source <- pure (lookupCallee a.original (linkedSignatures linked))
-        | Nothing => Left (named (ErrUnverifiedCredit a.site CFMissingSuspensionSource))
-      counts <- amounts (SM.lookup a.original sources) a
-      start <- mapFst named (destinations source.retTy tgtMap a r
-                 (claimPure a.dispatch (markSeen r.leave) (claimPure a.caller (markSeen r.enter) all)))
+        | Nothing => pure (Left (named (ErrUnverifiedCredit a.site CFMissingSuspensionSource)))
+      mSrc <- lookupST sourcesTbl a.original
+      Right counts <- pure (amounts mSrc a) | Left err => pure (Left err)
+      claimPureST claimsTbl a.caller (markSeen r.enter)
+      claimPureST claimsTbl a.dispatch (markSeen r.leave)
+      exits <- lookupST tgtTbl a.original
+      Right () <- map (mapFst named) (destinationsST claimsTbl source.retTy exits a r)
+        | Left err => pure (Left err)
       case a.continuation of
         Sentinel _ => do
-          next <- claim a.dispatch (send r.exitId a.actuals counts) start >>= claim a.caller (receive a.loads counts)
-          Right (next, expPins, expVia)
+          Right () <- claimST claimsTbl a.dispatch (send r.exitId a.actuals counts) | Left err => pure (Left err)
+          claimST claimsTbl a.caller (receive a.loads counts)
         action => do
-          let expPins' = SM.insertWith (++) a.caller [(a.site, a.actuals)] expPins
-          restored <- claim a.caller (send a.site a.actuals counts) start >>= claim a.dispatch (receive a.loads counts)
+          Right () <- map (mapFst named) (addCallerSiteST expPinsTbl a.caller a.site a.actuals)
+            | Left err => pure (Left err)
+          Right () <- claimST claimsTbl a.caller (send a.site a.actuals counts) | Left err => pure (Left err)
+          Right () <- claimST claimsTbl a.dispatch (receive a.loads counts) | Left err => pure (Left err)
           case action of
             Continue target => do
               let extra = dispatchCredits counts
                   -- The dispatcher records loans by prepending each borrowed load.
                   borrowed = foldl (\pins, (slot, u) =>
                                if slotMode slot.role == Borrow then u :: pins else pins) [] (zip a.fields a.loads)
-                  pins = if null borrowed then expPins'
-                         else SM.insertWith (++) a.dispatch [(r.exitId, borrowed)] expPins'
+              Right () <- ifST (null borrowed) (pure (the (Check ()) (Right ())))
+                            (map (mapFst named) (addSharedSiteST (`ErrUnverifiedCredit` CFUnmatchedFrameOp) expPinsTbl a.dispatch r.exitId borrowed))
+                | Left err => pure (Left err)
               Just origCb <- pure (linkedBody prior a.original)
-                | Nothing => Left (named (ErrUnverifiedCredit a.site CFMissingSuspensionSource))
-              (viaEntries, orig) <- mapFst named (rebindActivation layouts origCb a r.params)
-              let expVia' = SM.insertWith (++) target viaEntries expVia
-              next <- claim a.dispatch (send r.exitId a.loads extra) restored >>=
-                      claim target (\c => do
-                        c1 <- receive r.params counts c
-                        merged <- mergeOrigins a.site c1.inherited orig
-                        Right ({ rights.origins := merged, inherited := Just merged } c1))
-              Right (next, pins, expVia')
-            _ => Right (restored, expPins', expVia)
+                | Nothing => pure (Left (named (ErrUnverifiedCredit a.site CFMissingSuspensionSource)))
+              Right (viaEntries, orig) <- pure (mapFst named (rebindActivation layouts origCb a r.params))
+                | Left err => pure (Left err)
+              Right () <- map (mapFst named) (forEachOkST (\(u, dep) =>
+                            addSharedSiteST (`ErrUnverifiedCredit` CFMissingSuspensionSource) expViaTbl target u dep) viaEntries)
+                | Left err => pure (Left err)
+              Right () <- claimST claimsTbl a.dispatch (send r.exitId a.loads extra) | Left err => pure (Left err)
+              claimST claimsTbl target (\c => do
+                c1 <- receive r.params counts c
+                merged <- mergeOrigins a.site c1.inherited orig
+                Right ({ rights.origins := merged, inherited := Just merged } c1))
+            _ => pure (Right ())
 
-    audit : Bool -> Claims -> PinMap -> ViaMap -> Callees -> Fragment layouts -> Check ()
-    audit origSigsUnchanged claims expPinsMap expViaMap sigs (Built g pins via) = do
-      let c = fromMaybe emptyCov (SM.lookup g.fnId claims)
-      Nothing <- pure (find (\n => n.op == OpFrameOp && not (SS.contains n.nodeId c.checked)) g.nodes)
-        | Just n => Left (ErrUnverifiedCredit n.nodeId CFUnmatchedFrameOp)
-      let expPins = fromMaybe [] (SM.lookup g.fnId expPinsMap)
-          expVia  = fromMaybe [] (SM.lookup g.fnId expViaMap)
-      if origSigsUnchanged && isNothing (SM.lookup g.fnId claims) &&
-         null pins && null via && null expPins && null expVia &&
-         map checkedGraph (linkedBody prior g.fnId) == Just g
-        then Right ()
-        else do
-          let facts = pendingChecks g
-          ok <- relocated layouts m.roots sigs c.passed g facts
-          pinMap <- matchSites (`ErrUnverifiedCredit` CFUnmatchedFrameOp) expPins pins
-          _ <- matchSites (`ErrUnverifiedCredit` CFMissingSuspensionSource) expVia via
-          verifyRestored ({ grants := pinMap, via := via } c.rights) layouts sigs g facts ok
+    auditST : {0 s : Type} -> Bool -> Bool -> STMap FnId s Coverage ->
+              STMap FnId s (SM.SortedMap UOpId (List UOpId)) ->
+              STMap FnId s (SM.SortedMap UOpId (UOpId, List UOpId)) ->
+              Callees -> Fragment layouts -> ST s (Check ())
+    auditST kept origSigsUnchanged claimsTbl expPinsTbl expViaTbl sigs (Built g pins via) = do
+      mc <- lookupST claimsTbl g.fnId
+      mExpPins <- lookupST expPinsTbl g.fnId
+      mExpVia <- lookupST expViaTbl g.fnId
+      -- A `DeltaKeep` row is identical to its `PhPostTRMC` predecessor (which
+      -- forbids `OpFrameOp` by phase), so skip deep equality and node scans.
+      if kept && origSigsUnchanged && isNothing mc && null pins && null via &&
+         maybe True (isNothing . SM.leftMost) mExpPins &&
+         maybe True (isNothing . SM.leftMost) mExpVia
+        then pure (Right ())
+        else pure $ do
+          let c = fromMaybe emptyCov mc
+          Nothing <- pure (find (\n => n.op == OpFrameOp && not (SS.contains n.nodeId c.checked)) g.nodes)
+            | Just n => Left (ErrUnverifiedCredit n.nodeId CFUnmatchedFrameOp)
+          let expPins = fromMaybe SM.empty mExpPins
+              expVia  = fromMaybe SM.empty mExpVia
+          if origSigsUnchanged && isNothing mc &&
+             null pins && null via && isNothing (SM.leftMost expPins) && isNothing (SM.leftMost expVia) &&
+             map checkedGraph (linkedBody prior g.fnId) == Just g
+            then Right ()
+            else do
+              let facts = pendingChecks g
+              ok <- relocated layouts m.roots sigs c.passed g facts
+              pinMap <- matchSites (`ErrUnverifiedCredit` CFUnmatchedFrameOp) expPins pins
+              _ <- matchSites (`ErrUnverifiedCredit` CFMissingSuspensionSource) expVia via
+              verifyRestored ({ grants := pinMap, via := via } c.rights) layouts sigs g facts ok
+
+    auditRowsST : {0 s : Type} -> {0 xs, ys : List FnGraph} -> Bool -> STMap FnId s Coverage ->
+                  STMap FnId s (SM.SortedMap UOpId (List UOpId)) ->
+                  STMap FnId s (SM.SortedMap UOpId (UOpId, List UOpId)) ->
+                  Callees -> (rs : List (Fragment layouts)) ->
+                  (0 exact : map Fragment.graph rs = ys) ->
+                  DeltaRow xs ys -> ST s (Check ())
+    auditRowsST _ _ _ _ _ [] _ DeltaNil = pure (Right ())
+    auditRowsST _ _ _ _ _ (_ :: _) exact DeltaNil = void (nilNeqCons (sym exact))
+    auditRowsST same c p v sigs rs exact (DeltaDrop d) = auditRowsST same c p v sigs rs exact d
+    auditRowsST same c p v sigs (r :: rs) exact (DeltaKeep d) = do
+      Right () <- map (mapFst (ErrOwnershipInFunction r.graph.fnName)) (auditST True same c p v sigs r)
+        | Left err => pure (Left err)
+      auditRowsST same c p v sigs rs (tailEq exact) d
+    auditRowsST same c p v sigs (r :: rs) exact (DeltaReplace d) = do
+      Right () <- map (mapFst (ErrOwnershipInFunction r.graph.fnName)) (auditST False same c p v sigs r)
+        | Left err => pure (Left err)
+      auditRowsST same c p v sigs rs (tailEq exact) d
+    auditRowsST same c p v sigs rs _ DeltaAdd =
+      forEachOkST (\r => map (mapFst (ErrOwnershipInFunction r.graph.fnName)) (auditST False same c p v sigs r)) rs
+    auditRowsST _ _ _ _ _ [] exact (DeltaKeep _) = void (nilNeqCons exact)
+    auditRowsST _ _ _ _ _ [] exact (DeltaReplace _) = void (nilNeqCons exact)
 
 export
 data FrameReceipt : {0 table : LayoutTable} -> {0 sigs : Callees} -> {0 original : UIRModule} ->

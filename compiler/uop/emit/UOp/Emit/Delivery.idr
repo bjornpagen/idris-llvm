@@ -192,44 +192,53 @@ readArtifact path wanted = do
           pure (Right (if eof then Just buf else Nothing))
   maybe (throwE (StaleRequest path)) pure result
 
-streamWriteRequest : File -> Buffer -> (hw : HwTarget) -> (src : SourceGraph hw imports) -> IO (Either FileError ())
-streamWriteRequest h buf hw src = do
-  Right used <- foldRequestChunksM pushChunk (the (Either FileError Nat) (Right 0)) hw src | Left err => pure (Left err)
-  if used == 0 then pure (Right ()) else writeExact h buf 0 used
+streamWriteRequest : {0 s : Type} -> Hasher s -> File -> Buffer -> (hw : HwTarget) -> (src : SourceGraph hw imports) -> IO (Either FileError Int)
+streamWriteRequest hasher h buf hw src = do
+  Right (used, totalBytes) <- foldRequestChunksM pushChunk (the (Either FileError (Int, Int)) (Right (0, 0))) hw src
+    | Left err => pure (Left err)
+  if used == 0 then pure (Right totalBytes)
+    else do
+      Right () <- flushChunk hasher h buf used | Left err => pure (Left err)
+      pure (Right totalBytes)
   where
-    pushBytes : Nat -> List Bits8 -> IO (Either FileError Nat)
-    pushBytes used [] = pure (Right used)
-    pushBytes used (b :: bs) =
-      if used == streamCap then do
-        Right () <- writeExact h buf 0 used | Left err => pure (Left err)
-        setBits8 buf 0 b >> pushBytes 1 bs
-      else setBits8 buf (cast used) b >> pushBytes (S used) bs
-    pushChunk : Either FileError Nat -> List Bits8 -> IO (Either FileError Nat)
+    flushChunk : Hasher s -> File -> Buffer -> Int -> IO (Either FileError ())
+    flushChunk hasher h buf len = do
+      Just sl <- slice buf 0 len | Nothing => pure (Left FileWriteError)
+      update hasher sl
+      writeExact h buf 0 (cast len)
+    pushBytes : Int -> Int -> List Bits8 -> IO (Either FileError (Int, Int))
+    pushBytes used tot [] = pure (Right (used, tot))
+    pushBytes used tot (b :: bs) =
+      if used == cast streamCap then do
+        Right () <- flushChunk hasher h buf used | Left err => pure (Left err)
+        setBits8 buf 0 b >> pushBytes 1 (tot + 1) bs
+      else setBits8 buf used b >> pushBytes (used + 1) (tot + 1) bs
+    pushChunk : Either FileError (Int, Int) -> List Bits8 -> IO (Either FileError (Int, Int))
     pushChunk (Left err) _ = pure (Left err)
-    pushChunk (Right used) bs = pushBytes used bs
+    pushChunk (Right (used, tot)) bs = pushBytes used tot bs
 
 streamVerifyRequest : File -> Buffer -> (hw : HwTarget) -> (src : SourceGraph hw imports) -> IO (Either FileError Bool)
 streamVerifyRequest h buf hw src = do
   Right sz <- fileSize h | Left err => pure (Left err)
   if sz /= cast (requestByteLength hw src) then pure (Right False) else do
-    Right state <- foldRequestChunksM checkChunk (the (Either FileError (Maybe (Nat, Nat))) (Right (Just (0, 0)))) hw src
+    Right state <- foldRequestChunksM checkChunk (the (Either FileError (Maybe (Int, Int))) (Right (Just (0, 0)))) hw src
       | Left err => pure (Left err)
     case state of
       Just (pos, avail) => if pos /= avail then pure (Right False) else probeEof h buf
       Nothing => pure (Right False)
   where
-    checkBytes : Nat -> Nat -> List Bits8 -> IO (Either FileError (Maybe (Nat, Nat)))
+    checkBytes : Int -> Int -> List Bits8 -> IO (Either FileError (Maybe (Int, Int)))
     checkBytes pos avail [] = pure (Right (Just (pos, avail)))
     checkBytes pos avail (b :: bs) =
       if pos < avail then do
-        actual <- getBits8 buf (cast pos)
-        if actual == b then checkBytes (S pos) avail bs else pure (Right Nothing)
+        actual <- getBits8 buf pos
+        if actual == b then checkBytes (pos + 1) avail bs else pure (Right Nothing)
       else do
         Right got <- readBufferData h buf 0 (cast streamCap) | Left err => pure (Left err)
-        if got <= 0 || cast got > streamCap then pure (Right Nothing) else do
+        if got <= 0 || got > cast streamCap then pure (Right Nothing) else do
           actual <- getBits8 buf 0
-          if actual == b then checkBytes 1 (cast got) bs else pure (Right Nothing)
-    checkChunk : Either FileError (Maybe (Nat, Nat)) -> List Bits8 -> IO (Either FileError (Maybe (Nat, Nat)))
+          if actual == b then checkBytes 1 got bs else pure (Right Nothing)
+    checkChunk : Either FileError (Maybe (Int, Int)) -> List Bits8 -> IO (Either FileError (Maybe (Int, Int)))
     checkChunk (Right (Just (pos, avail))) bs = checkBytes pos avail bs
     checkChunk st _ = pure st
 
@@ -558,10 +567,12 @@ capture use hw path source = do
       ok <- onFile (OpenRequest path) (verifyAt path)
       unless ok (throwE (StaleRequest path))
     Save => publishBatch [StageFile "request" ".idris-req" (WriteScratch path) path $ \tmp => do
-      onFile (WriteScratch tmp) (withFile tmp WriteTruncate pure (\h => streamWriteRequest h buf hw source))
+      (res, digest) <- liftIO $ kt128Digest $ \hasher =>
+        withFile tmp WriteTruncate pure (\h => streamWriteRequest hasher h buf hw source)
+      written <- onFile (WriteScratch tmp) (pure res)
       ok <- onFile (OpenRequest tmp) (verifyAt tmp)
       unless ok (throwE (ArtifactWriteFailed tmp))
-      streamHashFile (OpenRequest tmp) tmp]
+      pure (written, digest)]
 
 targetPath : String -> Delivery -> String
 targetPath _ (GenerateCode (Just (_, reqPath))) = reqPath

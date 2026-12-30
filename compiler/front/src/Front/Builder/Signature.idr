@@ -16,6 +16,7 @@ import Decidable.Equality
 import Front.Lower.Env
 import Idris.Snapshot
 import Libraries.Data.List.SizeOf
+import Linear.String.Iterator as StrIter
 import Data.SortedMap
 import Libraries.Data.IntMap
 import UOp.Arena
@@ -251,13 +252,32 @@ hexCodePoint n =
       ++ hexByte (0x80 + modNatNZ (divNatNZ n 64 ItIsSucc) 64 ItIsSucc)
       ++ hexByte (0x80 + modNatNZ n 64 ItIsSucc)
 
-mangleIdentChar : Char -> String
-mangleIdentChar '_' = "__"
-mangleIdentChar c =
-  let code = cast {to = Nat} (ord c) in
-  if (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
-    then pack [c]
-    else "_x" ++ hexCodePoint code ++ "_"
+isMangleAlnum : Int -> Bool
+isMangleAlnum o = (o >= 48 && o <= 57) || (o >= 65 && o <= 90) || (o >= 97 && o <= 122)
+
+escapeMangleChar : Char -> String
+escapeMangleChar '_'  = "__"
+escapeMangleChar '.'  = "_x2e_"
+escapeMangleChar '\'' = "_x27_"
+escapeMangleChar c    = "_x" ++ hexCodePoint (cast {to = Nat} (ord c)) ++ "_"
+
+mangleName : String -> String
+mangleName s =
+  let n : Int = prim__strLength s
+  in if n <= 0 then "" else go (cast {to = Nat} n) 0 0 []
+  where
+    flush : Int -> Int -> List String -> List String
+    flush start cur acc = if cur > start then prim__strSubstr start (cur - start) s :: acc else acc
+
+    go : Nat -> Int -> Int -> List String -> String
+    go Z start cur acc = case acc of
+      [] => if start == 0 then s else ""
+      _  => fastConcat (reverse (flush start cur acc))
+    go (S rem) start cur acc =
+      let c = StrIter.strCharAt s cur
+      in if isMangleAlnum (ord c)
+           then go rem start (cur + 1) acc
+           else go rem (cur + 1) (cur + 1) (escapeMangleChar c :: flush start cur acc)
 
 export
 reserveWorker : {0 w : CheckedWorld} -> {0 gd : GlobalDef} ->
@@ -266,7 +286,7 @@ reserveWorker : {0 w : CheckedWorld} -> {0 gd : GlobalDef} ->
                 (FnInfo, Bound Functions)
 reserveWorker decl execIO ps retTy start =
   let (fid, next) = allot start
-      mangle = concatMap mangleIdentChar (unpack (show (declarationName decl)))
+      mangle = mangleName (show (declarationName decl))
       name = "idr_" ++ mangle ++ (if execIO then "__io" else "") ++ "__f" ++ show fid
   in (MkFnInfo fid name (runtimeParams ps) retTy, next)
 

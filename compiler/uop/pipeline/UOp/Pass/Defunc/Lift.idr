@@ -107,9 +107,16 @@ liftGroup stage (m, sites) = do
   owners <- newSTBitSet m.nextFn
   forEachST sites (\(_, site) => setBitST owners site.source)
   sources <- newSTTable m.nextFn
-  forEachST m.fns (\fg => whenST !(testBitST owners fg.fnId) (mkOrigST fg >>= insertST sources fg.fnId))
-  regions <- newSTTable emptyBound
-  nodes <- newSTTable emptyBound
+  maxRRef <- newSTRef (the (Bound Regions) emptyBound)
+  maxNRef <- newSTRef (the (Bound Definitions) emptyBound)
+  forEachST m.fns (\fg => whenST !(testBitST owners fg.fnId) $ do
+    let rCap = regionCapacity fg
+        nCap = definitionCapacity fg
+    modifySTRef maxRRef (\b => if rCap.size > b.size then rCap else b)
+    modifySTRef maxNRef (\b => if nCap.size > b.size then nCap else b)
+    mkOrigST fg >>= insertST sources fg.fnId)
+  regions <- newSTTable !(readSTRef maxRRef)
+  nodes <- newSTTable !(readSTRef maxNRef)
   let extract : (ResolvedFamily, LambdaSite) -> ST s (Either VerifyError FnGraph)
       extract (fam, site) = do
         let atSite = ErrInFunction site.liftedName
@@ -126,22 +133,21 @@ liftGroup stage (m, sites) = do
             insertST st.nodeTbl site.lamNodeId (retargetLambdaToClosureCtor fam.sumId site.ctorId empty lam)
             whenST empty (setBitST st.zeroCap site.lamNodeId)
             pure (Right body)
-      compactAll : (fns : List FnGraph) -> ST s (Either VerifyError (fs : List FnGraph ** DeltaRow fns fs))
-      compactAll [] = pure (Right ([] ** DeltaNil))
-      compactAll (fg :: rest) = case !(lookupST sources fg.fnId) of
-        Nothing => do
-          Right (fs ** delta) <- compactAll rest | Left err => pure (Left err)
-          pure (Right (fg :: fs ** DeltaKeep delta))
+      compactAll : (rem : List FnGraph) ->
+                   ((fs : List FnGraph) -> DeltaRow rem fs -> (out : List FnGraph ** DeltaRow m.fns out)) ->
+                   ST s (Either VerifyError (out : List FnGraph ** DeltaRow m.fns out))
+      compactAll [] resume = pure (Right (resume [] DeltaNil))
+      compactAll (fg :: rest) resume = case !(lookupST sources fg.fnId) of
+        Nothing => compactAll rest (\fs, d => resume (fg :: fs) (DeltaKeep d))
         Just st => do
           Right kept <- mapCheckedST (orMissing ErrMissingNode (lookupST st.nodeTbl) . (.nodeId)) fg.nodes
             | Left err => pure (Left (ErrInFunction fg.fnName err))
           Right g <- compactFnGraphCheckedST (withGraphNodes kept fg) st.rmNodes st.rmRgns (testBitST st.zeroCap)
             | Left err => pure (Left err)
-          Right (fs ** delta) <- compactAll rest | Left err => pure (Left err)
-          pure (Right (g :: fs ** DeltaReplace delta))
+          compactAll rest (\fs, d => resume (g :: fs) (DeltaReplace d))
   Right lifted <- mapCheckedST extract (sortBy (\a, b => compareSites (snd a) (snd b)) sites)
     | Left err => pure (Left err)
-  Right (fs ** delta) <- compactAll m.fns | Left err => pure (Left err)
+  Right (fs ** delta) <- compactAll m.fns (\xs, d => (xs ** d)) | Left err => pure (Left err)
   pure (Right (fs ** (delta, lifted)))
 
 export

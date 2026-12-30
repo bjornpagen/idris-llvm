@@ -21,6 +21,7 @@ import public UOp.Arena.Typing
 import public UOp.Arena.Body
 import public UOp.Arena.Edit
 import UOp.ExtSym
+import UOp.HashName
 import UOp.Id.Numbered
 import UOp.Module
 import UOp.Op
@@ -40,11 +41,13 @@ revisedModule : (m : UIRModule) -> BodyRevision m.fns -> UIRModule
 revisedModule m r = MkUIRModule m.roots m.nextFn m.sums m.closures r.bodies
 
 firstDuplicateLabel : List FnGraph -> Maybe FnGraph
-firstDuplicateLabel = go SS.empty
+firstDuplicateLabel = go smEmpty
   where
-    go : SS.SortedSet String -> List FnGraph -> Maybe FnGraph
+    go : StrMap () -> List FnGraph -> Maybe FnGraph
     go _ [] = Nothing
-    go seen (f :: fs) = if SS.contains f.fnName seen then Just f else go (SS.insert f.fnName seen) fs
+    go seen (f :: fs) = case smLookup f.fnName seen of
+      Just () => Just f
+      Nothing => go (smInsert f.fnName () seen) fs
 
 export
 data LinkedProof : (0 ph : Phase) -> (0 imports : RustRegistry) -> (0 m : UIRModule) -> Type where

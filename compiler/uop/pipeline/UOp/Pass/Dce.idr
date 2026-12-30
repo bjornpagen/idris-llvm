@@ -140,6 +140,13 @@ dceAndCompactWith mCarry permit fg =
         floatingMust <- lookupNatMapOr extraMust r []
         pure (!(filterListST (containsNatMap nodeTbl) (rn.term :: map argId rn.args ++ mustStmts ++ floatingMust)), []))
       | Left _ => pure (fg, 0, fromMaybe SM.empty mCarry)
+    -- Skip `rankLive` and `packGraphST` when the function is already dense and
+    -- every definition and region is live (no dead code to compact).
+    False <- ifST (isNothing mCarry && isDense fg)
+      (do allN <- allListST (memberVisited liveN . defId) defs
+          ifST allN (allListST (memberVisited liveR . rgnId) fg.regions) (pure False))
+      (pure False)
+      | True => pure (fg, 0, SM.empty)
     nodes <- rankLive defId defs nodeIds (memberVisited liveN . defId)
     regions <- rankLive (.rgnId) fg.regions regionIds (memberVisited liveR . rgnId)
     out <- packGraphST fg nodes regions (\rn => do

@@ -10,6 +10,7 @@ import Data.DPair
 import Data.List
 import Data.Maybe
 import Data.SortedMap as SM
+import Data.SortedSet as SS
 import Linear.ST
 import UOp.Arena
 import UOp.Bits
@@ -297,7 +298,7 @@ Show RewriteError where
   show (ErrMissingRef u) = "missing definition reference v" ++ show u
   show (ErrMissingRegion r) = "missing region reference r" ++ show r
 
-data Rules = Projections | SwitchesOnly | Optimizing (List Nat) (CallPermissions ShareAndDiscard)
+data Rules = Projections | SwitchesOnly | Optimizing (List Nat) (SS.SortedSet Nat) (CallPermissions ShareAndDiscard)
 
 record RwST (0 s : Type) where
   constructor MkRwST
@@ -400,7 +401,7 @@ simplifyST st original n = if isNil n.src then pure (Right SimpNone) else do
           ty = \u => map (either id (.ty)) (lookup u ds); res = \u => fromMaybe u (lookup u pairs)
       case trySimplifyPureWith ty get res n of
         SimpNone => case st.rules of
-          Optimizing _ _ => pure (Right (if floatingRecipe n then maybe SimpNone SimpRecipe (tryPeepNodeWith res get original n) else SimpNone))
+          Optimizing _ _ _ => pure (Right (if floatingRecipe n then maybe SimpNone SimpRecipe (tryPeepNodeWith res get original n) else SimpNone))
           _ => pure (Right SimpNone)
         simple => pure (Right simple)
 
@@ -538,8 +539,8 @@ readProjection st sc n = case (n.instr, n.src) of
     let InstCon s c hm = cell.instr | _ => pure SimpNone
     let plainOk = case (st.rules, hm) of
           (_, OpenFields _ _) => False
-          (Optimizing plain _, FreshCell) => elem sid plain || (isUnboxedScalar n.ty && independentValue n.ty)
-          (Optimizing plain _, StaticCell) => elem sid plain
+          (Optimizing _ plainSet _, FreshCell) => SS.contains sid plainSet || (isUnboxedScalar n.ty && independentValue n.ty)
+          (Optimizing _ plainSet _, StaticCell) => SS.contains sid plainSet
           _ => True
     True <- pure (sid == s && cid == c && plainOk) | False => pure SimpNone
     Just (BuiltCell tag) <- pure (lookupCon sc u) | _ => pure SimpNone
@@ -639,7 +640,7 @@ inputsST : Nat -> ScopeStack -> GuardZone s -> (xs : List UOpId) -> RwST s -> ST
 inputsST fuel sc dbm xs st = case st.rules of
   SwitchesOnly => pure (Right (sameSrc xs, sc))
   Projections => map (map (, sc)) (checkProj xs)
-  Optimizing _ _ => resolvePureListST fuel sc dbm xs st
+  Optimizing _ _ _ => resolvePureListST fuel sc dbm xs st
   where
     checkProj : (ys : List UOpId) -> ST s (Either RewriteError (Remap ys))
     checkProj [] = pure (Right (sameSrc []))
@@ -657,7 +658,7 @@ mutual
     let nd1 = relabelNode sid curR nd rSrc
         keep = the (Either RewriteError (Maybe UOpId, ScopeStack)) (Right (Just sid, sc1))
         gone = the (Either RewriteError (Maybe UOpId, ScopeStack)) (Right (Nothing, sc1))
-        full = case st.rules of Optimizing _ _ => True; _ => False
+        full = case st.rules of Optimizing _ _ _ => True; _ => False
         afterWrite = \n, ls => if instrInvalidatesHeapReads n.instr then barrierHeapReads ls else ls
         share : UOpNode -> ScopeStack -> ST s (Either RewriteError (Maybe UOpId, ScopeStack))
         share = \n, s0 => do (k, _, s1) <- cseOrKeepST n.home n (isHeapReadOp n.op) s0 dbm st; pure (Right (if k then Just n.nodeId else Nothing, s1))
@@ -673,10 +674,10 @@ mutual
               Right _ <- foldToAliasST st dbm sid target | Left err => pure (Left err)
               pure (Right (Nothing, sc1))
             else case st.rules of
-              Optimizing _ _ => if nd1.op == OpCast then recordFactsSt st dbm sid $> keep else share nd1 sc1
+              Optimizing _ _ _ => if nd1.op == OpCast then recordFactsSt st dbm sid $> keep else share nd1 sc1
               _ => pure (Right (Just sid, updateScopeLayer curR (insertCseLayer nd1) sc1))
         SimpConst cv => insertNatMap st.nodes sid (UOp.Pass.Rewrite.Pure.mkConstNode sid curR cv) >> insertNatMap st.pureDone sid True >> modifySTRef st.foldedRef S >> recordFactsSt st dbm sid $> gone
-        _ => case st.rules of Optimizing _ _ => if nd1.op == OpCast then recordFactsSt st dbm sid $> keep else share nd1 sc1; _ => pure (Right (Just sid, updateScopeLayer curR (insertCseLayer nd1) sc1))
+        _ => case st.rules of Optimizing _ _ _ => if nd1.op == OpCast then recordFactsSt st dbm sid $> keep else share nd1 sc1; _ => pure (Right (Just sid, updateScopeLayer curR (insertCseLayer nd1) sc1))
       else case (nd1.instr, st.rules) of
       (InstGuard kind _ _, _) => do
         let Just check = guardCondition kind nd1.src | Nothing => pure keep
@@ -688,7 +689,7 @@ mutual
           _ => pure sc1
         if red && dropArgsOk then setAliasSt st sid check.subject >> modifySTRef st.guardsRef S $> Right (Nothing, sc2)
                              else recordGuardFactsST sid check dbm $> Right (Just sid, sc2)
-      (InstExtCall (BuiltinCall SymStrConcat), Optimizing _ _) => do
+      (InstExtCall (BuiltinCall SymStrConcat), Optimizing _ _ _) => do
         flat <- flattenAndMergeStrsST st curR nd1.src
         case flat of
           [] => foldToConstST st dbm curR sid (CStr "") $> gone
@@ -696,13 +697,13 @@ mutual
             Right _ <- foldToAliasST st dbm sid one | Left err => pure (Left err)
             pure gone
           _ => whenST (flat /= nd1.src) (insertNatMap st.nodes sid (mkStmtNode sid TStr curR flat (InstExtCall (BuiltinCall SymStrConcat)) {result=Refl}).node >> modifySTRef st.foldedRef S) $> keep
-      (InstExtCall (BuiltinCall bs), Optimizing _ _) => do
+      (InstExtCall (BuiltinCall bs), Optimizing _ _ _) => do
         args <- mapStrictST (constantST st) nd1.src
         case args >>= foldBuiltinExtCallWithTy bs nd1.ty of
           Just cv => foldToConstST st dbm curR sid cv $> gone
           Nothing => if isPureExtNode nd1 then share nd1 sc1 else pure (Right (Just sid, if isPureAllocatingBuiltin bs then sc1 else afterWrite nd1 sc1))
       (InstExtCall _, _) => pure (Right (Just sid, afterWrite nd1 sc1))
-      (InstCall callee, Optimizing _ permit) => if canShare permit callee then share nd1 sc1 else pure (Right (Just sid, barrierHeapReads sc1))
+      (InstCall callee, Optimizing _ _ permit) => if canShare permit callee then share nd1 sc1 else pure (Right (Just sid, barrierHeapReads sc1))
       (InstReuse _ cid _, _) => pure (Right (Just sid, remember sid (CheckedTag (cast cid)) (afterWrite nd1 sc1)))
       (InstCon sId cId hm, _) => do
         False <- testBitST st.keepBinding sid | True => pure keep
@@ -782,7 +783,7 @@ data SpineMode : Type where
   SpineOptimize : (0 plain : List Nat) -> (0 facts : CallPermissions ShareAndDiscard) -> (0 rows : ConstructorRows) -> SpineMode
 
 rulesMode : Rules -> ConstructorRows -> SpineMode
-rulesMode SwitchesOnly _ = SpineSwitches; rulesMode Projections rows = SpineProjections rows; rulesMode (Optimizing plain facts) rows = SpineOptimize plain facts rows
+rulesMode SwitchesOnly _ = SpineSwitches; rulesMode Projections rows = SpineProjections rows; rulesMode (Optimizing plain _ facts) rows = SpineOptimize plain facts rows
 
 export
 data SpineEdit : (0 mode : SpineMode) -> (0 input : FnGraph) -> Type where
@@ -809,7 +810,7 @@ walkBodyST rules rows fg = do
   args <- case rules of { SwitchesOnly => newSTTable emptyBound; _ => argumentTableST nCap fg.regions }
   aVis <- newSTBitSet scratch; aVisRef <- newSTRef (scratch, aVis)
   let st = MkRwST rules rows tails nodes args rgns moves nextRef aliases aVisRef !(newSTNatMap scratch) !(newSTBitSet rCap) keep pDone fRef cRef gRef sRef
-  dbm <- case rules of { Optimizing _ _ => ifST need (map Just newSTDbm) (pure Nothing); _ => pure Nothing }
+  dbm <- case rules of { Optimizing _ _ _ => ifST need (map Just newSTDbm) (pure Nothing); _ => pure Nothing }
   Right () <- rewriteRegionST (S (S (length fg.regions))) fg.root [] dbm st | Left err => pure (Left err)
   let stats = MkRewriteStats !(readSTRef fRef) !(readSTRef cRef) !(readSTRef gRef) !(readSTRef sRef) 0
       sC = stats.switchesFolded
@@ -831,7 +832,7 @@ walkBodyST rules rows fg = do
       Right ns <- mapCheckedST remapped !(valuesNatMap nodes) | Left err => pure (Left err)
       rs <- mapListST (\r => map (fromMaybe r) (lookupNatMap rgns r.rgnId)) fg.regions
       pure (Right (Just (EditedOps ns rs), stats))
-    Optimizing _ _ => ifST (stats == zeroRewriteStats) (pure (Right (Nothing, stats))) $ do
+    Optimizing _ _ _ => ifST (stats == zeroRewriteStats) (pure (Right (Nothing, stats))) $ do
       Right ns <- mapCheckedST remapped !(valuesNatMap nodes) | Left err => pure (Left err)
       live <- valuesNatMap rgns; rs <- if sC == 0 then pure live else mapListST (movedParent moves) live
       pure (Right (Just (EditedOps ns rs), stats))
@@ -854,9 +855,13 @@ installOps f (Just (EditedOps ns rs)) = MkFoldedBody (withGraphBody ns rs f) Tru
 export foldLocalST : {0 mode : SpineMode} -> LocalFold mode -> FnGraph -> ST s (Either RewriteError FoldedBody)
 foldLocalST choice f = map (map (installOps f)) (localEditsST choice f)
 
+export optimizeOpsWithSetST : (plain : List Nat) -> SS.SortedSet Nat -> (facts : CallPermissions ShareAndDiscard) -> (rows : ConstructorRows) -> (f : FnGraph) ->
+                              ST s (Either RewriteError (Maybe (SpineEdit (SpineOptimize plain facts rows) f), RewriteStats))
+optimizeOpsWithSetST plain plainSet facts = walkBodyST (Optimizing plain plainSet facts)
+
 export optimizeOpsST : (plain : List Nat) -> (facts : CallPermissions ShareAndDiscard) -> (rows : ConstructorRows) -> (f : FnGraph) ->
                        ST s (Either RewriteError (Maybe (SpineEdit (SpineOptimize plain facts rows) f), RewriteStats))
-optimizeOpsST plain facts = walkBodyST (Optimizing plain facts)
+optimizeOpsST plain facts = walkBodyST (Optimizing plain (SS.fromList plain) facts)
 
 -- ---------------------------------------------------------------------------
 -- 3. Sealed interprocedural scalar-argument splitter
@@ -957,7 +962,7 @@ export runSplitsST : (m : UIRModule) -> OptNoteLog s -> ST s (Maybe (SplitEdit m
 runSplitsST m notes = do
   Just plan@(Chosen pCount _) <- planSplits m notes | Nothing => pure Nothing
   calls <- newSTRef (the Nat 0)
-  (rows ** (delta, dirty)) <- buildSplit plan calls m.fns
+  (rows ** (delta, dirty)) <- buildSplit plan calls m.fns (\ys, d, ds => (ys ** (d, ds)))
   pure (Just (SplitRows (MkUIRModule m.roots m.nextFn m.sums m.closures rows) (MkSplitExecution plan delta dirty (MkScalarSplitStats pCount !(readSTRef calls)))))
   where
     expandArgs : STRef s (Bound Definitions) -> STMap UOpId s (List UOpId) -> List BlockArg -> List ParamSplit -> ST s (List BlockArg)
@@ -1009,8 +1014,13 @@ runSplitsST m notes = do
               rn2 = if null termPre then rn1 else { stmts $= (++ termPre) } rn1
           pure (if rn2.rgnId == fg.root then { args := rootArgs' } rn2 else rn2)) fg.regions
         pure (Just (compactInline ({ nodes := baseN ++ extraN, regions := rgns' } fg)))
-    buildSplit : SplitPlan m -> STRef s Nat -> (fs : List FnGraph) -> ST s (rows : List FnGraph ** (DeltaRow fs rows, List FnId))
-    buildSplit _ _ [] = pure ([] ** (DeltaNil, []))
-    buildSplit plan callsRef (fg :: rest) = do
-      mEdited <- rewriteSplitFn plan callsRef fg; (rows ** (delta, dirty)) <- buildSplit plan callsRef rest
-      pure $ case mEdited of Nothing => (fg :: rows ** (DeltaKeep delta, dirty)); Just g => (g :: rows ** (DeltaReplace delta, fg.fnId :: dirty))
+    buildSplit : SplitPlan m -> STRef s Nat -> (fs : List FnGraph) ->
+                 ((ys : List FnGraph) -> DeltaRow fs ys -> List FnId ->
+                  (rows : List FnGraph ** (DeltaRow m.fns rows, List FnId))) ->
+                 ST s (rows : List FnGraph ** (DeltaRow m.fns rows, List FnId))
+    buildSplit _ _ [] resume = pure (resume [] DeltaNil [])
+    buildSplit plan callsRef (fg :: rest) resume = do
+      mEdited <- rewriteSplitFn plan callsRef fg
+      case mEdited of
+        Nothing => buildSplit plan callsRef rest (\ys, d, dirty => resume (fg :: ys) (DeltaKeep d) dirty)
+        Just g  => buildSplit plan callsRef rest (\ys, d, dirty => resume (g :: ys) (DeltaReplace d) (fg.fnId :: dirty))

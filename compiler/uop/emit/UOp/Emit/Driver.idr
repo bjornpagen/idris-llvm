@@ -563,12 +563,15 @@ readStackSizesArgs tc objPath = [tc.llvmDir ++ "/llvm-readobj", "--stack-sizes",
 thinLtoCachePolicy : String
 thinLtoCachePolicy = "cache_size_bytes=536870912:prune_after=86400s:prune_interval=3600s"
 
-thinLtoCacheArgs : TargetProfile -> FileName -> List String
-thinLtoCacheArgs tp dir =
-  [ if tp.isDarwin then "-Wl,-cache_path_lto," ++ dir.text else "-Wl,--thinlto-cache-dir=" ++ dir.text
-  , "-Wl,--thinlto-cache-policy=" ++ thinLtoCachePolicy ]
+thinLtoScratchPolicy : String
+thinLtoScratchPolicy = "cache_size_bytes=2147483648:prune_after=86400s:prune_interval=3600s"
 
-data LinkMode = Direct | ThinLto (Maybe FileName) String
+thinLtoCacheArgs : TargetProfile -> String -> FileName -> List String
+thinLtoCacheArgs tp policy dir =
+  [ if tp.isDarwin then "-Wl,-cache_path_lto," ++ dir.text else "-Wl,--thinlto-cache-dir=" ++ dir.text
+  , "-Wl,--thinlto-cache-policy=" ++ policy ]
+
+data LinkMode = Direct | ThinLto (Maybe (FileName, String)) String
 
 linkCommand : (work : Distribution cg image) -> (opts : Stage work EmitExe) ->
               (budget : ProcessBudget) -> LinkMode -> List String -> RuntimeLink -> List String
@@ -580,7 +583,7 @@ linkCommand work opts budget mode rustArchives rtLinks =
       linkFlags = case mode of
         Direct => []
         ThinLto mCache objs =>
-          let cacheFlags = maybe [] (thinLtoCacheArgs tp) mCache
+          let cacheFlags = maybe [] (\(cDir, pol) => thinLtoCacheArgs tp pol cDir) mCache
               objFlags = "-Wl,-mllvm,-pass-remarks-analysis=prolog-epilog" ::
                 (if tp.isDarwin then ["-Wl,-object_path_lto," ++ objs] else ["-Wl,-mllvm,-stack-size-section", "-Wl,--lto-obj-path=" ++ objs ++ "/unit"])
           in ("-O" ++ ltoLvl) :: thinLtoFlags ltoLvl ++ cacheFlags ++ objFlags
@@ -729,10 +732,11 @@ stageRustArchives env dir = case env.bindings of
 record CacheDirs where
   constructor MkCacheDirs
   lldDir, receiptDir : FileName
+  policy : String
 
 covering
-openThinCacheDirs : FileName -> Build CacheDirs
-openThinCacheDirs root = do
+openThinCacheDirs : String -> FileName -> Build CacheDirs
+openThinCacheDirs policy root = do
   let lldPath = root.text ++ "/lld-cache-v4"
       peiPath = root.text ++ "/pei-receipts-v4"
       touchDir : String -> Build ()
@@ -742,13 +746,12 @@ openThinCacheDirs root = do
         closeDir h
   touchDir lldPath >> touchDir peiPath
   case (fileName lldPath, fileName peiPath) of
-    (Just l, Just r) => pure (MkCacheDirs l r)
+    (Just l, Just r) => pure (MkCacheDirs l r policy)
     _ => throwE BadCache
 
 objectMeasurements : ObjectOwner -> Maybe FileName -> String -> MachineRows -> List String -> Build (FrameCapture, Maybe (String, String))
 objectMeasurements owner Nothing _ fresh names = do
-  text <- liftEither (sizesFor fresh names)
-  cap <- liftEither (captureLinkedObject owner names text)
+  cap <- liftEither (captureFreshObject owner fresh names)
   pure (cap, Nothing)
 objectMeasurements owner (Just receiptDir) path fresh names = do
   (_, objectKey) <- streamHashFile (ReadFrames path) path
@@ -768,7 +771,7 @@ objectMeasurements owner (Just receiptDir) path fresh names = do
   case sizesFor fresh names of
     Right text => do
       stamp <- checksum text
-      cap <- liftEither (captureLinkedObject owner names text)
+      cap <- liftEither (captureFreshObject owner fresh names)
       pure (cap, Just (recordPath, stamp ++ "\n" ++ text))
     Left _ => do
       receipt <- readArtifact recordPath Nothing
@@ -812,8 +815,7 @@ linkedFrames runtime env plan receiptDir dir log = do
           if env.profile.isDarwin then Just <$> objectMeasurements owner receiptDir obj fresh names
           else do
             txt <- runStep "llvm-readobj" (readStackSizesArgs env.tools obj)
-            sizes <- liftEither (elfMeasurements obj txt names)
-            cap <- liftEither (captureLinkedObject owner names sizes)
+            cap <- liftEither (captureElfObject owner obj txt names)
             pure (Just (cap, Nothing))
   let present = catMaybes results
   pure (map Builtin.fst present, catMaybes (map Builtin.snd present))
@@ -961,8 +963,11 @@ compileShards work opts action actual granted = do
           metadata initial
           compile (jobs ++ [MkParallelJob "built.o" (base ++ ".err.log") (Invoke object Together) []])
           unlinkIr
-          mCache <- traverse openThinCacheDirs opts.env.cache
-          let lldDir = map (.lldDir) mCache
+          mCache <- case opts.env.cache of
+            Just root => Just <$> openThinCacheDirs thinLtoCachePolicy root
+            Nothing => maybe (pure Nothing) (\d => Just <$> openThinCacheDirs thinLtoScratchPolicy d)
+                         (fileName (opts.dir ++ "/relink-cache"))
+          let lldDir = map (\c => (c.lldDir, c.policy)) mCache
               objects = opts.dir ++ "/lto_objs"
               measure = linkedFrames rtPaths opts.env (stackPlan work) (map (.receiptDir) mCache)
           onFile (WriteScratch objects) (createDir objects)

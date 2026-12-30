@@ -301,6 +301,11 @@ routeResults imports src calls with (routes calls) proof exact
     certifyRoute calls plan exact
       (replace {p = \m => LinkedProof PhPostArrays imports m} (moduleEta (demandProgram plan.selected)) okRaw)
 
+data LeafCache : (0 s : Type) -> Type where
+  Uncached   : LeafCache s
+  AllLeaves  : LeafCache s
+  OnlyLeaves : STSet RegionId s -> LeafCache s
+
 export
 auditReturns : {0 table : LayoutTable} -> {0 sigs : Callees} ->
   {0 original : UIRModule} -> {0 credits : Counted table sigs original} ->
@@ -359,12 +364,28 @@ auditReturns returns m loans =
 
     scanFn : STMap FnId s FnId -> STMap FnId s () -> FnGraph -> ST s (Either DirectError ())
     scanFn entries reached f = do
-      leaves <- leavesFnST f
+      leavesRef <- newSTRef (the (LeafCache s) Uncached)
+      let isLeafRgn : RegionId -> ST s Bool
+          isLeafRgn r = do
+            cached <- readSTRef leavesRef
+            case cached of
+              AllLeaves => pure True
+              OnlyLeaves bs => testBitST bs r
+              Uncached => ifST (not (anyList (isValueSubRgnKind . (.kind)) f.regions))
+                (do writeSTRef leavesRef AllLeaves
+                    pure True)
+                (do regions <- loadRgnTblST f.regions
+                    bs <- computeFnRetRgnsST regions f.regions (regionCapacity f)
+                    writeSTRef leavesRef (OnlyLeaves bs)
+                    testBitST bs r)
       eachOkST (\nd => case nd.instr of
         InstCall callee => visit entries reached f callee False
         InstTailCall callee => do
-          isLeaf <- leaves nd.home
-          visit entries reached f callee isLeaf
+          hit <- ifST (isJust (SM.lookup callee promised)) (pure True) (containsST entries callee)
+          ifST hit
+            (do isLeaf <- isLeafRgn nd.home
+                visit entries reached f callee isLeaf)
+            (pure (Right ()))
         _ => pure (Right ())) f.nodes
 
     isClosedOrStrengthReduced : FnGraph -> Bool

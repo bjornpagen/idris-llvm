@@ -117,11 +117,25 @@ field s = show (length s) ++ ":" ++ s
 batch : (a -> String) -> List a -> String
 batch encode xs = show (length xs) ++ ":" ++ concatMap encode xs
 
+dispatchRaw : String -> IO String
+dispatchRaw = primIO . prim__jobs
+
+sliceFrom1 : String -> Int -> String
+sliceFrom1 s len = if len <= 1 then "" else prim__strSubstr 1 (len - 1) s
+
+findNlIn : String -> Nat -> Int -> Maybe Int
+findNlIn _ Z _ = Nothing
+findNlIn s (S k) i =
+  if prim__strSubstr i 1 s == "\n" then Just i else findNlIn s k (i + 1)
+
 dispatch : String -> IO (Either ToolFailure String)
 dispatch req = do
-  result <- primIO (prim__jobs req)
-  let body = substr 1 (length result) result
-  pure $ if isPrefixOf "+" result then Right body else Left (Reported (trim body))
+  result <- dispatchRaw req
+  let len : Int = prim__strLength result
+      body = sliceFrom1 result len
+  pure $ if len > 0 && prim__strSubstr 0 1 result == "+"
+           then Right body
+           else Left (Reported (trim body))
 
 ||| Compact numeric subprocess receipt returned by the traced `D`/`T` job
 ||| protocols (zero `argv` or label echo).
@@ -163,12 +177,14 @@ runCommand label input args =
 export
 runCommandTraced : String -> (stdin : String) -> List String -> IO (Either ToolFailure (String, Maybe StepReceipt))
 runCommandTraced label input args = do
-  res <- dispatch ("D" ++ field label ++ field input ++ batch field args)
-  pure $ case res of
-    Left err => Left err
-    Right body => case break (== '\n') (unpack body) of
-      (hdr, '\n' :: rest) => Right (pack rest, parseReceiptLine False (pack hdr))
-      _ => Right (body, Nothing)
+  result <- dispatchRaw ("D" ++ field label ++ field input ++ batch field args)
+  let len : Int = prim__strLength result
+  pure $ if len > 0 && prim__strSubstr 0 1 result == "+"
+           then case findNlIn result (if len <= 1 then Z else cast (min 256 (len - 1))) 1 of
+             Just nl => Right ( prim__strSubstr (nl + 1) (len - nl - 1) result
+                              , parseReceiptLine False (prim__strSubstr 1 (nl - 1) result) )
+             Nothing => Right (sliceFrom1 result len, Nothing)
+           else Left (Reported (trim (sliceFrom1 result len)))
 
 encodeJobs : ProcessBudget -> List ParallelJob -> String
 encodeJobs budget jobs =

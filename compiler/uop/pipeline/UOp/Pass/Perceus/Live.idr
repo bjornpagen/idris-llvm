@@ -55,6 +55,7 @@ record FnIndexST (0 s : Type) where
   nodeCap            : Bound Definitions
   rgnCap             : Bound Regions
   rgnCount           : Nat
+  hasTracked         : Bool
   loansPromoted      : STRef s Bool
 
 public export
@@ -124,13 +125,14 @@ buildFnIndexST layouts fg = do
   let rCnt = length fg.regions
   defs <- newSTTable nCap
   rTbl <- newSTTable rCap; byRgn <- newSTTable rCap; sCh <- newSTTable rCap
-  trkNI <- newSTBitSet nCap
+  trkNI <- newSTBitSet nCap; hasTrkRef <- newSTRef False
   ok0 <- newSTTable nCap; vc0 <- newSTTable nCap; pr0 <- newSTBitSet nCap
   forEachST fg.nodes (\nd => do
     insertST defs nd.nodeId (Result nd)
     consNatMap byRgn nd.home nd
     whenST (isTrackedLayoutTy nd.ty layouts && not (isImmortalVal nd)) $ do
       setBitST trkNI nd.nodeId
+      writeSTRef hasTrkRef True
       -- Loads take a credit at execution. A projected value has no
       -- credit until retained, and instead owes every backing root.
       case loanParents nd of
@@ -150,13 +152,15 @@ buildFnIndexST layouts fg = do
       insertST defs arg.argId (Argument rn.rgnId arg)
       whenST (isTrackedLayoutTy arg.argTy layouts) $ do
         setBitST trkNI arg.argId
+        writeSTRef hasTrkRef True
         insertST ok0 arg.argId (if arg.argMode == Borrow then VOBorrowed else VOOwned)))
   forEachST (reverse fg.regions) (\rn =>
     unlessST (isIsolatedKind rn.kind) $
       whenJustST rn.parent (\p => consNatMap sCh p rn.rgnId))
+  hasTrk <- readSTRef hasTrkRef
   promotedRef <- newSTRef False
-  let index = MkFnIndexST defs rTbl byRgn sCh trkNI ok0 vc0 pr0 nCap rCap rCnt promotedRef
-  secureLoansST layouts index fg
+  let index = MkFnIndexST defs rTbl byRgn sCh trkNI ok0 vc0 pr0 nCap rCap rCnt hasTrk promotedRef
+  whenST hasTrk (secureLoansST layouts index fg)
   pure index
 
 homeOfST : FnIndexST s -> UOpId -> ST s (Maybe RegionId)
@@ -419,6 +423,10 @@ promoteFieldsInScopeST idx scopeRgns candidates scopeSet callMoves beyond promSe
   ancOfR <- newSTBitSet idx.rgnCap; fwdSet <- newSTBitSet idx.rgnCap
   loopSet <- newSTBitSet idx.rgnCap
   ancDirty <- newSTVec 8; fwdDirty <- newSTVec 16; loopVec <- newSTVec 8
+  descSeen <- newSTBitSet idx.rgnCap; descDirty <- newSTVec 16; descWork <- newSTVec 16
+  fwdWork <- newSTVec 16
+  termSrcBS <- newSTBitSet idx.nodeCap; termSrcDirty <- newSTVec 8
+  usedAfterLocal <- newSTTable idx.nodeCap
   walkSeen <- newSTBitSet idx.rgnCap; walkDirty <- newSTVec 8
   let markBit : STSet RegionId s -> STVec s RegionId -> RegionId -> ST s ()
       markBit bs dirty d = do
@@ -428,30 +436,36 @@ promoteFieldsInScopeST idx scopeRgns candidates scopeSet callMoves beyond promSe
   forEachST candidates (\rn => do
         let r = rn.rgnId
         _ <- anyAncestorST idx walkSeen walkDirty (\a => markBit ancOfR ancDirty a >> pure False) r
-        descAll <- collectSubtreeRegionsST idx.rgnCap idx.scopeChildren r
-        let descRgns = filter (/= r) descAll
-        forEachST descRgns (markBit fwdSet fwdDirty)
-        let classifyTgts : List RegionId -> ST s (List RegionId)
-            classifyTgts ts = do
-              nexts <- newSTVec 8
-              forEachST ts (\t => do
-                inSc <- testBitST scopeSet t; inFwd <- testBitST fwdSet t
-                whenST (inSc && t /= r && not inFwd) $ do
-                  mTrn <- lookupST idx.rgnTbl t
-                  whenJustST mTrn (\trn => do
-                    isAnc <- testBitST ancOfR t
-                    ifST (trn.kind == RgnLoop && isAnc)
-                      (markBit loopSet loopVec t)
-                      (markBit fwdSet fwdDirty t >> ignore (pushSTVec nexts t))))
-              toListSTVec nexts
-        initVec <- newSTVec 8
-        forEachST (r :: descRgns) (\d => whenJustST !(lookupST rgnOutTgts d) (\ts => classifyTgts ts >>= \ns => forEachST ns (ignore . pushSTVec initVec)))
-        initTgts <- toListSTVec initVec
-        fwdOverflow <- newSTRef False
-        case !(visitOnceCheckedST idx.rgnCap initTgts (\cur =>
-          maybe (pure []) classifyTgts !(lookupST rgnOutTgts cur))) of
-          Left _  => writeSTRef fwdOverflow True
-          Right _ => pure ()
+        -- Collect strict descendants using caller-reused dirty-cleared scratch.
+        clearSTVec descWork
+        descAcc <- newSTVec 8
+        whenST (within idx.rgnCap r) (discoverST descSeen descDirty descWork r)
+        _ <- whileFuelST (S idx.rgnCap.size) $ do
+          Just cur <- popSTVec descWork | Nothing => pure False
+          whenST (cur /= r) (ignore (pushSTVec descAcc cur) >> markBit fwdSet fwdDirty cur)
+          cs <- lookupNatMapOr idx.scopeChildren cur []
+          forEachST (reverse cs) (\c => whenST (within idx.rgnCap c) (discoverST descSeen descDirty descWork c))
+          pure True
+        clearDirtyBitsST descSeen descDirty
+        descRgns <- toListSTVec descAcc
+        let enqueueFwd : List RegionId -> ST s ()
+            enqueueFwd ts = forEachST ts (\t => do
+              inSc <- testBitST scopeSet t; inFwd <- testBitST fwdSet t
+              whenST (inSc && t /= r && not inFwd) $ do
+                mTrn <- lookupST idx.rgnTbl t
+                whenJustST mTrn (\trn => do
+                  isAnc <- testBitST ancOfR t
+                  ifST (trn.kind == RgnLoop && isAnc)
+                    (markBit loopSet loopVec t)
+                    (markBit fwdSet fwdDirty t >> ignore (pushSTVec fwdWork t))))
+        clearSTVec fwdWork
+        forEachST (r :: descRgns) (\d => whenJustST !(lookupST rgnOutTgts d) enqueueFwd)
+        _ <- whileFuelST (S idx.rgnCap.size) $ do
+          Just cur <- popSTVec fwdWork | Nothing => pure False
+          whenJustST !(lookupST rgnOutTgts cur) enqueueFwd
+          pure True
+        fwdOverflow <- map (> 0) (lenSTVec fwdWork)
+        clearSTVec fwdWork
         backLoops <- toListSTVec loopVec
         descHasCall <- anyInBitSetST rgnHasCall descRgns
         -- Sum IDs belong to the whole module. Index only constructors
@@ -483,21 +497,36 @@ promoteFieldsInScopeST idx scopeRgns candidates scopeSet callMoves beyond promSe
                 Nothing <- local lastUse p | Just _ => pure ()
                 insertST packaged p (r,j))))
           writeSTRef jRef (minus j 1))
-        mTn <- resultAtST idx.defs rn.term; let termSrc = maybe [] (.src) mTn
+        mTn <- resultAtST idx.defs rn.term
+        whenJustST mTn (\tn => forEachST tn.src (\u =>
+          whenST (within idx.nodeCap u) $ do
+            False <- testBitST termSrcBS u | True => pure ()
+            setBitST termSrcBS u
+            ignore (pushSTVec termSrcDirty u)))
+        let usedBeyondLocal : UOpId -> ST s Bool
+            usedBeyondLocal val = do
+              let compute : ST s Bool
+                  compute = do
+                    ans <- case !(lookupST useRgnsByVal val) of
+                      Nothing => pure False
+                      Just uRgns => do
+                        hitFwd <- anyInBitSetST fwdSet uRgns
+                        ifST hitFwd (pure True) $
+                          ifST (isNil backLoops) (pure False) $ do
+                            home <- homeOfST idx val
+                            case home of Nothing => pure False; Just h => checkBackLoops walkSeen walkDirty h uRgns backLoops
+                    insertST usedAfterLocal val (r, ans)
+                    pure ans
+              case !(lookupST usedAfterLocal val) of
+                Just (home, ans) => if home == r then pure ans else compute
+                Nothing => compute
         let usedAtOrAfter : Nat -> UOpId -> ST s Bool
             usedAtOrAfter startIdx val = do
-              False <- readSTRef fwdOverflow | True => pure True
+              False <- pure fwdOverflow | True => pure True
               mMaxJ <- local lastUse val
-              ifST (maybe False (>= startIdx) mMaxJ || elem val termSrc) (pure True) $ do
-                mUR <- lookupST useRgnsByVal val
-                case mUR of
-                  Nothing => pure False
-                  Just uRgns => do
-                    hitFwd <- anyInBitSetST fwdSet uRgns
-                    ifST hitFwd (pure True) $
-                      ifST (isNil backLoops) (pure False) $ do
-                        home <- homeOfST idx val
-                        case home of Nothing => pure False; Just h => checkBackLoops walkSeen walkDirty h uRgns backLoops
+              ifST (maybe False (>= startIdx) mMaxJ) (pure True) $ do
+                inTerm <- ifST (within idx.nodeCap val) (testBitST termSrcBS val) (pure False)
+                ifST inTerm (pure True) (usedBeyondLocal val)
         curIdxRef <- newSTRef (the Nat 0)
         forEachST rn.stmts (\fid => do
           curIdx <- readSTRef curIdxRef; writeSTRef curIdxRef (S curIdx)
@@ -540,13 +569,16 @@ promoteFieldsInScopeST idx scopeRgns candidates scopeSet callMoves beyond promSe
                           True <- usedAtOrAfter at fid | False => pure False
                           False <- pure moves | True => pure True
                           False <- usedAtOrAfter at cid | True => pure False
-                          -- The immediate projection can die before a
-                          -- call while its owner is still demanded later
-                          -- in this block, strictly after every leaf use.
-                          True <- pure (not direct && immutableLeaf fnd.ty) | False => pure True
-                          Just j <- local lastUse owner | Nothing => pure True
-                          False <- testBitST callMoves owner | True => pure True
-                          ifST (at < j) (usedAtOrAfter j fid) (pure True)
+                          -- A nested projection must not be promoted while
+                          -- its grandparent owner stays live across the call,
+                          -- except an immutable leaf strictly after owner's
+                          -- last use.
+                          True <- pure (not direct) | False => pure True
+                          ifST (immutableLeaf fnd.ty)
+                            (do Just j <- local lastUse owner | Nothing => pure True
+                                False <- testBitST callMoves owner | True => pure True
+                                ifST (at < j) (usedAtOrAfter j fid) (pure True))
+                            (map not (usedAtOrAfter at owner))
                     let outlives : Nat -> Nat -> ST s Bool
                         outlives start end = do
                           used <- usedAtOrAfter end fid
@@ -569,6 +601,7 @@ promoteFieldsInScopeST idx scopeRgns candidates scopeSet callMoves beyond promSe
                     pDesc <- ifST (descHasCall || dCon || rebuild || moves || handoff) (crosses stmtLen) (pure False)
                     whenST (pCon || pCall || pDesc || pSib) (setBitST promSet fid)
                 _ => pure ()))
+        clearDirtyBitsST termSrcBS termSrcDirty
         clearDirtyBitsST ancOfR ancDirty
         clearDirtyBitsST fwdSet fwdDirty
         clearDirtyBitsST loopSet loopVec)

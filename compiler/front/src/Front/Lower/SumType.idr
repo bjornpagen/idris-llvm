@@ -199,6 +199,17 @@ tryCarrierIdentityCall (Just (famName, dir)) gd decl args = do
     | False => pure (Right Nothing)
   pure (Right (Just law))
 
+||| Cached carrier-crossing shape per callee name (only 2- or 3-arity defs can
+||| be carrier crossings; avoids repeating `unfoldPiSpine` NbE on every call).
+export
+carrierShapeFor : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
+                  {auto ls : Ref LSt (LowerState world)} ->
+                  Name -> Nat -> ClosedTerm -> Core (Maybe (Name, BoundaryDirection))
+carrierShapeFor fullN ar rawTy =
+  if ar /= 2 && ar /= 3 then pure Nothing
+  else cachedNameMap (.carrierShapes) (\f, s => { carrierShapes $= f } s) fullN $
+         map (\(f, d, _) => (f, d)) . carrierShapeOf ar <$> (unfoldPiSpine Env.empty rawTy >>= toFullNames)
+
 ||| True iff `rawN` has the signature shape of a carrier crossing over a
 ||| certified sequence family in `world`. Rewriting/unfolding must never bypass
 ||| `tryCarrierIdentityCall` and its `CarrierOutcome`.
@@ -210,14 +221,11 @@ isCertifiedCrossingHead rawN = do
   fullN <- toFullNames rawN
   Just call <- fileCall fullN | Nothing => pure False
   PMDef _ args _ <- pure call.callee.definition | _ => pure False
-  let ar = length args
-  if ar /= 2 && ar /= 3 then pure False else do
-    ty <- unfoldPiSpine Env.empty call.callee.type >>= toFullNames
-    case carrierShapeOf ar ty of
-      Nothing => pure False
-      Just (famName, _, _) => do
-        Right (Just _) <- discoverSequenceCert famName | _ => pure False
-        pure True
+  case !(carrierShapeFor fullN (length args) call.callee.type) of
+    Nothing => pure False
+    Just (famName, _) => do
+      Right (Just _) <- discoverSequenceCert famName | _ => pure False
+      pure True
 
 ||| Union arms are unique by lowered type. Different instantiations of Pair,
 ||| for example, share both a constructor name and a tag.
@@ -688,7 +696,7 @@ lookupIOBindFnVisited visited rawF = do
       Just (FnControl CtrlIOBind) <- pure (classifyKnownFn n) | _ => pure False
       let MkFC (PhysicalIdrSrc source) _ _ = decl.location | _ => pure False
       st <- get LSt
-      True <- pure (nsAsModuleIdent ns == source && not (isUserFC st.userMods decl.location) && !(toFullNames decl.fullname) == n) | False => pure False
+      True <- pure (nsAsModuleIdent ns == source && not (isUserFCSet st.userModSet decl.location) && !(toFullNames decl.fullname) == n) | False => pure False
       allPiArgs (\pos, rig, () => pure (if pos < 2 then isErased rig else isLinear rig)) decl.type (replicate 4 ())
 
     unwrapWrapperCon : {0 vs : Scope} -> Nat -> Term vs -> Core (Maybe (Term vs, Maybe Nat))
@@ -884,9 +892,17 @@ payloadAt fc carry finish ty = do
       (Ref _ (TyCon _) full, args) = app | _ => finish ty app
   let descend : ClosedTerm -> Core (Either FrontErr a)
       descend field = withinLayout OpenHead fc full (map termKey args) (normaliseHead field >>= payloadAt fc carry finish)
-  Nothing <- instantiateUnitReceipt full args | Just field => map carry <$> descend field
-  Nothing <- unitActionField full args | Just field => descend field
-  finish ty app
+  case classifyTyConName full of
+    Just STIORes => case args of
+      [a] => map carry <$> descend a
+      _   => finish ty app
+    Just _ => finish ty app
+    Nothing => do
+      Just spec <- lookupWrapperTy full | Nothing => finish ty app
+      True <- pure (length args == spec.wsNumParams) | False => finish ty app
+      True <- condHoldsForTyArgs spec.wsTokenCond args | False => finish ty app
+      Just field <- instantiateDConField spec.wsDCon spec.wsParams spec.wsValIdx args | Nothing => finish ty app
+      if isJust spec.wsTokIdx then map carry <$> descend field else descend field
 
 export
 transportPayload : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
@@ -974,7 +990,15 @@ mutual
 
   public export
   ensureSum : FC -> Name -> List ClosedTerm -> LowerM Nat
-  ensureSum fc fullN rawArgs = do
+  ensureSum fc fullN [] = do
+    fam <- family fullN
+    case fam.nullarySum of
+      Just sid => ok sid
+      Nothing => ensureSumGo fc fullN []
+  ensureSum fc fullN rawArgs = ensureSumGo fc fullN rawArgs
+
+  ensureSumGo : FC -> Name -> List ClosedTerm -> LowerM Nat
+  ensureSumGo fc fullN rawArgs = do
     st0 <- get LSt
     Just (tdef ** tdecl) <- resolveDeclW fullN
       | Nothing => failE (refuse RefUnsupported fc ("unknown type constructor " ++ show fullN)
@@ -986,9 +1010,11 @@ mutual
           failE (refuse RefRawPointer fc ("external opaque type " ++ show declName ++ " is not supported")
                    "replace external host pointers with algebraic data types")
         else do
-          relPos <- extractHoInstClosed declName rawArgs >>= relevantParamPos declName
-          rawKeyArgs <- maskPosList (\i => NatSet.elem i relPos) (maskIndicesClosed True) 0 rawArgs
-          keyArgs <- traverse (\a => case a of Erased _ _ => pure a; _ => normaliseHead a) rawKeyArgs
+          (relPos, keyArgs) <- if isNil rawArgs then pure (NatSet.empty, the (List ClosedTerm) []) else do
+            rp <- extractHoInstClosed declName rawArgs >>= relevantParamPos declName
+            rawKeyArgs <- maskPosList (\i => NatSet.elem i rp) (maskIndicesClosed True) 0 rawArgs
+            ka <- traverse (\a => case getFn a of Ref _ Func _ => normaliseHead a; _ => pure a) rawKeyArgs
+            pure (rp, ka)
           if length keyArgs /= ar then
             failE (refuse RefPolymorphism fc ("wrong type argument count for " ++ show declName)
                      "supply all declared type arguments")
@@ -999,7 +1025,7 @@ mutual
               Just (Left existing) => ok existing
               Just (Right (sid, reg1)) => withinLayout ReserveSum fc declName (map termKey keyArgs) $ do
                 st1 <- get LSt
-                let userHook = isLNatTyCon declName && isUserFC st1.userMods tdef.location
+                let userHook = isLNatTyCon declName && isUserFCSet st1.userModSet tdef.location
                 when st1.traceLower $ coreLift (ignore $ fPutStrLn stderr ("[sum#" ++ show sid ++ "] " ++ show declName))
                 update LSt { sumReg := reg1 }
                 bindL (lowerCtorSpecs fc declName relPos keyArgs dcons) $ \specs => do
@@ -1014,6 +1040,7 @@ mutual
                                "an in-place type may have at most one constructor holding fields")
                         else do
                           update LSt { sumReg := regFin }
+                          when (isNil keyArgs) $ note declName { nullarySum := Just sid }
                           ok sid
       _ => failE (refuse RefUnsupported fc ("expected concrete TCon for " ++ show declName)
                       "ensure type aliases normalize to concrete data types")
@@ -1102,11 +1129,21 @@ mutual
             Just con => case fixedDomainTy con arity args of
               Just t => ok (Whole t)
               Nothing => failE (force missing)
-            Nothing => do
-              Right target <- carrierArg fullN args | Left rej => failE (refuseSequenceRep fc rej)
-              Just (listTy, a) <- pure target | Nothing => map (Whole . TSum) <$> ensureSum fc fullN args
-              Right elem <- canonicalizeSeqType normaliseHead a | Left rej => failE (refuseSequenceRep fc rej)
-              map (Whole . TSum) <$> ensureSum fc listTy [elem]
+            Nothing => case args of
+              [] => do
+                fam <- family fullN
+                case fam.nullarySum of
+                  Just sid => ok (Whole (TSum sid))
+                  Nothing => do
+                    Right target <- carrierArg fullN [] | Left rej => failE (refuseSequenceRep fc rej)
+                    Just (listTy, a) <- pure target | Nothing => map (Whole . TSum) <$> ensureSumGo fc fullN []
+                    Right elem <- canonicalizeSeqType normaliseHead a | Left rej => failE (refuseSequenceRep fc rej)
+                    map (Whole . TSum) <$> ensureSum fc listTy [elem]
+              _ => do
+                Right target <- carrierArg fullN args | Left rej => failE (refuseSequenceRep fc rej)
+                Just (listTy, a) <- pure target | Nothing => map (Whole . TSum) <$> ensureSum fc fullN args
+                Right elem <- canonicalizeSeqType normaliseHead a | Left rej => failE (refuseSequenceRep fc rej)
+                map (Whole . TSum) <$> ensureSum fc listTy [elem]
         (Ref _ Func fn, args) => lowerTypeFnUnion fc fn args ty
         (Local {}, _) =>
           failE (refuse RefPolymorphism fc ("unresolved polymorphic type variable in " ++ show ty)

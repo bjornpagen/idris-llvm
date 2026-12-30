@@ -120,26 +120,34 @@ requiredActuals f = case mapMaybe seed f.nodes of
 
 usesOf : FnFacts (Maybe (Formals d)) -> STIdTable Nat s Nat -> STNatMap s (List Nat) -> FnGraph -> ST s ()
 usesOf formals uses callers f = do
-  ids <- newSTNatMap (definitionCapacity f)
-  whenJustST (factAt formals f.fnId) $ \root => do
-    _ <- foldListST (\k, a => do
-      insertST ids a.argId k
-      unlessST (omissible a) (modifyIdTable uses k S)
-      pure (S k)) root.first root.args
-    pure ()
-  required <- requiredActuals f
-  forEachST f.nodes $ \n => do
-    let dst = do
-          ct <- directCall n
-          target <- factAt formals ct.callee
-          if length n.src == target.arity then Just target.first else Nothing
-    _ <- foldListST (\pos, u => do
-      whenJustST pos (\j => whenST !(required u) (modifyIdTable uses j S))
-      whenJustST !(lookupST ids u) $ \k => do
-        modifyIdTable uses k S
-        whenJustST pos (\j => consNatMap callers j k)
-      pure (map S pos)) dst n.src
-    pure ()
+  let mRoot = factAt formals f.fnId
+      dstOf : UOpNode -> Maybe Nat
+      dstOf n = do
+        ct <- directCall n
+        target <- factAt formals ct.callee
+        if length n.src == target.arity then Just target.first else Nothing
+      hasTargetCall = anyList (isJust . dstOf) f.nodes
+  whenST (isJust mRoot || hasTargetCall) $ do
+    mIds <- case mRoot of
+      Nothing => pure Nothing
+      Just root => do
+        ids <- newSTNatMap (definitionCapacity f)
+        _ <- foldListST (\k, a => do
+          insertST ids a.argId k
+          unlessST (omissible a) (modifyIdTable uses k S)
+          pure (S k)) root.first root.args
+        pure (Just ids)
+    mRequired <- ifST hasTargetCall (map Just (requiredActuals f)) (pure Nothing)
+    forEachST f.nodes $ \n => do
+      let dst = if hasTargetCall then dstOf n else Nothing
+      whenST (isJust mIds || isJust dst) $ do
+        _ <- foldListST (\pos, u => do
+          whenJustST pos (\j => whenJustST mRequired (\req => whenST !(req u) (modifyIdTable uses j S)))
+          whenJustST mIds (\ids => whenJustST !(lookupST ids u) $ \k => do
+            modifyIdTable uses k S
+            whenJustST pos (\j => consNatMap callers j k))
+          pure (map S pos)) dst n.src
+        pure ()
 
 projectFormals : Demands -> ST s (Maybe (List FnGraph))
 projectFormals demands =
@@ -462,6 +470,10 @@ unchangedInput bodies f = do
     _ => pure True) f.nodes | False => pure Nothing
   pure (Just i)
 
+data Tour : (0 s : Type) -> Type where
+  SingleRegion : Tour s
+  MultiRegion  : STIdTable RegionId s Nat -> STIdTable RegionId s Nat -> Tour s
+
 buildBorrowEnv : OptNotesConfig -> Demands -> UIRModule -> LayoutTable -> (Nat -> ST s ()) -> ST s (BorrowEnv s, Nat)
 buildBorrowEnv noteCfg boundaries mod layouts reserve = do
   let (n, totP, rows) = foldl (\(i, at, acc), f =>
@@ -561,7 +573,8 @@ buildBorrowEnv noteCfg boundaries mod layouts reserve = do
     ignore (pushSTVec fnMetas (MkFnBorrowMeta fg pOff pLen nCap nodeTbl slots rgnTbl mRoot destr)))
   pure (MkBorrowEnv layouts fnSlots fnMetas origBorrow candBorrow clearDeps clearWork noteLog declineWhy, totP)
   where
-    buildEulerTourST : Bound Regions -> RegionId -> List RegionNode -> ST s (STIdTable RegionId s Nat, STIdTable RegionId s Nat)
+    buildEulerTourST : Bound Regions -> RegionId -> List RegionNode -> ST s (Tour s)
+    buildEulerTourST _ _ [_] = pure SingleRegion
     buildEulerTourST rCap root rgns = do
       children <- newSTTable rCap
       forEachST rgns (\r => whenJustST r.parent (\p => consNatMap children p r.rgnId))
@@ -588,12 +601,13 @@ buildBorrowEnv noteCfg boundaries mod layouts reserve = do
               cs <- lookupNatMapOr children rid []
               forEachST cs (\c => ignore (pushSTVec stk (c, False)))
             pure True
-      pure (tin, tout)
+      pure (MultiRegion tin tout)
 
-    hasDominatedConST : (STIdTable RegionId s Nat, STIdTable RegionId s Nat) -> List RegionId -> List RegionId -> ST s Bool
+    hasDominatedConST : Tour s -> List RegionId -> List RegionId -> ST s Bool
     hasDominatedConST _ [] _ = pure False
     hasDominatedConST _ _ [] = pure False
-    hasDominatedConST (tin, tout) drs crs =
+    hasDominatedConST SingleRegion _ _ = pure True
+    hasDominatedConST (MultiRegion tin tout) drs crs =
       anyListST (\cr => do
         ci <- map (fromMaybe 0) (readIdTable tin cr)
         co <- map (fromMaybe 0) (readIdTable tout cr)
@@ -603,7 +617,7 @@ buildBorrowEnv noteCfg boundaries mod layouts reserve = do
             do_ <- map (fromMaybe 0) (readIdTable tout dr)
             pure (di > 0 && di <= ci && co <= do_)) drs) crs
 
-    initFnSlots : OptNoteLog s -> String -> (STIdTable RegionId s Nat, STIdTable RegionId s Nat) ->
+    initFnSlots : OptNoteLog s -> String -> Tour s ->
                   STBitSet s -> STBitSet s -> STBitSet s ->
                   STMap UOpId s (List RegionId) -> STTable s (List UOpNode) ->
                   STMap UOpId s Nat -> Bool -> Nat -> Nat -> List BlockArg -> ST s ()
@@ -687,16 +701,23 @@ demoteAcyclicTailCalls : BorrowEnv s -> STIdTable Nat s Nat -> STBitSet s -> STB
 demoteAcyclicTailCalls env sccOf cyclic finalBorrow protected fi meta fg =
   ifST (not (any (\n => n.op == OpTailCall) fg.nodes)) (pure fg) $ do
     callerScc <- readIdTableOr sccOf fi 0
-    vis <- newSTBitSet meta.nodeCap; dirty <- newSTVec 16; stk <- newSTVec 16
+    scratchRef <- newSTRef (the (Maybe (STSet UOpId s, STVec s UOpId, STVec s UOpId)) Nothing)
     arenaRef <- newSTRef (the (Maybe (STFnArena s)) Nothing)
-    let checkArgs : Nat -> List UOpId -> Nat -> ST s Bool
-        checkArgs _ [] _ = pure False
-        checkArgs cOff (u :: us) rem =
+    let getScratch : ST s (STSet UOpId s, STVec s UOpId, STVec s UOpId)
+        getScratch = do
+          Nothing <- readSTRef scratchRef | Just sc => pure sc
+          vis <- newSTBitSet meta.nodeCap; dirty <- newSTVec 16; stk <- newSTVec 16
+          let sc = (vis, dirty, stk)
+          writeSTRef scratchRef (Just sc)
+          pure sc
+        checkArgs : STSet UOpId s -> STVec s UOpId -> STVec s UOpId -> Nat -> List UOpId -> Nat -> ST s Bool
+        checkArgs _ _ _ _ [] _ = pure False
+        checkArgs vis dirty stk cOff (u :: us) rem =
           if rem == 0 then pure False
           else do
             isBor <- testBitST finalBorrow cOff
             bad <- ifST isBor (walkLoanRootsST env meta vis dirty stk (testBitST finalBorrow) u) (pure False)
-            ifST bad (pure True) (checkArgs (S cOff) us (minus rem 1))
+            ifST bad (pure True) (checkArgs vis dirty stk (S cOff) us (minus rem 1))
     forEachST fg.nodes (\nd => case nd.instr of
       InstTailCall callee => do
         let (cfi, _, _) = factAt env.fnSlots callee
@@ -705,7 +726,8 @@ demoteAcyclicTailCalls env sccOf cyclic finalBorrow protected fi meta fg =
         whenST (callerScc /= calleeScc && isRec && not (protected callee)) $
           whenJustST !(readSTVec env.fnMetas cfi) (\cMeta =>
             unlessST (hasUniqueSumParam cMeta.fg) $ do
-              whenST !(checkArgs cMeta.pOff nd.src cMeta.pLen) $ do
+              (vis, dirty, stk) <- getScratch
+              whenST !(checkArgs vis dirty stk cMeta.pOff nd.src cMeta.pLen) $ do
                 arena <- case !(readSTRef arenaRef) of
                   Just a => pure a
                   Nothing => do a <- loadFnArenaST fg; writeSTRef arenaRef (Just a); pure a
@@ -732,6 +754,7 @@ preparedCallsWithNotes _ noteCfg protected layouts boundaries = runST (\s => do
     nFns <- lenSTVec env.fnMetas
     cg <- computeCallGraphST mod
     hasNonTail <- newSTBitSet nFns
+    selfRec <- newSTBitSet nFns
     paramTag <- newSTArray {s} totP TagUnseen
     forwarded <- newSTTable {a = List Nat} totP
     let linkArgs : Bool -> FnBorrowMeta s -> STSet UOpId s -> STVec s UOpId -> Nat -> List BlockArg -> List UOpId -> ST s ()
@@ -770,6 +793,7 @@ preparedCallsWithNotes _ noteCfg protected layouts boundaries = runST (\s => do
       forEachST meta.fg.nodes (\nd => do
         Just ct <- pure (directCall nd) | Nothing => fixedUses env meta vis dirty nd
         let (cfi, _, _) = factAt env.fnSlots ct.callee
+        whenST (fi == cfi) (setBitST selfRec fi)
         Just callee <- readSTVec env.fnMetas cfi | Nothing => fixedUses env meta vis dirty nd
         whenST (ct.kind == DirectCall) (setBitST hasNonTail cfi)
         True <- pure (length nd.src == callee.pLen) | False => do
@@ -791,7 +815,7 @@ preparedCallsWithNotes _ noteCfg protected layouts boundaries = runST (\s => do
           multi = case part of (_ :: _ :: _) => True; _ => False
       forEachST part (\fi => do
         writeIdTable sccOf fi sid
-        isSelf <- maybe (pure False) (\m => pure (any (\n => map (.callee) (directCall n) == Just m.fg.fnId) m.fg.nodes)) !(readSTVec env.fnMetas fi)
+        isSelf <- testBitST selfRec fi
         hasNT <- testBitST hasNonTail fi
         whenST (multi || isSelf || hasNT) (setBitST cyclic fi)))
     forRangeST 0 nFns (\fi => do
