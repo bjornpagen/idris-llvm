@@ -1,3 +1,4 @@
+-- expect-stdout: Just 2\n[1, 2]\n
 module Main
 
 -- Two polymorphic functions held in records' fields, each applied where it

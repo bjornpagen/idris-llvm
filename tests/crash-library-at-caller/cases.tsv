@@ -1,0 +1,5 @@
+name	stdin	stdout	stderr	ending
+first	0 5 10\n		prog: fatal: Main.idr:29:16: no clause matched in Prelude.Num.case block in div\n	crashed no_clause_matched
+none	4 5 10\n	25\n20\n10\n		
+second	4 0 10\n	25\n	prog: fatal: Main.idr:30:16: no clause matched in Prelude.Num.case block in div\n	crashed no_clause_matched
+through	4 5 0\n	25\n20\n	prog: fatal: Main.idr:31:32: no clause matched in Prelude.Num.case block in div\n	crashed no_clause_matched

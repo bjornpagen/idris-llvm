@@ -1,3 +1,4 @@
+-- expect-stdout: 6\n6\n[6, 2]\n(4, ((1, 0.5), (2, "x")))\n
 module Main
 
 import Prelude

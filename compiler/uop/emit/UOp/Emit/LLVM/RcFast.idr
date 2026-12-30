@@ -23,21 +23,21 @@ import UOp.Emit.LLVM.Constants
 
 public export emitIsHeapCell : EmitCtx s -> LlvmVal -> SumLayoutInfo -> ST s LlvmVal
 emitIsHeapCell ctx cell si = case si.repr of
-  SLPtrNiche u n =>
-    let limit = atomLimit u n in if limit == 1
+  NullablePtr _ lim (PPBoxed _) =>
+    if lim == 1
       then emitICmp ctx "ne" cell nullPtr
-      else do ai <- emitCastInst ctx "ptrtoint" cell lI64; emitICmp ctx "uge" ai (ci64 limit)
+      else do ai <- emitCastInst ctx "ptrtoint" cell lI64; emitICmp ctx "uge" ai (ci64 lim)
   _ => pure (boolVal True)
 
 public export emitOnSumHeap : EmitCtx s -> LlvmVal -> SumLayoutInfo -> String -> ST s () -> ST s ()
 emitOnSumHeap ctx cell si tag body = case si.repr of
-  SLPtrNiche _ _ => do c <- emitIsHeapCell ctx cell si; emitIfTrue ctx c tag body
+  NullablePtr _ _ (PPBoxed _) => do c <- emitIsHeapCell ctx cell si; emitIfTrue ctx c tag body
   _ => body
 
 export
 emitOnSumHeapValue : EmitCtx s -> LlvmVal -> SumLayoutInfo -> LlvmVal -> String -> ST s LlvmVal -> ST s LlvmVal
 emitOnSumHeapValue ctx cell si ev tag fn = case si.repr of
-  SLPtrNiche _ _ => do c <- emitIsHeapCell ctx cell si; emitIfValue ctx c ev tag fn
+  NullablePtr _ _ (PPBoxed _) => do c <- emitIsHeapCell ctx cell si; emitIfValue ctx c ev tag fn
   _ => fn
 
 public export forEachManagedField : EmitCtx s -> LlvmVal -> CtorLayout -> (FieldSlot -> LlvmVal -> ST s ()) -> ST s ()
@@ -68,79 +68,43 @@ emitFrameTop ctx = declRtSym ctx.mod RtFrameTop >>= \fn => emitRuntime ctx fn []
 export emitFramePop : EmitCtx s -> Nat -> ST s ()
 emitFramePop ctx bytes = declRtSym ctx.mod RtFramePop >>= \fn => ignore (emitRuntime ctx fn [ci64 bytes])
 
--- 2. Inline Perceus RC Fast Paths & Op::Dup / Op::IsUnique / Op::Reset
+-- 2. Perceus RC Calls & Op::Dup / Op::IsUnique / Op::Reset
 
--- A count is static (0), unique (1), shared or saturated (all ones). One switch
--- names the states: a resting cell keeps its count, a unique cell can run its
--- own arm, and any other count takes the step.
-stepCount : EmitCtx s -> LlvmVal -> (tag : String) -> (step : Integer) -> (unique : Maybe (ST s ())) -> ST s LlvmVal
-stepCount ctx cell tag step unique = do
-  cnt <- loadAt ctx lI32 cell 0 4
-  stepBB <- mkBB ctx (tag ++ ".step")
-  lasts <- mapListST (\body => map (,body) (mkBB ctx (tag ++ ".last"))) (toList unique)
-  doneBB <- mkBB ctx (tag ++ ".done")
-  emitSwitch ctx cnt stepBB ([(ci32 0, doneBB), (mkConstInt 32 (-1), doneBB)] ++ map (\(bb, _) => (ci32 1, bb)) lasts)
-  forEachST ((stepBB, emitBinOp ctx "add" cnt (mkConstInt 32 step) >>= \n => storeAt ctx n cell 0 4) :: lasts) (\(bb, body) => do
-    setInsertPoint ctx bb
-    body
-    ended <- hasTerminator ctx
-    unlessST ended (emitBr ctx doneBB))
-  setInsertPoint ctx doneBB
-  pure cnt
-
-data CountCall = IncCell | UnshareCell | UniqueCell | LastCell
-
-checkedCount : EmitCtx s -> LlvmVal -> CountCall -> ST s LlvmVal
-checkedCount ctx cell op = do
-  let sym = case op of
-        IncCell     => RtIncCell
-        UnshareCell => RtUnshare
-        UniqueCell  => RtIsUnique
-        LastCell    => RtLastCell
-  fn <- declRtSym ctx.mod sym
-  emitRuntime ctx fn [cell]
+rcCall : EmitCtx s -> LlvmVal -> RtSym -> ST s LlvmVal
+rcCall ctx cell sym = declRtSym ctx.mod sym >>= \fn => emitRuntime ctx fn [cell]
 
 emitRetain : EmitCtx s -> LlvmVal -> ST s ()
-emitRetain ctx cell = ignore $
-  ifST ctx.mod.opts.checkedRuntime (checkedCount ctx cell IncCell)
-    (stepCount ctx cell "inc" 1 Nothing)
+emitRetain ctx cell = ignore (rcCall ctx cell RtIncCell)
 
 public export
 emitUnshareFast : EmitCtx s -> LlvmVal -> ST s ()
-emitUnshareFast ctx cell = ignore $
-  ifST ctx.mod.opts.checkedRuntime (checkedCount ctx cell UnshareCell)
-    (stepCount ctx cell "unsh" (-1) Nothing)
+emitUnshareFast ctx cell = ignore (rcCall ctx cell RtUnshare)
 
 public export
 emitIsUniqueFast : EmitCtx s -> LlvmVal -> ST s LlvmVal
 emitIsUniqueFast ctx cell =
-  ifST ctx.mod.opts.checkedRuntime (checkedCount ctx cell UniqueCell)
+  ifST ctx.mod.opts.checkedRuntime (rcCall ctx cell RtIsUnique)
     (do cnt <- loadAt ctx lI32 cell 0 4
         emitICmp ctx "eq" cnt (ci32 1))
 
 ||| Give up one reference and run `body` when it was the last.
 public export
 emitOnLast : EmitCtx s -> LlvmVal -> String -> ST s () -> ST s ()
-emitOnLast ctx cell tag body =
-  ifST ctx.mod.opts.checkedRuntime
-    (do dying <- checkedCount ctx cell LastCell
-        emitIfTrue ctx dying tag body)
-    (ignore (stepCount ctx cell tag (-1) (Just body)))
+emitOnLast ctx cell tag body = do
+  dying <- rcCall ctx cell RtLastCell
+  emitIfTrue ctx dying tag body
 
-||| A word with a clear low bit is the address of a heap integer.
+||| Under 0-tagged 2x TBig, a word with bit 0 set is `(ptr as i64) | 1`.
 public export
 emitOnHeapBig : EmitCtx s -> LlvmVal -> String -> (LlvmVal -> ST s ()) -> ST s ()
 emitOnHeapBig ctx word tag body = do
   low <- emitBinOp ctx "and" word (ci64 1)
-  isHeap <- emitICmp ctx "eq" low (ci64 0)
-  emitIfTrue ctx isHeap tag (emitCastInst ctx "inttoptr" word lPtr >>= body)
+  isHeap <- emitICmp ctx "ne" low (ci64 0)
+  emitIfTrue ctx isHeap tag (emitBinOp ctx "and" word (ci64Signed (-2)) >>= \raw => emitCastInst ctx "inttoptr" raw lPtr >>= body)
 
 public export
 emitIsDyingSum : EmitCtx s -> LlvmVal -> SumLayoutInfo -> ST s LlvmVal
-emitIsDyingSum ctx cell si = emitOnSumHeapValue ctx cell si (boolVal False) "sh" $
-  ifST ctx.mod.opts.checkedRuntime (checkedCount ctx cell LastCell)
-    (do cnt <- stepCount ctx cell "last" (-1) (Just (pure ()))
-        emitICmp ctx "eq" cnt (ci32 1))
+emitIsDyingSum ctx cell si = emitOnSumHeapValue ctx cell si (boolVal False) "sh" (rcCall ctx cell RtLastCell)
 
 public export
 record InlineSumOps (0 s : Type) (v : Type) where
@@ -149,7 +113,7 @@ record InlineSumOps (0 s : Type) (v : Type) where
   onField     : v -> Nat -> LlvmTy -> (v -> ST s ()) -> ST s ()
   onOpt       : v -> Ty -> (v -> ST s ()) -> ST s ()
   onInlineOpt : v -> ST s () -> ST s ()
-  onEither    : v -> LlvmTy -> (same : Bool) -> (v -> ST s ()) -> (v -> ST s ()) -> ST s ()
+  onEither    : v -> LlvmTy -> LlvmTy -> (shared : Bool) -> (w0, w1 : Bool) -> (v -> ST s ()) -> (v -> ST s ()) -> ST s ()
 
 ||| Shared inline/null-niched sum traversal reused by `Drop.dropTyAt`,
 ||| `Drop.visitCafAt`, and `RcFast.emitDup`.
@@ -159,12 +123,18 @@ walkInlineSum : {tbl : LayoutTable} -> (order : SumOrder tbl) -> PhysSumTable or
                 (want : Ty -> ST s Bool) -> (stepOpt : Ty -> v -> ST s ()) ->
                 (step : Ty -> v -> ST s ()) -> ST s () -> ST s ()
 walkInlineSum _ phys ops si val want stepOpt step onHeap = case si.repr of
-  SLNullPtrOption _ _ _ pty  => ops.onOpt val pty (stepOpt pty)
-  SLInlineProd slots _       => stepFields 0 (map snd slots)
-  SLInlineOption _ _ slots _ => ops.onInlineOpt val (stepFields 1 (map snd slots))
-  SLInlineEither t0 _ t1 _ _ => case resolvePhysTy phys t0 of
-    Left err      => ops.onErr err
-    Right (lt, _) => ops.onEither val lt (t0 == t1) (step t0) (step t1)
+  NullablePtr _ _ (PPDirect _ _ pty) => ops.onOpt val pty (stepOpt pty)
+  InlineUnion UTNone [(_, t)] _ => whenST !(want t) (step t val)
+  InlineUnion UTNone slots _ => stepFields 0 (map snd slots)
+  InlineUnion (UTOption _ _) slots _ => ops.onInlineOpt val (stepFields 1 (map snd slots))
+  InlineUnion (UTEither shared) [(_, t0), (_, t1)] _ =>
+    case (resolvePhysTy phys t0, resolvePhysTy phys t1) of
+      (Right (lt0, _), Right (lt1, _)) => do
+        w0 <- want t0
+        w1 <- want t1
+        whenST (w0 || w1) (ops.onEither val lt0 lt1 shared w0 w1 (step t0) (step t1))
+      (Left err, _) => ops.onErr err
+      (_, Left err) => ops.onErr err
   _ => onHeap
   where
     stepFields : Nat -> List Ty -> ST s ()
@@ -187,12 +157,15 @@ llvmInlineOps ctx pfx = MkInlineSumOps
     tag8 <- emitExtractValue ctx v 0 lI8
     isP <- emitICmp ctx "ne" tag8 (mkConstInt 8 0)
     emitIfTrue ctx isP (pfx ++ ".iopt") k)
-  (\v, lt, same, k0, k1 => do
-    fv <- emitExtractValue ctx v 1 lt
-    ifST same (k0 fv) $ do
-      tag8 <- emitExtractValue ctx v 0 lI8
-      is0 <- emitICmp ctx "eq" tag8 (mkConstInt 8 0)
-      emitIfElse ctx is0 (pfx ++ ".eith") (k0 fv) (k1 fv))
+  (\v, lt0, lt1, shared, w0, w1, k0, k1 => do
+    tag8 <- emitExtractValue ctx v 0 lI8
+    is0 <- emitICmp ctx "eq" tag8 (mkConstInt 8 0)
+    ifST (shared && w0 && w1)
+      (do fv <- emitExtractValue ctx v 1 lt0
+          emitIfElse ctx is0 (pfx ++ ".eith") (k0 fv) (k1 fv))
+      (emitIfElse ctx is0 (pfx ++ ".eith")
+         (whenST w0 (emitExtractValue ctx v 1 lt0 >>= k0))
+         (whenST w1 (emitExtractValue ctx v (if shared then 1 else 2) lt1 >>= k1))))
 
 public export
 emitInlineSum : EmitCtx s -> String -> SumLayoutInfo -> LlvmVal ->
@@ -265,9 +238,9 @@ emitIsUnique ctx val (TSum sid) =
     Nothing => failEmitVal ctx (ErrOpenType (TSum sid))
 emitIsUnique ctx val TBig = do
   low <- emitBinOp ctx "and" val (ci64 1)
-  isHeap <- emitICmp ctx "eq" low (ci64 0)
+  isHeap <- emitICmp ctx "ne" low (ci64 0)
   emitIfElseValue ctx isHeap "uniq.big"
-    (emitCastInst ctx "inttoptr" val lPtr >>= emitIsUniqueFast ctx)
+    (emitBinOp ctx "and" val (ci64Signed (-2)) >>= \raw => emitCastInst ctx "inttoptr" raw lPtr >>= emitIsUniqueFast ctx)
     (pure (boolVal False))
 emitIsUnique ctx val TStr          = emitIsUniqueFast ctx val
 emitIsUnique ctx val TBuffer       = emitIsUniqueFast ctx val

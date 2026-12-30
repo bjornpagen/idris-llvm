@@ -22,7 +22,7 @@ import UOp.ExtSym
 import UOp.Op
 import public UOp.Pass.STTables
 import UOp.Props
-import UOp.Typed
+import UOp.Literal
 import UOp.Types
 
 %hide Prelude.(>>)
@@ -469,16 +469,17 @@ packGraphST fg ns rs = rebuildST fg (relocate ns.ranks) (relocate rs.ranks) ns.n
 record Rank (space : IdSpace) (0 rows : List a) where
   constructor SourceOrdinal
   name : Id space
+  0 idx : Nat
   0 row : a
   0 rest : List a
-  0 here : SuffixAt rows name.ordinal (row :: rest)
+  0 here : SuffixAt rows idx (row :: rest)
 
 sourceRanks : (key : a -> Id space) -> (rows : List a) -> Id space -> ST s (Maybe (Id space))
-sourceRanks key rows = let table = number emptyBound rows Start SM.empty in \u => pure (map (.name) (SM.lookup u table)) where
-  number : (end : Bound space) -> (xs : List a) -> (0 at : SuffixAt rows end.size xs) ->
+sourceRanks key rows = let table = number 0 emptyBound rows Start SM.empty in \u => pure (map (.name) (SM.lookup u table)) where
+  number : (0 i : Nat) -> (end : Bound space) -> (xs : List a) -> (0 at : SuffixAt rows i xs) ->
            SM.SortedMap (Id space) (Rank space rows) -> SM.SortedMap (Id space) (Rank space rows)
-  number _ [] _ m = m
-  number end (x :: xs) at m = number (snd (allot end)) xs (Next at) (SM.insert (key x) (SourceOrdinal (fst (allot end)) x xs at) m)
+  number _ _ [] _ m = m
+  number i end (x :: xs) at m = number (S i) (snd (allot end)) xs (Next at) (SM.insert (key x) (SourceOrdinal (fst (allot end)) i x xs at) m)
 
 export packedSource : FnGraph -> Bool
 packedSource g =
@@ -490,15 +491,15 @@ packSourceST fg = let ds = definitionsOf fg in rebuildST fg (sourceRanks defId d
 
 public export isDense : FnGraph -> Bool
 isDense fg = go 0 fg.nodes where
-  isDenseR : Nat -> Nat -> List RegionNode -> Bool
-  isDenseR i _ [] = fg.root.ordinal < i
-  isDenseR i j (r :: rs) = r.rgnId.ordinal == i && args j r.args where
-    args : Nat -> List BlockArg -> Bool
-    args k [] = isDenseR (S i) k rs
-    args k (a :: as) = a.argId.ordinal == k && args (S k) as
-  go : Nat -> List UOpNode -> Bool
+  isDenseR : Bits32 -> Bits32 -> List RegionNode -> Bool
+  isDenseR i _ [] = fg.root.raw < i
+  isDenseR i j (r :: rs) = r.rgnId.raw == i && args j r.args where
+    args : Bits32 -> List BlockArg -> Bool
+    args k [] = isDenseR (i + 1) k rs
+    args k (a :: as) = a.argId.raw == k && args (k + 1) as
+  go : Bits32 -> List UOpNode -> Bool
   go i [] = isDenseR 0 i fg.regions
-  go i (n :: ns) = n.nodeId.ordinal == i && go (S i) ns
+  go i (n :: ns) = n.nodeId.raw == i && go (i + 1) ns
 
 export relocateIdsST : STIdTable UOpId s Nat -> List UOpId -> ST s (Either UOpId (List UOpId))
 relocateIdsST _ [] = pure (Right [])
@@ -576,64 +577,3 @@ discardableST bound roots dependencies = do
     pure deps)
     | Left _ => pure False
   readSTRef safe
-
-liveFnsST : (a -> FnGraph) -> Bound Functions -> List FnId -> STMap FnId s a -> ST s (Either FnId (VisitedView FnId s))
-liveFnsST graph cap seeds table =
-  visitOnceCheckedST cap (filter (within cap) seeds) (\fn => case !(lookupST table fn) of
-    Nothing => pure []
-    Just f => do
-      ns <- newSTVec 4
-      targetsST (graph f).nodes (\callee => whenST (within cap callee) (ignore (pushSTVec ns callee)))
-      toListSTVec ns)
-
-export reachableST : (a -> FnGraph) -> Bound Functions -> List FnId -> List FnId -> STMap FnId s a -> ST s (List a)
-reachableST graph cap seeds order table = do
-  Right live <- liveFnsST graph cap seeds table | Left _ => pure []
-  map reverse $ foldListST (\k, fn => ifST !(memberVisited live fn) (pure (maybe k (:: k) !(lookupST table fn))) (pure k)) [] order
-
-public export
-data FnPartition : (0 input, kept : List FnGraph) -> (0 retired : List FnId) -> Type where
-  FPNil    : FnPartition [] [] []
-  FPKeep   : (0 f : FnGraph) -> FnPartition fs ks rs -> FnPartition (f :: fs) (f :: ks) rs
-  FPRetire : (0 f : FnGraph) -> FnPartition fs ks rs -> FnPartition (f :: fs) ks (f.fnId :: rs)
-
-0 fnPartRevOnto : FnPartition xs ks rs -> FnPartition ys ksAcc rsAcc ->
-                  FnPartition (reverseOnto ys xs) (reverseOnto ksAcc ks) (reverseOnto rsAcc rs)
-fnPartRevOnto FPNil pAcc = pAcc
-fnPartRevOnto (FPKeep f rest) pAcc = fnPartRevOnto rest (FPKeep f pAcc)
-fnPartRevOnto (FPRetire f rest) pAcc = fnPartRevOnto rest (FPRetire f pAcc)
-
-export 0 fnPartAllKeep : (0 fs : List FnGraph) -> FnPartition fs fs []
-fnPartAllKeep [] = FPNil
-fnPartAllKeep (f :: fs) = FPKeep f (fnPartAllKeep fs)
-
-public export
-record DetachedPartition (0 input : List FnGraph) where
-  constructor MkDetachedPartition
-  kept    : List FnGraph
-  retired : List FnId
-  delta   : DeltaRow input kept
-  0 part  : FnPartition input kept retired
-
-export
-retireDetachedPartitionWith : (isPrivate : FnId -> Bool) -> (candidate : FnId -> Bool) -> (m : UIRModule) -> DetachedPartition m.fns
-retireDetachedPartitionWith isPrivate candidate m = runST (\s => do
-  let seeds = map (.fnId) (filter (\f => not (candidate f.fnId && isPrivate f.fnId)) m.fns)
-  table <- indexFnsST {s} m
-  Right live <- liveFnsST id m.nextFn seeds table
-    | Left _ => pure (MkDetachedPartition m.fns [] (identityDelta m.fns) (fnPartAllKeep m.fns))
-  go live m.fns [] [] [] FPNil Refl (\_, d => d))
-  where
-    go : VisitedView FnId s -> (rem : List FnGraph) -> (0 doneRev : List FnGraph) ->
-         (keptRev : List FnGraph) -> (retRev : List FnId) -> (0 pRev : FnPartition doneRev keptRev retRev) ->
-         (0 eqRev : reverseOnto doneRev rem = reverse m.fns) ->
-         (resume : (ks : List FnGraph) -> DeltaRow rem ks -> DeltaRow m.fns (reverseOnto ks keptRev)) ->
-         ST s (DetachedPartition m.fns)
-    go _ [] doneRev keptRev retRev pRev eqRev resume =
-      pure (MkDetachedPartition (reverse keptRev) (reverse retRev) (resume [] DeltaNil)
-              (replace {p = \xs => FnPartition xs (reverse keptRev) (reverse retRev)}
-                       (trans (cong reverse eqRev) (reverseInvolutive m.fns)) (fnPartRevOnto pRev FPNil)))
-    go live (f :: fs) doneRev keptRev retRev pRev eqRev resume = do
-      True <- memberVisited live f.fnId
-        | False => go live fs (f :: doneRev) keptRev (f.fnId :: retRev) (FPRetire f pRev) eqRev (\ks, d => resume ks (DeltaDrop d))
-      go live fs (f :: doneRev) (f :: keptRev) retRev (FPKeep f pRev) eqRev (\ks, d => resume (f :: ks) (DeltaKeep d))

@@ -1,3 +1,5 @@
+-- stdin: 3\n
+-- expect-stdout: [7, 1, 1, 1]\n
 module Main
 
 -- A case block takes its function's whole environment and then its

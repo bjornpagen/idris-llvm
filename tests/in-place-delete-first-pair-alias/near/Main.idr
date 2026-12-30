@@ -1,3 +1,6 @@
+-- case: 1	1\n	2021\n
+-- case: 3	3\n	1821\n
+-- case: 9	9\n	2121\n
 module Main
 
 import Prelude

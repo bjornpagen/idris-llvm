@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import { load } from "@idris-llvm/idris2ts"
-import { loader } from "../dist/host.js"
+import { loader } from "../dist/browser.js"
 import { register } from "@idris-llvm/idris2ts/register"
 import { build, fixture, isolated, pkg, run, tsc } from "./project.mjs"
 

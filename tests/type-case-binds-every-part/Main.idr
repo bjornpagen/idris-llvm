@@ -1,3 +1,4 @@
+-- expect-stdout: 1\n2\n1\n2\n1\n2\n2\n1\n
 module Main
 
 -- A type taken at quantity many is known to its instance in every part, so

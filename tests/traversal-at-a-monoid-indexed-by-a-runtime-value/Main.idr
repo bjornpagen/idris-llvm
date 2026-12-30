@@ -1,3 +1,5 @@
+-- case: empty		[]\n
+-- case: three	abc\n	[97, 98, 99]\n
 module Main
 
 -- A traversal whose applicative is `Const` at a monoid whose type is

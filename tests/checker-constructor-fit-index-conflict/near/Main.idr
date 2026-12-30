@@ -1,3 +1,4 @@
+-- expect-stdout: 3\n
 module Main
 
 -- The refused program at the index no constructor builds.

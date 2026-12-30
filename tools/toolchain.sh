@@ -171,12 +171,12 @@ llvm_stage2_current() {
 
 # Build outputs consumed by the self-host and the developer commands.
 dev_prefix=$root/build/dev
-# The sysroot programs link against: GMP, beside the system's C library.
+# Host sysroot (C library headers/libs; GMP is used only by host C++ property test oracles, never linked into shipped binaries).
 sysroot=$toolchain/sysroot
 cmake=$toolchain/cmake/bin/cmake
 # The hosted compiler seeds the build. Applications use the last
 # complete self-host, including its own prefix and Rust archives.
-runtime_inputs="libidris_rt.a libidris_rt_checked.a idris_rt.thin.o reactor-stack rust-target wasm64-unknown-unknown/libidris_rt.a runtime-manifest.sha256"
+runtime_inputs="libidris_rt.a libidris_rt_checked.a idris_rt.thin.o idris_rt.r2i reactor-stack rust-target wasm64-unknown-unknown/libidris_rt.a wasm64-unknown-unknown/idris_rt.r2i runtime-manifest.sha256"
 
 compiler_plan() {
   { read -r compiler compiler_main compiler_packages && ! read -r extra; } < "$1/plan" &&

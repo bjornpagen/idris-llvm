@@ -1,3 +1,5 @@
+-- stdin:
+-- expect-stdout: prefix:True\nprefix:False\nfacts:2\nrec:True\n
 module Main
 
 -- Exercises:

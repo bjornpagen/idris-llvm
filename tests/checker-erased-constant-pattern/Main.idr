@@ -1,3 +1,4 @@
+-- expect-stdout: 2\n
 module Main
 
 -- A definition at quantity 0 whose clauses write a constant or a type on an

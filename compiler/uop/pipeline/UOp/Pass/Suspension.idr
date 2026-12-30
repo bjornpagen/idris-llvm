@@ -15,13 +15,15 @@ import UOp.Props
 import UOp.Pass.Graph
 import UOp.Arena
 import UOp.ExtSym
+import UOp.Literal
+import UOp.Module
 import UOp.Op
 import UOp.Pass.Defunc
 import UOp.Pass.Defunc.Collect
 import UOp.Pass.Defunc.Lift
+import UOp.Pass.Rewrite.Rules
 import UOp.Pass.STTables
 import UOp.TargetProofs
-import UOp.Typed
 import UOp.Types
 
 %hide Prelude.(>>)
@@ -55,11 +57,8 @@ blocksSharing whenRun fg = anyList blocks fg.nodes
       InstLoad => True
       InstExtCall (BuiltinCall bs) =>
         not (canEliminate (builtinExtSym bs).effects) || elem bs (the (List BuiltinSym)
-          [ SymHandleFileTimeAtimeSec, SymHandleFileTimeAtimeNsec
-          , SymHandleFileTimeMtimeSec, SymHandleFileTimeMtimeNsec
-          , SymHandleFileTimeCtimeSec, SymHandleFileTimeCtimeNsec
-          , SymHandleHoldsString, SymStrFreeze
-          , SymStrPutS, SymStrPutC, SymStrPutI, SymStrPutU, SymStrPutD, SymStrPutB ])
+          [ SymStrFreeze, SymStrPutS, SymStrPutC, SymStrPutI, SymStrPutU, SymStrPutD, SymStrPutB ])
+      InstExtCall (RustCall nm) => not (isPureSealedRuntime nm)
       _ => nodeMustKeep nd
 
 record Registry (0 s : Type) where

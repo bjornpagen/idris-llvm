@@ -1,3 +1,5 @@
+-- case: empty-line	\n	0\n
+-- case: three-letters	abc\n	4\n
 module Main
 
 -- An array of numerals as a type's index: `Within xs` is indexed by the

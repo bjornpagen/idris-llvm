@@ -1,0 +1,11 @@
+name	stdin	stdout	stderr	ending
+below-one	1\n3\n	0\n		
+half-down	-7\n2\n	-3\n		
+half-up	7\n2\n	3\n		
+infinity	1\n0\n		prog: fatal: Prog.idr:8:15: cast of a non-finite Double\n	crashed non_finite_cast
+least	-9223372036854775808\n1\n	-9223372036854775808\n		
+minus-half	-0.5\n1\n	0\n		
+minus-infinity	-1\n0\n		prog: fatal: Prog.idr:8:15: cast of a non-finite Double\n	crashed non_finite_cast
+nan	0\n0\n		prog: fatal: Prog.idr:8:15: cast of a non-finite Double\n	crashed non_finite_cast
+ten-19	10000000000000000000\n1\n	-8446744073709551616\n		
+two-63	9223372036854775808\n1\n	-9223372036854775808\n		

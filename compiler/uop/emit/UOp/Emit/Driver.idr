@@ -10,7 +10,6 @@ import Control.WellFounded
 import UOp.Pass.STTables
 import Data.Buffer
 import Data.DPair
-import Hash.KT128
 import Idris.Snapshot
 import Data.List
 import Data.Maybe
@@ -39,7 +38,7 @@ import UOp.Op
 import UOp.Pass.Layout
 import UOp.Rust
 import public UOp.TargetProofs
-import UOp.Typed
+import UOp.Literal
 import UOp.Types
 
 %default total
@@ -73,7 +72,7 @@ linkFlagsForTarget tp request =
   let triple = "--target=" ++ targetTriple tp.targetId in
   case (hwBackend tp.hw, request) of
     (BackendWasm64, Nothing) => Right (triple ++ " -nostdlib -Wl,--no-entry -Wl,--export-memory")
-    (BackendCpu, Just n) => Right (unwords (triple :: thinLtoFlags "3" ++ ["-fuse-ld=lld", "-Wl,--threads=" ++ show (requestedProcesses n)] ++ executableLayoutArgs tp))
+    (BackendCpu, Just n) => Right (unwords (triple :: thinLtoFlags "2" ++ ["-fuse-ld=lld", "-Wl,--threads=" ++ show (requestedProcesses n)] ++ executableLayoutArgs tp))
     (BackendCpu, Nothing) => Left NoLinkBudget
     _ => Left NoLinkFlags
 
@@ -119,11 +118,11 @@ dumpLayoutTable lt = fastConcat $
       ++ " size=" ++ show (ctorTotalBytes cl) ++ "B align=" ++ show (ctorAlign cl)
       ++ " dmpPtrs=" ++ show (ctorPtrFieldCount cl) ++ "\n") :: map dumpSlot (ctorFields cl)
     reprCounts : SumRepr -> (Nat, Nat)
-    reprCounts (SLPureEnum n) = (0, n)
-    reprCounts (SLNullPtrOption _ _ _ _) = (0, 1)
-    reprCounts (SLScalarNiche _ _ _ _ _ _) = (0, 1)
-    reprCounts (SLInlineOption _ _ _ _) = (0, 1)
-    reprCounts (SLPtrNiche u n) = (u, n)
+    reprCounts (ScalarBits _ (SDEnum n)) = (0, n)
+    reprCounts (NullablePtr _ _ (PPDirect _ _ _)) = (0, 1)
+    reprCounts (ScalarBits _ (SDNiche _ _ _ _ _)) = (0, 1)
+    reprCounts (InlineUnion (UTOption _ _) _ _) = (0, 1)
+    reprCounts (NullablePtr atom lim (PPBoxed u)) = (if u == 0 then 1 else 0, lim)
     reprCounts _ = (0, 0)
     dumpSum : SumLayoutInfo -> String
     dumpSum si = let (u, n) = reprCounts si.repr in fastConcat $
@@ -212,7 +211,7 @@ emptyRawCli = MkRawCli Nothing Nothing ByTarget Nothing Nothing
 public export
 usageText : String
 usageText = fastUnlines
-  [ "Usage: idris-llvm [options] <input.idr|input.lidr>", "", "Options:"
+  [ "Usage: idris-llvm [options] <input.idr>", "", "Options:"
   , "  --check, -c                   Check the source without lowering"
   , "  --interface                   Read a draft from stdin and write IDRC"
   , "  --library                     Lower public operations for Wasm64"
@@ -289,7 +288,7 @@ parseCli args = go args emptyRawCli
           Just SelectCheck => inspect CheckDraft
           Just SelectInterface => inspect DescribeAPI
           Just SelectLibrary => sourceAction PublicLibrary r cli
-          Nothing => if isSuffixOf ".idr" inp || isSuffixOf ".lidr" inp then sourceAction MainProgram r cli else Left RequestSource
+          Nothing => if isSuffixOf ".idr" inp then sourceAction MainProgram r cli else Left RequestSource
 
     finish : RawCli -> Either UsageError CliAction
     finish r = case (r.query, r.inputPath, r.selection) of
@@ -405,11 +404,13 @@ record Environment where
   profile : TargetProfile
   tools : ToolchainPaths
   cache : Maybe FileName
+  runtimePkg : Maybe RustPackage
   bindings : Maybe NativeBindings
   budget : Maybe ProcessBudget
 
-(.imports) : Environment -> List RustPackage
-(.imports) env = maybe [] (.providers) env.bindings
+namespace Environment
+  (.imports) : Environment -> List RustPackage
+  (.imports) env = maybe [] (\p => [p]) env.runtimePkg ++ maybe [] (.providers) env.bindings
 
 externalOptSummary : Environment -> String
 externalOptSummary env =
@@ -421,7 +422,7 @@ externalOptSummary env =
         EmitAsm => [o3 | opt] ++ [llc]
         EmitObj => [o3 | opt] ++ [llc]
         EmitExe => if hwBackend env.profile.hw == BackendWasm64 then [o3 | opt] ++ [llc, "wasm-ld-gc-strip"]
-                   else if env.cli.enableLto then ["opt-thinlto-bc", if opt then "lld-thinlto-O3" else "lld-thinlto-O0", "lld-gc-sections"]
+                   else if env.cli.enableLto then ["opt-thinlto-bc", if opt then "lld-thinlto-O2" else "lld-thinlto-O0", "lld-gc-sections"]
                    else [o3 | opt] ++ [llc, "lld-gc-sections"]
         _ => []
   in case ps of
@@ -482,17 +483,21 @@ export
 (.leaves) (Admitted _ leaves _) = leaves
 
 export
+(.imports) : BuildInputs -> List RustPackage
+(.imports) (Admitted env _ _) = env.imports
+
+export
 (.bindings) : BuildInputs -> Maybe NativeBindings
 (.bindings) (Admitted env _ _) = env.bindings
 
 export
 namedOutput : String -> BuildInputs -> BuildInputs
-namedOutput out (Admitted (Located cli cfg tp tc cache native budget) leaves exact) =
-  Admitted (Located ({ outputPath := out } cli) cfg tp tc cache native budget) leaves exact
+namedOutput out (Admitted (Located cli cfg tp tc cache rtPkg native budget) leaves exact) =
+  Admitted (Located ({ outputPath := out } cli) cfg tp tc cache rtPkg native budget) leaves exact
 
 baseName : String -> String
 baseName "-" = "a.out"
-baseName p = case pack (reverse (fst (break (== '/') (reverse (unpack p))))) of
+baseName p = case lastSegment p of
   "" => "a.out"
   name => name
 
@@ -579,7 +584,7 @@ linkCommand work opts budget mode rustArchives rtLinks =
   let tc = opts.env.tools
       tp = opts.env.profile
       dir = opts.dir
-      ltoLvl = if opts.env.cli.optimize then "3" else "0"
+      ltoLvl = if opts.env.cli.optimize then "2" else "0"
       linkFlags = case mode of
         Direct => []
         ThinLto mCache objs =>
@@ -696,14 +701,13 @@ stageRuntime : Environment -> String -> Build RuntimeLink
 stageRuntime env dir = do
   let rt = \f => env.tools.runtimeDir ++ "/" ++ f
       lib = if env.cli.checkedRuntime then "libidris_rt_checked.a" else "libidris_rt.a"
-      gmp = env.tools.gmpArchive
-  for_ [rt lib, gmp] $ \p => unless !(exists p) (throwE (MissingArtifact p))
+  unless !(exists (rt lib)) (throwE (MissingArtifact (rt lib)))
   manifestText <- readRuntimeManifest env
   (archive, _) <- stageManifestFile env manifestText (dir ++ "/" ++ lib) lib
   if not env.cli.checkedRuntime && env.cli.enableLto then do
     thin <- stageManifestFile env manifestText (dir ++ "/idris_rt.thin.o") "idris_rt.thin.o"
-    pure (Linking (Just thin) [archive, gmp])
-   else pure (Linking Nothing [archive, gmp])
+    pure (Linking (Just thin) [archive])
+   else pure (Linking Nothing [archive])
 
 stageWasmRuntime : Environment -> String -> Build String
 stageWasmRuntime env dir = do
@@ -718,8 +722,8 @@ stageRustArchives : Environment -> String -> Build (List String)
 stageRustArchives env dir = case env.bindings of
   Nothing => pure []
   Just nb => do
-    unless (length env.imports == length nb.archiveDigests) (throwE BadRustReceipt)
-    go 0 (zip env.imports nb.archiveDigests)
+    unless (length nb.providers == length nb.archiveDigests) (throwE BadRustReceipt)
+    go 0 (zip nb.providers nb.archiveDigests)
   where
     go : Nat -> List (RustPackage, (String, String)) -> Build (List String)
     go _ [] = pure []
@@ -765,8 +769,7 @@ objectMeasurements owner (Just receiptDir) path fresh names = do
             n = stringByteLength payload
         Just buf <- newBuffer n | Nothing => throwE (NoSpace n)
         liftIO (setString buf 0 payload)
-        sl <- wholeBuffer buf
-        (_, d) <- liftIO (kt128Digest (\h => update h sl))
+        Right (_, d) <- liftIO (hashBufferSlice buf 0 n) | Left err => throwE (FileFailed (ReadFrames path) err)
         pure d
   case sizesFor fresh names of
     Right text => do
@@ -1070,7 +1073,7 @@ runQuery query spec = do
     QueryTargetTriple => putStrLn (targetTriple tp.targetId)
     QueryLinkFlags request => do
       flags <- liftEither (linkFlagsForTarget tp request)
-      putStrLn (flags ++ if hwBackend tp.hw == BackendWasm64 then "" else " " ++ tc.gmpArchive)
+      putStrLn flags
     QueryHelp => putStr usageText
 
 stripSlash : String -> String
@@ -1117,8 +1120,18 @@ loadInputs (Command cli) cfg = do
           _ => ProfileOnly
         _ => InstalledRuntime
   tp <- resolveTarget tc use cli.targetSpec
+  rtPkg <- case hwBackend tp.hw of
+    BackendCpu => do
+      let path = tc.runtimeDir ++ "/idris_rt.r2i"
+      bs <- bufferData' !(readArtifact path Nothing)
+      Just <$> liftEither (mapFst BadRustPackage (decodeRustPackage tp.hw tc.runtimeDir bs))
+    BackendWasm64 => do
+      let path = tc.runtimeDir ++ "/wasm64-unknown-unknown/idris_rt.r2i"
+      bs <- bufferData' !(readArtifact path Nothing)
+      Just <$> liftEither (mapFst BadRustPackage (decodeRustPackage tp.hw tc.runtimeDir bs))
+    _ => pure Nothing
   native <- if isNil cli.rustPackages then pure Nothing else Just <$> loadRust tp.hw tc cli.rustPackages
-  bind (Located cli cfg tp tc (resolveLtoCacheDir cli.ltoCache) native budget)
+  bind (Located cli cfg tp tc (resolveLtoCacheDir cli.ltoCache) rtPkg native budget)
   where
     bind : Environment -> Build BuildInputs
     bind env with (rustLeaves env.imports) proof checked

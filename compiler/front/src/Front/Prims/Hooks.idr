@@ -1,7 +1,9 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Single-source zero-`show` structured classifier for known control forms,
-||| DecEq fast paths, external runtime hooks, and strict-subset refusals.
+||| polymorphic UOp memory/array/ref/Fin/DecEq/FastFold hooks, and strict-subset refusals.
+||| All OS/POSIX/File/Dir/Env/Term/Clock/Pipe/Handle/Info/KT128/Buffer-IO/String-search
+||| runtime bindings live directly in sealed `idris_rt.r2i` (R2I v6).
 module Front.Prims.Hooks
 
 import Core.Name
@@ -13,21 +15,21 @@ import Front.Diag
 import Front.Prims.Types
 import UOp.Bits
 import UOp.ExtSym
+import UOp.Literal
 import UOp.Op
-import UOp.Typed
 import UOp.Types
 
 %default total
 
 public export
 data StrNatHook
-  = StrFastConcat | StrFastPack | StrFastUnpack
-  | StrIsPrefixOf | StrIsSuffixOf | StrUnlines | StrJoinBy | StrCharAt | NatCmp
+  = StrFastConcat | StrFastPack | StrFastUnpack | StrUnlines | StrJoinBy | NatCmp
 
 public export
 strNatArity : StrNatHook -> Nat
-strNatArity StrIsPrefixOf = 2; strNatArity StrIsSuffixOf = 2; strNatArity StrJoinBy = 2
-strNatArity StrCharAt = 2; strNatArity NatCmp = 2; strNatArity _ = 1
+strNatArity StrJoinBy = 2
+strNatArity NatCmp    = 2
+strNatArity _         = 1
 
 public export
 data FinHook = FinToBig | FinWeaken Nat | FinLast | FinShift | FinFromNat | FinNatToFin | FinStrengthen
@@ -52,15 +54,13 @@ data DecEqKind = DecEqCore | DecEqStd | DecEqFin | FastArrIdx1D
 public export
 data FastFoldKind = FastConcat | FastConcatMap | FastFoldMap
 
-||| Recognized runtime external primitives vs trust-gated and refused names.
-||| Simple fixed-arity hooks carry their `Front.Builder.HookOp` directly.
+||| Recognized compiler-core hooks vs trust-gated and refused names.
 public export
 data ExternalHook
-  = HookDirectRt PlainSym | HookPureRt PlainSym
-  | HookSimple HookOp (List Ty) Bool Bool
+  = HookSimple HookOp (List Ty) Bool Bool
   | HookElemIO ElemHook
   | HookExit | HookStrNat StrNatHook | HookFin FinHook
-  | HookHandleNull | HookHandleNullTyped | HookHandleIdentityTyped | HookHandleGetString | HookHandleFree
+  | HookHandleTyped Bool
   | HookRefuse RefusalKind String String String | HookDeprecated String
 
 ||| Closed boundary classification of any recognized Idris function `Name`.
@@ -79,17 +79,16 @@ refuseSig  = HookRefuse RefSignal "signal primitive " " is not supported" "remov
 
 hk : ExternalHook -> Maybe KnownFn
 hk = Just . FnHook
+
 ctrl : KnownControl -> Maybe KnownFn
 ctrl = Just . FnControl
-rt : (bs : BuiltinSym) -> {auto 0 nonService : isServiceSym bs = False} -> Maybe KnownFn
-rt bs {nonService} = hk (HookDirectRt (MkPlainSym bs nonService))
-pureRt : (bs : BuiltinSym) -> {auto 0 nonService : isServiceSym bs = False} -> Maybe KnownFn
-pureRt bs {nonService} = hk (HookPureRt (MkPlainSym bs nonService))
 
 simple : HookOp -> List Ty -> Bool -> Bool -> Maybe KnownFn
 simple op tys isIO useCrash = hk (HookSimple op tys isIO useCrash)
+
 bufIO : HookOp -> List Ty -> Maybe KnownFn
 bufIO op tys = simple op tys True True
+
 pureOp : HookOp -> List Ty -> Maybe KnownFn
 pureOp op tys = simple op tys False False
 
@@ -102,12 +101,8 @@ bufScalarOf "Int64"  = Just (BSInt W64);  bufScalarOf "Int"    = Just BSIntNativ
 bufScalarOf "Double" = Just BSDouble;     bufScalarOf _        = Nothing
 
 classifyBufLeaf : String -> Maybe KnownFn
-classifyBufLeaf "stringByteLength" = pureOp (OpBuiltin (plainSym SymStrBytesLength)) [TStr]
 classifyBufLeaf "prim__bufferSize" = simple OpExtent [TBuffer] False True
 classifyBufLeaf "prim__newBuffer"  = bufIO OpBufNew [ti64]
-classifyBufLeaf "prim__copyData"   = bufIO OpBufCopy [TBuffer, ti64, ti64, TBuffer, ti64]
-classifyBufLeaf "prim__setString"  = bufIO OpBufSetString [TBuffer, ti64, TStr]
-classifyBufLeaf "prim__getString"  = bufIO OpBufGetString [TBuffer, ti64, ti64]
 classifyBufLeaf "getByte"          = hk (HookDeprecated "getBits8")
 classifyBufLeaf "setByte"          = hk (HookDeprecated "setBits8")
 classifyBufLeaf s =
@@ -116,39 +111,6 @@ classifyBufLeaf s =
   else if isPrefixOf "prim__set" s then
     bufScalarOf (substr 9 (length s) s) >>= \k => bufIO (OpBufSet k) [TBuffer, ti64, bufScalarTy k]
   else Nothing
-
-classifySysFile : String -> String -> Maybe KnownFn
-classifySysFile "Handle"      s = case s of "prim__open" => rt SymIoFileOpen; "prim__close" => rt SymIoFileClose; _ => Nothing
-classifySysFile "Error"       s = case s of "prim__error" => rt SymIoFileError; "prim__fileErrno" => rt SymIoFileErrno; _ => Nothing
-classifySysFile "Permissions" s = if s == "prim__chmod" then rt SymIoFileChmod else Nothing
-classifySysFile "Process"     s = case s of
-  "prim__flush" => rt SymIoFileFlush
-  "prim__popen" => rt SymIoPipeOpen
-  "prim__pclose" => rt SymIoPipeClose
-  "prim__popen2" => hk refuseProc
-  _ => Nothing
-classifySysFile "Virtual"     s = case s of
-  "prim__stdin"  => pureOp (OpConst (CBits W64 Signed 0)) []
-  "prim__stdout" => pureOp (OpConst (CBits W64 Signed 1)) []
-  "prim__stderr" => pureOp (OpConst (CBits W64 Signed 2)) []
-  _ => Nothing
-classifySysFile "Buffer"      s = case s of
-  "prim__readBufferData"  => bufIO (OpBufFileIO (plainSym SymIoReadBytes)) [ti64, TBuffer, ti64, ti64]
-  "prim__writeBufferData" => bufIO (OpBufFileIO (plainSym SymIoWriteBytes)) [ti64, TBuffer, ti64, ti64]
-  _ => Nothing
-classifySysFile "ReadWrite"   s = case s of
-  "prim__readLine"   => rt SymIoFileReadLine;  "prim__readChars" => rt SymIoFileReadChars
-  "prim__readChar"   => rt SymIoFileReadChar;  "prim__writeLine" => rt SymIoFileWriteLine
-  "prim__eof"        => rt SymIoEof;           "prim__seekLine"  => rt SymIoFileSeekLine
-  "prim__removeFile" => rt SymIoFileRemove;    _ => Nothing
-classifySysFile "Meta"        s = case s of
-  "prim__fileSize"  => rt SymIoFileSize;  "prim__fPoll"    => rt SymIoFilePoll
-  "prim__fileIsTTY" => rt SymIoFileIsTty; "prim__fileTime" => rt SymIoFileTime
-  "prim__filetimeAccessTimeSec"   => rt SymHandleFileTimeAtimeSec; "prim__filetimeAccessTimeNsec"   => rt SymHandleFileTimeAtimeNsec
-  "prim__filetimeModifiedTimeSec" => rt SymHandleFileTimeMtimeSec; "prim__filetimeModifiedTimeNsec" => rt SymHandleFileTimeMtimeNsec
-  "prim__filetimeStatusTimeSec"   => rt SymHandleFileTimeCtimeSec; "prim__filetimeStatusTimeNsec"   => rt SymHandleFileTimeCtimeNsec
-  _ => Nothing
-classifySysFile _ _ = Nothing
 
 classifyExact : List Ident -> Ident -> Maybe KnownFn
 classifyExact [] leaf = if leaf.text == "prim__believe_me" then Just FnCoercion else Nothing
@@ -160,21 +122,16 @@ classifyExact [a] leaf =
     "fromPrim" => ctrl CtrlFromPrim; "toPrim" => ctrl CtrlToPrim
     "io_pure" => ctrl CtrlIOPure; "prim__io_pure" => ctrl CtrlIOPure
     "io_bind" => ctrl CtrlIOBind; "prim__io_bind" => ctrl CtrlIOBind
-    "prim__getNullAnyPtr" => pureOp (OpConst (CBits W64 Signed (-1))) []; "prim__nullAnyPtr" => hk HookHandleNull
-    "prim__nullPtr" => hk HookHandleNullTyped; "prim__forgetPtr" => hk HookHandleIdentityTyped
-    "prim__castPtr" => hk HookHandleIdentityTyped; "unsafePerformIO" => Just FnUnsafePerformIO
+    "prim__getNullAnyPtr" => pureOp (OpConst (CBits W64 Signed (-1))) []
+    "prim__nullAnyPtr" => pureOp OpIsNullHandle [ti64]
+    "prim__nullPtr" => hk (HookHandleTyped True)
+    "prim__forgetPtr" => hk (HookHandleTyped False); "prim__castPtr" => hk (HookHandleTyped False)
+    "unsafePerformIO" => Just FnUnsafePerformIO
     "unsafeCreateWorld"  => hk (HookRefuse RefLibrary "PrimIO.unsafeCreateWorld is forbidden in the strict subset" "" "do not forge %World tokens")
     "unsafeDestroyWorld" => hk (HookRefuse RefLibrary "PrimIO.unsafeDestroyWorld is forbidden in the strict subset" "" "do not discard %World tokens")
     _ => Nothing
   else if a.text == "System" then case leaf.text of
-    "prim__getArgCount"   => rt SymIoArgCount; "prim__getArg"        => rt SymIoArg
-    "prim__getEnv"        => rt SymIoEnvGet;   "prim__getEnvPair"    => rt SymIoEnvPair
-    "prim__setEnv"        => rt SymIoEnvSet;   "prim__unsetEnv"      => rt SymIoEnvUnset
-    "prim__sleep"         => rt SymIoSleep;    "prim__usleep"        => rt SymIoUsleep
-    "prim__time"          => rt SymIoTime;     "prim__getPID"        => rt SymIoPid
-    "prim__enableRawMode" => rt SymIoTermRaw;  "prim__resetRawMode"  => rt SymIoTermReset
-    "prim__exit" => hk HookExit
-    "prim__system" => hk refuseProc; "system" => hk refuseProc; _ => Nothing
+    "prim__exit" => hk HookExit; "prim__system" => hk refuseProc; "system" => hk refuseProc; _ => Nothing
   else Nothing
 classifyExact [b, a] leaf = case a.text of
   "Prelude" => case b.text of
@@ -182,11 +139,9 @@ classifyExact [b, a] leaf = case a.text of
       "&&" => ctrl CtrlAnd; "||" => ctrl CtrlOr; "ifThenElse" => ctrl CtrlIfThenElse; _ => Nothing
     "IO" => case leaf.text of
       "pure" => ctrl CtrlIOPure; ">>=" => ctrl CtrlIOBind; "map" => ctrl CtrlIOMap
-      "prim__putStr" => rt SymIoPutStr; "prim__putChar" => rt SymIoPutChar
-      "prim__getStr" => rt SymIoGetLine; "prim__getChar" => simple OpGetChar [] True False
       "prim__onCollectAny" => hk refuseFin; "prim__onCollect" => hk refuseFin
       "onCollectAny" => hk refuseFin; "onCollect" => hk refuseFin
-      "prim__getString" => hk HookHandleGetString; "prim__fork" => hk refuseThr; "fork" => hk refuseThr
+      "prim__fork" => hk refuseThr; "fork" => hk refuseThr
       "prim__threadWait" => hk refuseThr; "threadWait" => hk refuseThr; _ => Nothing
     "Interfaces" => case leaf.text of
       "concat" => Just (FnFastFold FastConcat)
@@ -195,14 +150,15 @@ classifyExact [b, a] leaf = case a.text of
       _ => Nothing
     "Types" => case leaf.text of
       "either" => ctrl CtrlEither; "maybe" => ctrl CtrlMaybe
-      "fastConcat" => hk (HookStrNat StrFastConcat); "fastPack" => hk (HookStrNat StrFastPack); "pack" => hk (HookStrNat StrFastPack)
+      "fastConcat" => hk (HookStrNat StrFastConcat)
+      "fastPack" => hk (HookStrNat StrFastPack); "pack" => hk (HookStrNat StrFastPack)
       "fastUnpack" => hk (HookStrNat StrFastUnpack); "unpack" => hk (HookStrNat StrFastUnpack)
-      "integerToNat" => pureOp (OpBuiltin (plainSym SymNatFromBig)) [TBig]
-      "prim__integerToNat" => pureOp (OpBuiltin (plainSym SymNatFromBig)) [TBig]
+      "integerToNat" => pureOp (OpNatUnary NatFromBig) [TBig]
+      "prim__integerToNat" => pureOp (OpNatUnary NatFromBig) [TBig]
       "natToInteger" => pureOp OpIdentity [TBig]
-      "plus" => pureOp (OpBuiltin (plainSym SymBigAdd)) [TBig, TBig]
+      "plus" => pureOp (OpNatBin NatAdd) [TBig, TBig]
       "minus" => pureOp OpNatMinus [TBig, TBig]
-      "mult" => pureOp (OpBuiltin (plainSym SymBigMul)) [TBig, TBig]
+      "mult" => pureOp (OpNatBin NatMul) [TBig, TBig]
       "equalNat" => pureOp (OpNatCmpZero AluEq) [TBig, TBig]
       "compareNat" => hk (HookStrNat NatCmp); _ => Nothing
     _ => Nothing
@@ -213,8 +169,6 @@ classifyExact [b, a] leaf = case a.text of
              else Nothing
   "Data" => case b.text of
     "String" => case leaf.text of
-      "isPrefixOf"  => hk (HookStrNat StrIsPrefixOf)
-      "isSuffixOf"  => hk (HookStrNat StrIsSuffixOf)
       "unlines"     => hk (HookStrNat StrUnlines)
       "fastUnlines" => hk (HookStrNat StrUnlines)
       "joinBy"      => hk (HookStrNat StrJoinBy)
@@ -223,8 +177,8 @@ classifyExact [b, a] leaf = case a.text of
       "lte" => pureOp (OpNatCmpZero AluSLe) [TBig, TBig]
       "minimum" => pureOp (OpNatMinMax True) [TBig, TBig]
       "maximum" => pureOp (OpNatMinMax False) [TBig, TBig]
-      "divNatNZ" => simple (OpNatDivMod (plainSym SymBigDiv)) [TBig, TBig] False True
-      "modNatNZ" => simple (OpNatDivMod (plainSym SymBigMod)) [TBig, TBig] False True; _ => Nothing
+      "divNatNZ" => simple (OpNatDivMod NatDiv) [TBig, TBig] False True
+      "modNatNZ" => simple (OpNatDivMod NatMod) [TBig, TBig] False True; _ => Nothing
     "Buffer" => classifyBufLeaf leaf.text
     "IORef"  => case leaf.text of
       "prim__newIORef" => hk (HookElemIO ElemNewIORef)
@@ -240,50 +194,32 @@ classifyExact [b, a] leaf = case a.text of
     _ => Nothing
   "Decidable" => if b.text == "Equality" && leaf.text == "decEq" then Just (FnDecEq DecEqStd) else Nothing
   "System" => case b.text of
-    "Directory" => case leaf.text of
-      "prim__currentDir" => rt SymIoDirCurrent; "prim__changeDir" => rt SymIoDirChange
-      "prim__createDir"  => rt SymIoDirCreate;  "prim__removeDir" => rt SymIoDirRemove
-      "prim__openDir"    => rt SymIoDirOpen;    "prim__closeDir"  => rt SymIoDirClose
-      "prim__dirEntry"   => rt SymIoDirEntry;   "prim__dirEntryError" => simple OpDirEntryError [ti64] True False; _ => Nothing
-    "Term"  => case leaf.text of
-      "prim__getTermCols" => rt SymIoTermCols; "prim__getTermLines" => rt SymIoTermLines
-      "prim__setupTerm" => simple (OpConst CUnit) [] True False; _ => Nothing
-    "Errno" => case leaf.text of
-      "prim__getErrno" => rt SymIoErrno; "prim__strerror" => rt SymIoStrerror; _ => Nothing
     "Clock" => case leaf.text of
-      "prim__clockTimeMonotonic" => rt SymIoClockMonotonic; "prim__clockTimeUtc"    => rt SymIoClockUtc
-      "prim__clockTimeProcess"   => rt SymIoClockProcess;   "prim__clockTimeThread" => rt SymIoClockThread
-      "prim__clockTimeGcCpu" => simple (OpConst (CBits W64 Signed (-1))) [] True False
+      "prim__clockTimeGcCpu"  => simple (OpConst (CBits W64 Signed (-1))) [] True False
       "prim__clockTimeGcReal" => simple (OpConst (CBits W64 Signed (-1))) [] True False
-      "prim__osClockValid" => simple OpOsClockValid [ti64] True False
-      "prim__osClockSecond" => simple (OpOsClockPart AluEuclidDiv) [ti64] True False
-      "prim__osClockNanosecond" => simple (OpOsClockPart AluEuclidMod) [ti64] True False; _ => Nothing
-    "Info" => case leaf.text of
-      "prim__getNProcessors" => rt SymIoNProcessors
-      "prim__os" => pureOp (OpConst (CStr "darwin")) []
-      "prim__codegen" => pureOp (OpConst (CStr "idris-llvm")) []; _ => Nothing
+      _ => Nothing
     "FFI" => case leaf.text of
-      "prim__free" => hk HookHandleFree; "malloc" => hk refuseRaw; "prim__malloc" => hk refuseRaw
+      "malloc" => hk refuseRaw; "prim__malloc" => hk refuseRaw
       "prim__getField" => hk refuseRaw; "prim__setField" => hk refuseRaw; _ => Nothing
     "Concurrency" => hk refuseThr; "Signal" => hk refuseSig; _ => Nothing
   _ => Nothing
 classifyExact [c, b, a] leaf = case a.text of
-  "System"    => if b.text == "File" then classifySysFile c.text leaf.text else Nothing
-  "Data"      => if b.text == "IOArray" && c.text == "Prims" then case leaf.text of
-                   "prim__newArray" => hk (HookElemIO ElemNewArray)
-                   "prim__arrayGet" => hk (HookElemIO ElemArrayRead)
-                   "prim__arraySet" => hk (HookElemIO (ElemArrayMut MutWrite)); _ => Nothing
-                 else Nothing
-  "Linear"    => if b.text == "String" && c.text == "Iterator" then case leaf.text of
-                   "cursorAt"        => pureRt SymStrScalarAt
-                   "cursorRest"      => pureRt SymStrDropBytes
-                   "cursorEnd"       => pureRt SymStrBytesLength
-                   "cursorWidth"     => pureRt SymStrScalarBytes
-                   "strCharAt"       => hk (HookStrNat StrCharAt)
-                   _                 => Nothing
-                 else Nothing
+  "System" => if b.text == "File" then case (c.text, leaf.text) of
+                ("Process", "prim__popen2") => hk refuseProc
+                ("Virtual", "prim__stdin")  => pureOp (OpConst (CBits W64 Signed 0)) []
+                ("Virtual", "prim__stdout") => pureOp (OpConst (CBits W64 Signed 1)) []
+                ("Virtual", "prim__stderr") => pureOp (OpConst (CBits W64 Signed 2)) []
+                _ => Nothing
+              else Nothing
+  "Data" => if b.text == "IOArray" && c.text == "Prims" then case leaf.text of
+              "prim__newArray" => hk (HookElemIO ElemNewArray)
+              "prim__arrayGet" => hk (HookElemIO ElemArrayRead)
+              "prim__arraySet" => hk (HookElemIO (ElemArrayMut MutWrite)); _ => Nothing
+            else Nothing
+  "Linear" => if b.text == "String" && c.text == "Iterator" && leaf.text == "cursorEnd"
+              then pureOp (OpBuiltin SymStrBytesLength) [TStr] else Nothing
   "Decidable" => if b.text == "Equality" && c.text == "Core" && leaf.text == "decEq" then Just (FnDecEq DecEqCore) else Nothing
-  _           => Nothing
+  _ => Nothing
 classifyExact _ _ = Nothing
 
 refuseSysNs : List Ident -> Maybe KnownFn
@@ -294,10 +230,8 @@ refuseSysNs ns =
 public export
 Eq StrNatHook where
   StrFastConcat == StrFastConcat = True; StrFastPack == StrFastPack = True
-  StrFastUnpack == StrFastUnpack = True; StrIsPrefixOf == StrIsPrefixOf = True
-  StrIsSuffixOf == StrIsSuffixOf = True; StrUnlines == StrUnlines = True
-  StrJoinBy == StrJoinBy = True; StrCharAt == StrCharAt = True
-  NatCmp == NatCmp = True; _ == _ = False
+  StrFastUnpack == StrFastUnpack = True; StrUnlines == StrUnlines = True
+  StrJoinBy == StrJoinBy = True; NatCmp == NatCmp = True; _ == _ = False
 
 public export
 Eq FinHook where
@@ -331,13 +265,10 @@ Eq FastFoldKind where
 
 public export
 Eq ExternalHook where
-  HookDirectRt a == HookDirectRt b = a == b; HookPureRt a == HookPureRt b = a == b
   HookSimple o1 t1 i1 c1 == HookSimple o2 t2 i2 c2 = o1 == o2 && t1 == t2 && i1 == i2 && c1 == c2
   HookElemIO a == HookElemIO b = a == b; HookExit == HookExit = True
   HookStrNat a == HookStrNat b = a == b; HookFin a == HookFin b = a == b
-  HookHandleNull == HookHandleNull = True; HookHandleNullTyped == HookHandleNullTyped = True
-  HookHandleIdentityTyped == HookHandleIdentityTyped = True; HookHandleGetString == HookHandleGetString = True
-  HookHandleFree == HookHandleFree = True; HookDeprecated a == HookDeprecated b = a == b
+  HookHandleTyped a == HookHandleTyped b = a == b; HookDeprecated a == HookDeprecated b = a == b
   HookRefuse k1 p1 s1 g1 == HookRefuse k2 p2 s2 g2 =
     refusalKindName k1 == refusalKindName k2 && p1 == p2 && s1 == s2 && g1 == g2
   _ == _ = False

@@ -207,15 +207,24 @@ pub(super) fn inspect(
         .ok_or_else(|| Refusal::new("unknown native stack alignment", &target.data_layout, RefusalReason::AbiMismatch, GUIDANCE))?
         / 8;
     let reactor = symbols(llvm, bc, prefix, &exports)?;
-    let Some(runtime) = target.runtime.as_ref() else {
-        return reject("missing runtime profile", &target.llvm_target);
+    let cpu = if target.is_wasm64() {
+        target.runtime.as_ref().map_or("generic", |r| r.cpu.as_str())
+    } else {
+        target
+            .runtime
+            .as_ref()
+            .ok_or_else(|| {
+                Refusal::new("missing runtime profile", &target.llvm_target, RefusalReason::AbiMismatch, GUIDANCE)
+            })?
+            .cpu
+            .as_str()
     };
     let llc = |mode: &str, output: &Path| {
         run(Command::new(llvm.join("llc"))
             .args([
                 "-O3",
                 &format!("-mtriple={}", target.llvm_target),
-                &format!("-mcpu={}", runtime.cpu),
+                &format!("-mcpu={cpu}"),
                 mode,
             ])
             .arg(bc)

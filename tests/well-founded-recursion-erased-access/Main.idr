@@ -1,3 +1,6 @@
+-- case: 0	0	[]\n
+-- case: 5	5	[5, 3, 1]\n
+-- case: 6	6	[6, 4, 2]\n
 -- Recursion on a natural through its accessibility under `<`, which Idris
 -- erases (base's `Control.WellFounded`). Each step takes the proof apart by
 -- its one constructor, `Access`, whose binders are of the sorts the

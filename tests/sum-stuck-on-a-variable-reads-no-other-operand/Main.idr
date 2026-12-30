@@ -1,3 +1,4 @@
+-- expect-stdout: 12\n
 module Main
 
 -- `mult 10000 n` against its one unfolding, `plus n (mult 9999 n)`, by

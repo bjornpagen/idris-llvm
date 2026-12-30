@@ -1,3 +1,4 @@
+-- expect-stdout: 3\n4\n5\n0\n
 module Main
 
 -- An implicit argument of a local function hides the enclosing function's

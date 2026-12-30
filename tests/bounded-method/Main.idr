@@ -1,3 +1,7 @@
+-- case: 0	0\n	[bind [x=y]][bind [z=let [w=x] in w]]\n[bind [z=x]]\n
+-- case: 1	1\n	[bind [x=y]][bind [z=let [w=x] in w]]\n[bind [z=let [v=x] in v]]\n
+-- case: 2	2\n	[bind [x=y]][bind [z=let [w=x] in w]]\n[bind [z=let [v=let [v=x] in v] in v]]\n
+-- case: 3	3\n	[bind [x=y]][bind [z=let [w=x] in w]]\n[bind [z=let [v=let [v=let [v=x] in v] in v] in v]]\n
 module Main
 
 import Prelude

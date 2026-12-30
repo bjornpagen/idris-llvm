@@ -1,3 +1,7 @@
+-- case: 0	0	5\n3\n1000\n3\n2\n1\ndone\n
+-- case: 1	1	13\n5\n1001\n3\n2\n1\ndone\n
+-- case: 5	5	253\n13\n1005\n3\n2\n1\ndone\n
+-- case: 9	9	4093\n21\n1009\n3\n2\n1\ndone\n
 module Main
 
 -- Functions called with literal arguments beside a runtime one, which

@@ -1,0 +1,2 @@
+name	stdin	stdout	stderr	ending
+default	3\n		prog: fatal: Main.idr:17:21: array index out of bounds\n	crashed index_out_of_bounds

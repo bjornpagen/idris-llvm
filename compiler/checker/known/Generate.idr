@@ -371,9 +371,7 @@ propertyModule ps
         , "%default total"
         ] ++
         lexed "Property" "property" "propertySpelling" ps ++
-        [ "", "public export", "Eq Property where" ] ++
-        map (\e => "  " ++ fst e ++ " == " ++ fst e ++ " = True") ps ++
-        [ "  _ == _ = False" ] ++
+        [ "", "public export", "Eq Property where", "  p == q = propertySpelling p == propertySpelling q" ] ++
         bufMatcher "propertyOfBuf" "Property" "property" ps
 
 ||| Each module the vocabularies define: its path under the checkout's

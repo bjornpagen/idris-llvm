@@ -1,3 +1,4 @@
+-- expect-stdout: True\nFalse\n
 module Main
 
 -- The refused program with its missing case written.

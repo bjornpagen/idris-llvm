@@ -35,13 +35,16 @@ unsafe extern "C" fn idris_rt_domain_affinity(
 
 #[cfg(target_os = "linux")]
 pub(crate) unsafe fn with_child_cpus<T>(launch: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> {
-    let Some(placement) = (unsafe { (*crate::memory::current()).placement }) else { return launch(); };
-    let error = unsafe { (placement.enter)(placement.domain) };
+    let Some(p) = (unsafe { (*crate::memory::current()).placement }) else { return launch(); };
+    let error = unsafe { (p.enter)(p.domain) };
     if error != 0 { return Err(error); }
     let result = launch();
-    if unsafe { (placement.leave)(placement.domain) } != 0 { unsafe { libc::abort() } }
+    if unsafe { (p.leave)(p.domain) } != 0 { unsafe { libc::abort() } }
     result
 }
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) unsafe fn with_child_cpus<T>(launch: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> { launch() }
 
 #[unsafe(no_mangle)]
 extern "C" fn idris_rt_thread_identity() -> usize { unsafe { libc::pthread_self() as usize } }
@@ -82,18 +85,13 @@ pub(crate) fn sole() -> Option<*mut c_void> {
 unsafe fn current_slow() -> *mut c_void { unsafe { libc::pthread_getspecific(KEY) } }
 
 #[inline(always)]
-pub(crate) unsafe fn current() -> *mut c_void {
-    sole().unwrap_or_else(|| unsafe { current_slow() })
-}
+pub(crate) unsafe fn current() -> *mut c_void { sole().unwrap_or_else(|| unsafe { current_slow() }) }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn idris_rt_enter_multi() { SOLE.store(MULTI, Ordering::Release); }
 
 fn set_key(value: *mut c_void) -> Result<(), i32> {
-    match unsafe { libc::pthread_setspecific(KEY, value) } {
-        0 => Ok(()),
-        error => Err(error),
-    }
+    match unsafe { libc::pthread_setspecific(KEY, value) } { 0 => Ok(()), error => Err(error) }
 }
 
 pub(crate) unsafe fn bind(value: *mut c_void) -> Result<(), i32> {
@@ -109,7 +107,4 @@ pub(crate) unsafe fn restore(value: *mut c_void) -> Result<(), i32> {
     set_key(value)
 }
 
-pub(crate) unsafe fn unbind() -> Result<(), i32> {
-    SOLE.store(MULTI, Ordering::Release);
-    set_key(ptr::null_mut())
-}
+pub(crate) unsafe fn unbind() -> Result<(), i32> { unsafe { restore(ptr::null_mut()) } }

@@ -30,7 +30,6 @@ import UOp.Schedule.Legality
 import UOp.Schedule.Search
 import UOp.Schedule.Spec
 import UOp.TargetProofs
-import UOp.Typed
 import UOp.Types
 import UOp.Wire
 

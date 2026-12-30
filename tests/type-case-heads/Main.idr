@@ -1,3 +1,4 @@
+-- expect-stdout: 1\n0\n2\n0\n3\n4\n0\n6\n12\n0\n0\n0\n
 module Main
 
 -- A type taken at quantity many is a type parameter: every instance of f

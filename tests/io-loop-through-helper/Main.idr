@@ -1,3 +1,5 @@
+-- case: buffer-edges	text before the first record\n>\n>AAAAAAAAAAAAAAAA\n>aaaaaaaaaaaaaaaaa\n>xxxxxxxxxxxxxxx\nyyyyyyyyyyyyyyyyyy\n>z	0\n16\n17\n33\n1\n
+-- case: given	>x\nACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT\n	61\n
 module Main
 
 -- An IO loop through the mutually recursive process and body, which call a

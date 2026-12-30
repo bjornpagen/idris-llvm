@@ -1,3 +1,5 @@
+-- case: 0	0	6\n9\n
+-- case: 4	4	10\n9\n
 module Main
 
 -- A constructor's binder that only a closure field's type names: `MkBox`

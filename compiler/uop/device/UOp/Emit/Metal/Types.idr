@@ -12,10 +12,10 @@ import UOp.Arena
 import UOp.Bits
 import UOp.Emit.GpuCommon
 import UOp.ExtSym
+import UOp.Literal
 import UOp.Op
 import UOp.Schedule.Spec
 import UOp.TargetProofs
-import UOp.Typed
 import UOp.Types
 
 %default total
@@ -150,7 +150,8 @@ formatConstLit _ = "0u"
 -- require the first cast through F32 to be exact, avoiding double rounding.
 metalPrecision : GpuKernelSpec p -> Either MetalFault ()
 metalPrecision spec =
-  case find invalid spec.body.nodes of
+  let ig = indexKernel spec in
+  case find (invalid ig) spec.body.nodes of
     Just n => Left (MetalPrecision n.nodeId n.ty spec.body.fnName)
     Nothing => traverse_ (traverse_ checkArg . (.args)) spec.body.regions
   where
@@ -170,14 +171,14 @@ metalPrecision spec =
     checkArg arg = if representable arg.argTy then Right ()
                    else Left (MetalArgPrecision arg.argId arg.argTy)
 
-    invalid : UOpNode -> Bool
-    invalid n = case n.instr of
+    invalid : IndexedGraph -> UOpNode -> Bool
+    invalid ig n = case n.instr of
       InstConst (CF64 _) => False
       _ => not (representable n.ty) || any (badSource n) n.src
       where
         badSource : UOpNode -> UOpId -> Bool
-        badSource user u = case findNodeM (indexKernel spec) u of
-          Nothing => isNothing (findValueTyM (indexKernel spec) u)
+        badSource user u = case findNodeM ig u of
+          Nothing => isNothing (findValueTyM ig u)
           Just source => case source.instr of
             InstConst (CF64 bits) =>
               let exp = (bits `shiftR` 52) .&. 0x7FF

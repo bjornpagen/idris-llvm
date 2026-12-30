@@ -1,3 +1,4 @@
+-- expect-stdout: [1, 2]\n[2, 1]\n
 module Main
 
 -- Data.SortedMap holds its Ord in the map's constructors: one map type

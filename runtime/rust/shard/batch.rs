@@ -22,9 +22,7 @@ pub(super) struct Locality {
 }
 
 impl Locality {
-    pub(super) fn floating(count: u32) -> Self {
-        Self { cache: 0..count, node: 0..count, package: 0..count }
-    }
+    pub(super) fn floating(count: u32) -> Self { Self { cache: 0..count, node: 0..count, package: 0..count } }
 
     // Rotate the cut in each enclosing ring, visiting each remaining contiguous piece once.
     pub(super) fn peers(&self, id: u32, count: u32, mut visit: impl FnMut(Range<u32>) -> bool) {
@@ -33,8 +31,7 @@ impl Locality {
             if *ring == inner { continue; }
             let n = (inner.start - ring.start) + (ring.end - inner.end);
             require(n > 0);
-            let offset = (id - ring.start) % n;
-            let left = inner.start - ring.start;
+            let (offset, left) = ((id - ring.start) % n, inner.start - ring.start);
             let spans = if offset < left {
                 let cut = ring.start + offset;
                 [cut..inner.start, inner.end..ring.end, ring.start..cut]
@@ -42,28 +39,18 @@ impl Locality {
                 let cut = inner.end + (offset - left);
                 [cut..ring.end, ring.start..inner.start, inner.end..cut]
             };
-            if spans.into_iter().any(|span| !span.is_empty() && visit(span)) {
-                return;
-            }
+            if spans.into_iter().any(|span| !span.is_empty() && visit(span)) { return; }
             inner = ring.clone();
         }
     }
 }
 
 impl Runtime {
-    fn available(&self, id: u32) -> &core::sync::atomic::AtomicU64 {
-        unsafe { &(*self.words.add((id / 64) as usize)).0 }
-    }
-
-    fn active_lanes(&self, total: u64) -> u32 {
-        total.min(self.count.into()) as u32
-    }
+    fn available(&self, id: u32) -> &core::sync::atomic::AtomicU64 { unsafe { &(*self.words.add((id / 64) as usize)).0 } }
 
     pub(super) fn prepare(&self, total: u64) -> u32 {
-        let active = self.active_lanes(total);
-        for i in 0..active {
-            self.slot(i).cursor.0.store(0, Relaxed);
-        }
+        let active = total.min(self.count.into()) as u32;
+        for i in 0..active { self.slot(i).cursor.0.store(0, Relaxed); }
         for i in (0..active).step_by(64) {
             let bits = active.saturating_sub(i).min(64);
             self.available(i).store(u64::MAX.checked_shr(64 - bits).unwrap_or(0), Relaxed);
@@ -77,26 +64,18 @@ impl Runtime {
         let len = lane.end - lane.start;
         let mut end = 0;
         let start = self.slot(victim).cursor.0.try_update(Relaxed, Relaxed, |n| {
-            (n < len).then(|| {
-                end = n + 1 + n.min(len - n - 1) / u64::from(width);
-                end
-            })
+            (n < len).then(|| { end = n + 1 + n.min(len - n - 1) / u64::from(width); end })
         }).ok()?;
-        if end == len {
-            self.available(victim).fetch_and(!(1u64 << (victim % 64)), Relaxed);
-        }
+        if end == len { self.available(victim).fetch_and(!(1u64 << (victim % 64)), Relaxed); }
         Some(lane.start + start..lane.start + end)
     }
 
     pub(super) fn claim(&self, total: u64, id: u32, lane: &mut u32) -> Option<Range<u64>> {
-        let active = self.active_lanes(total);
-        if *lane < active && let Some(range) = self.take(total, *lane) {
-            return Some(range);
-        }
+        let active = total.min(self.count.into()) as u32;
+        if *lane < active && let Some(range) = self.take(total, *lane) { return Some(range); }
         let mut found = None;
         self.slot(id).locality.peers(id, self.count, |span| {
-            let mut first = span.start;
-            let end = span.end.min(active);
+            let (mut first, end) = (span.start, span.end.min(active));
             while first < end {
                 let base = first & !63;
                 let mut bits = self.available(first).load(Relaxed) & (u64::MAX << (first - base));

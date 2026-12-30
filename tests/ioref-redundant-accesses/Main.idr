@@ -1,3 +1,6 @@
+-- case: 0	0\n	0\n1\n0\n1\n5\n7\n0\n0\n0\n4\n
+-- case: 1000	1000\n	3000\n1001\n1000\n1001\n1005\n1007\n2000\n1000\n1000\n1004\n
+-- case: 7	7\n	21\n8\n7\n8\n12\n14\n14\n7\n7\n11\n
 module Main
 
 -- Accesses of an IORef that another access makes redundant: a read right

@@ -1,3 +1,4 @@
+-- expect-stdout: 3\n
 module Main
 
 -- The first vector's length is `h k`, a function that matches on its

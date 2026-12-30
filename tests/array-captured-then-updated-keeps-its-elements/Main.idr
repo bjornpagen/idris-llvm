@@ -1,3 +1,5 @@
+-- stdin: 5\n
+-- expect-stdout: 1\n99\n
 module Main
 
 -- An array captured by a closure and then updated: the closure, called

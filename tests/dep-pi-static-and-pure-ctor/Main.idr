@@ -1,3 +1,5 @@
+-- stdin:
+-- expect-stdout: tagA:2\ntagB:3\nscalar:7\n
 module Main
 
 -- Dependent Pi types (`(k : Kind) -> Shape k`) must be classified as non-monomorphic

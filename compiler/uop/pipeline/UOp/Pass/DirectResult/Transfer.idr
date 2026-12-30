@@ -13,10 +13,9 @@ import UOp.ExtSym
 import UOp.Op
 import UOp.Props
 import UOp.Pass.Carrier
-import UOp.Pass.Fold.Plan
 import UOp.Pass.Graph
 import UOp.Pass.Tail.Loop
-import UOp.Typed
+import UOp.Literal
 import UOp.Types
 
 %default total
@@ -276,7 +275,6 @@ data DirectError
   | LostWorker String
   | LostIncoming String
   | LostResult String Ty Ty
-  | LostLoop String
   | RebuiltSum String Nat
 
 export
@@ -286,7 +284,6 @@ Show DirectError where
   show (LostWorker name) = name ++ " lost its worker"
   show (LostIncoming name) = name ++ " lost its incoming transfer"
   show (LostResult name ty got) = name ++ " lost its observed result " ++ show ty ++ ", got " ++ show got
-  show (LostLoop name) = name ++ " lost its closed scalar loop after frame lowering"
   show (RebuiltSum name sid) = name ++ " rebuilt sum#" ++ show sid ++ " after direct return lowering"
 
 public export
@@ -421,13 +418,10 @@ lower origCaller tr = do
   Right (packedCaller, packedWorker,
          MkVerifiedTransfer (MkDirectTransferStep origCaller.fnId g.fnId origCaller.fnName g.fnName tr.worker.sid tr.site.nodeId afterId))
 
--- A framed observation keeps its scalar interface. A transfer must remain a tail edge.
-public export
-data ReturnLaw = TransferFields Nat | ObserveAs Ty FoldForm
-
+-- Every transferred worker must remain a tail edge and never rebuild its sum.
 public export
 Footprint : Type
-Footprint = SM.SortedMap FnId (String, ReturnLaw)
+Footprint = SM.SortedMap FnId (String, Nat)
 
 record Changes where
   constructor Changed
@@ -513,5 +507,5 @@ routeDirect demands finish = do
               Just (packedCaller, workerAfter, verified) <- findFirst (reverse root.stmts) | Nothing => Right done
               let synced = verified.step
                   fs = SM.insert g.fnId packedCaller (SM.insert synced.workerId workerAfter done.bodies)
-                  obs = SM.insert synced.workerId (synced.workerName, TransferFields synced.sid) done.obligations
+                  obs = SM.insert synced.workerId (synced.workerName, synced.sid) done.obligations
               Right (Changed fs obs (verified :: done.steps))

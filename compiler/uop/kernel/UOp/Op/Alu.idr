@@ -36,7 +36,7 @@ public export
 data AluWireKind = WireSingle | WireImm Bits8
 
 ||| Closed typing-rule classification for all 65 `AluOp`s (single source of
-||| truth for arity, `Alu*Typing`, `decideAluTyping`, and `UOp.Proofs.Alu`).
+||| truth for arity, `Alu*Typing`, and `decideAluTyping`).
 public export
 data AluRule
   = RUnInt | RUnBool | RUnFloat | RSplat
@@ -495,3 +495,29 @@ decideAluTyping op args r = decideAluByRule (aluSpec op).rule op Refl args r
 public export
 aluTypesOk : AluOp -> List Ty -> Ty -> Bool
 aluTypesOk op args res = isJust (decideAluTyping op args res)
+
+public export
+0 typedArity : AluTyping op args r -> aluArity op = length args
+typedArity (ATUnary (AUTInt op {ok}))         = rewrite ok in Refl
+typedArity (ATUnary AUTNot)                    = Refl
+typedArity (ATUnary (AUTFloat op {ok}))       = rewrite ok in Refl
+typedArity (ATUnary AUTSplat)                  = Refl
+typedArity (ATBin (ABTInt op {ok}))           = rewrite ok in Refl
+typedArity (ATBin (ABTIntOrFloatInt op {ok})) = rewrite ok in Refl
+typedArity (ATBin (ABTIntOrFloatFlt op {ok})) = rewrite ok in Refl
+typedArity (ATBin (ABTShift op _ {ok}))       = rewrite ok in Refl
+typedArity (ATBin (ABTFloat op {ok}))         = rewrite ok in Refl
+typedArity (ATBin (ABTEqNeInt op {ok}))       = rewrite ok in Refl
+typedArity (ATBin (ABTEqNeBool op {ok}))      = rewrite ok in Refl
+typedArity (ATBin (ABTEqNeChar op {ok}))      = rewrite ok in Refl
+typedArity (ATBin (ABTEqNeFin op {ok}))       = rewrite ok in Refl
+typedArity (ATBin (ABTSignedCmp op _ {ok}))   = rewrite ok in Refl
+typedArity (ATBin (ABTFloatCmp op {ok}))      = rewrite ok in Refl
+typedArity (ATBin ABTLut4)                    = Refl
+typedArity (ATBin ABTExtract)                 = Refl
+typedArity (ATBin (ABTZip op {ok}))           = rewrite ok in Refl
+typedArity (ATDiv (ADTDiv op _ {ok}))         = rewrite ok in Refl
+typedArity (ATTernary ATTFma)                 = Refl
+typedArity (ATTernary ATTLop3)                = Refl
+typedArity (ATTernary ATTPrmt)                = Refl
+typedArity (ATTernary ATTInsert)              = Refl

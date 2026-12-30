@@ -1,3 +1,6 @@
+-- case: 0	0\n	0\n7\n
+-- case: 1	1\n	1\n7\n
+-- case: 100000	100000\n	5000050000\n7\n
 module Main
 
 -- A counter in an IORef: base's newIORef, modifyIORef, readIORef and

@@ -20,43 +20,36 @@ import UOp.Pass.Graph
 import public UOp.Pass.Inline.Rules
 import public UOp.Pass.Inline.Specialize
 import UOp.Pass.OptNotes
-import UOp.Pass.Rewrite.Body
+import UOp.Pass.Rewrite.Engine
 import UOp.Props
-import UOp.Typed
+import UOp.Literal
 import UOp.Types
 
 %hide Prelude.(>>)
 %default total
 
-||| `Right True` = retire single-use body, `Right False` = copy non-cyclic body.
+||| Exact algebraic whole-body admissibility:
+||| `Right True` = retire single-use linear body, `Right False` = copy non-cyclic body.
 admitWholeBody : FnInlineInfo -> (tail, ret : Bool) -> (cnt : Nat) -> (cyclic : Bool) -> Either OptDeclineReason Bool
-admitWholeBody info tail ret cnt cyc = case info.opClass of
-  HardBlocked => Left DeclInlineSingleUseBlock
-  _ => case (info.uniqueUse, info.hasExitVal) of
-    (ConsumesUnique, _) => Left DeclInlineRetained
-    (_, False) => Left DeclInlineNoExitVal
-    _ => case info.opClass of
-      SoftBlocked => if tail && not ret && cnt == 1 then Right True else Left DeclInlineHasBlockOp
-      SingleDelay =>
-        if ret then Left DeclInlineRetained
+admitWholeBody info tail ret cnt cyc = case (info.opClass, info.uniqueUse, info.hasExitVal) of
+  (HardBlocked, _, _) => Left DeclInlineSingleUseBlock
+  (_, ConsumesUnique, _) => Left DeclInlineRetained
+  (_, _, False) => Left DeclInlineNoExitVal
+  (SoftBlocked, _, _) => if tail && not ret && cnt == 1 then Right True else Left DeclInlineHasBlockOp
+  (SingleDelay, _, _) => if ret then Left DeclInlineRetained else if cyc then Left DeclInlineSelfRec else Right False
+  (cls, _, _) => case (info.scopeShape, ret) of
+    (HasScopedArgs, False) => Left DeclInlineHasJoin
+    _ => case cls of
+      BranchingClean =>
+        if (not ret || (tail && case info.scopeShape of HasJoins => True; _ => False)) && cnt == 1 then Right True
+        else if ret && not tail && (case info.scopeShape of HasJoins => True; _ => False) then Left DeclInlineRetained
+        else Left DeclInlineSingleUseBlock
+      _ =>
+        if not ret && cnt == 1 then Right True
+        else if ret && not tail && not (case (cls, info.scopeShape) of (LeafClean, PlainScope) => True; (LeafClean, HasScopedArgs) => True; _ => False)
+          then Left DeclInlineRetained
         else if cyc then Left DeclInlineSelfRec
         else Right False
-      BranchingClean => case (info.scopeShape, ret) of
-        (HasScopedArgs, False) => Left DeclInlineHasJoin
-        (HasJoins, True) => if tail then (if cnt == 1 then Right True else Left DeclInlineSingleUseBlock) else Left DeclInlineRetained
-        (_, False) => if cnt == 1 then Right True else Left DeclInlineSingleUseBlock
-        _ => Left DeclInlineSingleUseBlock
-      NonLeafClean => case (info.scopeShape, ret) of
-        (HasScopedArgs, False) => Left DeclInlineHasJoin
-        (HasJoins, True) => if tail then (if cyc then Left DeclInlineSelfRec else Right False) else Left DeclInlineRetained
-        (_, False) => if cnt == 1 then Right True else if cyc then Left DeclInlineSelfRec else Right False
-        (_, True) => if tail then (if cyc then Left DeclInlineSelfRec else Right False) else Left DeclInlineRetained
-      LeafClean => case (info.scopeShape, ret) of
-        (HasScopedArgs, False) => Left DeclInlineHasJoin
-        (HasJoins, True) => if tail then (if cyc then Left DeclInlineSelfRec else Right False) else Left DeclInlineRetained
-        (_, False) => if cnt == 1 then Right True else if cyc then Left DeclInlineSelfRec else Right False
-        _ => if cyc then Left DeclInlineSelfRec else Right False
-      HardBlocked => Left DeclInlineSingleUseBlock
 
 specKeyOf : InlineSession s -> FnGraph -> ST s SpecKey
 specKeyOf sess fg = map (originSpecKey . fromMaybe (baseOrigin fg)) (lookupST sess.origins fg.fnId)
@@ -91,7 +84,7 @@ peelAtDefinition sess cal root cid = do
   calCons <- lookupNatMapOr sess.conOrigins cal.fnId SM.empty
   let MkCompactedMap g carried = compactInlineMap calCons folded.graph
   True <- pure (hasUniqueSumParam g) | False => pure False
-  replaceBodyST sess cal.fnId g carried True
+  commitBodyST sess True True cal.fnId g carried
   modifySTRef sess.statsRef (\a => { armsPeeled $= S } a)
   pure True
 
@@ -170,7 +163,7 @@ exposeOwnerCases protected d = runST (\s => do
     invalid (ErrMalformedSpine r) = ErrBadRootRegion r
     invalid (ErrInvalidSplitPlan fn) = ErrMissingFunction fn
     invalid (ErrMissingRef v) = ErrMissingNode v
-    invalid (UOp.Pass.Rewrite.Body.ErrMissingRegion r) = UOp.Arena.Error.ErrMissingRegion r
+    invalid (UOp.Pass.Rewrite.Engine.ErrMissingRegion r) = UOp.Arena.Error.ErrMissingRegion r
 
 sweepCaller : InlineSession s -> Bool -> FnId -> ST s (Either RewriteError Bool)
 sweepCaller sess countVisit i = do
@@ -243,7 +236,7 @@ sweepCaller sess countVisit i = do
       after <- readBody scope f
       callerCons <- lookupNatMapOr sess.conOrigins i SM.empty
       Right (clean, carriedCons, m, j) <- cleanupAfterInlineST sess callerCons after | Left err => pure (Left err)
-      finishSpliceBodyST sess i clean carriedCons
+      commitBodyST sess False False i clean carriedCons
       modifySTRef sess.statsRef (\a => { memosInlined $= (+ m), joinsSimplified $= (+ j) } a)
       pure (Right True)
     else do
@@ -271,7 +264,7 @@ prepareOneST sess countVisit fn = do
   if not (packed || folded.changed || j > 0) then pure (Right ()) else do
     let MkCompactedMap out carried = if folded.changed || j > 0 then compactInlineMap cons1 g else MkCompactedMap f1 cons1
     whenST (j > 0) (modifySTRef sess.statsRef (\a => { joinsSimplified $= (+ j) } a))
-    replaceBodyST sess fn out carried False
+    commitBodyST sess False True fn out carried
     pure (Right ())
 
 finalMemoOneST : InlineSession s -> Bool -> FnId -> ST s (Either RewriteError ())
@@ -284,7 +277,7 @@ finalMemoOneST sess countVisit fn = do
     origCons <- lookupNatMapOr sess.conOrigins fn SM.empty
     let MkCompactedMap out carried = compactInlineMap origCons fg1
     modifySTRef sess.statsRef (\a => { memosInlined $= (+ m1) } a)
-    replaceBodyST sess fn out carried True
+    commitBodyST sess True True fn out carried
     pure (Right ())
 
 runCheckedUnitST : (a -> ST s (Either e ())) -> List a -> ST s (Either e ())
@@ -295,7 +288,7 @@ runCheckedUnitST f (x :: xs) = do
 
 pinRetainedBaseST : InlineSession s -> ST s ()
 pinRetainedBaseST sess = do
-  rm <- readSTRef sess.retainedBaseSet
+  rm <- readSTRef sess.retainedBase.items
   forEachST (SM.toList rm) (\(u, ()) => whenST !(containsST sess.bodies u) (insertST sess.pinned u ()))
 
 initFirstWaveST : InlineSession s -> ST s (Either RewriteError (List (List FnId)))

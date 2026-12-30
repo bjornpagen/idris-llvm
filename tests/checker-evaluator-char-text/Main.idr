@@ -1,3 +1,4 @@
+-- expect-stdout: x\n
 module Main
 
 -- The elaborator computes a primitive applied to constants with the

@@ -1,0 +1,14 @@
+name	stdin	stdout	ending
+delayed-crash-unforced	u\n10\n0\n0\n00\n	([], [0, 0])\n	
+demand-shapes	d\n10\n4\n	(22, (22, (11, (12, (13, ([1, 2, 3, 4], (([1, 2, 3, 4], [12, 13, 14, 15]), [0, 0])))))))\n(3, (2, ([2, 4, 6, 8], (4, ([0, 1, 0, 2], (2, (5, 15)))))))\n	
+first-fail-div-before-exit	x\n10\n0\n		crashed division_by_zero
+first-fail-exit-before-div	e\n10\n0\n		exited 7
+first-fail-head-before-div	h\n10\n0\n		crashed head_of_empty_string
+forced-crash-delayed	f\n10\n0\n010\n		crashed division_by_zero
+forced-crash-repeated	r\n10\n0\n1\n		crashed division_by_zero
+forced-crash-shared-empty	s\n10\n0\n0\n		crashed division_by_zero
+n10-empty	p\n10\n0\n\n	([], [])\n[]\n	
+n10-many	p\n10\n8\n101101\n	([12, 13, 14, 15, 16, 17, 18, 19], [12, 13, 14, 15, 16, 17, 18, 19])\n[11, 0, 11, 11, 0, 11]\n	
+n10-masked-zero	p\n10\n0\n0\n	([], [])\n[0]\n	
+n10-one	p\n10\n1\n010\n	([12], [12])\n[0, 11, 0]\n	
+n10-sharing	p\n10\n4\n11\n	([12, 13, 14, 15], [12, 13, 14, 15])\n[11, 11]\n	

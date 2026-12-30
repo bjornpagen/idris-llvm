@@ -14,9 +14,7 @@ import UOp.ExtSym
 import UOp.Module
 import UOp.Op
 import public UOp.Pass.Graph
-import UOp.Pass.Graph
-import public UOp.Pass.Rewrite.Pure
-import UOp.Typed
+import UOp.Literal
 import UOp.Types
 
 %hide Prelude.(>>)
@@ -31,13 +29,6 @@ record DefuncStats where
   appliesDispatched  : Nat
   sumsCreated        : Nat
   dispatchFnsCreated : Nat
-
-public export
-Eq DefuncStats where
-  a == b = a.lambdasLowered     == b.lambdasLowered
-        && a.appliesDispatched  == b.appliesDispatched
-        && a.sumsCreated        == b.sumsCreated
-        && a.dispatchFnsCreated == b.dispatchFnsCreated
 
 public export
 Show DefuncStats where

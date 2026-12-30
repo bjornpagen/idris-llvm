@@ -1,0 +1,8 @@
+name	stdin	stdout
+byte-0	\0	3\n0\n
+byte-1	\x01	3\n1\n
+byte-13	\r	3\n6\n
+byte-254	\xfe	3\n2\n
+byte-6	\x06	3\n6\n
+byte-7	\x07	3\n0\n
+no-input		3\n3\n

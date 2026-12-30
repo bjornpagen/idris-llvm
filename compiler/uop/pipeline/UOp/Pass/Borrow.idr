@@ -20,7 +20,7 @@ import UOp.Module
 import UOp.Op
 import UOp.Types
 import UOp.Pass.Carrier
-import UOp.Pass.ExpandReuse.Ledger
+import UOp.Pass.ExpandReuse
 import UOp.Pass.Graph
 import UOp.Pass.Layout
 import UOp.Pass.OptNotes
@@ -316,7 +316,7 @@ walkLoanRootsST : BorrowEnv s -> FnBorrowMeta s -> STSet UOpId s -> STVec s UOpI
                   (Nat -> ST s Bool) -> UOpId -> ST s Bool
 walkLoanRootsST env caller vis dirty stk onRoot startId = do
   clearSTVec stk; badRef <- newSTRef False
-  let add = \u => ifST (u.ordinal >= caller.nodeCap.size)
+  let add = \u => ifST (u.raw >= caller.nodeCap.limit)
                     (writeSTRef badRef True)
                     (discoverST vis dirty stk u)
   add startId
@@ -356,7 +356,7 @@ ownerSlot meta seen dirty start = do
   outRef <- newSTRef (the (Maybe Nat) Nothing)
   whileFuelST (S meta.nodeCap.size) $ do
     u <- readSTRef curRef
-    ifST (u.ordinal >= meta.nodeCap.size) (pure False) $ do
+    ifST (u.raw >= meta.nodeCap.limit) (pure False) $ do
       hit <- testBitST seen u
       ifST hit (pure False) $ do
         setBitST seen u
@@ -474,6 +474,19 @@ data Tour : (0 s : Type) -> Type where
   SingleRegion : Tour s
   MultiRegion  : STIdTable RegionId s Nat -> STIdTable RegionId s Nat -> Tour s
 
+liveReachableFns : (isPrivate : FnId -> Bool) -> (m : UIRModule) -> List FnGraph
+liveReachableFns isPrivate m = runST (\s => do
+  let seeds = filter (within m.nextFn) (map (.fnId) (filter (not . isPrivate . (.fnId)) m.fns))
+  table <- indexFnsST {s} m
+  Right live <- visitOnceCheckedST m.nextFn seeds (\fn => case !(lookupST table fn) of
+    Nothing => pure []
+    Just f => do
+      ns <- newSTVec 4
+      targetsST f.nodes (\callee => whenST (within m.nextFn callee) (ignore (pushSTVec ns callee)))
+      toListSTVec ns)
+    | Left _ => pure m.fns
+  filterListST (memberVisited live . (.fnId)) m.fns)
+
 buildBorrowEnv : OptNotesConfig -> Demands -> UIRModule -> LayoutTable -> (Nat -> ST s ()) -> ST s (BorrowEnv s, Nat)
 buildBorrowEnv noteCfg boundaries mod layouts reserve = do
   let (n, totP, rows) = foldl (\(i, at, acc), f =>
@@ -483,7 +496,7 @@ buildBorrowEnv noteCfg boundaries mod layouts reserve = do
   clearDeps <- newSTTable totP; clearWork <- newSTVec (min totP 64)
   noteLog <- newOptNoteLog noteCfg
   declineWhy <- newSTTable (if optNotesEnabled noteCfg then totP else 0)
-  let live = (retireDetachedPartitionWith (privateBoundary boundaries) (const True) mod).kept
+  let live = liveReachableFns (privateBoundary boundaries) mod
   alwaysAliased <- collectAlwaysAliasedST fnSlots totP live
   dirty <- newSTVec 16
   conRgnsTbl <- newSTTable layouts.sumCount

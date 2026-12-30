@@ -1,3 +1,4 @@
+-- expect-stdout: hello, world\n10\n0\n
 module Main
 
 import Prelude

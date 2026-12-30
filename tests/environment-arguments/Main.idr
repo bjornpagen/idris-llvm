@@ -1,3 +1,4 @@
+-- expect-stdout: 1\nTrue\n(Just "1", Just "1")\nTrue\nNothing\nTrue\nJust "1"\nTrue\nJust "3"\nTrue\nJust ""\nTrue\nNothing\n
 module Main
 
 -- The process's arguments and environment, through base's System. The

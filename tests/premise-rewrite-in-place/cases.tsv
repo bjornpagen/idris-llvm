@@ -1,0 +1,5 @@
+name	stdin	stdout	stderr	ending
+function	f\n	start\n	prog: fatal: Main.idr:32:10: a premise no total definition proved does not hold\n	crashed premise_false
+n	n\n	start\nkept\n		
+own-list	r\n	start\n116\n		
+y	y\n	start\n	prog: fatal: Main.idr:18:12: a premise no total definition proved does not hold\n	crashed premise_false

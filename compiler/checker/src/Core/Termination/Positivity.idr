@@ -248,8 +248,7 @@ mutual
   posArg : {auto c : Ref Ctxt Defs} ->
            Defs -> Question -> ClosedNF -> Core Bool
   posArg defs tyns nf@(NTCon loc tc _ args)
-    = do logNF "totality.positivity" 50 "Found a type constructor" Env.empty nf
-         Just (TCon _ params _ _ _ _ _) <- map definition <$> lookupReached tc
+    = do Just (TCon _ params _ _ _ _ _) <- map definition <$> lookupReached tc
            | _ => throw (GenericMsg loc (show tc ++ " not a data type"))
          allM (argPositive params) (zip [0 .. length args] (map snd args))
     where
@@ -263,9 +262,7 @@ mutual
                | False => pure False
              posArg defs tyns !(evalClosure defs x)
   posArg defs tyns nf@(NBind fc x b sc)
-    = do logNF "totality.positivity" 50 "Found a binder" Env.empty nf
-         -- A parameter that is a function is read as what it gives.
-         False <- case b of
+    = do False <- case b of
                        Lam {} => pure False
                        _ => nameInClosure defs tyns (binderType b)
            | True => pure False
@@ -333,7 +330,6 @@ checkCon loc defs tyns cn
          IsTerminating <- endsIn def.type
            | bad => pure bad
          tyNF <- keptType defs def.type
-         logNF "totality.positivity" 20 "Checking the type " Env.empty tyNF
          (tys, NTCon _ _ _ args) <- fieldsOf defs 0 [] tyNF
            | _ => pure (NotTerminating NotStrictlyPositive)
          positive <- conPositive defs tyns tys args
@@ -352,15 +348,12 @@ calcPositive : {auto c : Ref Ctxt Defs} ->
                FC -> Name -> Core (Terminating, List Name)
 calcPositive loc n
     = do defs <- get Ctxt
-         logC "totality.positivity" 6 $ do pure $ "Calculating positivity: " ++ show !(toFullNames n)
          def <- definitionOf loc n
          let TCon _ _ _ _ tns cons _ = definition def
              | _ => throw (GenericMsg loc (show n ++ " not a data type"))
          let dcons = fromMaybe [] cons
          IsTerminating <- endsIn def.type
              | bad => pure (bad, dcons)
-         logC "totality.positivity" 30 $
-              do pure $ "Now checking constructors of " ++ show !(toFullNames n)
          full <- traverse getFullName (n :: tns)
          others <- apart <$> coreLift (readIORef defs.gamma.unimported)
          none <- coreLift (newIORef (if all (ownName defs.gamma) full then fromMaybe empty others else empty))

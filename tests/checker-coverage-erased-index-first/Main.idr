@@ -1,3 +1,4 @@
+-- expect-stdout: checked\n
 module Main
 
 -- Erased proofs, each covering: `Marker.mappedDrops`, `Contracts.

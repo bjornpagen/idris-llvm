@@ -714,86 +714,33 @@ TTC a => TTC (List1 a) where
 
 -- An integer is written as its sign and its magnitude's limbs: 32 bits
 -- each, least significant first, the last never zero, so zero has none.
--- There is a limb at every place whose weight, 2^(32 * place), is at most
--- the magnitude; the limb is the magnitude shifted right by that place's
--- bits and cut to 32 of them. The places end by Nat's arithmetic, whatever
--- the host's shifts give: each weight is the one before it times 2^32
--- (`Core.Primitives.Host.limbBase`, held by name so that no type here holds
--- it in unary), so the room the weights leave below the magnitude shrinks
--- at every place (`roomShrinks`), and the recursion is on that room's
--- accessibility, erased. The machine compares a weight with the magnitude
--- by `compareNat`, which both hosts run on integers.
+-- Recurses on `SizeAccessible` using `compareNat` (machine-integer compare
+-- on both Chez and native `idris-llvm`, never Peano `isLT`).
+0 notPastLT : (a, b : Nat) -> Not (compareNat (S a) b = EqOrd.GT) -> Nat.LTE (S a) b
+notPastLT Z Z p = absurd (p Refl)
+notPastLT (S _) Z p = absurd (p Refl)
+notPastLT Z (S _) _ = LTESucc LTEZero
+notPastLT (S a) (S b) p = LTESucc (notPastLT a b p)
 
--- Where a weight stands against the magnitude, by the machine's comparison:
--- past it, or within it, with the evidence.
-data Placed : Nat -> Nat -> Type where
-  Past : Placed w m
-  Within : (0 _ : Nat.LTE w m) -> Placed w m
+0 ltNotGT' : EqOrd.LT = EqOrd.GT -> Void
+ltNotGT' Refl impossible
 
-0 ltNotGT : EqOrd.LT = EqOrd.GT -> Void
-ltNotGT Refl impossible
-
-0 eqNotGT : EqOrd.EQ = EqOrd.GT -> Void
-eqNotGT Refl impossible
-
--- A weight the comparison does not put past the magnitude is within it.
-0 notPast : (w, m : Nat) -> Not (compareNat w m = EqOrd.GT) -> Nat.LTE w m
-notPast Z m _ = LTEZero
-notPast (S w) Z past = absurd (past Refl)
-notPast (S w) (S m) past = LTESucc (notPast w m past)
-
-placed : (w, m : Nat) -> Placed w m
-placed w m with (compareNat w m) proof cmp
-  _ | EqOrd.GT = Past
-  _ | EqOrd.LT = Within (notPast w m (\past => ltNotGT (trans (sym cmp) past)))
-  _ | EqOrd.EQ = Within (notPast w m (\past => eqNotGT (trans (sym cmp) past)))
-
--- Taking off at most a weight leaves at least as much.
-0 minusSelf : (n, c : Nat) -> Nat.LTE (minus n c) n
-minusSelf Z c = LTEZero
-minusSelf (S n) Z = reflexive
-minusSelf (S n) (S c) = lteSuccRight (minusSelf n c)
-
-0 minusAntitone : (n : Nat) -> Nat.LTE a c -> Nat.LTE (minus n c) (minus n a)
-minusAntitone n (LTEZero {right = c}) = rewrite minusZeroRight n in minusSelf n c
-minusAntitone Z (LTESucc _) = LTEZero
-minusAntitone (S n) (LTESucc le) = minusAntitone n le
-
--- What a magnitude leaves past a weight within it, one more.
-0 minusSucc : Nat.LTE w m -> minus (S m) w = S (minus m w)
-minusSucc (LTEZero {right = m}) = rewrite minusZeroRight m in Refl
-minusSucc (LTESucc le) = minusSucc le
-
--- A natural is at most itself times a positive one.
-0 selfBelowTimes : (w : Nat) -> Nat.LTE 1 b -> Nat.LTE w (w * b)
-selfBelowTimes Z _ = LTEZero
-selfBelowTimes (S w) one = plusLteMonotone one (selfBelowTimes w one)
-
--- A positive weight times at least two is past it.
-0 pastItself : (w : Nat) -> Nat.LTE 1 w -> Nat.LTE 2 b -> Nat.LTE (S w) (w * b)
-pastItself Z one _ = void (succNotLTEzero one)
-pastItself (S w) _ two = plusLteMonotone two (selfBelowTimes w (lteSuccLeft two))
-
-0 roomShrinks : {m, w, b : Nat} -> Nat.LTE 1 w -> Nat.LTE 2 b -> Nat.LTE w m -> Nat.LT (minus (S m) (w * b)) (minus (S m) w)
-roomShrinks one two within =
-  rewrite minusSucc within in LTESucc (minusAntitone (S m) (pastItself w one two))
-
-0 weightPositive : {w, b : Nat} -> Nat.LTE 1 w -> Nat.LTE 2 b -> Nat.LTE 1 (w * b)
-weightPositive one two = transitive (LTESucc LTEZero) (pastItself w one two)
+0 eqNotGT' : EqOrd.EQ = EqOrd.GT -> Void
+eqNotGT' Refl impossible
 
 total
-limbsFrom : (m : Nat) -> (w : Nat) -> (shift : Integer) -> (0 _ : Nat.LTE 1 w) ->
-            (0 _ : Accessible Nat.LT (minus (S m) w)) -> List Int
-limbsFrom m w shift one (Access rec) = case placed w m of
-  Past => []
-  Within within =>
-    fromInteger (prim__and_Integer (prim__shr_Integer (natToInteger m) shift) 0xffffffff) ::
-    limbsFrom m (w * limbBase) (shift + 32) (weightPositive one limbBaseAbove)
-              (rec _ (roomShrinks one limbBaseAbove within))
+limbsFrom : (m : Nat) -> (0 _ : SizeAccessible m) -> List Int
+limbsFrom Z _ = []
+limbsFrom m (Access rec) with (integerToNat (prim__shr_Integer (natToInteger m) 32))
+  _ | next with (compareNat (S next) m) proof cmp
+    _ | EqOrd.GT = [fromInteger (prim__and_Integer (natToInteger m) 0xffffffff)]
+    _ | EqOrd.LT = fromInteger (prim__and_Integer (natToInteger m) 0xffffffff) ::
+                   limbsFrom next (rec next (notPastLT next m (\gt => ltNotGT' (trans (sym cmp) gt))))
+    _ | EqOrd.EQ = fromInteger (prim__and_Integer (natToInteger m) 0xffffffff) ::
+                   limbsFrom next (rec next (notPastLT next m (\gt => eqNotGT' (trans (sym cmp) gt))))
 
--- A magnitude's limbs, from the place whose weight is one.
 toLimbs : Nat -> List Int
-toLimbs m = limbsFrom m 1 0 (LTESucc LTEZero) (wellFounded _)
+toLimbs m = limbsFrom m (sizeAccessible m)
 
 -- The magnitude of the limbs `toLimbs` writes. From any place up they give
 -- none of zero, or the last would be zero.

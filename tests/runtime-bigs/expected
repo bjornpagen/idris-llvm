@@ -16,6 +16,8 @@ box: tryTopQuotient corners across uLz, un==vn / vn+1, and qLo==qHi / qLo+1==qHi
 div, mod: wide operands past 64-limb Scratch spill and negative mpn_sub aliasing: ok
 box: to_double IEEE-754 overflow boundary around 2^1024 - 2^971 and bits > 1024: ok
 box: to_double sparse bignums past INT_MAX + 64 bits (no int shift wrap): ok
+box: high-limb thresholds (32L..512L) mul, sqr, add, sub, div, mod vs GMP: ok
+box: 10^k +/- 1 decimal text, length, and from_str round-trip vs GMP (k=1..10000): ok
 bigs: exit 0
 mutants: each caught
 bigs --mutants: exit 0

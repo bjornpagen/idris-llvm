@@ -26,8 +26,7 @@ checkHole rig elabinfo nest env fc n_in expected
     = do nm <- inCurrentNS (UN n_in)
          defs <- get Ctxt
          Nothing <- lookupCtxtExact nm (gamma defs)
-             | _ => do log "elab.hole" 1 $ show nm ++ " already defined"
-                       throw (AlreadyDefined fc nm)
+             | _ => do throw (AlreadyDefined fc nm)
          -- Abstract even the lets. Only the type of a written goal can
          -- be inferred, never the term that must inhabit it.
          let env' = letToLam env

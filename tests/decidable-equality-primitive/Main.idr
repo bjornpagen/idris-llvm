@@ -1,3 +1,4 @@
+-- expect-stdout: yes\nno\nyes\nno\nyes\nno\nyes\nno\nfour\nmissed\nthree\nmissed\n
 module Main
 
 import Prelude

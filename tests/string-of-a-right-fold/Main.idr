@@ -1,3 +1,5 @@
+-- case: no-input		1000000\n
+-- case: one-more	x\n	1000001\n
 module Main
 
 -- The text of a list, by a right fold whose every level puts an element's

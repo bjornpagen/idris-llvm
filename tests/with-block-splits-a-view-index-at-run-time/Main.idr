@@ -1,3 +1,5 @@
+-- case: empty		Nothing\nJust 4\nNothing\n
+-- case: three	abc\n	Just 3\nJust 4\nNothing\n
 module Main
 
 -- A view of a runtime term indexed by that term, matched in a `with`

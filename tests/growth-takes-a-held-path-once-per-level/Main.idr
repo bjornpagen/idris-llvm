@@ -1,3 +1,5 @@
+-- case: a	a\n	x\n
+-- case: b	b\n	y\n
 -- Ten-level dictionary hierarchy with four implementations per level.
 -- The growth check visits each held path once per level, never all 4^10.
 module Main

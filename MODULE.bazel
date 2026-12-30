@@ -10,8 +10,8 @@ bazel_dep(name = "platforms", version = "0.0.11")
 idris_toolchain = use_extension("//bazel:toolchain.bzl", "idris_toolchain")
 idris_toolchain.local(
     lockfile = "//:toolchain.lock.json",
-    rust_toolchain = "//:packages/rust2idris/rust-toolchain.toml",
-    rustc_commit = "//:packages/rust2idris/rustc-commit",
+    rust_toolchain = "//packages/rust2idris:rust-toolchain.toml",
+    rustc_commit = "//packages/rust2idris:rustc-commit",
     rust_cargo_lock = "//runtime:rust/Cargo.lock",
 )
 use_repo(idris_toolchain, "idris_llvm_toolchain")

@@ -1,3 +1,4 @@
+-- expect-stdout: alpha\nbeta\ngamma\n3\nremoved\n
 module Main
 
 -- A directory made, three directories made in it, and it listed with

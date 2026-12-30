@@ -1,3 +1,6 @@
+-- case: byte-195	\xc3	(\xc3\x83\xc3\x83)\n
+-- case: byte-97	a	(aa)\n
+-- case: no-input		(\xc3\xbf\xc3\xbf)\n
 module Main
 
 -- base's fastConcat and pack, each of a list the program writes out: a

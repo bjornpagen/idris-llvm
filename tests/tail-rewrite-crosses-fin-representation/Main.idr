@@ -1,3 +1,5 @@
+-- case: one	1\n	1\n1:true\n1:true\n1:true\n1:true\n1\nTrue\n
+-- case: zero	0\n	0\n0:false\n0:false\n0:false\n0:false\n0\nTrue\n
 module Main
 
 -- Trusted total equality rewrites in tail position whose source and target

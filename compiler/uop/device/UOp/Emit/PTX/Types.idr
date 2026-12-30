@@ -12,7 +12,6 @@ import Data.SortedMap as SM
 import Data.SortedSet as SS
 import Data.String
 import Data.Vect
-import Decidable.Equality
 import UOp.Arena
 import UOp.Bits
 import UOp.Emit.GpuCommon

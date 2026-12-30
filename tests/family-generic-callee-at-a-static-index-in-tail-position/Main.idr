@@ -1,3 +1,5 @@
+-- case: no-input		[0, 2, 3]\n
+-- case: one	x\n	[1, 2, 3]\n
 module Main
 
 -- A function generic in a family `tm` whose layout reads its index: `V`,

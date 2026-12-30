@@ -1,3 +1,5 @@
+-- stdin:
+-- expect-stdout: 7\n8\n
 module Main
 
 -- A value whose type is indexed by a proof of a numbered family (`LTE`,

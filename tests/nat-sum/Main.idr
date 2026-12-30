@@ -1,3 +1,7 @@
+-- case: 0	0	125250\n0\n0\n
+-- case: 5	5	125250\n125250\n15687562500\n
+-- case: 9	9	125250\n405450\n164389702500\n
+-- case: minus-one	/	125250\n0\n0\n
 module Main
 
 -- A sum of naturals, 500 levels deep, `tri 500` and `tri m` with m read at

@@ -12,7 +12,9 @@ NativeArchiveInfo = provider(
         "release_archive": "File",
         "checked_archive": "File",
         "thin_object": "File",
+        "r2i_descriptor": "File",
         "wasm64_archive": "File",
+        "wasm64_r2i_descriptor": "File",
         "reactor_stack": "File",
         "rust_target": "File",
         "manifest_sha256": "File",
@@ -72,6 +74,49 @@ idris_runtime_deps = rule(
     ],
 )
 
+def _idris_rust2idris_binary_impl(ctx):
+    rust = ctx.toolchains["//bazel/toolchains:rust_rt_toolchain_type"].rust
+    out = ctx.actions.declare_file(ctx.label.name)
+    script = """set -eu
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/idris-r2i.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT
+unset CARGO_ENCODED_RUSTFLAGS RUSTFLAGS
+export RUSTC="$PWD/$1" CARGO_HOME="$PWD/$3" CARGO_TARGET_DIR="$WORK/target"
+"$PWD/$2" build --release --frozen --offline --manifest-path "$PWD/$4" --bin rust2idris
+cp "$WORK/target/release/rust2idris" "$5"
+chmod +x "$5"
+"""
+    ctx.actions.run_shell(
+        mnemonic = "IdrisRust2Idris",
+        inputs = depset(
+            direct = [ctx.file.cargo_toml, ctx.file.cargo_lock, rust.cargo_home_marker] + ctx.files.srcs,
+            transitive = [rust.toolchain_files],
+        ),
+        outputs = [out],
+        command = script,
+        arguments = [
+            rust.rustc.path,
+            rust.cargo.path,
+            rust.cargo_home_marker.dirname,
+            ctx.file.cargo_toml.path,
+            out.path,
+        ],
+    )
+    return [DefaultInfo(files = depset([out]), executable = out)]
+
+idris_rust2idris_binary = rule(
+    implementation = _idris_rust2idris_binary_impl,
+    executable = True,
+    attrs = {
+        "cargo_toml": attr.label(mandatory = True, allow_single_file = True),
+        "cargo_lock": attr.label(mandatory = True, allow_single_file = True),
+        "srcs": attr.label_list(allow_files = True, mandatory = True),
+    },
+    toolchains = [
+        "//bazel/toolchains:rust_rt_toolchain_type",
+    ],
+)
+
 def _idris_native_runtime_impl(ctx):
     llvm = ctx.toolchains["//bazel/toolchains:llvm_toolchain_type"].llvm
     rust = ctx.toolchains["//bazel/toolchains:rust_rt_toolchain_type"].rust
@@ -82,7 +127,9 @@ def _idris_native_runtime_impl(ctx):
     f_rel = ctx.actions.declare_file(base + "/libidris_rt.a")
     f_chk = ctx.actions.declare_file(base + "/libidris_rt_checked.a")
     f_thin = ctx.actions.declare_file(base + "/idris_rt.thin.o")
+    f_r2i = ctx.actions.declare_file(base + "/idris_rt.r2i")
     f_wasm = ctx.actions.declare_file(base + "/wasm64-unknown-unknown/libidris_rt.a")
+    f_wasm_r2i = ctx.actions.declare_file(base + "/wasm64-unknown-unknown/idris_rt.r2i")
     f_stack = ctx.actions.declare_file(base + "/reactor-stack")
     f_rt_tgt = ctx.actions.declare_file(base + "/rust-target")
     f_manifest = ctx.actions.declare_file(base + "/runtime-manifest.sha256")
@@ -99,17 +146,17 @@ def _idris_native_runtime_impl(ctx):
             "libidris_rt_checked.a.c-flags",
         ]
     ]
-    all_outputs = [f_rel, f_chk, f_thin, f_wasm, f_stack, f_rt_tgt, f_manifest] + meta_files
+    all_outputs = [f_rel, f_chk, f_thin, f_r2i, f_wasm, f_wasm_r2i, f_stack, f_rt_tgt, f_manifest] + meta_files
     rt_dir = f_rel.dirname
 
     # Thin launcher delegating ALL policy, Rust builds, bitcode/stack-usage flags,
-    # link checks, archive verification, and 6-file manifests to tools/idris/Native.idr.
+    # R2I v6 sealing, link checks, archive verification, and 8-file manifests to tools/idris/Native.idr.
     script = """set -eu
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/idris-rt.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/cargo-target" "$2/wasm64-unknown-unknown"
 # Native changes into the crate before invoking Cargo and extracting members.
-"$1" --explicit "$3" "$4" "$5" "$PWD" "$PWD/$2" "$PWD/$6" "$PWD/$7" "$PWD/$8" "$PWD/$9" "$WORK/cargo-target" "${10}" "${11}" "${12}" "${13}" "${14}" "${15}"
+"$1" --explicit "$3" "$4" "$5" "$PWD" "$PWD/$2" "$PWD/$6" "$PWD/$7" "$PWD/$8" "$PWD/$9" "$WORK/cargo-target" "${10}" "${11}" "${12}" "${13}" "${14}" "$PWD/${15}"
 BAD=$(find "$2" ! -type d ! \\( -type f -links 1 -size +0c \\))
 [ -z "$BAD" ] || { echo "invalid runtime outputs: $BAD" >&2; exit 1; }
 """
@@ -127,7 +174,10 @@ BAD=$(find "$2" ! -type d ! \\( -type f -links 1 -size +0c \\))
             ] + ctx.files.rust_srcs + ctx.files.runtime_hdrs,
             transitive = [llvm.llvm_tree_files, rust.toolchain_files],
         ),
-        tools = [ctx.attr.runtime_builder[DefaultInfo].files_to_run],
+        tools = [
+            ctx.attr.runtime_builder[DefaultInfo].files_to_run,
+            ctx.attr.rust2idris[DefaultInfo].files_to_run,
+        ],
         outputs = all_outputs,
         env = {"IDRIS_BAZEL_SCHEME": seed.chez_scheme.path},
         command = script,
@@ -141,12 +191,12 @@ BAD=$(find "$2" ! -type d ! \\( -type f -links 1 -size +0c \\))
             rust.rustc.path,
             rust.cargo.path,
             rust.cargo_home_marker.dirname,
-            llvm.gmp_archive.path,
             ctx.file.deps_archive.path,
             ctx.file.link_check_c.dirname,
             ctx.file.cargo_toml.path,
             ctx.file.stack_sh.path,
             ctx.file.link_check_c.path,
+            ctx.executable.rust2idris.path,
         ],
     )
 
@@ -158,7 +208,9 @@ BAD=$(find "$2" ! -type d ! \\( -type f -links 1 -size +0c \\))
         release_archive = f_rel,
         checked_archive = f_chk,
         thin_object = f_thin,
+        r2i_descriptor = f_r2i,
         wasm64_archive = f_wasm,
+        wasm64_r2i_descriptor = f_wasm_r2i,
         reactor_stack = f_stack,
         rust_target = f_rt_tgt,
         manifest_sha256 = f_manifest,
@@ -178,6 +230,7 @@ idris_native_runtime = rule(
         "stack_sh": attr.label(mandatory = True, allow_single_file = True),
         "deps_archive": attr.label(mandatory = True, allow_single_file = True),
         "runtime_builder": attr.label(mandatory = True, executable = True, cfg = "exec"),
+        "rust2idris": attr.label(mandatory = True, executable = True, cfg = "exec"),
         "_outside_stack_bytes": attr.label(default = "//bazel/settings:outside_stack_bytes"),
     },
     toolchains = [

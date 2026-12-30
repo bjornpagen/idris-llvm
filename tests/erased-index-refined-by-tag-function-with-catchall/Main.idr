@@ -1,3 +1,6 @@
+-- case: col	c\n	0\n[5]\n
+-- case: other	o\n	0\n[]\n
+-- case: wrapped	w\n	3\n[3]\n
 module Main
 
 -- A total function matching a GADT constructor (`ArgCons`) whose erased

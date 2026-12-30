@@ -1,3 +1,6 @@
+-- case: 0	0\n	LOUD\n
+-- case: 1	1\n	quiet\n
+-- case: 3	3\n	quiet\n
 module Main
 
 import Prelude

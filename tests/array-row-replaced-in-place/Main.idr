@@ -1,3 +1,5 @@
+-- case: empty	\n	[["00", "01", "02"], ["!0", "!1", "!2"]]\n
+-- case: word	x\n	[["x00", "x01", "x02"], ["x!0", "x!1", "x!2"]]\n
 module Main
 
 -- A rank-2 array of strings made at run time, an array of rows, one row

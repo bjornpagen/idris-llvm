@@ -14,7 +14,6 @@ import Idris.Pretty
 import Idris.Resugar
 import Idris.Syntax
 import Libraries.Data.NameMap
-import UOp.Typed
 
 %default covering
 

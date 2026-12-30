@@ -1,3 +1,5 @@
+-- case: leaf	9\n	9\n
+-- case: zero	0\n	0\n
 module Main
 
 import Prelude

@@ -22,4 +22,5 @@ modules = Array,
           Linear.Parser,
           Linear.Region,
           Linear.ST,
+          Linear.ST.HashMap,
           Linear.Vec

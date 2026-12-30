@@ -1,3 +1,5 @@
+-- stdin: 3\n
+-- expect-stdout: w\np3:e3.0,e3.1,e3.2,e3.0\np3:e3.0,e3.1,e3.2,e3.3\n
 module Main
 
 -- A thawed array is the linear array's own: LArray.thaw gives its

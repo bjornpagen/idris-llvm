@@ -1,3 +1,6 @@
+-- case: 0	0	0\n
+-- case: 3	3	12\n
+-- case: 5	5	30\n
 -- A linear list's tail, used once at run time, is named once more at
 -- quantity 0: Idris lifts the where-function `rest` with the clause's
 -- pattern variables, the tail among them, erased, and the clause passes

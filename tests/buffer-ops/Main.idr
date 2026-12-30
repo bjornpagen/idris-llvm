@@ -1,3 +1,4 @@
+-- expect-stdout: negative\n32\n0\n258\n67305985\n578437695752307201\n-1\n-2\n-3\n-4\n-5\n18446744073709551615\n-9223372036854775808\n65535\n-1\n-2147483648\n-128\n128\n1.0\nTrue\nFalse\n5\n3\nhi\n0\n\xef\xbf\xbd\n[1, 2, 1, 2, 3, 4]\n40\n4\n[1, 2, 1, 2]\n2\n30\n32\n[1, 2, 1, 2, 3, 4, 0, 240, 63, 2, 3, 4, 5, 6, 7, 8, 252, 255, 255, 255, 251, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 128]\n0\n
 module Main
 
 -- A buffer is a sized block of bytes. Wider values are the target's own

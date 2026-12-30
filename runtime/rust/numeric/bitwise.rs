@@ -10,28 +10,28 @@ pub(crate) enum Logic { And, Or, Xor }
 #[expect(unused_attributes)]
 #[inline(always)]
 unsafe extern "C" fn idris_rt_big_and(a: i64, b: i64) -> i64 {
-    if a & b & 1 != 0 { a & b } else { unsafe { combine(a, b, Logic::And) } }
+    if both_small(a, b) { a & b } else { unsafe { combine(a, b, Logic::And) } }
 }
 
 #[unsafe(no_mangle)]
 #[expect(unused_attributes)]
 #[inline(always)]
 unsafe extern "C" fn idris_rt_big_or(a: i64, b: i64) -> i64 {
-    if a & b & 1 != 0 { a | b } else { unsafe { combine(a, b, Logic::Or) } }
+    if both_small(a, b) { a | b } else { unsafe { combine(a, b, Logic::Or) } }
 }
 
 #[unsafe(no_mangle)]
 #[expect(unused_attributes)]
 #[inline(always)]
 unsafe extern "C" fn idris_rt_big_xor(a: i64, b: i64) -> i64 {
-    if a & b & 1 != 0 { (a ^ b) | 1 } else { unsafe { combine(a, b, Logic::Xor) } }
+    if both_small(a, b) { a ^ b } else { unsafe { combine(a, b, Logic::Xor) } }
 }
 
 #[inline]
 fn small_up(v: i64, k: u64) -> Option<i64> {
     if k >= 63 { return None; }
-    let shifted = (v - 1) << k;
-    (shifted >> k == v - 1).then_some(shifted | 1)
+    let shifted = v << k;
+    (shifted >> k == v).then_some(shifted)
 }
 
 pub(crate) fn up(x: Operand<'_>, whole: usize, bits: u32) -> i64 {
@@ -52,7 +52,7 @@ pub(crate) fn up(x: Operand<'_>, whole: usize, bits: u32) -> i64 {
 }
 
 fn down(x: Operand<'_>, whole: usize, bits: u32) -> i64 {
-    if whole >= x.d.len() { return if x.neg { -1 } else { ZERO }; }
+    if whole >= x.d.len() { return if x.neg { NEG_ONE } else { ZERO }; }
     let (low, kept) = x.d.split_at(whole);
     let mut n = kept.len();
     reach(n + 1);
@@ -78,11 +78,11 @@ fn down(x: Operand<'_>, whole: usize, bits: u32) -> i64 {
 #[cold]
 unsafe fn shift(v: i64, amount: i64, left: bool) -> i64 {
     if v == ZERO { return ZERO; }
-    let (negative, k) = if amount & 1 != 0 { (amount < 0, (amount >> 1).unsigned_abs()) }
-    else { (unsafe { (*(amount as *const Big)).size < 0 }, u64::MAX) };
+    let (negative, k) = if is_small(amount) { (amount < 0, (amount >> 1).unsigned_abs()) }
+    else { (unsafe { (*big_ptr(amount)).size < 0 }, u64::MAX) };
     let left = left ^ negative;
-    if v & 1 != 0 {
-        if !left { return (v >> k.min(63)) | 1; }
+    if is_small(v) {
+        if !left { return (v >> k.min(63)) & !1; }
         if let Some(value) = small_up(v, k) { return value; }
     }
     let mut scratch = 0;
@@ -95,7 +95,7 @@ unsafe fn shift(v: i64, amount: i64, left: bool) -> i64 {
 #[expect(unused_attributes)]
 #[inline(always)]
 unsafe extern "C" fn idris_rt_big_shl(a: i64, b: i64) -> i64 {
-    if a & b & 1 != 0 && let Some(v) = small_up(a, (b >> 1) as u64) { return v; }
+    if both_small(a, b) && let Some(v) = small_up(a, (b >> 1) as u64) { return v; }
     unsafe { shift(a, b, true) }
 }
 
@@ -103,6 +103,6 @@ unsafe extern "C" fn idris_rt_big_shl(a: i64, b: i64) -> i64 {
 #[expect(unused_attributes)]
 #[inline(always)]
 unsafe extern "C" fn idris_rt_big_shr(a: i64, b: i64) -> i64 {
-    if a & b & 1 != 0 && b >= ZERO { return (a >> (b >> 1).min(63)) | 1; }
+    if both_small(a, b) && b >= ZERO { return (a >> (b >> 1).min(63)) & !1; }
     unsafe { shift(a, b, false) }
 }

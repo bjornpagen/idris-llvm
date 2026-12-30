@@ -1,3 +1,5 @@
+-- case: no-input		4000001\n
+-- case: one-more	x\n	4000003\n
 module Main
 
 -- The text of a nest two million deep, each level its own call's text in

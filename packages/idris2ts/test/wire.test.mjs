@@ -4,9 +4,9 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
 import * as Effect from "effect/Effect"
-import { loader } from "../dist/host.js"
+import { loader } from "../dist/browser.js"
 import { positions } from "../dist/project.js"
-import { codecs } from "../dist/wire.js"
+import { codecs } from "../dist/contract.js"
 
 const codec = (type, types = []) =>
   codecs({ module: "Wire", operations: [{ name: "probe", id: 0, args: [{ name: "arg", type }], result: type, failure: type }], types, dependencies: [] })[0]
@@ -47,6 +47,17 @@ test("integers, doubles, packed bytes and text roundtrip strictly", () => {
   }
   assert.throws(() => strOp.encode(["\ud800"]))
   assert.throws(() => strOp.decode(0, view(Uint8Array.of(1, 0, 0, 0, 0xff))))
+  check(codec("Unit"), undefined, [])
+  const boolOp = codec("Bool")
+  check(boolOp, false, [0]); check(boolOp, true, [1])
+  assert.throws(() => boolOp.decode(0, view(Uint8Array.of(2))))
+  const maybeOp = codec({ maybe: "Bits8" })
+  check(maybeOp, { _tag: "Nothing" }, [0]); check(maybeOp, { _tag: "Just", value: 7 }, [1, 7])
+  assert.throws(() => maybeOp.decode(0, view(Uint8Array.of(2))))
+  const recOp = codec("Wire.Pair", [{ name: "Wire.Pair", constructors: [
+    { name: "MkPair", fields: [{ name: "ok", type: "Bool" }, { name: "n", type: "Bits16" }] }
+  ] }])
+  check(recOp, { ok: true, n: 0x0201 }, [1, 1, 2])
 })
 
 test("recursive variants own storage and positions handle UTF-8/UTF-16", () => {

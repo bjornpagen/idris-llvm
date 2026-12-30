@@ -19,7 +19,8 @@ import UOp.Pass.Layout
 import UOp.Pass.Tail
 import UOp.Switch
 import UOp.TargetProofs
-import UOp.Typed
+import UOp.Literal
+import UOp.Module
 import UOp.Types
 
 %hide Prelude.(>>)

@@ -1,3 +1,4 @@
+-- expect-stdout: (1, (2, 1))\n(1, 2)\n
 module Main
 
 -- A tuple whose expected type is not yet known is the pair type where only

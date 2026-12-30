@@ -11,11 +11,11 @@ import System
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
+import UOp.Literal
 import UOp.Module
 import UOp.Op
 import UOp.Schedule.Legality
 import UOp.Schedule.Spec
-import UOp.Typed
 import UOp.Types
 import UOp.Wire
 

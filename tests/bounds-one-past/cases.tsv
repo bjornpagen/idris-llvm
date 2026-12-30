@@ -1,0 +1,9 @@
+name	stdin	stdout	stderr	ending
+0	0\n	0\n	prog: fatal: Main.idr:23:53: array index out of bounds\n	crashed index_out_of_bounds
+1	1\n	7\n	prog: fatal: Main.idr:23:53: array index out of bounds\n	crashed index_out_of_bounds
+1000	1000\n	7\n	prog: fatal: Main.idr:23:53: array index out of bounds\n	crashed index_out_of_bounds
+2	2\n	7\n	prog: fatal: Main.idr:23:53: array index out of bounds\n	crashed index_out_of_bounds
+3	3\n	7\n	prog: fatal: Main.idr:23:53: array index out of bounds\n	crashed index_out_of_bounds
+4	4\n	7\n	prog: fatal: Main.idr:23:53: array index out of bounds\n	crashed index_out_of_bounds
+5	5\n	7\n	prog: fatal: Main.idr:23:53: array index out of bounds\n	crashed index_out_of_bounds
+no-input		0\n	prog: fatal: Main.idr:23:53: array index out of bounds\n	crashed index_out_of_bounds

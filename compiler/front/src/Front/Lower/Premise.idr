@@ -9,8 +9,8 @@ import Data.Maybe
 import Data.SortedMap
 import Data.SortedSet as Seen
 import UOp.Arena
+import UOp.Literal
 import UOp.Op
-import UOp.Typed
 import UOp.Types
 
 %default total
@@ -267,12 +267,11 @@ annotateNode marks fn nd = case (nd.instr, nd.src) of
     mark : UOpId -> Maybe Origin
     mark u = fromMaybe Nothing (lookup (fn, Just u, Nothing) marks)
 
-||| Compute per-function node-annotation transforms from premise origins so
-||| graph assembly and `CarriedUses` authorization share one producer.
+||| Propagate erased-premise diagnostic origins onto failing crash and bounds-guard nodes.
 export
-attributePlan : Sites -> List FnGraph -> List (FnGraph, Maybe (UOpNode -> UOpNode))
-attributePlan [] fns = map (\f => (f, Nothing)) fns
-attributePlan sites fns =
+attribute : Sites -> List FnGraph -> List FnGraph
+attribute [] fns = fns
+attribute sites fns =
   let indexed = map (\f => (f.fnId, f)) fns
       totalFns = length fns
       (count, width) = foldl graphSize (0, 0) fns
@@ -282,9 +281,4 @@ attributePlan sites fns =
       table = fromList indexed
       sources = mapMaybe (source table) sites
       (marks, untouched) = follow totalFns totalLat callers roots table empty empty sources
-   in map (\(i, f) => if isJust (lookup i untouched) then (f, Nothing) else (f, Just (annotateNode marks i))) indexed
-
-export
-attribute : Sites -> List FnGraph -> List FnGraph
-attribute sites fns =
-  map (\(f, mAdj) => maybe f (\adj => { nodes $= map adj } f) mAdj) (attributePlan sites fns)
+   in map (\(i, f) => if isJust (lookup i untouched) then f else { nodes $= map (annotateNode marks i) } f) indexed

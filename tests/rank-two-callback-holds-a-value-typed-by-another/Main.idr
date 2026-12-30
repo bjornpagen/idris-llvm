@@ -1,3 +1,5 @@
+-- case: empty		[(0, 1)]\nTrue\n[]\nTrue\nFalse\n
+-- case: one	a\n	False\nFalse\nFalse\n
 module Main
 
 -- Two walks of bodies whose leaves are held in one of two forms, the

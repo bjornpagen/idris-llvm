@@ -1,3 +1,5 @@
+-- case: d	d	0\n
+-- case: s	s	2\n
 module Main
 
 import Prelude

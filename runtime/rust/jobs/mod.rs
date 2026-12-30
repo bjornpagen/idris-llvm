@@ -11,7 +11,7 @@ use crate::{
     strings::{self, Str},
 };
 use alloc::{format, string::String, vec, vec::Vec};
-use core::{ptr, slice, str};
+use core::{fmt::Write, ptr, slice, str};
 use report::Admission;
 
 struct Step<'a> { output: &'a str, errors: &'a str, args: Vec<&'a str> }
@@ -47,20 +47,17 @@ impl<'a> Fields<'a> {
         Ok(args)
     }
 
-    fn step(&mut self) -> Result<Step<'a>, &'static str> {
-        Ok(Step { output: self.text()?, errors: self.text()?, args: self.args()? })
-    }
-
     fn job(&mut self) -> Result<Job<'a>, &'static str> {
-        let label = self.text()?;
-        let log = self.text()?;
+        let (label, log) = (self.text()?, self.text()?);
         if log.is_empty() { return Err("missing job log"); }
-        Ok(Job { label, log, steps: self.list(Self::step)? })
+        let steps = self.list(|f| Ok(Step { output: f.text()?, errors: f.text()?, args: f.args()? }))?;
+        Ok(Job { label, log, steps })
     }
 }
 
 type Failure = (i32, String);
-fn file_error(path: &str, error: i32) -> Failure { (1, format!("{path}: OS error {error}")) }
+fn os_err(what: &str, e: i32) -> String { format!("{what}: OS error {e}") }
+fn file_error(path: &str, e: i32) -> Failure { (1, os_err(path, e)) }
 
 fn redirect(path: &str) -> Result<Option<File>, Failure> {
     if path.is_empty() { Ok(None) } else { File::open(Access::Truncate, path).map(Some).map_err(|e| file_error(path, e)) }
@@ -69,57 +66,35 @@ fn redirect(path: &str) -> Result<Option<File>, Failure> {
 fn launch(queue: &Queue, args: &[&str], input: &str, output: &File, errors: &File) -> Result<Child, Failure> {
     let path = if input.is_empty() { "/dev/null" } else { input };
     let input = File::open(Access::Read, path).map_err(|e| file_error(path, e))?;
-    queue.spawn(args, [input.0, output.0, errors.0]).map_err(|e| {
-        (if e == libc::ENOENT { 127 } else { 126 }, format!("{}: OS error {e}", args[0]))
-    })
+    queue.spawn(args, [input.0, output.0, errors.0])
+        .map_err(|e| (if e == libc::ENOENT { 127 } else { 126 }, os_err(args[0], e)))
 }
 
 fn command_with_stats(mut fields: Fields<'_>, with_stats: bool) -> Result<String, String> {
     let (label, input, args) = (fields.text()?, fields.text()?, fields.args()?);
     if !fields.0.is_empty() { return Err("trailing bytes after command".into()); }
-    let mut queue = Queue::new(None).map_err(|e| format!("compiler completion queue: OS error {e}"))?;
-    let capture = File::capture().map_err(|e| format!("cannot capture {label}: OS error {e}"))?;
+    let mut queue = Queue::new(None).map_err(|e| os_err("compiler completion queue", e))?;
+    let capture = File::capture().map_err(|e| os_err(&format!("cannot capture {label}"), e))?;
     let child = launch(&queue, &args, input, &capture, &capture)
         .map_err(|(code, cause)| format!("{label} failed (exit {code}): {cause}"))?;
-    let (_, stats) = queue.wait(&mut vec![(child, ())]).map_err(|e| format!("compiler wait: OS error {e}"))?;
-    let out = capture.read_all().map_err(|e| format!("cannot read {label}: OS error {e}"))?;
-    if stats.exit_code != 0 {
-        return Err(format!("{label} failed (exit {}): {}", stats.exit_code, out.trim()));
-    }
-    if with_stats {
-        Ok(format!("{} {} {} {} {} {} {}\n{}",
-            stats.pid, stats.start_us, stats.end_us, stats.user_us, stats.sys_us, stats.max_rss_kib, stats.exit_code, out))
-    } else {
-        Ok(out)
-    }
+    let (_, stats) = queue.wait(&mut vec![(child, ())]).map_err(|e| os_err("compiler wait", e))?;
+    let out = capture.read_all().map_err(|e| os_err(&format!("cannot read {label}"), e))?;
+    if stats.exit_code != 0 { return Err(format!("{label} failed (exit {}): {}", stats.exit_code, out.trim())); }
+    Ok(if with_stats { format!("{stats}\n{out}") } else { out })
 }
 
-struct Chain<'a> {
-    index: usize,
-    next_step: usize,
-    job: &'a Job<'a>,
-    steps: slice::Iter<'a, Step<'a>>,
-    logs: Vec<&'a str>,
-    log: Option<File>,
-}
+struct Chain<'a> { index: usize, next_step: usize, job: &'a Job<'a>, logs: Vec<&'a str>, log: Option<File> }
 
 impl<'a> Chain<'a> {
-    fn new(index: usize, job: &'a Job<'a>) -> Self {
-        Self { index, next_step: 0, job, steps: job.steps.iter(), logs: Vec::new(), log: None }
-    }
     fn advance(&mut self, queue: &Queue) -> Result<Option<(usize, Child)>, Failure> {
-        let Some(step) = self.steps.next() else { return Ok(None) };
+        let Some(step) = self.job.steps.get(self.next_step) else { return Ok(None) };
         let step_idx = self.next_step;
         self.next_step += 1;
-        let log = match &self.log {
-            Some(log) => log,
-            None => {
-                let path = self.job.log;
-                let file = File::open(Access::Truncate, path).map_err(|e| file_error(path, e))?;
-                self.logs.push(path);
-                self.log.insert(file)
-            }
-        };
+        if self.log.is_none() {
+            self.log = Some(File::open(Access::Truncate, self.job.log).map_err(|e| file_error(self.job.log, e))?);
+            self.logs.push(self.job.log);
+        }
+        let log = self.log.as_ref().unwrap();
         let (output, errors) = (redirect(step.output)?, redirect(step.errors)?);
         if errors.is_some() { self.logs.push(step.errors); }
         launch(queue, &step.args, "", output.as_ref().unwrap_or(log), errors.as_ref().unwrap_or(log))
@@ -128,7 +103,7 @@ impl<'a> Chain<'a> {
     fn failure(self, (code, cause): Failure) -> String {
         let mut msg = format!("{} failed (exit {code}): ", self.job.label);
         for path in self.logs {
-            let text = File::contents(path).unwrap_or_else(|e| format!("{path}: OS error {e}"));
+            let text = File::contents(path).unwrap_or_else(|e| os_err(path, e));
             msg.push_str(&text);
             if !text.is_empty() && !text.ends_with('\n') { msg.push('\n'); }
         }
@@ -139,13 +114,13 @@ impl<'a> Chain<'a> {
 }
 
 fn wait_error(e: i32) -> String {
-    if e == libc::ETIMEDOUT { "job deadline expired".into() } else { format!("compiler wait: OS error {e}") }
+    if e == libc::ETIMEDOUT { "job deadline expired".into() } else { os_err("compiler wait", e) }
 }
 
 fn supervise(jobs: &[Job<'_>], width: usize, timeout: Option<u64>, with_stats: bool) -> Result<String, String> {
-    let mut queue = Queue::new(timeout).map_err(|e| format!("compiler completion queue: OS error {e}"))?;
-    let (mut active, mut outcomes, mut receipts) = (Vec::new(), vec![None; jobs.len()], Vec::new());
-    let mut waiting = jobs.iter().enumerate().map(|(i, job)| Chain::new(i, job));
+    let mut queue = Queue::new(timeout).map_err(|e| os_err("compiler completion queue", e))?;
+    let (mut active, mut failed, mut receipts) = (Vec::new(), vec![None; jobs.len()], Vec::new());
+    let mut waiting = jobs.iter().enumerate().map(|(index, job)| Chain { index, next_step: 0, job, logs: Vec::new(), log: None });
     let mut resumed = None;
     loop {
         while active.len() < width {
@@ -154,33 +129,21 @@ fn supervise(jobs: &[Job<'_>], width: usize, timeout: Option<u64>, with_stats: b
             let i = chain.index;
             match chain.advance(&queue) {
                 Ok(Some((step_idx, child))) => active.push((child, (step_idx, chain))),
-                Ok(None) => outcomes[i] = Some(Ok(())),
-                Err(error) => outcomes[i] = Some(Err(chain.failure(error))),
+                Ok(None) => {}
+                Err(error) => failed[i] = Some(chain.failure(error)),
             }
         }
         if active.is_empty() { break; }
         let ((step_idx, chain), stats) = queue.wait(&mut active).map_err(wait_error)?;
         if with_stats { receipts.push((chain.index, step_idx, stats)); }
-        if stats.exit_code == 0 {
-            resumed = Some(chain);
-        } else {
-            let i = chain.index;
-            outcomes[i] = Some(Err(chain.failure((stats.exit_code, String::new()))));
-        }
+        if stats.exit_code == 0 { resumed = Some(chain); }
+        else { let i = chain.index; failed[i] = Some(chain.failure((stats.exit_code, String::new()))); }
     }
-    let mut failures = String::new();
-    for outcome in outcomes {
-        if let Err(detail) = outcome.ok_or("incomplete job dispatch")? { failures.push_str(&detail); }
-    }
+    let failures: String = failed.into_iter().flatten().collect();
     if !failures.is_empty() { return Err(failures); }
     if !with_stats { return Ok(String::new()); }
     let mut out = format!("{}\n", receipts.len());
-    for (job_idx, step_idx, s) in receipts {
-        out.push_str(&format!(
-            "{job_idx} {step_idx} {} {} {} {} {} {} {}\n",
-            s.pid, s.start_us, s.end_us, s.user_us, s.sys_us, s.max_rss_kib, s.exit_code
-        ));
-    }
+    for (job_idx, step_idx, s) in receipts { let _ = writeln!(out, "{job_idx} {step_idx} {s}"); }
     Ok(out)
 }
 
@@ -190,16 +153,12 @@ fn run(request: &str) -> Result<String, String> {
     if request.as_bytes().contains(&0) { return Err("NUL in command".into()); }
     if let Some(rest) = request.strip_prefix('C') { return command_with_stats(Fields(rest), false); }
     if let Some(rest) = request.strip_prefix('D') { return command_with_stats(Fields(rest), true); }
-    let (with_stats, body) = if let Some(rest) = request.strip_prefix('T') { (true, rest) } else {
-        (false, request.strip_prefix('J').ok_or("unknown process request")?)
-    };
+    let (with_stats, body) = if let Some(rest) = request.strip_prefix('T') { (true, rest) }
+        else { (false, request.strip_prefix('J').ok_or("unknown process request")?) };
     let mut fields = Fields(body);
     let workers = u32::try_from(fields.count()?).map_err(|_| "invalid worker count")?;
     if workers == 0 { return Err("empty CPU grant".into()); }
-    let timeout = match fields.text()? {
-        "" => None,
-        ms => Some(ms.parse().map_err(|_| "invalid timeout")?),
-    };
+    let timeout = match fields.text()? { "" => None, ms => Some(ms.parse().map_err(|_| "invalid timeout")?) };
     let jobs = fields.list(Fields::job)?;
     if !fields.0.is_empty() { return Err("trailing bytes after job list".into()); }
     let grant = budget(workers).map_err(|e| format!("invalid inherited CPU mask: {e}"))?;
@@ -211,10 +170,7 @@ fn run(request: &str) -> Result<String, String> {
 }
 
 fn budget(n: u32) -> Result<Admission, i32> {
-    #[cfg(target_os = "linux")]
     unsafe { crate::platform::local::with_child_cpus(|| Ok(idris_rt_tool_budget(n))) }
-    #[cfg(not(target_os = "linux"))]
-    unsafe { Ok(idris_rt_tool_budget(n)) }
 }
 
 #[unsafe(no_mangle)]
@@ -234,8 +190,7 @@ fn dispatch(request: &str) -> String {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_io_jobs(text: *const Str) -> *const Str {
-    let input = unsafe { str::from_utf8_unchecked(slice::from_raw_parts(Str::data(text), (*text).bytes)) };
-    let result = dispatch(input);
+    let result = dispatch(unsafe { str::from_utf8_unchecked(Str::as_bytes(text)) });
     unsafe { strings::decode_utf8(result.as_ptr(), result.len()) }
 }
 
@@ -251,3 +206,10 @@ unsafe extern "C" fn idris_rt_chez_jobs(input: *const u8, len: usize) -> *mut u8
         out
     }
 }
+
+#[unsafe(no_mangle)]
+extern "C" fn idris_rt_physical_link() -> i64 { 1 }
+#[unsafe(no_mangle)]
+extern "C" fn idris_rt_physical_input(x: u64) -> u64 { x }
+#[unsafe(no_mangle)]
+extern "C" fn idris_rt_physical_reply(_: i64, _: i64, _: u64, _: u64, _: *mut u8) -> i64 { 0 }

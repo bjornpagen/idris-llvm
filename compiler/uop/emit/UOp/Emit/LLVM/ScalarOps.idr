@@ -12,7 +12,7 @@ import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.Op
-import UOp.Typed
+import UOp.Literal
 import UOp.Types
 import UOp.Pass.Layout
 import UOp.Pass.STTables
@@ -252,10 +252,21 @@ emitCast fc nd castOp srcVal = withLlvmTyVal fc.emit nd.ty $ \dst => do
     CastFPToUI  => emitFPToInt ctx srcVal dst
     CastNumWiden =>
       ifST (nd.ty == TBig)
-        (do let s = case srcTy of TInt _ Signed => True; _ => False
-            w64 <- emitCastInst ctx (if s then "sext" else "zext") srcVal lI64
-            fn <- declRtSym ctx.mod (RtBigFromInt s)
-            emitRuntime ctx fn [w64])
+        (case srcTy of
+           TInt W64 Signed => do
+             sh <- emitBinOp ctx "shl" srcVal (ci64 1)
+             rt <- emitBinOp ctx "ashr" sh (ci64 1)
+             fits <- emitICmp ctx "eq" rt srcVal
+             emitIfElseValue ctx fits "big.ws" (pure sh)
+               (declRtSym ctx.mod (RtBigFromInt True) >>= \fn => emitRuntime ctx fn [srcVal])
+           TInt W64 Unsigned => do
+             fits <- emitICmp ctx "ult" srcVal (ci64 4611686018427387904)
+             emitIfElseValue ctx fits "big.wu" (emitBinOp ctx "shl" srcVal (ci64 1))
+               (declRtSym ctx.mod (RtBigFromInt False) >>= \fn => emitRuntime ctx fn [srcVal])
+           _ => do
+             let s = case srcTy of TInt _ Signed => True; _ => False
+             w64 <- emitCastInst ctx (if s then "sext" else "zext") srcVal lI64
+             emitBinOp ctx "shl" w64 (ci64 1))
         (emitCastInst ctx "fpext" srcVal dst)
     CastNumNarrow => case (srcTy, nd.ty) of
       (TInt _ sign, TChar) => do
@@ -269,8 +280,11 @@ emitCast fc nd castOp srcVal = withLlvmTyVal fc.emit nd.ty $ \dst => do
         raw <- emitCastInst ctx "trunc" x dst
         emitSelect ctx ok raw (ci32 0)
       (TBig, _) => do
-        fn <- declRtSym ctx.mod RtBigToInt
-        v64 <- emitRuntime ctx fn [srcVal]
+        low <- emitBinOp ctx "and" srcVal (ci64 1)
+        isSmall <- emitICmp ctx "eq" low (ci64 0)
+        v64 <- emitIfElseValue ctx isSmall "big.ni"
+                 (emitBinOpFlags ctx "ashr" "exact" srcVal (ci64 1))
+                 (declRtSym ctx.mod RtBigToInt >>= \fn => emitRuntime ctx fn [srcVal])
         emitCastInst ctx "trunc" v64 dst
       _ => emitCastInst ctx "fptrunc" srcVal dst
   where
@@ -300,22 +314,22 @@ emitField ctx nd sid cid fidx cell = withSum ctx sid $ \si => withLlvmTyVal ctx 
   let zeroOrFail : ST s LlvmVal
       zeroOrFail = if dstTy == lI8 then pure unitVal else failEmitVal ctx (malformed nd)
   in case si.repr of
-        SLNullPtrOption _ payCid pIdx _ =>
+        NullablePtr _ _ (PPDirect payCid pIdx _) =>
           if cid == payCid && fidx == pIdx
             then if cell.ty == dstTy then pure cell else failEmitVal ctx (malformed nd)
             else zeroOrFail
-        SLScalarNiche _ payCid pIdx _ _ _ =>
+        ScalarBits _ (SDNiche _ payCid pIdx _ _) =>
           if cid == payCid && fidx == pIdx
             then emitCastInst ctx "trunc" cell dstTy
             else zeroOrFail
-        SLScalarEither _ idx0 hi0 _ idx1 pw _ =>
+        ScalarBits pw (SDEither _ idx0 hi0 _ idx1 _) =>
           if cid == 0 && fidx == idx0 then
             emitCastInst ctx "trunc" cell dstTy
           else if cid == 1 && fidx == idx1 then do
             unshifted <- emitBinOpFlags ctx "sub" "nuw" cell (mkConstInt (widthBits pw) hi0)
             emitCastInst ctx "trunc" unshifted dstTy
           else zeroOrFail
-        SLBitPacked slots pw _ =>
+        ScalarBits pw (SDBitPacked slots _) =>
           case find (\(li, _, _, _) => li == fidx) slots of
             Just (_, _, off, fbw) => do
               let bw = widthBits pw
@@ -327,17 +341,23 @@ emitField ctx nd sid cid fidx cell = withSum ctx sid $ \si => withLlvmTyVal ctx 
                            else pure shifted
               emitCastInst ctx "trunc" masked dstTy
             Nothing => zeroOrFail
-        SLInlineProd slots _ =>
+        InlineUnion UTNone [(onlyIdx, _)] _ =>
+          if fidx == onlyIdx
+            then if cell.ty == dstTy then pure cell else failEmitVal ctx (malformed nd)
+            else zeroOrFail
+        InlineUnion UTNone slots _ =>
           maybe zeroOrFail (\pos => emitExtractValue ctx cell pos dstTy) (findInlineSlotPos fidx slots)
-        SLInlineOption _ payCid slots _ =>
+        InlineUnion (UTOption _ payCid) slots _ =>
           if cid == payCid
             then maybe zeroOrFail (\pos => emitExtractValue ctx cell (S pos) dstTy) (findInlineSlotPos fidx slots)
             else zeroOrFail
-        SLInlineEither _ idx0 _ idx1 _ =>
-          let want = if cid == 0 then idx0 else idx1 in
-          if fidx == want
-            then emitExtractValue ctx cell 1 dstTy
-            else zeroOrFail
+        InlineUnion (UTEither shared) [(idx0, _), (idx1, _)] _ =>
+          let want = if cid == 0 then idx0 else idx1
+              slot : Nat
+              slot = if shared || cid == 0 then 1 else 2
+          in if fidx == want
+               then emitExtractValue ctx cell slot dstTy
+               else zeroOrFail
         _ => case findCtor cid si >>= findLogicalField fidx of
           Nothing => failEmitVal ctx (malformed nd)
           Just slot =>
@@ -351,36 +371,35 @@ emitTag fc nd cell = do
   mst <- lookupSrcTy fc nd.src
   case mst of
     Just (TSum sid) => withSum ctx sid $ \si => case si.repr of
-      SLZeroWord       => pure (ci32 0)
-      SLSingle         => pure (ci32 0)
-      SLInlineProd _ _ => pure (ci32 0)
-      SLBitPacked _ _ _ => pure (ci32 0)
-      SLPureEnum _     => emitCastInst ctx "zext" cell lI32
-      SLNullPtrOption atomCid payCid _ pty => do
+      Zero => pure (ci32 0)
+      HeapCell False _ => pure (ci32 0)
+      InlineUnion UTNone _ _ => pure (ci32 0)
+      ScalarBits _ (SDBitPacked _ _) => pure (ci32 0)
+      ScalarBits _ (SDEnum _) => emitCastInst ctx "zext" cell lI32
+      NullablePtr atomCid _ (PPDirect payCid _ pty) => do
         isNil <- emitICmp ctx "eq" cell (nullOptionVal pty)
         emitSelect ctx isNil (ci32 atomCid) (ci32 payCid)
-      SLScalarNiche atomCid payCid _ _ nw hi => do
+      ScalarBits nw (SDNiche atomCid payCid _ _ hi) => do
         isAtom <- emitICmp ctx "eq" cell (mkConstInt (widthBits nw) hi)
         emitSelect ctx isAtom (ci32 atomCid) (ci32 payCid)
-      SLScalarEither _ _ hi0 _ _ pw _ => do
+      ScalarBits pw (SDEither _ _ hi0 _ _ _) => do
         isRight <- emitICmp ctx "uge" cell (mkConstInt (widthBits pw) hi0)
         emitCastInst ctx "zext" isRight lI32
-      SLInlineOption atomCid payCid _ _ => do
+      InlineUnion (UTOption atomCid payCid) _ _ => do
         tag8 <- emitExtractValue ctx cell 0 lI8
         ifST (atomCid == 0 && payCid == 1)
           (emitCastInst ctx "zext" tag8 lI32)
           (do isAtom <- emitICmp ctx "eq" tag8 (mkConstInt 8 0)
               emitSelect ctx isAtom (ci32 atomCid) (ci32 payCid))
-      SLInlineEither _ _ _ _ _ => emitExtractValue ctx cell 0 lI8 >>= \t => emitCastInst ctx "zext" t lI32
-      SLPtrNiche payload atoms => do
-        let limit = atomLimit payload atoms
-        ifST (limit == 1)
-          (emitICmp ctx "eq" cell nullPtr >>= \isNil => emitSelect ctx isNil (ci32 0) (ci32 payload))
+      InlineUnion (UTEither _) _ _ => emitExtractValue ctx cell 0 lI8 >>= \t => emitCastInst ctx "zext" t lI32
+      NullablePtr atomCid lim (PPBoxed payload) =>
+        ifST (lim == 1)
+          (emitICmp ctx "eq" cell nullPtr >>= \isNil => emitSelect ctx isNil (ci32 atomCid) (ci32 payload))
           (do word <- emitCastInst ctx "ptrtoint" cell lI64
-              low <- emitICmp ctx "ult" word (ci64 limit)
+              low <- emitICmp ctx "ult" word (ci64 lim)
               tag <- emitCastInst ctx "trunc" word lI32
               emitSelect ctx low tag (ci32 payload))
-      SLTagged => loadCtorTag ctx cell si
+      HeapCell True _ => loadCtorTag ctx cell si
     other => failEmitVal ctx (ErrTypeMismatch nd.nodeId (TCRInvalidTag (toList other)))
 
 -- Descriptors stay in the lexical graph. No interior pointer can be

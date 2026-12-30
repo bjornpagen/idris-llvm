@@ -1,3 +1,7 @@
+-- case: 0	0	False\nTrue\n
+-- case: 1	1	True\nFalse\n
+-- case: 2	2	False\nTrue\n
+-- case: minus-one	/	False\nTrue\n
 module Main
 
 -- A natural counted down to zero, a hundred million steps and one read at

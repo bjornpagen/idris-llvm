@@ -1,3 +1,5 @@
+-- case: empty		0\n
+-- case: three	abc\n	3\n
 module Main
 
 -- A constructor's field holding a suspension of a type whose index a

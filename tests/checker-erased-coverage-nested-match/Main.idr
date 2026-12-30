@@ -1,3 +1,4 @@
+-- expect-stdout: covering\n
 module Main
 
 -- Erased definitions whose clauses leave an argument to the elaborator: the

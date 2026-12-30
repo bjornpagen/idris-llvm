@@ -151,15 +151,11 @@ mutual
                  (vs ** (Env Term vs, Term vs, Term vs)) ->
                  Core (Maybe ImpClause)
       mkClause fc argpos args (vs ** (clauseEnv, lhs, rhs))
-          = do logTerm "unelab.case.clause" 20 "Unelaborating clause" lhs
-               let patArgs = snd (getFnArgs lhs)
+          = do let patArgs = snd (getFnArgs lhs)
                    Just pat = getAt argpos patArgs
                      | _ => pure Nothing
                    rhs = substArgs (mkSizeOf vs) (zip (map (argVars (VarSet.empty {vs})) patArgs) args) rhs
-               logTerm "unelab.case.clause" 20 "Unelaborating LHS" pat
                lhs' <- unelabTm Full [] clauseEnv pat
-               logTerm "unelab.case.clause" 20 "Unelaborating RHS" rhs
-               logEnv "unelab.case.clause" 20 "In Env" clauseEnv
                rhs' <- unelabTm Full [] (clauseEnv ++ env) rhs
                pure $ Just $ PatClause fc lhs' rhs'
 
@@ -172,9 +168,7 @@ mutual
       mkCase : List (vs ** (Env Term vs, Term vs, Term vs)) ->
                (argpos : Nat) -> List (Term vars) -> Core (Maybe RawImp)
       mkCase pats argpos args
-          = do unless (null args) $ log "unelab.case.clause" 20 $
-                 unwords $ "Ignoring" :: map show args
-               let Just scrutinee = getAt argpos args
+          = do let Just scrutinee = getAt argpos args
                      | _ => pure Nothing
                    fc = getLoc scrutinee
                tm <- unelabTm Full [] env scrutinee
@@ -193,7 +187,6 @@ mutual
              Core RawImp
   unelabTm umode nest env (Local fc _ idx p)
       = do let nm = nameAt p
-           log "unelab.case" 20 $ "Found local name: " ++ show nm
            pure (IVar fc nm)
   unelabTm umode nest env (Ref fc _ n) = fst <$> unelabRef umode fc n
   unelabTm umode nest env (Meta fc n i args)
@@ -236,11 +229,6 @@ mutual
                       -- Read back: a full name could find another past `%hide`.
                       ImplicitHoles => toResolvedNames n
                       _ => pure fn
-           log "unelab.var" 50 $
-             unwords [ "Found name:", show n
-                     , " (aka " ++ show fn ++ ")"
-                     , "sugared to", show n'
-                     ]
            pure (IVar fc n', Just ty)
 
   -- A term that is applied: with it, how many of the arguments to come are

@@ -8,21 +8,36 @@ data Boxed : Type -> Nat -> Type where
   BNil  : Boxed a Z
   BCons : {0 k : Nat} -> a -> Boxed a k -> Boxed a (S k)
 
-private
-elimOne : (0 p : {0 k : Nat} -> Boxed a k -> Type) ->
-          p BNil ->
-          ({0 k : Nat} -> (x : a) -> (xs : Boxed a k) -> p (BCons x xs)) ->
-          (xs : Boxed a n) -> p xs
-elimOne _ z _ BNil = z
-elimOne _ _ s (BCons x xs) = s x xs
+toBoxedList : Boxed a n -> List a
+toBoxedList BNil = []
+toBoxedList (BCons x xs) = x :: toBoxedList xs
+
+fromBoxedList : (xs : List a) -> Boxed a (length xs)
+fromBoxedList [] = BNil
+fromBoxedList (x :: xs) = BCons x (fromBoxedList xs)
+
+0 boxedLen : (xs : Boxed a n) -> length (toBoxedList xs) = n
+boxedLen BNil = Refl
+boxedLen (BCons _ xs) = cong S (boxedLen xs)
+
+0 boxedRT : (ys : List a) -> toBoxedList (fromBoxedList ys) = ys
+boxedRT [] = Refl
+boxedRT (x :: xs) = cong (x ::) (boxedRT xs)
+
+record BoxedRep (a : Type) (n : Nat) where
+  constructor MkBoxedRep
+  toRep    : Boxed a n -> List a
+  fromRep  : (xs : List a) -> Boxed a (length xs)
+  0 fromTo : (xs : Boxed a n) -> length (toRep xs) = n
+  0 toFrom : (ys : List a) -> toRep (fromRep ys) = ys
 
 private
-elimTwo : (0 p : {0 k : Nat} -> Boxed a k -> Type) ->
-          p BNil ->
-          ({0 k : Nat} -> (x : a) -> (xs : Boxed a k) -> p (BCons x xs)) ->
-          (xs : Boxed a n) -> p xs
-elimTwo _ z _ BNil = z
-elimTwo _ _ s (BCons x xs) = s x xs
+repOne : (0 a : Type) -> (0 n : Nat) -> BoxedRep a n
+repOne _ _ = MkBoxedRep toBoxedList fromBoxedList boxedLen boxedRT
+
+private
+repTwo : (0 a : Type) -> (0 n : Nat) -> BoxedRep a n
+repTwo _ _ = MkBoxedRep toBoxedList fromBoxedList boxedLen boxedRT
 
 first : Boxed Bool (S n) -> Bool
 first (BCons x _) = x

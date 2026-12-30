@@ -1,3 +1,4 @@
+-- expect-stdout: 10\n
 module Main
 
 -- The refused program with its number an Int, whose text every host

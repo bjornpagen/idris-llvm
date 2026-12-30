@@ -9,9 +9,11 @@ import Data.Vect
 import Test.Search
 import UOp.Arena
 import UOp.Bits
+import UOp.Effects
+import UOp.ExtSym
+import UOp.Literal
 import UOp.Op
 import UOp.TargetProofs
-import UOp.Typed
 import UOp.Types
 
 %default total
@@ -151,6 +153,22 @@ fuzzSums =
 public export
 locFuzz : Loc
 locFuzz = MkLoc "fuzz-uop" 3 7
+
+fuzzDigest : String
+fuzzDigest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+export
+fuzzImports : RustRegistry
+fuzzImports = either (const noImports) id $ do
+  putS <- mkRustLeaf SealedRuntime "Prelude.IO" "prim__putS" fuzzDigest
+            (ExplicitSymbol "idris_rt_io_put_s")
+            (RustDirect [(RustValue (RustInt W64 Signed), Borrow)] Nothing)
+            effIO MemWrite False 0
+  putC <- mkRustLeaf SealedRuntime "Prelude.IO" "prim__putChar" fuzzDigest
+            (ExplicitSymbol "idris_rt_io_put_char")
+            (RustDirect [(RustValue RustChar, Borrow)] Nothing)
+            effIO MemWrite False 0
+  indexImports [putS, putC]
 
 ------------------------------------------------------------------------------
 -- 6. Generated Test-Case Wrappers

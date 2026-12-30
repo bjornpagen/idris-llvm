@@ -43,7 +43,6 @@ processBuiltinNatural :
     FC -> Name -> Core ()
 processBuiltinNatural fc name = do
     ds <- get Ctxt
-    log "builtin.Natural" 5 $ "Processing %builtin Natural " ++ show name ++ "."
     [(n, _, gdef)] <- lookupCtxtName name ds.gamma
         | ns => ambiguousName fc name $ (\(n, _, _) => n) <$> ns
     let TCon {} = gdef.definition
@@ -59,13 +58,11 @@ processNatToInteger :
 processNatToInteger fc fn = do
     let show_fn = show fn
     ds <- get Ctxt
-    log "builtin.NaturalToInteger" 5 $ "Processing %builtin NaturalToInteger " ++ show_fn ++ "."
     [(_ , _, gdef)] <- lookupCtxtName fn ds.gamma
         | ns => ambiguousName fc fn $ (\(n, _, _) => n) <$> ns
     let PMDef _ _ _ = gdef.definition
         | def => throw $ GenericMsg fc
             $ "Expected function definition, found " ++ showDefType def ++ "."
-    logTerm "builtin.NaturalToInteger" 25 ("Type of " ++ show_fn) gdef.type
     (params, _) <- signature ds Env.empty !(nf ds Env.empty gdef.type)
     let [arg] = filter (\p => not (isErased (multiplicity p.binder))) params
         | [] => throw $ GenericMsg fc $ "No arguments found for " ++ show_fn ++ "."
@@ -84,13 +81,11 @@ processIntegerToNat :
 processIntegerToNat fc fn = do
     let show_fn = show fn
     ds <- get Ctxt
-    log "builtin.IntegerToNatural" 5 $ "Processing %builtin IntegerToNatural " ++ show_fn ++ "."
     [(_, _, gdef)] <- lookupCtxtName fn ds.gamma
         | ns => ambiguousName fc fn $ (\(n, _, _) => n) <$> ns
     let PMDef _ _ _ = gdef.definition
         | def => throw $ GenericMsg fc
             $ "Expected function definition, found " ++ showDefType def ++ "."
-    logTerm "builtin.IntegerToNatural" 25 ("Type of " ++ show_fn) gdef.type
     (params, retTy) <- signature ds Env.empty !(nf ds Env.empty gdef.type)
     let neArgs = filter (\p => not (isErased (multiplicity p.binder))) params
     argNFs <- traverse (\p => evalClosure ds (binderType p.binder)) neArgs

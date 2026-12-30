@@ -1,3 +1,5 @@
+-- case: n	n\n	['a']\n[]\n
+-- case: y	y\n	['a']\n[7]\n
 module Main
 
 -- A function whose result is a polymorphic function, each clause a lambda:

@@ -1,0 +1,6 @@
+name	stdin	stdout	stderr	ending
+0	0\n	10\nNothing\n		
+2	2\n	30\nNothing\n		
+3	3\n		prog: fatal: Main.idr:21:12: array index out of bounds\n	crashed index_out_of_bounds
+past-a-word	18446744073709551617\n		prog: fatal: Main.idr:21:12: array index out of bounds\n	crashed index_out_of_bounds
+past-a-word-moved	18446744073709551618\n		prog: fatal: Main.idr:25:15: array index out of bounds\n	crashed index_out_of_bounds

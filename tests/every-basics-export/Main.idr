@@ -1,3 +1,4 @@
+-- expect-stdout: 42\n3\n42\n-3\n2\n2\n3\n5\n7\n11\n(7, 7)\n9\n8\n1\n(False, True)\nTrue\n(False, True)\n((False, (False, (False, True))), (False, (True, (True, True))))\n(False, (True, (True, 1)))\n5\n2\n3\n
 module Main
 
 -- Every run-time export of Prelude.Basics, with lazy short-circuiting checked via boom.

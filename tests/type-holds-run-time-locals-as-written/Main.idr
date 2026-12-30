@@ -1,3 +1,4 @@
+-- expect-stdout: 2\n
 module Main
 
 -- A case block whose scope holds a chain of run-time local definitions,

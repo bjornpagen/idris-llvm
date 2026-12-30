@@ -30,12 +30,10 @@ import Idris.Error
 import Idris.Snapshot
 import Idris.Package
 import Idris.Package.Types
-import Idris.REPL.Common
 import Idris.REPL.Opts
 import Idris.SetOptions
 import Idris.Syntax
 import System.Path
-import Linear.Bytes
 import System
 import System.Directory
 import System.File
@@ -44,8 +42,8 @@ import Typecomb.Core.Cursor
 import UOp.Emit.Delivery
 import UOp.Emit.Driver
 import UOp.Emit.TimeTrace
+import UOp.Literal
 import UOp.Rust
-import UOp.Typed
 
 %default covering
 

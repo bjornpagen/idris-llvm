@@ -1,3 +1,4 @@
+-- expect-stdout: [1, 2, 3]\n[(1, "one!"), (2, "two!"), (3, "three!")]\n[]\n[(1, "one!"), (2, "zwei!"), (3, "three!")]\n[]\n
 module Main
 
 -- `map` over a SortedMap, and `keySet`, which is one, match the map at the

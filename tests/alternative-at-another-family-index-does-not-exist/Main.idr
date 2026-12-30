@@ -1,3 +1,4 @@
+-- expect-stdout: 7\n
 module Main
 
 -- A selector of type families, matched at each family it is called at:

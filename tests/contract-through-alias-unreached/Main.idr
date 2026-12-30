@@ -1,3 +1,4 @@
+-- expect-stdout: contracts hold\n
 -- Every loaded registry entry is checked against its definition's type
 -- in normal form, whether or not the program reaches the definition. Two
 -- such types are spelled through aliases this program never names: base's

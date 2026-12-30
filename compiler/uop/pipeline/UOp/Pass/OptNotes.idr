@@ -27,8 +27,6 @@ Show OptPass where
   show PassPerceusReuse = "perceus-reuse"
   show PassTrmc = "trmc"
 
-public export Eq OptPass where a == b = show a == show b
-
 public export
 data OptSubject = SubjFn | SubjCallee String | SubjParam Nat | SubjSum Nat | SubjNode UOpId
 
@@ -39,15 +37,6 @@ Show OptSubject where
   show (SubjParam i) = "param#" ++ show i
   show (SubjSum sid) = "sum#" ++ show sid
   show (SubjNode u) = "v" ++ show u
-
-public export
-Eq OptSubject where
-  SubjFn == SubjFn = True
-  SubjCallee a == SubjCallee b = a == b
-  SubjParam a == SubjParam b = a == b
-  SubjSum a == SubjSum b = a == b
-  SubjNode a == SubjNode b = a == b
-  _ == _ = False
 
 public export
 data UnboxedKind
@@ -62,16 +51,6 @@ Show UnboxedKind where
   show (UnboxInlineProd f b) = "inline-prod(fields=" ++ show f ++ ",bytes=" ++ show b ++ ")"
   show (UnboxInlineOption f b) = "inline-option(fields=" ++ show f ++ ",bytes=" ++ show b ++ ")"
   show (UnboxInlineEither b) = "inline-either(bytes=" ++ show b ++ ")"
-
-public export
-Eq UnboxedKind where
-  UnboxZeroWord == UnboxZeroWord = True
-  UnboxPureEnum a == UnboxPureEnum b = a == b
-  UnboxNullPtrOption == UnboxNullPtrOption = True
-  UnboxInlineProd a b == UnboxInlineProd c d = a == c && b == d
-  UnboxInlineOption a b == UnboxInlineOption c d = a == c && b == d
-  UnboxInlineEither a == UnboxInlineEither b = a == b
-  _ == _ = False
 
 public export
 data OptAppliedKind
@@ -92,21 +71,6 @@ Show OptAppliedKind where
   show (AppPerceusReuseCross b) = "reuse-cross(bytes=" ++ show b ++ ")"
   show AppTrmcLoop = "trmc-loop"
   show AppTrmcWorker = "trmc-worker"
-
-public export
-Eq OptAppliedKind where
-  AppInlineTail == AppInlineTail = True
-  AppInlineCall == AppInlineCall = True
-  AppInlinePeel == AppInlinePeel = True
-  AppLayoutUnboxed a == AppLayoutUnboxed b = a == b
-  AppScalarSplitLoop a == AppScalarSplitLoop b = a == b
-  AppClosureSpecialized == AppClosureSpecialized = True
-  AppBorrowInferred == AppBorrowInferred = True
-  AppPerceusReuseSame a == AppPerceusReuseSame b = a == b
-  AppPerceusReuseCross a == AppPerceusReuseCross b = a == b
-  AppTrmcLoop == AppTrmcLoop = True
-  AppTrmcWorker == AppTrmcWorker = True
-  _ == _ = False
 
 public export
 data OptDeclineReason
@@ -152,20 +116,7 @@ declineTag = fst . declineSpec
 
 public export Show OptDeclineReason where show = snd . declineSpec
 
-public export
-Eq OptDeclineReason where
-  DeclBorrowFbipReserved a == DeclBorrowFbipReserved b = a == b
-  DeclReuseNoMatchingCon a == DeclReuseNoMatchingCon b = a == b
-  DeclTrmcInterveningStmt a == DeclTrmcInterveningStmt b = a == b
-  a == b = declineTag a == declineTag b
-
 public export data OptOutcome = OptApplied OptAppliedKind | OptDeclined OptDeclineReason
-
-public export
-Eq OptOutcome where
-  OptApplied a == OptApplied b = a == b
-  OptDeclined a == OptDeclined b = a == b
-  _ == _ = False
 
 public export
 Show OptOutcome where
@@ -176,30 +127,13 @@ public export
 record OptNote where { constructor MkOptNote; pass : OptPass; fnName : String; subject : OptSubject; outcome : OptOutcome }
 
 public export
-Eq OptNote where
-  a == b = a.pass == b.pass && a.fnName == b.fnName && a.subject == b.subject && a.outcome == b.outcome
-
-public export
 Show OptNote where
   show n = "[opt-note] " ++ show n.pass ++ " " ++ n.fnName ++ " (" ++ show n.subject ++ "): " ++ show n.outcome
 
 ||| Notes are on for each function whose name contains the given part.
 public export data OptNotesConfig = OptNotesOff | OptNotesOn String
 
-public export
-Eq OptNotesConfig where
-  OptNotesOff == OptNotesOff = True
-  OptNotesOn a == OptNotesOn b = a == b
-  _ == _ = False
-
 public export data OptNotesTarget = OptNotesNone | OptNotesStderr String | OptNotesFile String String
-
-public export
-Eq OptNotesTarget where
-  OptNotesNone == OptNotesNone = True
-  OptNotesStderr a == OptNotesStderr b = a == b
-  OptNotesFile p1 f1 == OptNotesFile p2 f2 = p1 == p2 && f1 == f2
-  _ == _ = False
 
 public export optNotesConfigOf : OptNotesTarget -> OptNotesConfig
 optNotesConfigOf OptNotesNone = OptNotesOff

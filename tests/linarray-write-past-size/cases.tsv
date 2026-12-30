@@ -1,0 +1,6 @@
+name	stdin	stdout
+0	0\n	(Nothing, (0, 0))\nindex 0 is out of range\nindex 0 is out of range\n
+1	1\n	(Just 10, (0, 4))\nindex 0 is out of range\nindex 0 is out of range\n
+2	2\n	(Just 11, (1, 4))\n99\nindex 1 is out of range\n
+3	3\n	(Just 12, (2, 4))\n99\nindex 2 is out of range\n
+5	5\n	(Just 14, (4, 8))\n99\nindex 4 is out of range\n

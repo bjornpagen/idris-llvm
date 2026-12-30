@@ -1,3 +1,5 @@
+-- case: no-input		Just 0\n
+-- case: three	abc\n	Just 3\n
 module Main
 
 -- A scope's types under a binder whose kind its match refines, given as a

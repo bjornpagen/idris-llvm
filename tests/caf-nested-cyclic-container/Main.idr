@@ -1,3 +1,6 @@
+-- case: 0	0\n	(0, (1, (0, (1, 7))))\n
+-- case: 10	10\n	(55, (1024, (55, (1024, 7))))\n
+-- case: 30	30\n	(832040, (1073741824, (832040, (1073741824, 7))))\n
 module Main
 
 -- Cyclic CAF streams reached through acyclic CAF containers (List and Maybe)

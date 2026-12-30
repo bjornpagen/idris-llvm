@@ -1,0 +1,8 @@
+name	stdin	stdout	stderr	ending
+at-size	4\n4\n		prog: fatal: Prog.idr:13:11: array index out of bounds\n	crashed index_out_of_bounds
+empty	0\n0\n		prog: fatal: Prog.idr:13:11: array index out of bounds\n	crashed index_out_of_bounds
+far-past	4\n1000\n		prog: fatal: Prog.idr:13:11: array index out of bounds\n	crashed index_out_of_bounds
+first	4\n0\n	7\n		
+last	4\n3\n	7\n		
+minus-one	4\n-1\n		prog: fatal: Prog.idr:13:11: array index out of bounds\n	crashed index_out_of_bounds
+one	1\n0\n	7\n		

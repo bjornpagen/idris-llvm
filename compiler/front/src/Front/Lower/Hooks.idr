@@ -1,6 +1,8 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| External runtime hook dispatch (refusals, clocks, IOArray, IORef, handles, buffers, strings, Nat).
+||| Compiler-core hook dispatch (refusals, IOArray, IORef, Buffer scalars, handles,
+||| exit, List<->String builders, Nat/Fin). All OS/file/dir/clock/KT128/string-search
+||| runtime bindings dispatch directly via sealed `idris_rt.r2i` in `Front.Lower.Call`.
 module Front.Lower.Hooks
 
 import Core.Context
@@ -13,8 +15,8 @@ import Data.Maybe
 import Data.Vect
 import Front.Builder
 import Front.Diag
-import Front.Lower.Env
 import Front.Lower.Audit
+import Front.Lower.Env
 import Front.Lower.FnSig
 import public Front.Lower.Hooks.Util
 import Front.Lower.Hooks.Strings
@@ -24,14 +26,11 @@ import Front.Prims.Hooks
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
+import UOp.Literal
 import UOp.Op
-import UOp.Typed
 import UOp.Types
 
 %default covering
-
-emitIsNullHandle : FC -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-emitIsNullHandle fc hU = emitHookOp (fcToLoc fc) OpIsNullHandle [hU]
 
 withElemIOVect : {0 world : CheckedWorld} -> {0 n : Nat} -> LowerCallbacks world -> FC -> Term vars -> List (Term vars) -> LocalEnv vars -> Ty ->
                  (Ty -> Vect n (Term vars, Ty)) -> (Ty -> HookOp) ->
@@ -39,13 +38,12 @@ withElemIOVect : {0 world : CheckedWorld} -> {0 n : Nat} -> LowerCallbacks world
 withElemIOVect cb fc tyTm rest lenv expTy mkArgs mkOp b0 = do
   st <- get LSt; let loc = crashLoc st fc
   bindL (lowerTypeTerm fc (substStaticEnv lenv tyTm)) $ \elTy =>
-    lowerWithIOVect cb fc lenv (mkArgs elTy) rest expTy (\us => emitHookOp loc (mkOp elTy) (toList us)) b0
+    lowerWithIOVect cb fc lenv (mkArgs elTy) rest expTy (\us => emitHookOp st.rustImports loc (mkOp elTy) (toList us)) b0
 
 public export
 isDirectPrimIOHook : ExternalHook -> Bool
 isDirectPrimIOHook h = case h of
-  HookDirectRt _ => True; HookSimple _ _ isIO _ => isIO; HookElemIO _ => True
-  HookExit => True; HookHandleFree => True; _ => False
+  HookSimple _ _ isIO _ => isIO; HookElemIO _ => True; HookExit => True; _ => False
 
 lowerHookSimple : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> Name ->
                   HookOp -> List Ty -> Bool -> Bool -> List (Term vars) ->
@@ -57,9 +55,9 @@ lowerHookSimple cb fc fullN op argTys isIO useCrash args lenv expTy b0 = do
     PartialArgs _ => lowerPartialApp cb fc Func fullN (length argTys) args lenv expTy b0
     Saturated xs rest _ _ =>
       if isIO
-        then lowerWithIOVect cb fc lenv xs rest expTy (\us => emitHookOp loc op (toList us)) b0
+        then lowerWithIOVect cb fc lenv xs rest expTy (\us => emitHookOp st.rustImports loc op (toList us)) b0
         else bindL (lowerExprListH cb fc lenv (toList xs) b0) $ \(us, b1) =>
-               pure (emitHookOp loc op us b1)
+               pure (emitHookOp st.rustImports loc op us b1)
 
 lowerElemHook : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> ElemHook -> List (Term vars) ->
                 LocalEnv vars -> Ty -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)
@@ -80,27 +78,11 @@ lowerElemHook cb fc ElemWriteIORef (tyTm :: refTm :: valTm :: rest) lenv expTy b
 lowerElemHook _ fc _ _ _ _ _ =
   failE (refuse RefPrimitive fc "array/IORef primitive received unexpected arity" "check primitive arguments")
 
-lowerRtCall : {0 world : CheckedWorld} -> Bool -> LowerCallbacks world -> FC -> Name -> PlainSym -> List (Term vars) ->
-              LocalEnv vars -> Ty -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)
-lowerRtCall isIO cb fc fullN bs args lenv expTy b0 =
-  let argTys = map fst (builtinExtSym bs.rawSym).params in
-  case supplied argTys args of
-    PartialArgs _ => lowerPartialApp cb fc Func fullN (length argTys) args lenv expTy b0
-    Saturated xs rest _ _ =>
-      if isIO
-        then lowerWithIOVect cb fc lenv xs rest expTy
-               (emitBuiltin (fcToLoc fc) bs.rawSym {nonService = bs.nonService} . toList) b0
-        else case rest of
-          [] => bindL (lowerExprListH cb fc lenv (toList xs) b0) $ \(us, b1) =>
-                  pure (emitBuiltin (fcToLoc fc) bs.rawSym {nonService = bs.nonService} us b1)
-          _ => failE (refuse RefType fc ("extra operands for " ++ show fullN)
-                        "call the primitive at its declared arity")
+exitCall : RustRegistry -> Loc -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+exitCall reg loc code = emitHookOp reg loc OpExit [code]
 
-exitCall : Loc -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-exitCall loc code = emitHookOp loc OpExit [code]
-
-exitBody : Loc -> UOpId -> FnBuilder -> Either FrontErr RegionEnd
-exitBody loc code b = (\(_, ended) => (CrashAt CrashPremiseFalse loc, ended)) <$> exitCall loc code b
+exitBody : RustRegistry -> Loc -> UOpId -> FnBuilder -> Either FrontErr RegionEnd
+exitBody reg loc code b = (\(_, ended) => (CrashAt CrashPremiseFalse loc, ended)) <$> exitCall reg loc code b
 
 -- Only the exit primitive lacks a returning edge. The status is a strict
 -- input to action creation. The status check and exit await the World.
@@ -115,7 +97,7 @@ exitAction cb fc env status cid b = do
   Right (code, paid) <- lowerExprU cb fc env status ti64 b | Left err => failE err
   pure $ do
     ([_, u], body) <- enterLambda loc h [(code, ti64)] paid | _ => Left bad
-    exitBody loc u body >>= finishBody loc
+    exitBody st.rustImports loc u body >>= finishBody loc
 
 public export
 lowerExternalHook : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> ExternalHook -> Name -> List (Term vars) ->
@@ -126,8 +108,6 @@ lowerExternalHook _ fc (HookRefuse k pre suf guid) fullN _ _ _ _ =
 lowerExternalHook _ fc (HookDeprecated repl) fullN _ _ _ _ =
   failE (refuse RefDeprecated fc (show fullN ++ " is deprecated; use " ++ repl ++ " instead")
            ("replace " ++ show fullN ++ " with " ++ repl))
-lowerExternalHook cb fc (HookDirectRt bs) fullN args lenv expTy b0 = lowerRtCall True cb fc fullN bs args lenv expTy b0
-lowerExternalHook cb fc (HookPureRt bs)   fullN args lenv expTy b0 = lowerRtCall False cb fc fullN bs args lenv expTy b0
 lowerExternalHook cb fc (HookSimple op argTys isIO useCrash) fullN args lenv expTy b0 =
   lowerHookSimple cb fc fullN op argTys isIO useCrash args lenv expTy b0
 lowerExternalHook cb fc (HookElemIO eh) _ args lenv expTy b0 =
@@ -141,21 +121,14 @@ lowerExternalHook cb fc HookExit _ [code] lenv (TClosure cid) b0 =
 lowerExternalHook cb fc HookExit _ (codeTm :: rest) lenv expTy b0 = do
   st <- get LSt
   lowerWithIOVect cb fc lenv [(codeTm, ti64)] rest expTy
-    (\[codeU] => exitCall (crashLoc st fc) codeU) b0
-lowerExternalHook cb fc HookHandleNull fullN args lenv expTy b0 = case args of
-  (h :: _) => bindL (lowerExprU cb fc lenv h ti64 b0) $ \(u, b1) => pure (emitIsNullHandle fc u b1)
-  [] => lowerPartialApp cb fc Func fullN 1 [] lenv expTy b0
-lowerExternalHook cb fc HookHandleNullTyped fullN args lenv expTy b0 = case (length args >= 2, reverse args) of
-  (True, h :: _) => bindL (lowerExprU cb fc lenv h ti64 b0) $ \(u, b1) => pure (emitIsNullHandle fc u b1)
+    (\[codeU] => exitCall st.rustImports (crashLoc st fc) codeU) b0
+lowerExternalHook cb fc (HookHandleTyped checkNull) fullN args lenv expTy b0 = case (length args >= 2, reverse args) of
+  (True, h :: _) =>
+    if not checkNull then lowerExprU cb fc lenv h ti64 b0
+    else do
+      st <- get LSt
+      bindL (lowerExprU cb fc lenv h ti64 b0) $ \(u, b1) => pure (emitHookOp st.rustImports (fcToLoc fc) OpIsNullHandle [u] b1)
   _ => lowerPartialApp cb fc Func fullN 2 args lenv expTy b0
-lowerExternalHook cb fc HookHandleIdentityTyped fullN args lenv expTy b0 = case (length args >= 2, reverse args) of
-  (True, h :: _) => lowerExprU cb fc lenv h ti64 b0; _ => lowerPartialApp cb fc Func fullN 2 args lenv expTy b0
-lowerExternalHook cb fc HookHandleGetString fullN args lenv expTy b0 = case args of
-  (h :: _) => bindL (lowerExprU cb fc lenv h ti64 b0) $ \(u, b1) => pure (emitBuiltin (fcToLoc fc) SymHandleString [u] b1)
-  [] => lowerPartialApp cb fc Func fullN 1 [] lenv expTy b0
-lowerExternalHook cb fc HookHandleFree fullN args lenv expTy b0 = case args of
-  (h :: rest) => lowerWithIOVect cb fc lenv [(h, ti64)] rest expTy (\[hu], b => emitBuiltin (fcToLoc fc) SymIoHandleFree [hu] b) b0
-  [] => lowerPartialApp cb fc Func fullN 1 [] lenv expTy b0
 lowerExternalHook cb fc (HookStrNat sh) fullN args lenv expTy b0 =
   let ar = strNatArity sh in
   if length args < ar then lowerPartialApp cb fc Func fullN ar args lenv expTy b0
@@ -202,11 +175,12 @@ lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 =
           _ => bindL (lowerExprU cb fc lenv nTm TBig b0) $ \(u, b1) => coerceBig CrashPremiseFalse Nothing u b1
       _ => lowerPartialApp cb fc Func fullN 1 args lenv expTy b0
   FinShift => case args of
-           (_ :: mTm :: fTm :: _) =>
+           (_ :: mTm :: fTm :: _) => do
+             st <- get LSt
              bindL (lowerExprU cb fc lenv mTm TBig b0) $ \(mU, b1) =>
-             bindL (lowerExprU cb fc lenv fTm TBig b1) $ \(fU, b2) =>
-             bindL (pure (emitBuiltin (fcToLoc fc) SymBigAdd [mU, fU] b2)) $ \(sumU, b3) =>
-               coerceBig CrashPremiseFalse Nothing sumU b3
+               bindL (lowerExprU cb fc lenv fTm TBig b1) $ \(fU, b2) =>
+               bindL (pure (emitHookOp st.rustImports (fcToLoc fc) (OpNatBin NatAdd) [mU, fU] b2)) $ \(sumU, b3) =>
+                 coerceBig CrashPremiseFalse Nothing sumU b3
            _ => lowerPartialApp cb fc Func fullN 3 args lenv expTy b0
   FinFromNat => case args of
       (xTm :: nTm :: prf :: _) => do
@@ -224,7 +198,7 @@ lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 =
           (True, Just cv) => ok (emitConst cv b0)
           _ => bindL (lowerExprU cb fc lenv xTm TBig b0) $ \(u, b1) => do
                  st <- get LSt
-                 let mark = not (trusted || checked) && isUserFC st.userMods fc
+                 let mark = not (trusted || checked) && isUserFCSet st.userModSet fc
                  coerceBig cause bound u (if mark then remember (Coordinate (fcToLoc fc) bound) u b1 else b1)
       _ => lowerPartialApp cb fc Func fullN 3 args lenv expTy b0
   FinNatToFin => case args of

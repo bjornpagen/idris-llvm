@@ -1,3 +1,7 @@
+-- case: 0	\n	\n
+-- case: 1	a\n	axlit\n
+-- case: 2	ab\n	abxxlitlitxlit\n
+-- case: 3	abc\n	abcxxxlitlitxlitlitxxlitlitxlit\n
 module Main
 
 -- A function that passes itself a value it builds and a literal: its

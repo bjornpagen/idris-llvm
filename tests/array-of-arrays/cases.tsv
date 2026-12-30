@@ -1,0 +1,6 @@
+name	stdin	stdout
+0	0	no row\n
+1	1	0\n0\n
+2	2	10\n11\n
+4	4	30\n66\n
+9	9	80\n396\n

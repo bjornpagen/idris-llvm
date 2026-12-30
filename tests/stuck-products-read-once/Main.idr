@@ -1,3 +1,4 @@
+-- expect-stdout: 8\n
 module Main
 
 -- A product of 32 factors each stuck on a variable (`count (copies 32 n)`,

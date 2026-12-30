@@ -1,3 +1,4 @@
+-- expect-stdout: 5\n99\n[False, False, True]\n
 module Main
 
 import Prelude

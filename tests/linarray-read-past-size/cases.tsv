@@ -1,0 +1,7 @@
+name	stdin	stdout
+0	0\n	(0, 0)\nindex 0 is out of range\nindex 0 is out of range\n
+1	1\n	(1, 4)\n10\nindex 1 is out of range\n
+4	4\n	(4, 4)\n13\nindex 4 is out of range\n
+5	5\n	(5, 8)\n14\nindex 5 is out of range\n
+8	8\n	(8, 8)\n17\nindex 8 is out of range\n
+9	9\n	(9, 16)\n18\nindex 9 is out of range\n

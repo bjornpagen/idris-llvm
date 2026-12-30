@@ -1,3 +1,7 @@
+-- case: 0	0\n	0\n
+-- case: 1	1\n	1\n
+-- case: 100000	100000\n	100000\n
+-- case: 7	7\n	7\n
 module Main
 
 -- Prelude's length of a list of Integers is a natural. Its self call's

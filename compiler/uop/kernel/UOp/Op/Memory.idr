@@ -116,10 +116,6 @@ allocKindFromCode : Bits8 -> Maybe AllocKind
 allocKindFromCode = decodeCodeTable allocKindCode allAllocKinds
 
 public export
-0 allocKindFromCodeCanon : (b : Bits8) -> (a : AllocKind) -> allocKindFromCode b = Just a -> allocKindCode a = b
-allocKindFromCodeCanon = decodeCodeTableCanon allocKindCode allAllocKinds
-
-public export
 Eq AllocKind where
   a == b = allocKindCode a == allocKindCode b
 
@@ -322,10 +318,6 @@ decodeSlotAccess op result args = case args of
         [(u, v)] => guard (result == t && u == t && slotElementOk MoveSlot t) $> Access loc t (ExchangeCell sc ch v)
         _        => Nothing
 
-public export
-0 slotSignature : BufferAction () -> Ty -> List Ty -> Bool
-slotSignature op result args = isJust (decodeSlotAccess op result (map (, ()) args))
-
 -- A closed suspension may still allocate a fresh memo on each execution.
 public export
 memoCapturesOk : Bool -> List Ty -> Bool
@@ -355,10 +347,6 @@ allDropKinds = [DropFull, DropUniqueDeep, DropUnshare, DropToken, DropMaybeToken
 public export
 dropKindFromCode : Bits8 -> Maybe DropKind
 dropKindFromCode = decodeCodeTable dropKindCode allDropKinds
-
-public export
-0 dropKindFromCodeCanon : (b : Bits8) -> (d : DropKind) -> dropKindFromCode b = Just d -> dropKindCode d = b
-dropKindFromCodeCanon = decodeCodeTableCanon dropKindCode allDropKinds
 
 public export
 Eq DropKind where

@@ -1,3 +1,4 @@
+-- expect-stdout: True\n
 module Main
 
 -- The refused program with the program's comparison in place of

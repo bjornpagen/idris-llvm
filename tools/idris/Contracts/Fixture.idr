@@ -67,6 +67,9 @@ libraries budget tools dir tmp = do
       pure (Right (["--package-path", pfx ++ version] ++ flags ++ more))
 
 writeBytes : String -> List Bits8 -> IO (Either String ())
+writeBytes path [] = do
+  Right () <- writeFile path "" | Left err => pure (Left (path ++ ": " ++ show err))
+  pure (Right ())
 writeBytes path bs = do
   let n = cast (length bs)
   Just buf <- newBuffer n | Nothing => pure (Left ("cannot allocate stdin buffer for " ++ path))

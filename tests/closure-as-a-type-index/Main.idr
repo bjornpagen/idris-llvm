@@ -1,3 +1,5 @@
+-- case: empty-line	\n	1\n
+-- case: three-letters	abc\n	10\n
 module Main
 
 -- A closure as a type's index: `Tagged f` is indexed by the function `f`

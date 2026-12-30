@@ -1,0 +1,6 @@
+name	stdin	stdout
+a-nul	a\0	6\n10\n2\n3\n5\n0\n0\n
+aa	aa	6\n6\n1\n3\n3\n0\n2\n
+ab	ab	6\n10\n2\n3\n5\n0\n2\n
+ba	ba	10\n6\n1\n5\n3\n2\n2\n
+no-input		10\n10\n2\n5\n5\n2\n2\n

@@ -17,7 +17,6 @@ import Data.List
 import Data.String
 import public Hash.KT128
 import Idris.Package.Types
-import public Parser.Unlit
 import Typecomb.Core.Cursor
 
 %default total
@@ -42,11 +41,6 @@ Show BuildKey where
 export
 buildKeyDigest : BuildKey -> Digest
 buildKeyDigest (MkBuildKey d) = d
-
-||| Classify a source path's literate mode without leaking directory names.
-public export
-classifyLitSource : String -> LitClass
-classifyLitSource path = maybe LitPlain (.litClass) (isLitFile path)
 
 export
 feedList : Hasher s -> (a -> IO (Either String ())) -> List a -> IO (Either String ())
@@ -100,13 +94,6 @@ hashCore : (forall s . Hasher s -> IO (Either String ())) -> Core Digest
 hashCore k = do
   (res, dig) <- coreLift (withTtcInput (\_, h => k h))
   either (throw . InternalError) (\() => pure dig) res
-
-export
-hashSourceBuf : String -> SourceBuf -> Core Digest
-hashSourceBuf path sb = hashCore $ \h => do
-  updateU8 h 0x51
-  Right () <- feedString h path | Left err => pure (Left err)
-  feedSourceBuf h sb
 
 export
 feedOrigin : Hasher s -> Found -> IO (Either String ())
@@ -184,14 +171,14 @@ feedSemanticOptions h scope = do
 
 export
 computeBuildKey : (ttcFmtVersion : Int) -> Session -> (nativeSourceKey : Maybe String) ->
-                  ModuleIdent -> LitClass -> SourceBuf -> List (Import, Found, Digest) -> Core BuildKey
-computeBuildKey ttcFmtVersion opts nativeSourceKey modIdent litClass sb deps = do
+                  ModuleIdent -> SourceBuf -> List (Import, Found, Digest) -> Core BuildKey
+computeBuildKey ttcFmtVersion opts nativeSourceKey modIdent sb deps = do
   let scope = trustScopeOf ttcFmtVersion opts nativeSourceKey
   MkBuildKey <$> hashCore (\h => do
     updateU8 h 0x01 *> updateU64LE h (cast scope.scopeTtcVersion)
     updateU8 h 0x02
     Right () <- feedModuleIdent h modIdent | Left err => pure (Left err)
-    updateU8 h 0x03 *> updateU8 h (litClassTag litClass)
+    updateU8 h 0x03 *> updateU8 h 0
     updateU8 h 0x04
     Right () <- feedSourceBuf h sb | Left err => pure (Left err)
     Right () <- feedSemanticOptions h scope | Left err => pure (Left err)

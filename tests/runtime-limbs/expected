@@ -1,0 +1,5 @@
+LAYER1_KERNELS_OK (lengths 0..=128 + canaries + aliasing + 8^k extremal + 2^12 carry masks)
+LAYER1_RECIPROCALS_OK (checked=109191 extremal + 100k random exact 192-bit div/rem)
+LAYER1_EXACT_DEC_LEN_OK (tested=60000 exact 10^k-1, 10^k, 10^k+1 +/- for k=1..=10000!)
+LAYER2_THRESHOLDS_OK (mul_pairs=4926 div_pairs=2434 dec_roundtrips=25 live=0)
+EXHAUSTIVE_ALL_OK

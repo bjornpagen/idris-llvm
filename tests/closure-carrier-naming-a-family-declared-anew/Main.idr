@@ -1,3 +1,5 @@
+-- case: 0	5\n	8\n
+-- case: 1	0\n	0\n
 module Main
 
 -- A closure whose function type takes a value of a family that holds a

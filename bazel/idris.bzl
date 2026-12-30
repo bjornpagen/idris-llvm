@@ -348,11 +348,10 @@ def _idris_binary_impl(ctx):
             support_step = (
                 'SUPPORT_BUILDER_ABS="$(abs_path "$SUPPORT_BUILDER")"\n' +
                 'LLVM_BIN=$(cd "$(dirname "$(abs_path "$CLANG")")" && pwd -P)\n' +
-                'GMP_ABS="$(abs_path "$GMP")"\n' +
                 'RT_ABS="$(abs_path "$RT_DIR")"\n' +
                 'STOCK_A_ABS="$(abs_path "$STOCK_A")"\n' +
                 'mkdir -p "$WORK/support"\n' +
-                'IDRIS_BAZEL_SCHEME="$SCHEME" "$SUPPORT_BUILDER_ABS" --chez-support "$TRIPLE" "$PAGE_SIZE" "$WORK/support" "$LLVM_BIN" "$GMP_ABS" "$RT_ABS" "$STOCK_A_ABS"\n' +
+                'IDRIS_BAZEL_SCHEME="$SCHEME" "$SUPPORT_BUILDER_ABS" --chez-support "$TRIPLE" "$PAGE_SIZE" "$WORK/support" "$LLVM_BIN" "$RT_ABS" "$STOCK_A_ABS"\n' +
                 'cp -L "$WORK/support/' + support_name + '" "$(abs_path "$OUT_SUPPORT")"\n'
             )
             seed_trans.extend([
@@ -364,7 +363,6 @@ def _idris_binary_impl(ctx):
             extra_args.extend([
                 ctx.executable.chez_support_builder.path,
                 llvm.clang.path,
-                llvm.gmp_archive.path,
                 rt.runtime_dir,
                 seed.support_archive.path,
                 llvm.triple,
@@ -429,7 +427,7 @@ PKG_PATH=""
 for d in $DEP_DIRS; do PKG_PATH="${PKG_PATH:+$PKG_PATH:}$(abs_path "$d")/idris2-$IDRIS_VER"; done
 """ + (
         'seed_env "$1" "$2"\n' +
-        ('SUPPORT_BUILDER="$3"; CLANG="$4"; GMP="$5"; RT_DIR="$6"; STOCK_A="$7"; TRIPLE="$8"; PAGE_SIZE="$9"\n' if compose_support else '')
+        ('SUPPORT_BUILDER="$3"; CLANG="$4"; RT_DIR="$5"; STOCK_A="$6"; TRIPLE="$7"; PAGE_SIZE="$8"\n' if compose_support else '')
         if mode == "seed" else
         'CLANG="$(abs_path "$1")"; GMP="$(abs_path "$2")"; RT_DIR="$(abs_path "$3")"; COMPILER="$(abs_path "$4")"\n'
     ) + build_step + _assert_clean_outputs('"$OUT"', "binary output")

@@ -1,3 +1,4 @@
+-- expect-stdout: main\n
 module Main
 
 -- The refused program with Helper's main not exported: one main is

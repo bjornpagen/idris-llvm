@@ -1,3 +1,4 @@
+-- expect-stdout: 0\n42\n(20, "ab")\n4\n4\n7\n7\n
 module Main
 
 import Prelude

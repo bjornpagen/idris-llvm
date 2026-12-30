@@ -1,3 +1,5 @@
+-- stdin: 4
+-- expect-stdout: 4\n
 module Main
 
 -- An erased binder (`g`) a field's type names only beside a part no term

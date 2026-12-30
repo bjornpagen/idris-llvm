@@ -240,8 +240,8 @@ checkTerm rig elabinfo nest env (IType fc) exp
          checkExp rig elabinfo env fc (TType fc u) (gType fc u) exp
 checkTerm rig elabinfo nest env (IHole fc str) exp
     = checkHole rig elabinfo nest env fc (Basic str) exp
-checkTerm rig elabinfo nest env (IUnifyLog fc lvl tm) exp
-    = withLogLevel lvl $ check rig elabinfo nest env tm exp
+checkTerm rig elabinfo nest env (IUnifyLog _ _ tm) exp
+    = check rig elabinfo nest env tm exp
 checkTerm rig elabinfo nest env (Implicit fc b) exp
     = do (nm, metaval, ty, gty) <- wildcardHole rig env fc exp
          -- A wildcard that asks to be bound if unsolved, named by an

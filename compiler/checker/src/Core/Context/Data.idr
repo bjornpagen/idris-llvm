@@ -128,9 +128,6 @@ addData vars vis tidx (MkData con datacons)
          let tyName = con.name.val
          let allPos = NatSet.allLessThan con.arity
          paramPositions <- paramPos defs (Resolved tidx) allPos datacons
-         log "declare.data.parameters" 20 $
-            "Positions of parameters for datatype" ++ show tyName ++
-            ": " ++ show paramPositions
          let tydef = newDef con.fc tyName top vars con.val (specified vis)
                             (TCon con.arity
                                   paramPositions

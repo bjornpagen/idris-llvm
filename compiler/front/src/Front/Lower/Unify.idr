@@ -25,12 +25,26 @@ import Libraries.Data.NatSet
 %default total
 
 public export
+letBinder : Binder a -> Maybe (FC, RigCount, a, a)
+letBinder (Let fc r v ty)  = Just (fc, r, v, ty)
+letBinder (PLet fc r v ty) = Just (fc, r, v, ty)
+letBinder _                = Nothing
+
+public export
 unwindApp : Term vars -> (Term vars, List (Term vars))
 unwindApp = go []
   where
     go : List (Term vars) -> Term vars -> (Term vars, List (Term vars))
     go acc (App _ f a) = go (a :: acc) f
     go acc t           = (t, acc)
+
+||| Extract the prefix `xs` from a 2- or 3-argument `Snoc` (`:<`) application.
+public export
+snocTail : Term vs -> Maybe (Term vs)
+snocTail tm = case unwindApp tm of
+  (Ref _ (DataCon _ _) dn, [_, xs, _]) => toMaybe (classifyDataCon dn == Just DCSnoc) xs
+  (Ref _ (DataCon _ _) dn, [xs, _])    => toMaybe (classifyDataCon dn == Just DCSnoc) xs
+  _                                    => Nothing
 
 data FreeVarMode = FVAll | FVLive
 
@@ -459,6 +473,23 @@ natLitConflict _ t = case spineHeadDesc t of Just (Left _) => True; _ => False
 public export
 data ClashMode = ExcludeConstructor | Compat
 
+asymConflict : {0 vs, ws : Scope} -> ClashMode -> Term vs -> Term ws -> Bool
+asymConflict Compat (TDelayed {}) t = case spineHeadDesc t of Just (Left _) => True; _ => False
+asymConflict _ (Bind _ _ (Pi {}) _) (Ref _ (DataCon _ _) _) = True
+asymConflict _ (Bind _ _ (Pi {}) _) (PrimVal {}) = True
+asymConflict ExcludeConstructor (Bind _ _ (Pi {}) _) (TType {}) = True
+asymConflict Compat (Bind _ _ (Pi {}) _) t = isJust (spineHeadDesc t)
+asymConflict ExcludeConstructor (Bind _ _ (Lam {}) sc) (Ref _ (TyCon _) n) = maybe False (/= n) (appliedFamily sc)
+asymConflict ExcludeConstructor (Bind _ _ (Lam {}) _) (PrimVal {}) = True
+asymConflict Compat (App _ f _) g@(Ref _ (TyCon _) _) = case headsOf f g of OpenHeads => False; _ => True
+asymConflict Compat (App _ f _) g@(Ref _ (DataCon _ _) _) = case headsOf f g of OpenHeads => False; _ => True
+asymConflict _ (PrimVal _ (BI n)) val = natLitConflict n val
+asymConflict ExcludeConstructor (TType {}) (PrimVal _ (PrT _)) = True
+asymConflict ExcludeConstructor (TType {}) (Ref _ (DataCon _ _) _) = True
+asymConflict _ (PrimVal _ (PrT c)) t = primitiveClash c t
+asymConflict _ (PrimVal {}) t = isJust (spineHeadDesc t)
+asymConflict _ _ _ = False
+
 public export
 conflict : {0 vs, ws : Scope} -> ClashMode -> Term vs -> Term ws -> Bool
 conflict d (As _ _ _ p) val = conflict d p val
@@ -475,45 +506,19 @@ conflict _ (Erased _ _) _ = False
 conflict _ _ (Erased _ _) = False
 conflict ExcludeConstructor (TDelayed _ r a) (TDelayed _ s b) = r == s && conflict ExcludeConstructor a b
 conflict Compat             (TDelayed _ _ a) (TDelayed _ _ b) = conflict Compat a b
-conflict Compat             (TDelayed {})    t = case spineHeadDesc t of Just (Left _) => True; _ => False
-conflict Compat             t (TDelayed {})    = case spineHeadDesc t of Just (Left _) => True; _ => False
 conflict d (Bind _ _ (Pi _ _ _ a) b) (Bind _ _ (Pi _ _ _ c) e) = conflict d a c || conflict d b e
-conflict _ (Bind _ _ (Pi {}) _) (Ref _ (DataCon _ _) _) = True
-conflict _ (Ref _ (DataCon _ _) _) (Bind _ _ (Pi {}) _) = True
-conflict _ (Bind _ _ (Pi {}) _) (PrimVal {}) = True
-conflict _ (PrimVal {}) (Bind _ _ (Pi {}) _) = True
-conflict ExcludeConstructor (Bind _ _ (Pi {}) _) (TType {}) = True
-conflict Compat             (Bind _ _ (Pi {}) _) t = isJust (spineHeadDesc t)
-conflict Compat             t (Bind _ _ (Pi {}) _) = isJust (spineHeadDesc t)
-conflict Compat             (Bind _ _ (Lam {}) a) (Bind _ _ (Lam {}) b) = conflict Compat a b
-conflict ExcludeConstructor (Bind _ _ (Lam {}) sc) (Ref _ (TyCon _) n) = maybe False (/= n) (appliedFamily sc)
-conflict ExcludeConstructor (Ref _ (TyCon _) n) (Bind _ _ (Lam {}) sc) = maybe False (/= n) (appliedFamily sc)
-conflict ExcludeConstructor (Bind _ _ (Lam {}) _) (PrimVal {}) = True
-conflict Compat             (Local _ _ i _) (Local _ _ j _) = i /= j
+conflict Compat (Bind _ _ (Lam {}) a) (Bind _ _ (Lam {}) b) = conflict Compat a b
+conflict Compat (Local _ _ i _) (Local _ _ j _) = i /= j
 conflict d (App _ f a) (App _ g b) = case headsOf f g of
   DistinctHeads => True
   OpenHeads     => False
   SameHeads     => conflict d f g || conflict d a b
-conflict Compat (App _ f _) g@(Ref _ (TyCon _) _) = case headsOf f g of DistinctHeads => True; SameHeads => True; OpenHeads => False
-conflict Compat f@(Ref _ (TyCon _) _) (App _ g _) = case headsOf f g of DistinctHeads => True; SameHeads => True; OpenHeads => False
-conflict Compat (App _ f _) g@(Ref _ (DataCon _ _) _) = case headsOf f g of DistinctHeads => True; SameHeads => True; OpenHeads => False
-conflict Compat f@(Ref _ (DataCon _ _) _) (App _ g _) = case headsOf f g of DistinctHeads => True; SameHeads => True; OpenHeads => False
 conflict _ (PrimVal _ (BI n)) (PrimVal _ (BI m)) = n /= m
-conflict _ (PrimVal _ (BI _)) (PrimVal {})       = True
-conflict _ (PrimVal {})       (PrimVal _ (BI _)) = True
-conflict _ (PrimVal _ (BI n)) val = natLitConflict n val
-conflict _ pat (PrimVal _ (BI n)) = natLitConflict n pat
 conflict _ (PrimVal _ (Db _)) (PrimVal _ (Db _)) = False
-conflict _ (PrimVal _ c1) (PrimVal _ c2) = c1 /= c2
-conflict ExcludeConstructor (TType {}) (PrimVal _ (PrT _)) = True
-conflict ExcludeConstructor (PrimVal _ (PrT _)) (TType {}) = True
-conflict _ (PrimVal _ (PrT c)) t = primitiveClash c t
-conflict _ t (PrimVal _ (PrT c)) = primitiveClash c t
-conflict _ (PrimVal {}) t = isJust (spineHeadDesc t)
-conflict _ t (PrimVal {}) = isJust (spineHeadDesc t)
-conflict ExcludeConstructor (TType {}) (Ref _ (DataCon _ _) _) = True
-conflict ExcludeConstructor (Ref _ (DataCon _ _) _) (TType {}) = True
-conflict _ p v = case headsOf p v of DistinctHeads => True; _ => False
+conflict _ (PrimVal _ c1)     (PrimVal _ c2)     = c1 /= c2
+conflict d p v =
+  asymConflict d p v || asymConflict d v p ||
+  (case headsOf p v of DistinctHeads => True; _ => False)
 
 public export
 rigidConflict : {0 vs, ws : Scope} -> Term vs -> Term ws -> Bool

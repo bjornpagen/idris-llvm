@@ -19,18 +19,7 @@ unsafe extern "C" {
     pub(super) fn idris_sn_same_origin(anchor: *const u8, block: *const u8) -> bool;
     pub(super) fn idris_sn_size(block: *mut u8) -> usize;
     pub(super) fn idris_sn_round(size: usize) -> usize;
-    pub(super) fn idris_sn_commit_stats(committed: *mut usize, peak: *mut usize);
-
-    fn __gmp_set_memory_functions(
-        allocate: unsafe extern "C" fn(usize) -> *mut u8,
-        resize: unsafe extern "C" fn(*mut u8, usize, usize) -> *mut u8,
-        release: unsafe extern "C" fn(*mut u8, usize),
-    );
 }
-
-unsafe extern "C" fn gmp_allocate(bytes: usize) -> *mut u8 { unsafe { super::allocate(bytes) } }
-unsafe extern "C" fn gmp_resize(block: *mut u8, _: usize, bytes: usize) -> *mut u8 { unsafe { super::reallocate(block, bytes) } }
-unsafe extern "C" fn gmp_release(block: *mut u8, _: usize) { unsafe { super::release(block) } }
 
 struct Span { cursor: usize, end: usize }
 static mut SPAN: Span = Span { cursor: 0, end: 0 };
@@ -71,11 +60,7 @@ unsafe fn reserve(limit: usize) -> bool {
 }
 
 pub(crate) unsafe fn initialise(limit: usize) -> bool {
-    platform::local::initialise(on_exit, || unsafe {
-        if !reserve(limit) { return false; }
-        __gmp_set_memory_functions(gmp_allocate, gmp_resize, gmp_release);
-        true
-    }).is_ok()
+    platform::local::initialise(on_exit, || unsafe { reserve(limit) }).is_ok()
 }
 
 #[repr(C)]

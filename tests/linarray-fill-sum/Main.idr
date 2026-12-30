@@ -1,3 +1,7 @@
+-- case: 0	0\n	0\n
+-- case: 1	1\n	1\n
+-- case: 100000	100000\n	14999950000\n
+-- case: 2	2\n	5\n
 module Main
 
 -- A growable linear vector filled, then summed: pure code over

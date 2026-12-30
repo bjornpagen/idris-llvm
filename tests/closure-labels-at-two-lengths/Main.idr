@@ -1,3 +1,5 @@
+-- case: 0	0	6\n9\n
+-- case: 4	4	10\n21\n
 module Main
 
 -- A closure family indexed by a length its closures state: `MkBox` holds a

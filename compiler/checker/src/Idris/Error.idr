@@ -910,11 +910,10 @@ export
 wrongFailure :
   {auto c : Ref Ctxt Defs} ->
   {auto s : Ref Syn SyntaxInfo} ->
-  LogTopic -> FC -> Maybe String -> List1 Error -> Core (Maybe Error)
-wrongFailure _ _ Nothing _ = pure Nothing
-wrongFailure topic fc (Just msg) errs = do
+  FC -> Maybe String -> List1 Error -> Core (Maybe Error)
+wrongFailure _ Nothing _ = pure Nothing
+wrongFailure fc (Just msg) errs = do
   texts <- traverse errorText (forget errs)
-  logC topic 10 $ pure "Failing block based on \{show msg} failed with \{show texts}"
   let expected = unwords (words msg)
   pure $ toMaybe (not (any (\text => expected `isInfixOf` unwords (words text)) texts))
                  (FailingWrongError fc msg errs)

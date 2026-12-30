@@ -194,7 +194,5 @@ checkCaseLocal {vars} rig elabinfo nest env fc uname iname args sc expty
          let nt = getDefNameType def
          let name = Ref fc nt iname
          app <- getLocalTerm fc name args
-         log "elab.local" 5 $ "Updating case local " ++ show uname
-         logTermNF "elab.local" 5 "To" env app
          let nest' = { names $= ((uname, (Just iname, nestedIn (\fc, nt => app))) ::) } nest
          check rig elabinfo nest' env sc expty

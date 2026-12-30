@@ -16,9 +16,9 @@ import UOp.Arena
 import UOp.Bits
 import UOp.Emit.GpuCommon
 import UOp.Emit.PTX.Types
+import UOp.Literal
 import UOp.Op
 import UOp.Schedule.Search
-import UOp.Typed
 import UOp.Types
 
 %default total

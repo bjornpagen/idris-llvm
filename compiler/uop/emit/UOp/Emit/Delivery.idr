@@ -80,6 +80,7 @@ streamHashFile use path = do
       pure (Right ())
   pure (!(either throwE pure result), digest)
 
+export
 hashBufferSlice : Buffer -> (off, len : Int) -> IO (Either FileError (Int, String))
 hashBufferSlice buf off len =
   if len < 0 then pure (Left FileWriteError)
@@ -268,6 +269,7 @@ toFileErr : CompileError -> FileError
 toFileErr (FileFailed _ err) = err
 toFileErr _ = FileWriteError
 
+export
 lastSegment : String -> String
 lastSegment path = case break (== '/') (dropWhile (== '/') (reverse (unpack path))) of
   (revBase, _) => pack (reverse revBase)
@@ -367,15 +369,17 @@ stageOne (StageFile label tempPrefix _ dest write) = do
   Right () <- verifyFileDigest ReadCopy expected tmp | Left err => abort err
   pure (EntryFile label tmp dest expected True Nothing)
 
-stageAll : List PublishSpec -> Build (List Entry)
-stageAll = go []
+collectClean : (a -> Build b) -> (b -> IO ()) -> (List a -> IO ()) -> List a -> Build (List b)
+collectClean step cleanDone cleanRest = go []
   where
-    go : List Entry -> List PublishSpec -> Build (List Entry)
+    go : List b -> List a -> Build (List b)
     go acc [] = pure (reverse acc)
-    go acc (spec :: rest) =
-      case !(liftIO (runEitherT (stageOne spec))) of
-        Left err => liftIO (traverse_ cleanupEntry acc) >> throwE err
-        Right entry => go (entry :: acc) rest
+    go acc (x :: xs) = case !(liftIO (runEitherT (step x))) of
+      Left err => liftIO (traverse_ cleanDone acc >> cleanRest (x :: xs)) >> throwE err
+      Right y  => go (y :: acc) xs
+
+stageAll : List PublishSpec -> Build (List Entry)
+stageAll = collectClean stageOne cleanupEntry (const (pure ()))
 
 backupOne : Entry -> Build Entry
 backupOne e@(EntryNewDir {}) = pure e
@@ -395,17 +399,7 @@ backupOne e@(EntryFile label stagedPath dest expected owned _) = do
       pure (EntryFile label stagedPath dest expected owned (Just (bak, priorDigest)))
 
 prepareAll : List Entry -> Build (List Entry)
-prepareAll = go []
-  where
-    go : List Entry -> List Entry -> Build (List Entry)
-    go acc [] = pure (reverse acc)
-    go acc (entry :: rest) =
-      case !(liftIO (runEitherT (backupOne entry))) of
-        Left err => do
-          liftIO (traverse_ cleanupEntry acc)
-          liftIO (traverse_ cleanupEntry (entry :: rest))
-          throwE err
-        Right prep => go (prep :: acc) rest
+prepareAll = collectClean backupOne cleanupEntry (traverse_ cleanupEntry)
 
 runRollbackOne : RollbackAction -> IO (Maybe RestoreError)
 runRollbackOne (RestorePriorFile dest bakPath priorDigest) = do

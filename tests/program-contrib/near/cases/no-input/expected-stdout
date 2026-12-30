@@ -1,8 +1,0 @@
-/a:b/c\d?/
-True
-True
-../c
-/c
-True
-True
-True

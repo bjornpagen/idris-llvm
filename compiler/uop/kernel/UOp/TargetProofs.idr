@@ -24,15 +24,6 @@ import UOp.Types
 %default total
 
 public export
-allConcreteTargets : List ConcreteTarget
-allConcreteTargets =
-  [ TgtMac MacHost, TgtMac MacM1, TgtMac MacM2, TgtMac MacM3, TgtMac MacM4, TgtMac MacM5, TgtMac MacM6
-  , TgtIos IosIPad, TgtIos IosIPhone18Pro
-  , TgtArm64Linux Arm64Linux4K, TgtArm64Linux Arm64Linux16K
-  , TgtX86 Zen3, TgtX86 Zen4, TgtX86 Zen5
-  , TgtWasm64 ] ++ map TgtGpu allGpuProfiles
-
-public export
 record MmaGeom where
   constructor MkMmaGeom
   m, n, k : Nat
@@ -47,10 +38,6 @@ record MmaGeom where
 public export
 tcgen05DenseK : Nat
 tcgen05DenseK = 16
-
-public export
-tcgen05SparseK : Nat
-tcgen05SparseK = 32
 
 public export
 data Tcgen05DenseM : Nat -> Type where
@@ -79,24 +66,6 @@ ptxBlackwellEmittedDense =
     (MkTcgen05DenseN 8 (LTESucc LTEZero)
       (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))))
       Refl)
-
-public export
-record LogicalTile where
-  constructor MkLogicalTile
-  tileM, tileN, tileK : Nat
-  sgM, sgN            : Nat
-
-public export
-record Tcgen05LogicalTileFits (instr : Tcgen05DenseInstr) (tile : LogicalTile) where
-  constructor MkTcgen05LogicalTileFits
-  mSteps, nSteps, kSteps : Nat
-  0 posM  : LTE 1 mSteps
-  0 posN  : LTE 1 nSteps
-  0 posK  : LTE 1 kSteps
-  0 eqM   : tile.tileM = mSteps * instr.m
-  0 eqN   : tile.tileN = nSteps * instr.n
-  0 eqK   : tile.tileK = kSteps * UOp.TargetProofs.tcgen05DenseK
-  0 warps : tile.sgM * tile.sgN * 32 = 128
 
 ||| Hardware matrix instruction geometry across all GPU profiles.
 ||| Distinguishes fixed warp-level MMA atoms from CTA-level dense Blackwell `tcgen05`.
@@ -362,18 +331,6 @@ hwCaps : HwTarget -> TargetCaps
 hwCaps hw = hw.caps
 
 export
-0 hwGeomOk : (hw : HwTarget) -> TargetGeomValid (hwCaps hw)
-hwGeomOk (MkHwTarget _ _ ok) = ok
-
-export
-0 hwTargetIdEq : (t : ConcreteTarget) -> hwTargetId (targetHardware t) = t
-hwTargetIdEq _ = Refl
-
-export
-0 hwCapsEq : (t : ConcreteTarget) -> hwCaps (targetHardware t) = targetCaps t
-hwCapsEq _ = Refl
-
-export
 Eq HwTarget where
   a == b = hwTargetId a == hwTargetId b
 
@@ -440,12 +397,6 @@ hwHasAsyncCopy : HwTarget -> Bool
 hwHasAsyncCopy hw = maybe False (.hasAsyncCopy) (gpuCapsOf (hwCaps hw))
 
 -- Named sealed hardware targets
-
-export targetAppleHost : HwTarget
-targetAppleHost = targetHardware (TgtMac MacHost)
-
-export targetAppleM6 : HwTarget
-targetAppleM6 = targetHardware (TgtMac MacM6)
 
 export targetWasm64 : HwTarget
 targetWasm64 = targetHardware TgtWasm64
@@ -600,69 +551,6 @@ divModTile : (tm, i : Nat) -> TileSplit tm i
 divModTile _  Z     = MkTileSplit 0 FZ Refl
 divModTile tm (S k) = divModStep tm (divModTile tm k)
 
-0 ltNotLte : LTE (S a) b -> LTE b a -> Void
-ltNotLte p q = succNotLTEpred (transitive p q)
-
-0 plusCancelLeft : (c, a, b : Nat) -> c + a = c + b -> a = b
-plusCancelLeft Z     _ _ eq = eq
-plusCancelLeft (S c) a b eq = plusCancelLeft c a b (injective eq)
-
-0 multAddLtSame : (tm, d, l1, l2 : Nat) -> LTE (S l1) (S tm) -> (S d) * S tm + l2 = l1 -> Void
-multAddLtSame tm d l1 l2 lt1 eq =
-  let ge1 : LTE (S tm) (S tm + (d * S tm + l2))
-      ge1 = lteAddRight (S tm)
-      eqAssoc : (S tm + (d * S tm + l2) = l1)
-      eqAssoc = rewrite plusAssociative (S tm) (d * S tm) l2 in eq
-  in ltNotLte lt1 (rewrite sym eqAssoc in ge1)
-
-0 tileSplitInjectiveRaw : (tm, g1, l1, g2, l2 : Nat) ->
-                          LTE (S l1) (S tm) -> LTE (S l2) (S tm) ->
-                          g1 * S tm + l1 = g2 * S tm + l2 -> (g1 = g2, l1 = l2)
-tileSplitInjectiveRaw _  Z      l1 Z      l2 _   _   eq = (Refl, eq)
-tileSplitInjectiveRaw tm Z      l1 (S g)  l2 lt1 _   eq = void (multAddLtSame tm g l1 l2 lt1 (sym eq))
-tileSplitInjectiveRaw tm (S g)  l1 Z      l2 _   lt2 eq = void (multAddLtSame tm g l2 l1 lt2 eq)
-tileSplitInjectiveRaw tm (S g1) l1 (S g2) l2 lt1 lt2 eq =
-  let eq' : (S tm + (g1 * S tm + l1) = S tm + (g2 * S tm + l2))
-      eq' = rewrite plusAssociative (S tm) (g1 * S tm) l1 in
-            rewrite plusAssociative (S tm) (g2 * S tm) l2 in eq
-  in let (eg, el) = tileSplitInjectiveRaw tm g1 l1 g2 l2 lt1 lt2 (plusCancelLeft (S tm) _ _ eq')
-     in (cong S eg, el)
-
-0 finLtBound : (x : Fin n) -> LTE (S (finToNat x)) n
-finLtBound FZ     = LTESucc LTEZero
-finLtBound (FS x) = LTESucc (finLtBound x)
-
-0 finEqFromNat : (x, y : Fin n) -> finToNat x = finToNat y -> x = y
-finEqFromNat FZ     FZ     _  = Refl
-finEqFromNat (FS x) (FS y) eq = cong FS (finEqFromNat x y (injective eq))
-
-||| Distinct `(blockIdx, laneIdx)` pairs never collide on the same output slot.
-public export
-0 tileSplitInjective : (tm, g1, g2 : Nat) -> (l1, l2 : Fin (S tm)) ->
-                       g1 * S tm + finToNat l1 = g2 * S tm + finToNat l2 ->
-                       (g1 = g2, l1 = l2)
-tileSplitInjective tm g1 g2 l1 l2 eq =
-  let (eg, el) = tileSplitInjectiveRaw tm g1 (finToNat l1) g2 (finToNat l2)
-                   (finLtBound l1) (finLtBound l2) eq
-  in (eg, finEqFromNat l1 l2 el)
-
-||| Converse round-trip: splitting `g * (S tm) + l` recovers `(g, l)` verbatim.
-public export
-0 tileSplitInverse : (tm, g : Nat) -> (l : Fin (S tm)) ->
-                     ((divModTile tm (g * S tm + finToNat l)).blockIdx = g,
-                      (divModTile tm (g * S tm + finToNat l)).laneIdx = l)
-tileSplitInverse tm g l =
-  tileSplitInjective tm
-    (divModTile tm (g * S tm + finToNat l)).blockIdx g
-    (divModTile tm (g * S tm + finToNat l)).laneIdx l
-    (divModTile tm (g * S tm + finToNat l)).exact
-
-||| Ceiling tile grid count for an arbitrary extent `n` and tile width `S tm`.
-public export
-ceilDivTile : (tm, n : Nat) -> Nat
-ceilDivTile _  Z     = 0
-ceilDivTile tm (S k) = S (divModTile tm k).blockIdx
-
 -- 3. IR-Connected GPU Admissibility & Memory-Safety Gate (Zero Wildcards)
 
 ||| Allocation kinds legal inside GPU kernels (local register scratch or shared SRAM).
@@ -751,35 +639,8 @@ decideGpuParamTy (TLArray r el) = map (GpuParamLArray r) (decideGpuScalarTy el)
 decideGpuParamTy t              = map GpuParamScalar (decideGpuScalarTy t)
 
 public export
-deviceElement : Ty -> Ty
-deviceElement (TArray _ el)  = el
-deviceElement (TLArray _ el) = el
-deviceElement t              = t
-
-public export
 isGpuParamTy : Ty -> Bool
 isGpuParamTy t = isJust (decideGpuParamTy t)
-
-0 decideGpuScalarBoth : {t : Ty} -> GpuScalarTy t -> (isJust (decideGpuScalarTy t) = True, isGpuParamTy t = True)
-decideGpuScalarBoth GSUnit        = (Refl, Refl)
-decideGpuScalarBoth GSBool        = (Refl, Refl)
-decideGpuScalarBoth (GSInt _ _)   = (Refl, Refl)
-decideGpuScalarBoth GSF64         = (Refl, Refl)
-decideGpuScalarBoth GSF32         = (Refl, Refl)
-decideGpuScalarBoth GSF16         = (Refl, Refl)
-decideGpuScalarBoth GSBF16        = (Refl, Refl)
-decideGpuScalarBoth GSF8E4M3      = (Refl, Refl)
-decideGpuScalarBoth GSF8E5M2      = (Refl, Refl)
-decideGpuScalarBoth (GSPacked4 _) = (Refl, Refl)
-decideGpuScalarBoth (GSVec _ {a} g) with (decideGpuScalarTy a) proof eq
-  _ | Just _  = (Refl, Refl)
-  _ | Nothing = absurd (trans (sym (fst (decideGpuScalarBoth g))) (cong isJust eq))
-
-public export
-0 gpuScalarIsParamTy : (t : Ty) -> isGpuScalarTy t = True -> isGpuParamTy t = True
-gpuScalarIsParamTy t ok with (decideGpuScalarTy t)
-  _ | Nothing = absurd ok
-  _ | Just g  = snd (decideGpuScalarBoth g)
 
 ||| Exhaustive closed set of operations legal in Metal and PTX kernels.
 ||| `OpAlloc` additionally requires a `GpuAllocKind` (`AllocLocal` or `AllocShared`).
@@ -855,53 +716,3 @@ isDmpPtrTy TF8E5M2       = False
 isDmpPtrTy (TPacked4 _)  = False
 isDmpPtrTy (TVec _ _)    = False
 isDmpPtrTy (TFin _)      = False
-
--- 5. Semigroup / Monoid / Commutative Monoid Reduction Hierarchy Connected to AcOp
-
-public export
-record ReduceSemigroup (a : Type) where
-  constructor MkReduceSemigroup
-  op      : a -> a -> a
-  0 assoc : (x, y, z : a) -> op (op x y) z = op x (op y z)
-
-public export
-record ReduceMonoid (a : Type) where
-  constructor MkReduceMonoid
-  semi      : ReduceSemigroup a
-  ident     : a
-  0 leftId  : (x : a) -> semi.op ident x = x
-  0 rightId : (x : a) -> semi.op x ident = x
-
-public export
-record CommReduceMonoid (a : Type) where
-  constructor MkCommReduceMonoid
-  mon    : ReduceMonoid a
-  0 comm : (x, y : a) -> mon.semi.op x y = mon.semi.op y x
-
-public export
-data ReduceTree : Type -> Type where
-  RTLeaf : a -> ReduceTree a
-  RTNode : ReduceTree a -> ReduceTree a -> ReduceTree a
-
-public export
-evalTree : (a -> a -> a) -> ReduceTree a -> a
-evalTree _  (RTLeaf x)   = x
-evalTree op (RTNode l r) = op (evalTree op l) (evalTree op r)
-
-public export
-flattenTree : ReduceTree a -> List a
-flattenTree (RTLeaf x)   = [x]
-flattenTree (RTNode l r) = flattenTree l ++ flattenTree r
-
-public export
-allIdentTree : a -> ReduceTree a -> Type
-allIdentTree idt (RTLeaf x)   = x = idt
-allIdentTree idt (RTNode l r) = (allIdentTree idt l, allIdentTree idt r)
-
-||| Lane-XOR butterfly swap permutation on a binary warp reduction tree.
-public export
-butterflySwap : List Bool -> ReduceTree a -> ReduceTree a
-butterflySwap []            t            = t
-butterflySwap _             (RTLeaf x)   = RTLeaf x
-butterflySwap (False :: ms) (RTNode l r) = RTNode (butterflySwap ms l) (butterflySwap ms r)
-butterflySwap (True  :: ms) (RTNode l r) = RTNode (butterflySwap ms r) (butterflySwap ms l)

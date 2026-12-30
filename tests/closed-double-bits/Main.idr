@@ -1,3 +1,4 @@
+-- expect-stdout: inf\n-inf\n4.503599627370496e15\n-4.503599627370496e15\ninf\n-inf\n
 module Main
 
 -- A Double's exact bits, carried from a literal through Prog's TTC, the

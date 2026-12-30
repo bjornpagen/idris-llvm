@@ -1,0 +1,6 @@
+name	stdin	stdout	stderr	ending
+0	0\n	first\n	prog: fatal: Main.idr:14:11: division by zero\n	crashed division_by_zero
+1	1\n	first\n10\n		
+5	5\n	first\n2\n		
+9	9\n	first\n1\n		
+minus-one	/\n	first\n-10\n		

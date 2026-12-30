@@ -813,7 +813,6 @@ export
 calcTerminating : {auto c : Ref Ctxt Defs} -> FC -> Name -> Core Terminating
 calcTerminating loc n = do
   defs <- get Ctxt
-  logC "totality.termination.calc" 7 $ do pure $ "Calculating termination: " ++ show !(toFullNames n)
   Just def <- lookupCtxtExact n (gamma defs)
     | Nothing => throw (UndefinedName loc n)
   let Unchecked = terminates def

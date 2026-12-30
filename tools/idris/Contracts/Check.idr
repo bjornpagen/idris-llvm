@@ -79,23 +79,23 @@ hexVal c =
   else if c >= 'A' && c <= 'F' then Just (cast (10 + ord c - ord 'A'))
   else Nothing
 
-unescapeChars : List Char -> Either String (List Bits8)
-unescapeChars [] = Right []
-unescapeChars ('\\' :: 'n' :: rest) = (10 ::) <$> unescapeChars rest
-unescapeChars ('\\' :: 'r' :: rest) = (13 ::) <$> unescapeChars rest
-unescapeChars ('\\' :: 't' :: rest) = (9 ::) <$> unescapeChars rest
-unescapeChars ('\\' :: '\\' :: rest) = (92 ::) <$> unescapeChars rest
-unescapeChars ('\\' :: '0' :: rest) = (0 ::) <$> unescapeChars rest
-unescapeChars ('\\' :: 'x' :: a :: b :: rest) =
+unescapeCharsAcc : List Bits8 -> List Char -> Either String (List Bits8)
+unescapeCharsAcc acc [] = Right (reverse acc)
+unescapeCharsAcc acc ('\\' :: 'n' :: rest) = unescapeCharsAcc (10 :: acc) rest
+unescapeCharsAcc acc ('\\' :: 'r' :: rest) = unescapeCharsAcc (13 :: acc) rest
+unescapeCharsAcc acc ('\\' :: 't' :: rest) = unescapeCharsAcc (9 :: acc) rest
+unescapeCharsAcc acc ('\\' :: '\\' :: rest) = unescapeCharsAcc (92 :: acc) rest
+unescapeCharsAcc acc ('\\' :: '0' :: rest) = unescapeCharsAcc (0 :: acc) rest
+unescapeCharsAcc acc ('\\' :: 'x' :: a :: b :: rest) =
   case (hexVal a, hexVal b) of
-    (Just hi, Just lo) => ((hi * 16 + lo) ::) <$> unescapeChars rest
+    (Just hi, Just lo) => unescapeCharsAcc ((hi * 16 + lo) :: acc) rest
     _ => Left ("invalid hex escape \\x" ++ pack [a, b])
-unescapeChars ('\\' :: c :: _) = Left ("unknown escape \\" ++ singleton c)
-unescapeChars ('\\' :: []) = Left "trailing backslash in escape string"
-unescapeChars (c :: rest) = (cast (ord c) ::) <$> unescapeChars rest
+unescapeCharsAcc _ ('\\' :: c :: _) = Left ("unknown escape \\" ++ singleton c)
+unescapeCharsAcc _ ('\\' :: []) = Left "trailing backslash in escape string"
+unescapeCharsAcc acc (c :: rest) = unescapeCharsAcc (cast (ord c) :: acc) rest
 
 unescape : String -> Either String (List Bits8)
-unescape = unescapeChars . unpack
+unescape = unescapeCharsAcc [] . unpack
 
 stripOneSpace : String -> String
 stripOneSpace s = case unpack s of
@@ -271,7 +271,7 @@ discover : String -> String -> IO (Either String Expectation)
 discover dir main = do
   Right full <- readFile main
     | Left err => pure (Left (main ++ ": " ++ show err))
-  let comments = takeWhile (\s => null s || isPrefixOf "--" s) (map trim (lines full))
+  let comments = takeWhile (\s => null s || isPrefixOf "--" s) (map ltrim (lines full))
   Right hdr <- pure (parseHeader comments)
     | Left err => pure (Left (main ++ ": " ++ err))
   let casesDir = dir ++ "/cases"

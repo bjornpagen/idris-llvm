@@ -1,3 +1,5 @@
+-- case: empty		(0, [])\n
+-- case: repeated	ab\n	(4, [1, 1])\n
 module Main
 import Data.Fin
 

@@ -1,3 +1,4 @@
+-- expect-stdout: checked\n
 module Main
 
 -- A quoted search, `(%search)`, as base's Language.Reflection quotes one

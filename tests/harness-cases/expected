@@ -6,12 +6,18 @@
 [FAILED] hollow -- invalid case entries: ["input"]
 [TIMED_OUT] hung-asleep -- a: preparation timed out
 [TIMED_OUT] hung-busy -- a: preparation timed out
+[FAILED] inline-cases-dup -- inline-cases-dup/Main.idr: duplicate -- case: names
+[PASSED] inline-cases-holds
+[PASSED] inline-flat-holds
+[FAILED] inline-flat-wrong -- case default: stdout mismatch (got "25\n", want "20\n")
 [FAILED] killed -- case default: expected exit 0, got 139 (stderr="")
 [FAILED] lost -- lost/Main.idr: File Not Found
+[FAILED] lost-tsv -- lost-tsv/Main.idr: File Not Found
 [FAILED] manual/run -- diff: manual/expected: No such file or directory
 [UNRUN] manual -- compiled only, and no expected result says what a run must do
 [COMPILED] marked -- not run, as its compile-only mark says
 [FAILED] misspelt -- invalid case entries: ["input/expected-stdot"]
+[FAILED] mixed-inline-tsv -- cannot mix inline run directives with external cases or stated files
 [FAILED] no-crash -- case input: expected exit 1, got 0 (stderr="")
 [FAILED] no-ending -- case input: unrecognized expected-ending "ended somehow\n"
 [FAILED] none -- empty cases directory
@@ -19,6 +25,10 @@
 [FAILED] script-exit/run -- exit 9: yes
 [PASSED] script-holds/run
 [FAILED] script-wrong/run -- 1c1 < no --- > yes
+[FAILED] tsv-bad-col -- unknown cases.tsv column: "stdot"
+[FAILED] tsv-bad-hex -- invalid hex escape \xZZ
+[FAILED] tsv-col-mismatch -- cases.tsv column count mismatch: "a\t5\\n"
+[PASSED] tsv-holds
 [FAILED] typo-header -- typo-header/Main.idr: unknown contract header key: "mesage"
 [FAILED] unread -- invalid case entries: ["a-file"]
 [FAILED] unsaid-crash -- case input: stderr mismatch (got "prog: fatal: Main.idr:15:12: division by zero\n", want "")
@@ -28,4 +38,4 @@
 [FAILED] wrong-output -- case input: stdout mismatch (got "25\n", want "20\n")
 [FAILED] wrong-site -- case input: stderr mismatch (got "prog: fatal: Main.idr:15:12: division by zero\n", want "prog: fatal: Main.idr:16:3: division by zero\n")
 [FAILED] wrong-stream -- case input: stdout mismatch (got "", want "prog: fatal: Main.idr:15:12: division by zero\n")
-suite summary: passed=5 failed=20 unsupported=1 timed_out=2 unrun=1 compiled=1
+suite summary: passed=8 failed=27 unsupported=1 timed_out=2 unrun=1 compiled=1

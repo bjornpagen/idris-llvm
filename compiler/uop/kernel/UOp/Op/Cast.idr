@@ -61,10 +61,6 @@ castOpFromCode : Bits8 -> Maybe CastOp
 castOpFromCode = decodeCodeTable castOpCode allCastOps
 
 public export
-0 castOpFromCodeCanon : (b : Bits8) -> (c : CastOp) -> castOpFromCode b = Just c -> castOpCode c = b
-castOpFromCodeCanon = decodeCodeTableCanon castOpCode allCastOps
-
-public export
 Eq CastOp where
   a == b = castOpCode a == castOpCode b
 
@@ -254,27 +250,6 @@ public export
 finBoundSourceValid (FinConstBelow {valid} _ _)     = valid
 finBoundSourceValid (FinFromSubset _ (_, valid, _)) = valid
 finBoundSourceValid (FinGuardedBelow {valid} _ _)   = valid
-
-public export
-decideFinConstBelow : (v, b : Bits64) -> Maybe (FinBoundSource b)
-decideFinConstBelow v b =
-  case (decBoolTrue (isValidFinBound b), decBoolTrue (v < b)) of
-    (Just valid, Just lt) => Just (FinConstBelow {valid} v lt)
-    _                     => Nothing
-
-public export
-decideFinSubset : (src, dst : Bits64) -> Maybe (FinBoundSource dst)
-decideFinSubset src dst =
-  case (decBoolTrue (isValidFinBound src), decBoolTrue (isValidFinBound dst), decBoolTrue (src <= dst)) of
-    (Just vSrc, Just vDst, Just le) => Just (FinFromSubset src (vSrc, vDst, le))
-    _                               => Nothing
-
-public export
-decideFinGuardedBelow : (upper : Integer) -> (b : Bits64) -> Maybe (FinBoundSource b)
-decideFinGuardedBelow upper b =
-  case (decBoolTrue (isValidFinBound b), decBoolTrue (upper <= cast b)) of
-    (Just valid, Just ok) => Just (FinGuardedBelow {valid} upper ok)
-    _                     => Nothing
 
 -- Under CastTyping, only numeric narrowing into a machine integer
 -- reads a BigInt. A conversion producing a BigInt allocates a cell.

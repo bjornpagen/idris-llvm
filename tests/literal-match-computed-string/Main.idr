@@ -1,3 +1,5 @@
+-- stdin: \0
+-- expect-stdout: 7\n
 module Main
 
 import Prelude

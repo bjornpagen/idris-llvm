@@ -1,3 +1,5 @@
+-- case: seven	7\n	none\nnone\n
+-- case: two	2\n	none\n2\n
 module Main
 
 -- An index checked against an axis whose length is the constant 0 is

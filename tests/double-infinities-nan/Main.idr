@@ -1,3 +1,7 @@
+-- case: 0	0	nan\nnan\nnan\nnan\nnan\n0.0\ninf\nJust nan\nJust nan\nJust nan\nnan\nnan\nnan\n
+-- case: 1	1	inf\n-inf\nnan\nnan\nnan\n1.7e308\ninf\nJust inf\nJust (-inf)\nJust nan\ninf\n-inf\nnan\n
+-- case: 2	2	inf\n-inf\nnan\nnan\nnan\ninf\ninf\nJust inf\nJust (-inf)\nJust nan\ninf\n-inf\nnan\n
+-- case: 7	7	inf\n-inf\nnan\nnan\nnan\ninf\ninf\nJust inf\nJust (-inf)\nJust nan\ninf\n-inf\nnan\n
 module Main
 
 -- The infinities and NaN are written as IEEE 754 spells them: inf, -inf

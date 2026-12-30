@@ -1,3 +1,5 @@
+-- case: 0	0\n	first empty\nsecond empty\n
+-- case: 2	2\n	3\n3\n
 module Main
 
 -- Two runtime lengths a signature names only as the indices of its

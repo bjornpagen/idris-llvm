@@ -1,3 +1,4 @@
+-- expect-stdout: ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/\nABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/\n
 module Main
 
 -- A tuple of 64 components, pairs nested to the right, 63 deep, as a type,

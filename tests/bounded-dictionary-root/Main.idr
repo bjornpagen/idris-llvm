@@ -1,3 +1,7 @@
+-- case: 0	0\n	5\nTrue\n
+-- case: 1	1\n	(5)\n(True)\n
+-- case: 2	2\n	((5))\n((True))\n
+-- case: 5	5\n	(((((5)))))\n(((((True)))))\n
 module Main
 
 import Prelude

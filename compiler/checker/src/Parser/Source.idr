@@ -13,7 +13,6 @@ import public Typecomb.Core.Cursor
 import public Typecomb.Direct
 import public Typecomb.Layout
 import public Parser.Lex
-import public Parser.Unlit
 import public Parser.Warning
 import public Parser.Lexer.Pragma
 import public Parser.Lexer.Reserved
@@ -817,19 +816,17 @@ runRawTapeWith origin raw rule = do
       pure (Right (warns, liveUses, spelling, parsed))
 
 ||| Lex and parse a module directly from a sentinel-padded `SourceBuf` (zero
-||| extra disk reads or byte copies on non-literate `.idr` files!).
+||| extra disk reads or byte copies).
 export
 runParserBytes : {auto c : Ref Ctxt Defs} -> {0 e : Bool} ->
                  (origin : OriginDesc) ->
-                 Maybe LiterateStyle ->
                  (stopOnColon : Bool) ->
                  SourceBuf ->
                  ({0 rem : Nat} -> PRead -> (0 acc : Accessible LT rem) -> PState rem -> IO (PRes e rem Module)) ->
                  Core (Either Error (List Warning, List PragmaUse, SourceSpelling, Module))
-runParserBytes origin lit stopOnColon src rule = do
+runParserBytes origin stopOnColon src rule = do
   Right () <- (if stopOnColon then pure (Right ()) else coreLift (checkUtf8IO src))
     | Left err => pure (Left (fromLexError origin err))
-  let codeOf = \style => sliceUtf8IO src 0 (sourceLen src) >>= sourceFromString . extractCode style
-  Right raw <- coreLift (maybe (pure src) codeOf lit >>= lexSourceBufIO stopOnColon)
+  Right raw <- coreLift (lexSourceBufIO stopOnColon src)
     | Left err => pure (Left (fromLexError origin err))
   runRawTapeWith origin raw rule

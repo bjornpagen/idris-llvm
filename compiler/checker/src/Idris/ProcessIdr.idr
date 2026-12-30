@@ -303,8 +303,7 @@ headerFrom path origin sb
          -- save lexing the whole file unnecessarily.
          setCurrentElabSource sb
          Right (ws, _, _, mod) <-
-             runParserBytes (PhysicalIdrSrc origin)
-                            (isLitFile path) True sb progHdr
+             runParserBytes (PhysicalIdrSrc origin) True sb progHdr
             | Left err => throw err
          traverse_ recordWarning ws
          opts <- getSession
@@ -331,7 +330,6 @@ processMod sourceFileName msg sourcebytes origin
         Right (ws, uses, spelling, mod) <-
             logPhase "checker.parse" 2 ("Parsing " ++ sourceFileName) $
               runParserBytes (PhysicalIdrSrc origin)
-                             (isLitFile sourceFileName)
                              False
                              sourcebytes
                              prog

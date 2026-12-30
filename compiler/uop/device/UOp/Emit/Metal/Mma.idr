@@ -88,8 +88,8 @@ record MetalMmaPlanInfo (p : GpuProfileId) where
 -- The verifier tied each operand slot to the matching read or store.
 -- Resolve the binding names in that same kernel, including all partials.
 parseMetalMmaPlan : (spec : GpuKernelSpec p) -> (m : CheckedContraction p) ->
-                    (0 chosen : spec.launch = MapTiledMma m) -> Either MetalFault (MetalMmaPlanInfo p)
-parseMetalMmaPlan spec m _ = do
+                    Either MetalFault (MetalMmaPlanInfo p)
+parseMetalMmaPlan spec m = do
   let param = paramAt spec
   a <- param m.desc.lhsSlot
   b <- param m.desc.rhsSlot
@@ -670,11 +670,10 @@ mmaContractComment plan =
 
 export
 emitMetalMma : {0 p : GpuProfileId} -> {auto 0 apple : gpuBackend p = BackendMetal} ->
-               (a : GpuArtifact p) -> (m : CheckedContraction p) ->
-               (0 chosen : (artifactSpec a).launch = MapTiledMma m) -> Either MetalFault MetalState
-emitMetalMma a m chosen = do
+               (a : GpuArtifact p) -> (m : CheckedContraction p) -> Either MetalFault MetalState
+emitMetalMma a m = do
   start <- beginMetal a
-  plan <- parseMetalMmaPlan (artifactSpec a) m chosen
+  plan <- parseMetalMmaPlan (artifactSpec a) m
   let emitHdr : MetalState -> MetalState
       emitHdr s = {linesRev := start.linesRev ++ (mmaContractComment plan :: s.linesRev)} start
   Right (dispatchEngine apple plan emitHdr m.engine)

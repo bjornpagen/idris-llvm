@@ -1,3 +1,4 @@
+-- expect-stdout: count 1000\ncount 7\n
 module Main
 
 import Prelude

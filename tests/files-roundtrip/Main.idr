@@ -1,3 +1,4 @@
+-- expect-stdout: 33\n["first line\\n", "second line\\n", "no newline"]\n"first"\n" line\\nsecond line\\nno newline"\n""\nTrue\nremoved\n
 module Main
 
 -- A file written, then read back by line and by characters, its size read

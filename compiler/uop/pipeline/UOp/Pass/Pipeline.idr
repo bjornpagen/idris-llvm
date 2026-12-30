@@ -15,11 +15,12 @@ import Concurrent.Parallel
 import Data.DPair
 import Data.List1
 import UOp.Arena
+import UOp.Literal
 import UOp.Module
 import UOp.Types
-import UOp.Typed
 import UOp.Op
 import public UOp.Pass.Body
+import UOp.Pass.Rewrite.Engine
 import UOp.Pass.ArraysFuse
 import UOp.ExtSym
 import UOp.Refusal
@@ -107,12 +108,6 @@ writerCounts : PipelineStats -> (Nat, Nat)
 writerCounts s = (s.strWriterStats.tailAccLowered, s.strWriterStats.selfRecLowered)
 
 public export
-Eq PipelineStats where
-  a == b = a.defuncStats == b.defuncStats && a.inlineStats == b.inlineStats && a.rwStats == b.rwStats
-        && a.strWriterStats == b.strWriterStats && a.arrStats == b.arrStats && a.staticPromoted == b.staticPromoted
-        && a.memStats == b.memStats && a.tailStats == b.tailStats && a.frameStats == b.frameStats
-
-public export
 Show PipelineStats where
   show s = "PipelineStats{" ++ show s.defuncStats ++ ", " ++ show s.inlineStats
         ++ ", " ++ show s.rwStats ++ ", " ++ show s.strWriterStats ++ ", " ++ show s.arrStats
@@ -134,11 +129,6 @@ record ArrayProgram (0 imports : RustRegistry) (0 hw : HwTarget) (0 src : PassIn
 export
 arrayModule : ArrayProgram imports chip src -> UIRModule
 arrayModule p = p.graph
-
-export 0
-arrayPath : {0 src : PassInput hw imports} -> (p : ArrayProgram imports hw src) ->
-            Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod (arrayModule p)
-arrayPath p = p.path
 
 export
 arrayLink : (p : ArrayProgram imports hw src) -> LinkedProof PhPostArrays imports (arrayModule p)
@@ -252,10 +242,10 @@ data MemoryPath : (0 src : PassInput hw imports) -> (0 table : LayoutTable) ->
     (0 unique : checkUniquenessPromises table owned.mod owned.linked = Right ()) ->
     (0 charged : Charged table owned.mod.roots (linkedSignatures owned.linked) owned.mod.fns) ->
     (0 edited : ReuseRevision owned.mod.fns) ->
-    (0 reused : Revision src (Just table) (Just table) PhPostMemory PhPostMemory owned.mod (reuseModule owned.mod edited)) ->
-    (0 verified : LinkedProof PhPostMemory imports (reuseModule owned.mod edited)) ->
+    (0 reused : Revision src (Just table) (Just table) PhPostMemory PhPostMemory owned.mod (MkUIRModule owned.mod.roots owned.mod.nextFn owned.mod.sums owned.mod.closures edited.bodies)) ->
+    (0 verified : LinkedProof PhPostMemory imports (MkUIRModule owned.mod.roots owned.mod.nextFn owned.mod.sums owned.mod.closures edited.bodies)) ->
     (0 balanced : (checkSpecializations table owned.mod owned.linked charged edited verified).fst = Right ()) ->
-    (0 loops : Revision src (Just table) (Just table) PhPostMemory PhPostTRMC (reuseModule owned.mod edited) counted) ->
+    (0 loops : Revision src (Just table) (Just table) PhPostMemory PhPostTRMC (MkUIRModule owned.mod.roots owned.mod.nextFn owned.mod.sums owned.mod.closures edited.bodies) counted) ->
     (0 countedExactly : verifySpecializations table counted valid = Right credits) ->
     MemoryPath src table input counted valid credits
 
@@ -292,6 +282,20 @@ record PipelineResult (0 imports : RustRegistry) (0 hw : HwTarget) (0 src : Pass
   0 path : Revision src Nothing (Just layouts) PhPreDefunc PhPostFrames src.input.mod postTail.mod
   stats : PipelineStats
   notes : List OptNote
+
+smallNatFor : (imports : RustRegistry) -> (0 src : PassInput hw imports) ->
+              (m : UIRModule) -> (ok : LinkedProof PhPostArrays imports m) ->
+              (0 prior : Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod m) ->
+              Either PipelineError (Prepared src PhPostArrays ())
+smallNatFor imports src m ok prior with (demoteSmallNats m.fns) proof snExact
+  _ | MkSmallNatOut outFns delta stats =
+    if stats == zeroSmallNatStats
+      then Right (Advanced m ok prior ())
+      else do
+        valid <- mapFst (ErrVerifyStage "smallnat(PostArrays)")
+                        (checkSameSpaceDelta (UpgradeRefl PhPostArrays) imports m ok outFns delta)
+        Right (Advanced (MkUIRModule m.roots m.nextFn m.sums m.closures outFns) valid
+                        (compose prior (admitSmallNat ok snExact valid)) ())
 
 writersFor : (imports : RustRegistry) -> (0 src : PassInput hw imports) ->
              (m : UIRModule) -> (ok : LinkedProof PhPostArrays imports m) ->
@@ -341,6 +345,9 @@ data TailBuilt : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Pas
               (ts : TailStats) -> (tNotes : List OptNote) ->
               TailBuilt src layouts preTailMod
 
+reuseMod : (m : UIRModule) -> ReuseRevision m.fns -> UIRModule
+reuseMod m r = MkUIRModule m.roots m.nextFn m.sums m.closures r.bodies
+
 export
 finishProgram : {hw : HwTarget} -> {imports : RustRegistry} -> (src : PassInput hw imports) ->
                 ArrayProgram imports hw src ->
@@ -354,11 +361,12 @@ finishProgram {hw} {imports} src (Scheduled raw evidence path cfg ds counts as0 
     if improve
       then takeInput (\_ => Either PipelineError (Prepared src PhPostArrays (RewriteStats, Nat, StrWriterStats, List OptNote))) (enterStage {licence = ()} (AtSimplify hw cfg) raw path evidence) $ \spec, m, history, lk => do
         let Data.Singleton.Val (tHw, tCfg) = settings spec
-        done <- mapFst simplifyError (simplifyAfterArrays tHw tCfg m lk)
-        let 0 a = installSimplified lk done
+        Advanced snMod snOk snRev _ <- smallNatFor imports src m lk history
+        done <- mapFst simplifyError (simplifyAfterArrays tHw tCfg snMod snOk)
+        let 0 a = installSimplified snOk done
         Revised cached b <- mapFst (ErrVerifyStage "cafs(PostArrays)") (memoizePureCafs src done.simplified done.linked)
         Advanced written valid trail stats <-
-          writersFor imports src cached.memoized cached.memoizedLink (compose history (compose a b))
+          writersFor imports src cached.memoized cached.memoizedLink (compose snRev (compose a b))
         Right (Advanced written valid trail (done.rewriteStats, cached.cafCount, stats, done.splitNotes))
       else
         Right (Advanced raw evidence path (zeroRewriteStats, 0, MkStrWriterStats 0 0, []))
@@ -402,8 +410,8 @@ finishProgram {hw} {imports} src (Scheduled raw evidence path cfg ds counts as0 
                 log = notes ++ layoutNotes ++ borrowNotes
             Right $ \() => do
               BuiltTail finalMod valid credits loops countedExactly ts tNotes <-
-                the (Either PipelineError (TailBuilt src layouts (reuseModule (ownedGraph selected fsOwned) edited))) $
-                takeInput (\m => Either PipelineError (TailBuilt src layouts m)) (enterStage {licence = ReuseEnd (compose preMem mem) reuse} (AtTail cfg layouts plan planExact) (reuseModule (ownedGraph selected fsOwned) edited) (compose (compose preMem mem) reuse) verified) $ \spec, preTailMod, _, lk => do
+                the (Either PipelineError (TailBuilt src layouts (reuseMod (ownedGraph selected fsOwned) edited))) $
+                takeInput (\m => Either PipelineError (TailBuilt src layouts m)) (enterStage {licence = ReuseEnd (compose preMem mem) reuse} (AtTail cfg layouts plan planExact) (reuseMod (ownedGraph selected fsOwned) edited) (compose (compose preMem mem) reuse) verified) $ \spec, preTailMod, _, lk => do
                   let Data.Singleton.Val (tCfg, tLay) = settings spec
                   Element (tailOut, ts, tNotes) lowered <-
                     recorded (ErrVerifyStage "tail workers") (runTailPassWithNotes tCfg tLay preTailMod)
@@ -447,9 +455,6 @@ export emissionRoles : PipelineResult imports chip admitted -> FnFacts FrameRole
 emissionRoles res = res.roles
 export emissionLayouts : PipelineResult imports chip admitted -> LayoutTable
 emissionLayouts res = res.layouts
-export 0 emissionPath : {0 src : PassInput hw imports} -> (res : PipelineResult imports hw src) ->
-                        Revision src Nothing (Just (emissionLayouts res)) PhPreDefunc PhPostFrames src.input.mod (emissionModule res)
-emissionPath res = res.path
 export 0 emissionLayoutTarget : {0 src : PassInput hw imports} -> (res : PipelineResult imports hw src) ->
                                 (emissionLayouts res).target = hw
 emissionLayoutTarget res = res.targetEq

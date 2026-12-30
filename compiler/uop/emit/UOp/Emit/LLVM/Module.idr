@@ -5,7 +5,6 @@
 ||| runtime entry trampoline, and consuming ordered emission.
 module UOp.Emit.LLVM.Module
 
-import Front
 import UOp.Emit.LLVM.PieceLayout
 import Data.Buffer
 import Data.DPair
@@ -28,7 +27,7 @@ import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Layout
 import UOp.Emit.Stack
-import UOp.Typed
+import UOp.Literal
 import UOp.Types
 import UOp.Wire
 

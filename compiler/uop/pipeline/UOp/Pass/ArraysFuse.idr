@@ -28,10 +28,6 @@ record ArraysStats where
   arrayBuildsLowered, larrayMovesVerified : Nat
 
 public export
-Eq ArraysStats where
-  a == b = a.arrayBuildsLowered == b.arrayBuildsLowered && a.larrayMovesVerified == b.larrayMovesVerified
-
-public export
 Show ArraysStats where
   show s = "ArraysStats{builds=" ++ show s.arrayBuildsLowered ++ ", larrayMoves=" ++ show s.larrayMovesVerified ++ "}"
 

@@ -1,3 +1,4 @@
+-- expect-stdout: [Just 11, Just 21, Just 31, Just 41, Nothing]\nJust 31\n
 module Main
 
 import Prelude

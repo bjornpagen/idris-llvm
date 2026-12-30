@@ -106,7 +106,7 @@ error msg = do
 runtimeShims : List String
 runtimeShims =
   [ "runtime-api", "runtime-bigs", "runtime-checked", "runtime-doubles", "runtime-frame-stack"
-  , "runtime-strings", "runtime-text", "runtime-utf8", "runtime-shard"
+  , "runtime-strings", "runtime-text", "runtime-utf8", "runtime-shard", "runtime-limbs"
   , "big-cell", "big-past-gmp", "heap-region"
   , "ordered-admission", "idris2ts", "idris2ts-browser"
   , "page-size-mismatch", "runtime-commit-limit", "runtime-reactors", "no-environment", "builder-across-framed-calls" ]
@@ -208,7 +208,8 @@ suite start o build path args = do
       let cases = path ++ "/" ++ n ++ "/cases"
       left <- if isNothing file && !(directory cases) then fst <$> System.run (escapeCmd ["find", cases, "-type", "f"])
                                                       else pure ""
-      pure (if isNothing file && null left then Nothing else Just n))
+      tsvLeft <- if isNothing file then exists (path ++ "/" ++ n ++ "/cases.tsv") else pure False
+      pure (if isNothing file && null left && not tsvLeft then Nothing else Just n))
   let entries = catMaybes (concat groups)
   False <- pure (null entries) | True => error ("no contract fixtures in " ++ path ++ " matching " ++ show pattern)
   ncpu <- getEnv "IDRIS_LLVM_NCPU"

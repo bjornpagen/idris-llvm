@@ -1,3 +1,4 @@
+-- expect-stdout: s1000\n
 module Main
 
 -- An IORef holding the one reference to a fresh string is written over a

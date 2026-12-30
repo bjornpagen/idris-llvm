@@ -7,10 +7,22 @@ license = "0BSD"
 brief = "Idris 2 compiler with direct typed planning and explicit request replay"
 
 sourcedir = "src"
-depends = base, typecomb, idris-llvm-checker, idris-llvm-foundation, idris-llvm-pipeline, idris-llvm-worker, idris-llvm-emit, idris-linear, idris-array, idris-concurrency, idris-hash, idris-contrib
+depends = base, typecomb, idris-llvm-checker, idris-llvm-foundation, idris-llvm-pipeline, idris-llvm-emit, idris-linear, idris-array, idris-concurrency, idris-hash, idris-contrib
 
 main = Front.Main
 executable = idris-llvm
 
 modules
-  = Front.Lower, Front.Main
+  = Front.Prims.Types
+  , Front.Lower.Unify, Front.Lower.Env, Front.Lower.Premise
+  , Front.Builder.Signature, Front.Builder.Literal, Front.Builder.Sequence, Front.Builder.Service
+  , Front.Builder.Sums, Front.Builder.Region
+  , Front.Builder
+  , Front.Holes
+  , Front.Prims.Hooks
+  , Front.Lower.State, Front.Lower.RelParam, Front.Lower.Types, Front.Lower.SumType
+  , Front.Lower.FnSig
+  , Front.Lower.Hooks.Util, Front.Lower.Hooks.Strings
+  , Front.Lower.Hooks, Front.Lower.Refine, Front.Lower.Audit
+  , Front.Lower.Call, Front.Lower.Expr, Front.Lower.Tail, Front.Lower.Case
+  , Front.Contract, Front.Lower, Front.Main

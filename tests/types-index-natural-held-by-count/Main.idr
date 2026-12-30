@@ -1,3 +1,5 @@
+-- stdin:
+-- expect-stdout: 0\n
 module Main
 
 -- A type whose index is a closed natural doubled 64 times, 2^64. The

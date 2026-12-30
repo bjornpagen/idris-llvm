@@ -3,7 +3,7 @@
 ||| The one refusal of a user's program, and its one rendering.
 module UOp.Refusal
 
-import UOp.Typed
+import UOp.Literal
 
 %default total
 

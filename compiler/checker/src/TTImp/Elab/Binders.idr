@@ -134,8 +134,6 @@ parameters {vars : Scope}
            (scopev, scopet) <- inScope fc env' (\e' =>
                                  check {e=e'} rig elabinfo nest' env' scope Nothing)
            let lamty = gnf env (Bind fc n (Pi fc rigb info' tyv) !(getTerm scopet))
-           logGlue "elab.binder" 5 "Inferred lambda type" lamty
-           whenJust expTy (logGlueNF "elab.binder" 5 "Expected lambda type" env)
            checkExp rig elabinfo env fc
                     (Bind fc n (Lam fc rigb info' tyv) scopev)
                     lamty expTy
@@ -183,8 +181,6 @@ parameters {vars : Scope}
                                             check {e=e'} rig elabinfo nest' env' scope
                                                   (Just expected))
                       let elaboratedPiType = Bind fc n (Pi fc' rigb info' tyv) !(getTerm scopet)
-                      logTermNF "elab.binder" 10 "Lambda type" env exptynf
-                      logGlueNF "elab.binder" 10 "Got scope type" env' scopet
 
                       -- We've already checked the argument and scope types,
                       -- so we just need to check multiplicities

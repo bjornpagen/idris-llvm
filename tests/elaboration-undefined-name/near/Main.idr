@@ -1,3 +1,4 @@
+-- expect-stdout: [(1, 3), (2, 4)]\n
 module Main
 
 -- The refused program with zip' defined.

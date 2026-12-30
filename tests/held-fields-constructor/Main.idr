@@ -1,3 +1,5 @@
+-- case: abc	abc\n	(["abc"], ["abc", "abc"])\n(["abc!"], ["3"])\nabc,abc?\n
+-- case: empty		([""], ["", ""])\n(["!"], ["0"])\n,?\n
 module Main
 
 -- A constructor applied to several implementations the program fixes,

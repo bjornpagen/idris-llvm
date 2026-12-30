@@ -9,17 +9,25 @@ import public UOp.Id
 %default total
 
 public export
+idAtRaw : Bits32 -> Id space
+idAtRaw = MkId
+
+public export
+boundAtRaw : Bits32 -> Bound space
+boundAtRaw = MkBound
+
+public export
 idAt : Nat -> Id space
-idAt = MkId
+idAt = MkId . cast
 
 public export
 boundAt : Nat -> Bound space
-boundAt = MkBound
+boundAt = MkBound . cast
 
 export
-0 boundAtSize : (end : Bound space) -> boundAt end.size = end
-boundAtSize (MkBound _) = Refl
+0 boundAtRawLimit : (end : Bound space) -> boundAtRaw end.limit = end
+boundAtRawLimit (MkBound _) = Refl
 
 public export
 fromInteger : Integer -> Id space
-fromInteger n = idAt (cast n)
+fromInteger n = idAtRaw (cast n)

@@ -1,3 +1,5 @@
+-- case: 1	1	10\n20\n60\n
+-- case: 5	5	10\n4\n12\n
 module Main
 
 -- Suspensions that capture a value array. The second action of `>>` is

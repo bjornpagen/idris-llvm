@@ -216,64 +216,6 @@ getArity : {auto c : Ref Ctxt Defs} ->
            Defs -> Env Term vars -> Term vars -> Core Nat
 getArity defs env tm = length . fst <$> signature defs env !(nf defs env tm)
 
--- Log message with a value, translating back to human readable names first
-export
-logNF : {vars : _} ->
-        {auto c : Ref Ctxt Defs} ->
-        LogTopic -> Nat -> Lazy String -> Env Term vars -> NF vars -> Core ()
-logNF s n msg env tmnf
-    = when !(logging s n) $ do logTerm s n msg !(quote !(get Ctxt) env tmnf)
-
--- Log message with a term, reducing holes and translating back to human
--- readable names first
-export
-logTermNF : {vars : _} ->
-            {auto c : Ref Ctxt Defs} ->
-            LogTopic ->
-            Nat -> Lazy String -> Env Term vars -> Term vars -> Core ()
-logTermNF s n msg env tm
-    = when !(logging s n) $ do logTerm s n msg !(normaliseHoles !(get Ctxt) env tm)
-
-export
-logGlue : {vars : _} ->
-          {auto c : Ref Ctxt Defs} ->
-          LogTopic ->
-          Nat -> Lazy String -> Glued vars -> Core ()
-logGlue s n msg gtm
-    = when !(logging s n) $ do logTerm s n msg !(getTerm gtm)
-
-export
-logGlueNF : {vars : _} ->
-            {auto c : Ref Ctxt Defs} ->
-            LogTopic ->
-            Nat -> Lazy String -> Env Term vars -> Glued vars -> Core ()
-logGlueNF s n msg env gtm
-    = when !(logging s n) $ do logTermNF s n msg env !(getTerm gtm)
-
-export
-logEnv : {vars : _} ->
-         {auto c : Ref Ctxt Defs} ->
-         LogTopic ->
-         Nat -> String -> Env Term vars -> Core ()
-logEnv s n msg env
-    = when !(logging s n) $
-        do logString s.topic n msg
-           dumpEnv env
-
-  where
-
-    dumpEnv : {vs : Scope} -> Env Term vs -> Core ()
-    dumpEnv [] = pure ()
-    dumpEnv {vs = x :: _} (Let _ c val ty :: bs)
-        = do logTermNF s n (msg ++ ": let " ++ show x) bs val
-             logTermNF s n (msg ++ ":" ++ show c ++ " " ++ show x) bs ty
-             dumpEnv bs
-    dumpEnv {vs = x :: _} (b :: bs)
-        = do logTermNF s n (msg ++ ":" ++ show (multiplicity b) ++ " " ++
-                           show (piInfo b) ++ " " ++
-                           show x) bs (binderType b)
-             dumpEnv bs
-
 replace' : {auto c : Ref Ctxt Defs} ->
            {0 vars : Scope} ->
            LookupScope -> Maybe (Var vars) -> Int -> Defs -> Env Term vars ->

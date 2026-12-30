@@ -140,10 +140,6 @@ widthCodeRoundtrip W32 = Refl
 widthCodeRoundtrip W64 = Refl
 
 public export
-0 widthFromCodeCanon : (b : Bits8) -> (w : Width) -> widthFromCode b = Just w -> widthCode w = b
-widthFromCodeCanon = decodeCodeTableCanon widthCode allWidths
-
-public export
 widthMod : Width -> Integer
 widthMod W8  = 256
 widthMod W16 = 65536
@@ -199,10 +195,6 @@ public export
 0 signedCodeRoundtrip : (s : Signedness) -> signedFromCode (signedCode s) = Just s
 signedCodeRoundtrip Signed   = Refl
 signedCodeRoundtrip Unsigned = Refl
-
-public export
-0 signedFromCodeCanon : (b : Bits8) -> (s : Signedness) -> signedFromCode b = Just s -> signedCode s = b
-signedFromCodeCanon = decodeCodeTableCanon signedCode allSignedness
 
 ||| Normalize an integer into the exact unsigned range `[0, 2^w)`.
 public export
@@ -291,18 +283,8 @@ nonZeroWord word with (rawBits word == 0) proof eq
   _ | False = Just (MkNonZeroWord word eq)
 
 export
-0 rejectZero : {0 w : Width} -> (x : BitsWord w) -> rawBits x = 0 -> nonZeroWord x = Nothing
-rejectZero x eq with (rawBits x == 0) proof zero
-  _ | True  = Refl
-  _ | False = absurd (trans (sym zero) (cong (== 0) eq))
-
-export
 0 rawBitsWord : (w : Width) -> (n : Integer) -> rawBits (bitsWord w n) = maskBits w n
 rawBitsWord _ _ = Refl
-
-export
-0 rawZeroWord : (w : Width) -> rawBits (UOp.Bits.zeroWord {w}) = 0
-rawZeroWord _ = Refl
 
 export
 0 bitsWordRawEq : (w : Width) -> (x : BitsWord w) ->
@@ -511,22 +493,6 @@ bitEuclidDivModChecked w (MkBitsWord ua) (MkNonZeroWord (MkBitsWord ub) _) =
             else (bitsWord w (q + 1), bitsWord w (r - sb))
           else (bitsWord w q, bitsWord w r)
 
-||| Unsigned division (caller has guarded `b /= 0`).
-public export
-bitUDiv : Width -> Integer -> Integer -> Integer
-bitUDiv w a b =
-  case nonZeroWord (bitsWord w b) of
-    Nothing => 0
-    Just d  => rawBits (bitUDivChecked w (bitsWord w a) d)
-
-||| Unsigned remainder (caller has guarded `b /= 0`).
-public export
-bitURem : Width -> Integer -> Integer -> Integer
-bitURem w a b =
-  case nonZeroWord (bitsWord w b) of
-    Nothing => 0
-    Just d  => rawBits (bitURemChecked w (bitsWord w a) d)
-
 ||| Euclidean quotient and remainder matching runtime/rust/numeric/.
 ||| Remainder always lies in `[0, |b|)`; `INT_MIN / -1` wraps to `(INT_MIN, 0)`.
 public export
@@ -536,10 +502,6 @@ bitEuclidDivMod w a b =
     Nothing => (0, 0)
     Just d  => let (q, r) = bitEuclidDivModChecked w (bitsWord w a) d
                in (rawBits q, rawBits r)
-
-public export
-bitEuclidDiv : Width -> Integer -> Integer -> Integer
-bitEuclidDiv w a b = fst (bitEuclidDivMod w a b)
 
 public export
 bitEuclidMod : Width -> Integer -> Integer -> Integer
@@ -662,13 +624,6 @@ public export
 intToCharCode : Width -> Signedness -> Integer -> Integer
 intToCharCode w s raw =
   let u = interpBits w s raw in if isUnicodeScalar u then u else 0
-
-public export
-0 intToCharCodeValid : (w : Width) -> (s : Signedness) -> (raw : Integer) ->
-                       isUnicodeScalar (intToCharCode w s raw) = True
-intToCharCodeValid w s raw with (isUnicodeScalar (interpBits w s raw)) proof eq
-  _ | True  = eq
-  _ | False = Refl
 
 -- IEEE-754 binary64 bit tests matching runtime/rust/numeric/
 

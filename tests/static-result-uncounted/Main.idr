@@ -1,3 +1,6 @@
+-- case: g	g	greengreen\n
+-- case: r	r	redred\n
+-- case: x	x	blueblue\n
 module Main
 
 import Prelude

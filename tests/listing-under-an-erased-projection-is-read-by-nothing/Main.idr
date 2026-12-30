@@ -1,3 +1,5 @@
+-- case: high	7\n	0\n0\n
+-- case: low	2\n	1\n1\n
 module Main
 
 -- An erased listing passed to a decision whose evidence is erased, as the

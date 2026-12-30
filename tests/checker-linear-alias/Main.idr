@@ -1,3 +1,4 @@
+-- expect-stdout: [2, 0, 0, 1, 1, 1, 0, 1, 1, 1]\n
 module Main
 %default total
 data T : Type where

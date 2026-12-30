@@ -1,3 +1,4 @@
+-- expect-stdout: 8\n
 -- The growth walk's scope lookup (Growth.Sites.partAt): a variable's entry
 -- is found in the layer that binds it and moved past the layers inside it
 -- at once. The walk down the layers keeps the whole scope `full` fixed in

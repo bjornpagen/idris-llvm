@@ -1,3 +1,4 @@
+-- expect-stdout: 0\n-9223372036854775808\n0\n-1\n0\n0\n-1\n
 module Main
 
 -- A fixed-width integer's shift means the runtime's: an amount at or past

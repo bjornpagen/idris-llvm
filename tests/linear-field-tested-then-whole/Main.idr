@@ -1,3 +1,5 @@
+-- case: open	o	1015\n2001\n
+-- case: shut	s	1005\n2001\n
 -- A match on a linear value whose clause tests a field the value holds at
 -- many uses, and whose other clause gives the value on whole: the path that
 -- gives it whole reads only the field it tested, and no field held once.

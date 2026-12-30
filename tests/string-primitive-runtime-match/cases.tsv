@@ -1,0 +1,9 @@
+name	stdin	stdout
+1	1	other\n
+a	a	a\n
+b	b	b\n
+c	c	other\n
+end-of-medium	\x19	end of medium\n
+no-input		end\n
+nul	\0	nul\n
+tab	\t	tab\n

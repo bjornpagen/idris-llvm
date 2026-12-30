@@ -1,3 +1,4 @@
+-- expect-stdout: (True, False)\nTrue\n(True, (True, False))\n(True, False)\n(True, (True, False))\n(LT, (GT, EQ))\n(True, False)\n(True, False)\n(9, "apple")\n(GT, LT)\n(GT, EQ)\n[GT, EQ, LT]\n(True, False)\n(GT, GT)\n(GT, True)\n(4, 'z')\n[5, 4, 3, 1, 1]\n(True, (True, False))\n(LT, (EQ, GT))\n(False, (True, (True, False)))\nhearts diamonds\nclubs diamonds hearts spades\nspades hearts diamonds clubs\n(True, (True, (GT, GT)))\n("1.0", ("nan", False))\n(LT, (LT, (GT, True)))\n(GT, (LT, (LT, 127)))\n
 module Main
 
 -- Every run-time export of Prelude.EqOrd across prelude types, Suit (MkEq/MkOrd), Reverse, and IEEE edges.

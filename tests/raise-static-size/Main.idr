@@ -1,3 +1,7 @@
+-- case: 0	0\n	[0, 1, 2, 3]\n
+-- case: 1	1\n	[4, 3, 2, 1]\n
+-- case: 10000000	10000000\n	[10000000, 10000001, 10000002, 10000003]\n
+-- case: 7	7\n	[10, 9, 8, 7]\n
 module Main
 
 -- A recursion in tail position that only computes gives back one of two

@@ -110,9 +110,6 @@ record Session where
   ignoreMissingPkg : Bool -- a missing package is no error
 
   -- Troubleshooting
-  logEnabled : Bool -- do we check logging flags at all? This is 'False' until
-                    -- any logging is enabled.
-  logLevel : LogLevels
   logTimings : Maybe Nat -- log level, higher means more details
   traceDetails : Maybe (ActiveTrace, TraceDetails)
 
@@ -125,9 +122,6 @@ record Session where
 public export
 record PPrinter where
   constructor MkPPOpts
-  showImplicits : Bool
-  showMachineNames : Bool
-  showFullEnv : Bool
   fullNamespace : Bool
 
 public export
@@ -147,16 +141,10 @@ defaultDirs = MkDirs Nothing "build" "depends" Nothing
                      "/usr/local" ["."] [] []
 
 defaultPPrint : PPrinter
-defaultPPrint = MkPPOpts
-    { showImplicits = False
-    , showMachineNames = False
-    , showFullEnv = True
-    , fullNamespace = False
-    }
+defaultPPrint = MkPPOpts { fullNamespace = False }
 
 defaultSession : Session
-defaultSession = MkSessionOpts False CoveringOnly False False
-                               defaultLogLevel Nothing Nothing False True Nothing
+defaultSession = MkSessionOpts False CoveringOnly False Nothing Nothing False True Nothing
 
 defaultElab : ElabDirectives
 defaultElab = MkElabDirectives True True CoveringOnly True

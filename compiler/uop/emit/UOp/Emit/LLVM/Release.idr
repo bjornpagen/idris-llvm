@@ -112,10 +112,12 @@ buildSumOrder tbl plan =
     forEachST (layoutPlanEvalOrder plan) (\fi => do
       let si = index1 tbl.bySlot fi
       lc <- case si.repr of
-              SLInlineProd slots _       => readLeafList (map snd slots)
-              SLInlineOption _ _ slots _ => S <$> readLeafList (map snd slots)
-              SLInlineEither a _ b _ _   => [| S ([| max (readLeaf a) (readLeaf b) |]) |]
-              _                          => pure 1
+              InlineUnion UTNone [(_, t)] _                    => readLeaf t
+              InlineUnion UTNone slots _                       => readLeafList (map snd slots)
+              InlineUnion (UTOption _ _) slots _               => S <$> readLeafList (map snd slots)
+              InlineUnion (UTEither True) ((_, a) :: _) _      => S <$> readLeaf a
+              InlineUnion (UTEither False) [(_, a), (_, b)] _  => [| S ([| (+) (readLeaf a) (readLeaf b) |]) |]
+              _                                                => pure 1
       writeSTArrayNat leafCntArr (finToNat fi) lc
       writeSTArrayNat helperAdjArr (finToNat fi) (layoutPlanEntry plan fi).helperEdges)
     pure (!(freezeSTArray leafCntArr), !(freezeSTArray helperAdjArr)))

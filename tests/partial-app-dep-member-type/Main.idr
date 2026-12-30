@@ -1,3 +1,5 @@
+-- stdin:
+-- expect-stdout: 12\n14\n
 module Main
 
 -- Partial application of a helper parameterized by a static dependent tag

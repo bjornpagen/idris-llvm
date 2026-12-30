@@ -1,0 +1,4 @@
+name	stdin	stdout	stderr	ending
+0	0		prog: fatal: Prog.idr:10:14: division by zero\n	crashed division_by_zero
+5	5		prog: fatal: Prog.idr:10:14: division by zero\n	crashed division_by_zero
+no-input			prog: fatal: Prog.idr:10:14: division by zero\n	crashed division_by_zero

@@ -14,7 +14,9 @@ use core::{
 mod cgroup_paths;
 pub(crate) mod children;
 pub(crate) mod local;
+mod sys;
 use cgroup_paths::{Group, Path, find_group};
+pub(crate) use sys::{clock, errno, errno_slot, monotonic_ns, read_some};
 
 pub(crate) const PAGE: usize = {
     let bytes = crate::setting(env!("IDRIS_RT_PAGE_SIZE"));
@@ -22,20 +24,7 @@ pub(crate) const PAGE: usize = {
     bytes
 };
 
-#[inline(always)]
-pub(crate) fn errno_slot() -> *mut i32 {
-    #[cfg(target_vendor = "apple")]
-    unsafe { libc::__error() }
-    #[cfg(target_os = "linux")]
-    unsafe { libc::__errno_location() }
-}
-
-#[inline(always)]
-pub(crate) fn errno() -> i32 { unsafe { *errno_slot() } }
-
-pub(crate) fn status(code: i32) -> Result<(), i32> {
-    if code == 0 { Ok(()) } else { Err(errno()) }
-}
+pub(crate) fn status(code: i32) -> Result<(), i32> { if code == 0 { Ok(()) } else { Err(errno()) } }
 
 #[inline(always)]
 pub(crate) fn cpu_features() -> u64 {
@@ -44,55 +33,34 @@ pub(crate) fn cpu_features() -> u64 {
 }
 
 #[inline(always)]
-pub(crate) fn system_page_size() -> usize {
-    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
-}
+pub(crate) fn system_page_size() -> usize { unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize } }
 
 pub(crate) fn address_space_limit() -> usize {
-    unsafe {
-        let mut limit: libc::rlimit = mem::zeroed();
-        if libc::getrlimit(libc::RLIMIT_AS, &mut limit) != 0 || limit.rlim_cur == libc::RLIM_INFINITY {
-            usize::MAX
-        } else {
-            limit.rlim_cur as usize
-        }
+    let mut limit: libc::rlimit = unsafe { mem::zeroed() };
+    if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut limit) } != 0 || limit.rlim_cur == libc::RLIM_INFINITY {
+        usize::MAX
+    } else {
+        limit.rlim_cur as usize
     }
 }
 
 pub(crate) fn commit_limit() -> usize {
-    #[cfg(target_vendor = "apple")]
-    { usize::MAX }
-    #[cfg(target_os = "linux")]
-    unsafe { cgroup_limit(c"".as_ptr()) }
+    #[cfg(target_vendor = "apple")] { usize::MAX }
+    #[cfg(target_os = "linux")] unsafe { cgroup_limit(c"".as_ptr()) }
 }
 
 const ANON: i32 = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
-
-#[cfg(target_vendor = "apple")]
-fn reserve(size: usize) -> *mut u8 {
-    let p = unsafe { libc::mmap(ptr::null_mut(), size, libc::PROT_NONE, ANON, -1, 0) };
-    if p == libc::MAP_FAILED { ptr::null_mut() } else { p.cast() }
-}
-
-pub(crate) unsafe fn commit(p: *mut u8, size: usize) -> bool {
-    unsafe { libc::mprotect(p.cast(), size, libc::PROT_READ | libc::PROT_WRITE) == 0 }
-}
-
-pub(crate) unsafe fn release(p: *mut u8, size: usize) {
-    unsafe { libc::munmap(p.cast(), size); }
-}
+pub(crate) unsafe fn commit(p: *mut u8, size: usize) -> bool { unsafe { libc::mprotect(p.cast(), size, libc::PROT_READ | libc::PROT_WRITE) == 0 } }
+pub(crate) unsafe fn release(p: *mut u8, size: usize) { unsafe { libc::munmap(p.cast(), size); } }
 
 pub(crate) enum Placed { Reserved, Occupied, Refused }
 
 pub(crate) fn reserve_at(base: usize, size: usize) -> Placed {
-    #[cfg(target_vendor = "apple")]
-    let flags = ANON;
-    #[cfg(target_os = "linux")]
-    let flags = ANON | libc::MAP_FIXED_NOREPLACE;
+    #[cfg(target_vendor = "apple")] let flags = ANON;
+    #[cfg(target_os = "linux")] let flags = ANON | libc::MAP_FIXED_NOREPLACE;
     let p = unsafe { libc::mmap(base as *mut _, size, libc::PROT_NONE, flags, -1, 0) };
     if p == libc::MAP_FAILED {
-        #[cfg(target_os = "linux")]
-        if errno() == libc::EEXIST { return Placed::Occupied; }
+        #[cfg(target_os = "linux")] if errno() == libc::EEXIST { return Placed::Occupied; }
         return Placed::Refused;
     }
     if p as usize == base { return Placed::Reserved; }
@@ -100,29 +68,12 @@ pub(crate) fn reserve_at(base: usize, size: usize) -> Placed {
     Placed::Occupied
 }
 
-#[cfg(target_os = "ios")]
-pub(crate) fn heap_span(alignment: usize) -> (usize, usize) {
-    let limit = address_space_limit().min(isize::MAX as usize);
-    let mut bytes = limit - limit % PAGE;
-    while bytes > alignment {
-        let p = reserve(bytes);
-        if !p.is_null() {
-            unsafe { release(p, bytes) };
-            let base = p.addr().next_multiple_of(alignment);
-            return (base, bytes - (base - p.addr()));
-        }
-        bytes = (bytes / 2) & !(PAGE - 1);
-    }
-    (0, 0)
-}
-
-#[cfg(not(target_os = "ios"))]
 pub(crate) fn heap_span(alignment: usize) -> (usize, usize) {
     #[cfg(target_os = "macos")]
     let (start, top) = {
-        let p = reserve(2 * alignment);
-        if p.is_null() { return (0, 0); }
-        unsafe { release(p, 2 * alignment); }
+        let p = unsafe { libc::mmap(ptr::null_mut(), 2 * alignment, libc::PROT_NONE, ANON, -1, 0) };
+        if p == libc::MAP_FAILED { return (0, 0); }
+        unsafe { release(p.cast(), 2 * alignment); }
         (p as usize, 0x0000_7fff_fe00_0000usize)
     };
     #[cfg(target_os = "linux")]
@@ -158,62 +109,37 @@ impl Access {
     }
 }
 
-pub(crate) struct OpenFile {
-    pub(crate) fd: i32,
-    pub(crate) access: Access,
-    pipe: Option<ptr::NonNull<libc::FILE>>,
-}
+pub(crate) struct OpenFile { pub(crate) fd: i32, pub(crate) access: Access, pipe: Option<ptr::NonNull<libc::FILE>> }
 
 impl OpenFile {
     pub(crate) const STDIN: Self = Self { fd: libc::STDIN_FILENO, access: Access::Read, pipe: None };
 
     pub(crate) unsafe fn pipe(command: *const c_char, mode: &[u8]) -> Result<Self, i32> {
-        let (access, mode) = match mode {
-            b"r" => (Access::Read, c"r"),
-            b"w" => (Access::Truncate, c"w"),
-            _ => return Err(libc::EINVAL),
-        };
-        let launch = || ptr::NonNull::new(unsafe { libc::popen(command, mode.as_ptr()) }).ok_or_else(errno);
-        #[cfg(target_os = "linux")]
-        let pipe = unsafe { local::with_child_cpus(launch) }?;
-        #[cfg(not(target_os = "linux"))]
-        let pipe = launch()?;
+        let (access, mode) = match mode { b"r" => (Access::Read, c"r"), b"w" => (Access::Truncate, c"w"), _ => return Err(libc::EINVAL) };
+        let pipe = unsafe { local::with_child_cpus(|| ptr::NonNull::new(libc::popen(command, mode.as_ptr())).ok_or_else(errno)) }?;
         let fd = unsafe { libc::fileno(pipe.as_ptr()) };
-        if fd < 0 {
-            let error = errno();
-            unsafe { libc::pclose(pipe.as_ptr()) };
-            return Err(error);
-        }
+        if fd < 0 { let e = errno(); unsafe { libc::pclose(pipe.as_ptr()) }; return Err(e); }
         Ok(Self { fd, access, pipe: Some(pipe) })
     }
 
     pub(crate) fn is_pipe(&self) -> bool { self.pipe.is_some() }
 
     pub(crate) fn close(self) -> Result<i32, i32> {
-        let Some(pipe) = self.pipe else {
-            return status(unsafe { libc::close(self.fd) }).map(|()| 0);
-        };
+        let Some(pipe) = self.pipe else { return status(unsafe { libc::close(self.fd) }).map(|()| 0); };
         let code = unsafe { libc::pclose(pipe.as_ptr()) };
-        if code < 0 { Err(errno()) }
-        else if libc::WIFEXITED(code) { Ok(libc::WEXITSTATUS(code)) }
-        else { Ok(-1) }
+        if code < 0 { Err(errno()) } else { Ok(if libc::WIFEXITED(code) { libc::WEXITSTATUS(code) } else { -1 }) }
     }
 }
 
 pub(crate) fn stat(fd: i32) -> Result<libc::stat, i32> {
-    unsafe {
-        let mut file: libc::stat = mem::zeroed();
-        status(libc::fstat(fd, &mut file))?;
-        Ok(file)
-    }
+    unsafe { let mut file: libc::stat = mem::zeroed(); status(libc::fstat(fd, &mut file))?; Ok(file) }
 }
 
 pub(crate) fn poll(fd: i32) -> Result<i64, i32> {
     if fd as usize >= libc::FD_SETSIZE { return Err(libc::EINVAL); }
     unsafe {
-        let mut set: libc::fd_set = mem::zeroed();
+        let (mut set, mut wait) = (mem::zeroed(), libc::timeval { tv_sec: 1, tv_usec: 0 });
         libc::FD_SET(fd, &mut set);
-        let mut wait = libc::timeval { tv_sec: 1, tv_usec: 0 };
         let n = libc::select(fd + 1, &mut set, ptr::null_mut(), ptr::null_mut(), &mut wait);
         if n < 0 { Err(errno()) } else { Ok(n as i64) }
     }
@@ -222,25 +148,11 @@ pub(crate) fn poll(fd: i32) -> Result<i64, i32> {
 #[inline(always)]
 pub(crate) unsafe fn write_all(fd: i32, mut p: *const u8, mut n: usize) -> Result<(), i32> {
     while n > 0 {
-        let step = unsafe { libc::write(fd, p.cast(), n) };
-        if step < 0 {
-            let e = errno();
-            if e == libc::EINTR { continue; }
-            return Err(e);
-        }
-        p = unsafe { p.add(step as usize) };
-        n -= step as usize;
+        let step = sys::retry(|| unsafe { libc::write(fd, p.cast(), n) })? as usize;
+        p = unsafe { p.add(step) };
+        n -= step;
     }
     Ok(())
-}
-
-pub(crate) unsafe fn read_some(fd: i32, p: *mut u8, n: usize) -> Result<usize, i32> {
-    loop {
-        let got = unsafe { libc::read(fd, p.cast(), n) };
-        if got >= 0 { return Ok(got as usize); }
-        let e = errno();
-        if e != libc::EINTR { return Err(e); }
-    }
 }
 
 pub(crate) unsafe fn next_entry(dir: *mut libc::DIR) -> Result<*const c_char, i32> {
@@ -268,10 +180,14 @@ pub(crate) fn raise_signal(signal: i32) -> ! {
     }
 }
 
+pub(crate) unsafe fn environ() -> *mut *mut c_char {
+    #[cfg(target_vendor = "apple")] { unsafe extern "C" { fn _NSGetEnviron() -> *mut *mut *mut c_char; } unsafe { *_NSGetEnviron() } }
+    #[cfg(target_os = "linux")] { unsafe extern "C" { static mut environ: *mut *mut c_char; } unsafe { environ } }
+}
+
 pub(crate) unsafe fn environment_entry(index: i64) -> *const c_char {
-    unsafe extern "C" { static mut environ: *mut *mut c_char; }
     unsafe {
-        let mut at = environ;
+        let mut at = environ();
         if at.is_null() || index < 0 { return ptr::null(); }
         for _ in 0..index {
             if (*at).is_null() { return ptr::null(); }
@@ -281,72 +197,49 @@ pub(crate) unsafe fn environment_entry(index: i64) -> *const c_char {
     }
 }
 
-pub(crate) fn clock(id: libc::clockid_t) -> Result<(i64, i64), i32> {
-    unsafe {
-        let mut reading: libc::timespec = mem::zeroed();
-        status(libc::clock_gettime(id, &mut reading))?;
-        Ok((reading.tv_sec, reading.tv_nsec))
-    }
-}
-
 static mut INITIAL_TERM: Option<libc::termios> = None;
 
 pub(crate) unsafe fn raw_mode() -> Result<(), i32> {
     unsafe {
         let mut mode: libc::termios = mem::zeroed();
         status(libc::tcgetattr(libc::STDIN_FILENO, &mut mode))?;
-        let slot = core::ptr::addr_of_mut!(INITIAL_TERM);
-        if (*slot).is_none() { *slot = Some(mode); }
+        (*(&raw mut INITIAL_TERM)).get_or_insert(mode);
         mode.c_lflag &= !(libc::ECHO | libc::ICANON);
         status(libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &mode))
     }
 }
 
 pub(crate) unsafe fn restore_mode() {
-    unsafe {
-        if let Some(mode) = *core::ptr::addr_of!(INITIAL_TERM) {
-            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &mode);
-        }
+    if let Some(mode) = unsafe { *(&raw const INITIAL_TERM) } {
+        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &mode); }
     }
 }
 
 pub(crate) fn terminal_size() -> (i64, i64) {
-    unsafe {
-        let mut size: libc::winsize = mem::zeroed();
-        if libc::ioctl(libc::STDIN_FILENO, libc::TIOCGWINSZ, &mut size) != 0
-            && libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) != 0
-        {
-            return (0, 0);
-        }
-        (size.ws_col as i64, size.ws_row as i64)
+    let mut s: libc::winsize = unsafe { mem::zeroed() };
+    if unsafe { libc::ioctl(libc::STDIN_FILENO, libc::TIOCGWINSZ, &mut s) != 0 && libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut s) != 0 } {
+        (0, 0)
+    } else {
+        (s.ws_col as i64, s.ws_row as i64)
     }
 }
 
 // --- Stacks & Faults ---
 
-pub(crate) fn thread_stack_minimum() -> usize {
-    unsafe { libc::sysconf(libc::_SC_THREAD_STACK_MIN).max(0) as usize }
-}
+pub(crate) fn thread_stack_minimum() -> usize { unsafe { libc::sysconf(libc::_SC_THREAD_STACK_MIN).max(0) as usize } }
 
 pub(crate) fn signal_stack_minimum() -> usize {
-    #[cfg(target_os = "linux")]
-    {
-        let min = unsafe { libc::getauxval(51) as usize };
-        if min != 0 { return min; }
-    }
+    #[cfg(target_os = "linux")] { let min = unsafe { libc::getauxval(51) as usize }; if min != 0 { return min; } }
     libc::MINSIGSTKSZ
 }
 
 pub(crate) unsafe fn run_thread(
     run: extern "C" fn(*mut c_void) -> *mut c_void, arg: *mut c_void, stack: *mut u8, size: usize,
 ) -> bool {
-    unsafe extern "C" {
-        fn pthread_attr_setstack(attr: *mut libc::pthread_attr_t, base: *mut c_void, n: usize) -> i32;
-    }
+    unsafe extern "C" { fn pthread_attr_setstack(attr: *mut libc::pthread_attr_t, base: *mut c_void, n: usize) -> i32; }
     unsafe {
-        let mut attr = MaybeUninit::uninit();
+        let (mut attr, mut id) = (MaybeUninit::uninit(), MaybeUninit::uninit());
         if libc::pthread_attr_init(attr.as_mut_ptr()) != 0 { return false; }
-        let mut id = MaybeUninit::uninit();
         let started = pthread_attr_setstack(attr.as_mut_ptr(), stack.cast(), size) == 0
             && libc::pthread_create(id.as_mut_ptr(), attr.as_ptr(), run, arg) == 0;
         libc::pthread_attr_destroy(attr.as_mut_ptr());
@@ -363,8 +256,7 @@ pub(crate) unsafe fn run_thread(
 pub(crate) unsafe fn use_signal_stack(p: *mut u8, n: usize) {
     unsafe {
         let mut alt: libc::stack_t = mem::zeroed();
-        alt.ss_sp = p.cast();
-        alt.ss_size = n;
+        (alt.ss_sp, alt.ss_size) = (p.cast(), n);
         libc::sigaltstack(&alt, ptr::null_mut());
     }
 }
@@ -373,8 +265,7 @@ static HANDLER: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 static mut SEGV: MaybeUninit<libc::sigaction> = MaybeUninit::zeroed();
 static mut BUS: MaybeUninit<libc::sigaction> = MaybeUninit::zeroed();
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_on_signal(signal: i32, info: *mut libc::siginfo_t, _: *mut c_void) {
+unsafe extern "C" fn on_signal(signal: i32, info: *mut libc::siginfo_t, _: *mut c_void) {
     unsafe {
         let handler: fn(usize) = mem::transmute(HANDLER.load(Ordering::Acquire));
         handler((*info).si_addr() as usize);
@@ -387,7 +278,7 @@ pub(crate) unsafe fn catch_faults(handler: fn(usize)) {
     if !HANDLER.swap(handler as *mut (), Ordering::AcqRel).is_null() { return; }
     unsafe {
         let mut action: libc::sigaction = mem::zeroed();
-        action.sa_sigaction = idris_rt_on_signal as *const () as libc::sighandler_t;
+        action.sa_sigaction = on_signal as *const () as libc::sighandler_t;
         action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
         libc::sigemptyset(&mut action.sa_mask);
         libc::sigaction(libc::SIGSEGV, &action, (&raw mut SEGV).cast());
@@ -400,19 +291,12 @@ pub(crate) unsafe fn catch_faults(handler: fn(usize)) {
 fn parse_limit(mut value: &[u8]) -> Option<usize> {
     while let [rest @ .., b' ' | b'\n'] = value { value = rest; }
     if value == b"max" { return Some(usize::MAX); }
-    if value.is_empty() { return None; }
-    let mut n = 0usize;
-    for &digit in value {
-        if !digit.is_ascii_digit() { return None; }
-        n = n.saturating_mul(10).saturating_add((digit - b'0') as usize);
-    }
-    Some(n)
+    (!value.is_empty()).then(|| value.iter().try_fold(0usize, |n, &d| {
+        d.is_ascii_digit().then(|| n.saturating_mul(10).saturating_add((d - b'0') as usize))
+    })).flatten()
 }
 
-fn cgroup_bytes(path: &Path, name: &[u8]) -> Option<usize> {
-    parse_limit(path.read_item(name, &mut [0; 22])?)
-}
-
+fn cgroup_bytes(path: &Path, name: &[u8]) -> Option<usize> { parse_limit(path.read_item(name, &mut [0; 22])?) }
 fn field<'a>(text: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     text.split(|&b| b == b'\n').find_map(|line| line.strip_prefix(name))
 }
@@ -429,9 +313,7 @@ fn cgroup_v2(root: &[u8], leaf: Path) -> usize {
     let (mut at, mut limit, mut swap) = (leaf, usize::MAX, None);
     loop {
         limit = limit.min(cgroup_bytes(&at, b"/memory.max").unwrap_or(usize::MAX));
-        if let Some(n) = cgroup_bytes(&at, b"/memory.swap.max") {
-            swap = Some(n.min(swap.unwrap_or(usize::MAX)));
-        }
+        if let Some(n) = cgroup_bytes(&at, b"/memory.swap.max") { swap = Some(n.min(swap.unwrap_or(usize::MAX))); }
         if !at.parent() { break; }
     }
     if limit == usize::MAX { return usize::MAX; }
@@ -442,10 +324,8 @@ fn cgroup_v2(root: &[u8], leaf: Path) -> usize {
 }
 
 fn cgroup_v1(leaf: Path) -> Option<usize> {
-    let mut at = leaf;
-    at.push(b"/memory.stat")?;
     let mut buffer = [0; PAGE];
-    let text = at.open()?.small(&mut buffer)?;
+    let text = leaf.read_item(b"/memory.stat", &mut buffer)?;
     let finite = |key: &[u8]| parse_limit(field(text, key)?).filter(|&bytes| bytes < 1usize << 62);
     let (limit, used) = if let Some(n) = finite(b"hierarchical_memsw_limit ") {
         (n, cgroup_bytes(&leaf, b"/memory.memsw.usage_in_bytes"))

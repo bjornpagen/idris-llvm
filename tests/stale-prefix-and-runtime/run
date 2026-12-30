@@ -28,7 +28,7 @@ say "empty-prefix-refused"
 
 rt=$work/runtime
 mkdir "$rt"
-for f in rust-target runtime-manifest.sha256 idris_rt.thin.o libidris_rt.a libidris_rt_checked.a; do
+for f in rust-target runtime-manifest.sha256 idris_rt.thin.o idris_rt.r2i libidris_rt.a libidris_rt_checked.a; do
   cp "$IDRIS_LLVM_RUNTIME_DIR/$f" "$rt/"
 done
 link_program() {

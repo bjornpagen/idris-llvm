@@ -2,66 +2,55 @@
 // Copyright (c) 2026 Bjorn Pagen
 
 use super::{
-    BUFFER_SIZE, Gathered, NONE, Slot, Str, decoded, fail, handles, keep, memory, new_slot,
+    BUFFER_SIZE, NONE, Slot, Str, c_text, decoded, fail, handles, keep, memory, new_slot,
     platform::{self, Access},
     saved, slot, status,
     streams::{self, Channel, Ending, Stream},
     strings,
 };
-use crate::memory::buffer::bytes;
-use core::slice;
+use crate::memory::buffer::checked_range;
+use alloc::vec::Vec;
+use core::{ffi::c_char, ptr};
 
-unsafe fn owned(p: *const u8, n: usize) -> i64 {
-    unsafe { new_slot(Slot::Owned(strings::decode_utf8(p, n))) }
+unsafe fn owned(bytes: &[u8]) -> i64 {
+    unsafe { new_slot(Slot::Owned(strings::decode_utf8(bytes.as_ptr(), bytes.len()))) }
+}
+
+unsafe fn path_status(path: *const Str, f: impl FnOnce(*const c_char) -> i32) -> i64 {
+    status(platform::status(f(unsafe { c_text(path) }.as_ptr().cast())))
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_io_dir_current() -> i64 {
-    let mut path = Gathered::new();
-    let mut size = libc::PATH_MAX as usize;
+    let (mut path, mut size) = (Vec::new(), libc::PATH_MAX as usize);
     loop {
-        let p = path.room(size).cast();
-        if !unsafe { libc::getcwd(p, size) }.is_null() {
-            return unsafe { new_slot(Slot::Owned(decoded(p))) };
+        path.resize(size, 0);
+        if !unsafe { libc::getcwd(path.as_mut_ptr().cast(), size) }.is_null() {
+            return unsafe { new_slot(Slot::Owned(decoded(path.as_ptr().cast()))) };
         }
-        match platform::errno() {
-            libc::ERANGE => size = size.saturating_mul(2),
-            e => { fail(e); return NONE; }
-        }
+        match platform::errno() { libc::ERANGE => size = size.saturating_mul(2), e => { fail(e); return NONE; } }
     }
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_io_dir_change(path: *const Str) -> i64 {
-    unsafe { status(platform::status(libc::chdir(Gathered::c_text(path).c()))) }
-}
-
+unsafe extern "C" fn idris_rt_io_dir_change(path: *const Str) -> i64 { unsafe { path_status(path, |p| libc::chdir(p)) } }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_io_dir_create(path: *const Str) -> i64 {
-    unsafe { status(platform::status(libc::mkdir(Gathered::c_text(path).c(), 0o777))) }
-}
-
+unsafe extern "C" fn idris_rt_io_dir_create(path: *const Str) -> i64 { unsafe { path_status(path, |p| libc::mkdir(p, 0o777)) } }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_io_dir_remove(path: *const Str) {
-    unsafe { status(platform::status(libc::rmdir(Gathered::c_text(path).c()))); }
-}
+unsafe extern "C" fn idris_rt_io_dir_remove(path: *const Str) { unsafe { path_status(path, |p| libc::rmdir(p)); } }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_io_dir_open(path: *const Str) -> i64 {
-    unsafe {
-        let d = libc::opendir(Gathered::c_text(path).c());
-        if d.is_null() { fail(platform::errno()); return NONE; }
-        handles::new_directory(d)
-    }
+    let d = unsafe { libc::opendir(c_text(path).as_ptr().cast()) };
+    if d.is_null() { fail(platform::errno()); NONE }
+    else { unsafe { let entry = new_slot(Slot::Kept(ptr::null())); new_slot(Slot::Directory(d, entry)) } }
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_io_dir_close(handle: i64) {
-    unsafe {
-        match slot(handle) {
-            item @ Slot::Directory(_, _) => { handles::close(handle, item); }
-            _ => fail(libc::EBADF),
-        }
+    match unsafe { slot(handle) } {
+        item @ Slot::Directory(_, _) => { unsafe { handles::close(handle, item); } }
+        _ => fail(libc::EBADF),
     }
 }
 
@@ -78,35 +67,24 @@ unsafe extern "C" fn idris_rt_io_dir_entry(handle: i64) -> i64 {
 
 fn access(mode: &[u8]) -> Option<Access> {
     let (&kind, rest) = mode.split_first()?;
-    let mut plus = false;
-    for &c in rest {
-        match c {
-            b'+' if !plus => plus = true,
-            b'b' => {}
-            _ => return None,
-        }
-    }
-    Some(match (kind, plus) {
-        (b'r', false) => Access::Read,
-        (b'w', false) => Access::Truncate,
-        (b'a', false) => Access::Append,
-        (b'r', true) => Access::Update,
-        (b'w', true) => Access::Replace,
-        (b'a', true) => Access::Extend,
+    if !rest.iter().all(|&c| c == b'b' || c == b'+') || rest.iter().filter(|&&c| c == b'+').count() > 1 { return None; }
+    let plus = rest.contains(&b'+');
+    Some(match kind {
+        b'r' => if plus { Access::Update } else { Access::Read },
+        b'w' => if plus { Access::Replace } else { Access::Truncate },
+        b'a' => if plus { Access::Extend } else { Access::Append },
         _ => return None,
     })
 }
 
+unsafe fn open_file(result: Result<platform::OpenFile, i32>) -> i64 {
+    saved(result).map_or(NONE, |file| unsafe { new_slot(Slot::File(Channel::open(file))) })
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_io_file_open(path: *const Str, mode: *const Str) -> i64 {
-    unsafe {
-        let Some(access) = access(slice::from_raw_parts(Str::data(mode), (*mode).bytes)) else {
-            fail(libc::EINVAL);
-            return NONE;
-        };
-        let Some(file) = saved(access.open(Gathered::c_text(path).c())) else { return NONE };
-        new_slot(Slot::File(Channel::open(file)))
-    }
+    let Some(access) = access(unsafe { Str::as_bytes(mode) }) else { fail(libc::EINVAL); return NONE; };
+    unsafe { open_file(access.open(c_text(path).as_ptr().cast())) }
 }
 
 #[unsafe(no_mangle)]
@@ -124,12 +102,8 @@ unsafe extern "C" fn idris_rt_io_file_close(handle: i64) {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_io_pipe_open(command: *const Str, mode: *const Str) -> i64 {
     unsafe {
-        let mode = slice::from_raw_parts(Str::data(mode), (*mode).bytes);
         streams::flush_output();
-        let Some(file) = saved(platform::OpenFile::pipe(Gathered::c_text(command).c(), mode)) else {
-            return NONE;
-        };
-        new_slot(Slot::File(Channel::open(file)))
+        open_file(platform::OpenFile::pipe(c_text(command).as_ptr().cast(), Str::as_bytes(mode)))
     }
 }
 
@@ -137,7 +111,7 @@ unsafe extern "C" fn idris_rt_io_pipe_open(command: *const Str, mode: *const Str
 unsafe extern "C" fn idris_rt_io_pipe_close(handle: i64) -> i64 {
     unsafe {
         match slot(handle) {
-            item @ Slot::File(channel) if (*channel).is_pipe() => handles::close(handle, item),
+            item @ Slot::File(channel) if (*channel).file.is_pipe() => handles::close(handle, item),
             _ => { fail(libc::EBADF); NONE }
         }
     }
@@ -145,35 +119,24 @@ unsafe extern "C" fn idris_rt_io_pipe_close(handle: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_io_file_error(handle: i64) -> i64 { unsafe { Stream::of(handle).failed() as i64 } }
-
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_io_eof(handle: i64) -> i64 { unsafe { Stream::of(handle).ended() as i64 } }
-
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_io_file_flush(handle: i64) -> i64 { unsafe { Stream::of(handle).flush() as i64 - 1 } }
-
 #[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_io_file_remove(path: *const Str) -> i64 {
-    unsafe { status(platform::status(libc::remove(Gathered::c_text(path).c()))) }
-}
-
+unsafe extern "C" fn idris_rt_io_file_remove(path: *const Str) -> i64 { unsafe { path_status(path, |p| libc::remove(p)) } }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_io_file_chmod(path: *const Str, mode: i64) -> i64 {
-    unsafe { status(platform::status(libc::chmod(Gathered::c_text(path).c(), mode as libc::mode_t))) }
+    unsafe { path_status(path, |p| libc::chmod(p, mode as libc::mode_t)) }
 }
-
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_io_file_size(handle: i64) -> i64 {
     unsafe { saved(platform::stat(Stream::of(handle).fd())).map_or(-1, |file| file.st_size) }
 }
-
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_io_file_poll(handle: i64) -> i64 { unsafe { Stream::of(handle).poll() } }
-
 #[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_io_file_is_tty(handle: i64) -> i64 {
-    unsafe { (libc::isatty(Stream::of(handle).fd()) == 1) as i64 }
-}
+unsafe extern "C" fn idris_rt_io_file_is_tty(handle: i64) -> i64 { unsafe { (libc::isatty(Stream::of(handle).fd()) == 1) as i64 } }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_io_file_time(handle: i64) -> i64 {
@@ -203,19 +166,19 @@ file_time!(idris_rt_handle_file_time_ctime_sec, 4);
 file_time!(idris_rt_handle_file_time_ctime_nsec, 5);
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_io_get_byte() -> i32 {
-    unsafe { Stream::of(0).byte().unwrap_or(255) as i32 }
-}
+unsafe extern "C" fn idris_rt_io_get_byte() -> i32 { unsafe { Stream::of(0).byte().unwrap_or(255) as i32 } }
+#[unsafe(no_mangle)]
+unsafe extern "C" fn idris_rt_io_get_char() -> i32 { unsafe { idris_rt_io_get_byte() } }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_io_get_line() -> *const Str {
     unsafe {
-        Stream::of(0).line(false, |p, mut n, ending| {
+        Stream::of(0).line(false, |mut b, ending| {
             if let Ending::Line = ending {
-                n -= 1;
-                if n > 0 && *p.add(n - 1) == b'\r' { n -= 1; }
+                b = b.strip_suffix(b"\n").unwrap_or(b);
+                b = b.strip_suffix(b"\r").unwrap_or(b);
             }
-            strings::decode_utf8(p, n)
+            strings::decode_utf8(b.as_ptr(), b.len())
         })
     }
 }
@@ -223,9 +186,7 @@ unsafe extern "C" fn idris_rt_io_get_line() -> *const Str {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_io_file_read_line(handle: i64) -> i64 {
     unsafe {
-        Stream::of(handle).line(false, |p, n, ending| {
-            if n == 0 && matches!(ending, Ending::Failed) { NONE } else { owned(p, n) }
-        })
+        Stream::of(handle).line(false, |b, ending| if b.is_empty() && matches!(ending, Ending::Failed) { NONE } else { owned(b) })
     }
 }
 
@@ -235,20 +196,16 @@ unsafe extern "C" fn idris_rt_io_file_read_chars(max: i64, handle: i64) -> i64 {
     let wanted = max as usize;
     unsafe {
         let stream = Stream::of(handle);
-        let Ok((p, n @ 1..)) = stream.held() else { return NONE };
-        if n >= wanted {
-            let result = owned(p, wanted);
-            stream.consume(wanted);
-            return result;
-        }
-        let mut chars = Gathered::new();
-        while chars.len < wanted {
-            let step = (wanted - chars.len).min(BUFFER_SIZE);
-            let got = stream.read(chars.room(step), step);
-            chars.len += got;
+        if !matches!(stream.held(), Ok((_, _, 1..))) { return NONE; }
+        let mut chars = Vec::new();
+        while chars.len() < wanted {
+            let (at, step) = (chars.len(), (wanted - chars.len()).min(BUFFER_SIZE));
+            chars.resize(at + step, 0);
+            let got = stream.read(chars.as_mut_ptr().add(at), step);
+            chars.truncate(at + got);
             if got < step { break; }
         }
-        owned(chars.data, chars.len)
+        owned(&chars)
     }
 }
 
@@ -259,9 +216,7 @@ unsafe extern "C" fn idris_rt_io_file_read_char(handle: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_io_file_seek_line(handle: i64) -> i64 {
-    unsafe {
-        Stream::of(handle).line(true, |_, _, ending| if matches!(ending, Ending::Failed) { -1 } else { 0 })
-    }
+    unsafe { Stream::of(handle).line(true, |_, ending| if matches!(ending, Ending::Failed) { -1 } else { 0 }) }
 }
 
 #[unsafe(no_mangle)]
@@ -271,10 +226,12 @@ unsafe extern "C" fn idris_rt_io_file_write_line(handle: i64, line: *const Str) 
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_io_write_bytes(handle: i64, cell: *mut u8, offset: i64, n: i64) -> i64 {
-    unsafe { if Stream::of(handle).write(bytes(cell, offset), n as usize) { n } else { 0 } }
+    let (p, len) = unsafe { checked_range(cell, offset, n) };
+    unsafe { if Stream::of(handle).write(p, len) { n } else { 0 } }
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_io_read_bytes(handle: i64, cell: *mut u8, offset: i64, n: i64) -> i64 {
-    unsafe { Stream::of(handle).read(bytes(cell, offset), n as usize) as i64 }
+    let (p, len) = unsafe { checked_range(cell, offset, n) };
+    unsafe { Stream::of(handle).read(p, len) as i64 }
 }

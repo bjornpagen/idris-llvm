@@ -1,3 +1,4 @@
+-- expect-stdout: [0, 2]\n[1, 4]\n
 module Main
 
 -- An ambiguous `empty` (`Box.empty`, `Names.empty` and the prelude's

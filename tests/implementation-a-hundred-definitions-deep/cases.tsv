@@ -1,0 +1,5 @@
+name	stdin	stdout
+g	G\n	red\n
+lowercase	g\n	green\n
+no-input		red\n
+r	r\n	red\n

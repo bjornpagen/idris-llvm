@@ -42,7 +42,7 @@ import UOp.Schedule.Legality
 import UOp.Schedule.Search
 import UOp.Schedule.Spec
 import UOp.TargetProofs
-import UOp.Typed
+import UOp.Literal
 import UOp.Types
 
 %default total
@@ -593,26 +593,15 @@ Show KernelSourceError where
 ||| Sole A8 caller of `UOp.Emit.Delivery.authorizeOutput`. Refuses `RequestOnly`
 ||| deliveries so every kernel passed to `verifySource` has been authorized.
 export
-authorizeAdmittedKernel :
-  (ord : KernelOrder) -> {0 input : KernelSource} ->
-  {0 intent : Execution (kernelHardware ord) UOp.ExtSym.noImports} ->
-  {0 world : _} -> String -> AdmittedKernelSource ord input intent world ->
-  Build (Either KernelSourceError (AuthorizedSource ord input))
-authorizeAdmittedKernel ord requestPath (Element src prf) = do
-  True <- authorizeOutput (kernelHardware ord) requestPath src
-    | False => pure (Left NeedGenerateCode)
-  pure (Right (Element src (fst prf)))
-
-export
 authorizeAdmittedKernelIO :
   (ord : KernelOrder) -> {0 input : KernelSource} ->
   {0 intent : Execution (kernelHardware ord) UOp.ExtSym.noImports} ->
   {0 world : _} -> String -> AdmittedKernelSource ord input intent world ->
   IO (Either KernelSourceError (AuthorizedSource ord input))
-authorizeAdmittedKernelIO ord requestPath admitted = do
-  Right out <- runEitherT (authorizeAdmittedKernel ord requestPath admitted)
+authorizeAdmittedKernelIO ord requestPath (Element src prf) = do
+  Right ok <- runEitherT (authorizeOutput (kernelHardware ord) requestPath src)
     | Left err => pure (Left (DeliveryError err))
-  pure out
+  pure (if ok then Right (Element src (fst prf)) else Left NeedGenerateCode)
 
 public export
 kernelIntent :

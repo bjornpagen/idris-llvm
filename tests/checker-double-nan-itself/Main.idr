@@ -1,3 +1,4 @@
+-- expect-stdout: False\n
 module Main
 
 -- A NaN is one Double with itself. `0.0 / 0.0` is a NaN: IEEE 754 fixes

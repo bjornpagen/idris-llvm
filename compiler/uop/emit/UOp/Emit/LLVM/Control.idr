@@ -28,7 +28,7 @@ import UOp.Op
 import UOp.Pass.Layout
 import UOp.Pass.STTables
 import UOp.TargetProofs
-import UOp.Typed
+import UOp.Literal
 import UOp.Types
 
 %hide Prelude.(>>)
@@ -228,7 +228,7 @@ emitBigCmp fc nd use a b =
         result <- emitIfValue ctx distinct (boolVal same) "bigeq" $ do
           bits <- emitBinOp ctx "or" a b
           low <- emitBinOp ctx "and" bits (ci64 1)
-          heaps <- emitICmp ctx "eq" low (ci64 0)
+          heaps <- emitICmp ctx "ne" low (ci64 0)
           emitIfValue ctx heaps (boolVal (not same)) "bigeq.slow" $ do
             value <- ordering
             emitICmp ctx (if same then "eq" else "ne") value (ci32 0)
@@ -317,6 +317,16 @@ addressRegister ctx kernel entry width home x buf = do
     closed <- ordered ctx out RtOrderedClose [slot]
     ifAccepted ctx closed (pure status)
 
+isPhysicalReplyCall : RustRegistry -> Instruction -> Bool
+isPhysicalReplyCall reg (InstExtCall (RustCall key)) =
+  maybe False (\l => l.symbol == "idris_rt_physical_reply") (resolveImport reg key)
+isPhysicalReplyCall _ _ = False
+
+isPhysicalInputCall : RustRegistry -> Instruction -> Bool
+isPhysicalInputCall reg (InstExtCall (RustCall key)) =
+  maybe False (\l => l.symbol == "idris_rt_physical_input") (resolveImport reg key)
+isPhysicalInputCall _ _ = False
+
 -- The input marker, its application and its reply form one ordered
 -- transfer. No intervening owner computation may stand in for a worker.
 physical : (fc : FnCtx s) -> UOpNode -> Maybe UOpNode -> UOpNode -> ST s ()
@@ -325,7 +335,7 @@ physical fc input application reply = do
       bad = rejectPhysical ctx.mod
   True <- pure (hwBackend ctx.mod.opts.target.hw == BackendCpu) | False => bad
   let [raw] = input.src | _ => bad
-  let InstExtCall (BuiltinCall SymPhysicalReply) = reply.instr | _ => bad
+  True <- pure (isPhysicalReplyCall ctx.mod.opts.rustImports reply.instr) | False => bad
   let [wid, pos, arg, result, dst] = reply.src | _ => bad
   True <- pure (arg == input.nodeId) | False => bad
   Just kernel <- pure (resolve arg result application) | Nothing => bad
@@ -455,13 +465,15 @@ mutual
       InstReuse sid cid plan => emitReuse ctx nd sid cid plan srcs >>= bindVal fc uid
       InstHole kind => emitHole fc nd kind srcs >>= bindVal fc uid
       InstFrameOp kind n => emitFrameOp ctx nd kind n srcs >>= bindVal fc uid
-      InstExtCall (RustCall key) => emitRust fc nd key srcs >>= bindVal fc uid
-      InstExtCall (BuiltinCall sym) => case (sym, srcs) of
-          (SymPhysicalLink, []) => bindVal fc uid (ci64 1)
+      InstExtCall (RustCall key) =>
+        case (maybe "" (.symbol) (resolveImport ctx.mod.opts.rustImports key), srcs) of
+          ("idris_rt_physical_link", []) => bindVal fc uid (ci64 1)
           -- An input alone can also occur in a shared IO dispatcher.
           -- It is an identity and never grants admission on its own.
-          (SymPhysicalInput, [x]) => bindVal fc uid x
-          (SymPhysicalReply, _) => rejectPhysical ctx.mod
+          ("idris_rt_physical_input", [x]) => bindVal fc uid x
+          ("idris_rt_physical_reply", _) => rejectPhysical ctx.mod
+          _ => emitRust fc nd key srcs >>= bindVal fc uid
+      InstExtCall (BuiltinCall sym) => case (sym, srcs) of
           (SymBigCmp, [va, vb]) => emitBigCmp fc nd cmp va vb
           _ => emitExtCall ctx nd sym srcs >>= bindVal fc uid
 
@@ -470,21 +482,21 @@ mutual
   emitPlainStmts _ _ [] _ = pure ()
   emitPlainStmts remRgns fc (s :: ss) retMode = do
     Just nd <- lookupST fc.nodeMap s | Nothing => recordError fc.emit.mod (ErrMissingNode s)
-    case nd.instr of
-      InstExtCall (BuiltinCall SymPhysicalInput) => case ss of
+    let reg = fc.emit.mod.opts.rustImports
+    if isPhysicalInputCall reg nd.instr
+      then case ss of
         [] => emitKnown remRgns fc nd retMode
         a :: more => do
           Just first <- lookupST fc.nodeMap a | Nothing => recordError fc.emit.mod (ErrMissingNode a)
-          case first.instr of
-            InstExtCall (BuiltinCall SymPhysicalReply) =>
-              physical fc nd Nothing first >> emitPlainStmts remRgns fc more retMode
-            _ => case more of
+          if isPhysicalReplyCall reg first.instr
+            then physical fc nd Nothing first >> emitPlainStmts remRgns fc more retMode
+            else case more of
               b :: rest => do
                 Just reply <- lookupST fc.nodeMap b | Nothing => recordError fc.emit.mod (ErrMissingNode b)
                 physical fc nd (Just first) reply
                 emitPlainStmts remRgns fc rest retMode
               [] => rejectPhysical fc.emit.mod
-      _ => emitKnown remRgns fc nd retMode >> emitPlainStmts remRgns fc ss retMode
+      else emitKnown remRgns fc nd retMode >> emitPlainStmts remRgns fc ss retMode
 
   emitSpine : List RegionNode -> FnCtx s -> RegionNode ->
               RegionExit s -> ST s ()

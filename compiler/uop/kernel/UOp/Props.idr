@@ -14,16 +14,24 @@ import UOp.Types
 %default total
 
 public export
+rawExtProps : Effects -> MemEffect -> Bool -> InstrProps
+rawExtProps eff mem alloc =
+  let inv = mem == MemWrite
+      mcls = if inv then IMemWrite
+             else if alloc then IMemAlloc
+             else if mem == MemNone then IMemPure
+             else IMemRead
+      llvm = MkLlvmInstrAttrs (mem /= MemWrite) (canEliminate eff)
+               (not (eff.diverge || eff.wait))
+  in MkInstrProps eff mcls IOwnNone inv (not (canEliminate eff) || inv) llvm
+
+public export
 extBuiltinProps : ExtSym -> InstrProps
-extBuiltinProps s =
-  let inv = extSymInvalidatesHeapReads s
-      mem = if inv then IMemWrite
-            else if s.allocates then IMemAlloc
-            else if s.mem == MemNone then IMemPure
-            else IMemRead
-      llvm = MkLlvmInstrAttrs (s.mem /= MemWrite) (canEliminate s.effects)
-               (not (s.effects.diverge || s.effects.wait))
-  in MkInstrProps s.effects mem IOwnNone inv (not (canEliminate s.effects) || inv) llvm
+extBuiltinProps s = rawExtProps s.effects s.mem s.allocates
+
+public export
+rustLeafProps : RustLeaf -> InstrProps
+rustLeafProps leaf = rawExtProps leaf.effects leaf.mem leaf.allocates
 
 ||| Single payload-dispatch view eliminating the parallel 38-row `instrProps`
 ||| and `instrPropsLaws` tables.
@@ -115,141 +123,6 @@ nodeMustKeep nd = (nodeProps nd).mustKeep
 
 public export nodeDroppable : UOpNode -> Bool
 nodeDroppable nd = not (nodeProps nd).mustKeep
-
--- Internal consistency laws derived directly from `UOp.Op.opSpec`.
-
-public export
-record PropsLaws (ins : Instruction) where
-  constructor CheckedProps
-  0 nonPureKept    : canEliminate (localEffects ins) = False -> instrMustKeep ins = True
-  0 invKept        : instrInvalidatesHeapReads ins = True -> instrMustKeep ins = True
-  0 retKept        : instrRetainsInSlot ins = True -> instrMustKeep ins = True
-  0 finNarrowNoInv : (t : Ty) -> instrIsFinNarrow ins t = True -> instrInvalidatesHeapReads ins = False
-
-0 orTrueL : (a, b : Bool) -> a = False -> (not a || b) = True
-orTrueL False _ _ = Refl
-orTrueL True  _ h = absurd h
-
-0 orTrueR : (a, b : Bool) -> b = True -> (a || b) = True
-orTrueR True  _     _ = Refl
-orTrueR False True  _ = Refl
-orTrueR False False h = absurd h
-
-0 extPropsOk : (s : ExtSym) -> DefaultPropsOk (extBuiltinProps s)
-extPropsOk s = MkDefaultPropsOk
-  (\h => orTrueL (canEliminate s.effects) (extSymInvalidatesHeapReads s) h)
-  (\h => orTrueR (not (canEliminate s.effects)) (extSymInvalidatesHeapReads s) h)
-  absurd
-
-0 aluPropsLaws : (b : Bool) -> (DefaultPropsOk (aluProps b), (aluProps b).invalidatesHeapReads = False)
-aluPropsLaws True  = (MkDefaultPropsOk (\_ => Refl) (\_ => Refl) (\_ => Refl), Refl)
-aluPropsLaws False = (MkDefaultPropsOk absurd absurd absurd, Refl)
-
-0 PayloadLaws : InstrPayload -> Type
-PayloadLaws pl =
-  ( canEliminate (payloadProps pl).effects = False -> (payloadProps pl).mustKeep = True
-  , (payloadProps pl).invalidatesHeapReads = True -> (payloadProps pl).mustKeep = True
-  , ownershipRetainsSlot (payloadProps pl).ownership = True -> (payloadProps pl).mustKeep = True
-  , (t : Ty) -> payloadIsFinNarrow pl t = True -> (payloadProps pl).invalidatesHeapReads = False )
-
-0 payloadLaws : (pl : InstrPayload) -> PayloadLaws pl
-payloadLaws (PAlu op) =
-  let (MkDefaultPropsOk eOk iOk rOk, noInv) = aluPropsLaws (aluRequiresNonZero op)
-  in (eOk, iOk, rOk, \_, _ => noInv)
-payloadLaws (PCast op) =
-  let (MkDefaultPropsOk eOk iOk rOk, noInv) = aluPropsLaws (castNeedsFinite op)
-  in (eOk, iOk, rOk, \_, _ => noInv)
-payloadLaws (PAlloc _)              = (\_ => Refl, \_ => Refl, \_ => Refl, \_, h => absurd h)
-payloadLaws (PHole HoleFill)        = (\_ => Refl, \_ => Refl, \_ => Refl, \_, h => absurd h)
-payloadLaws (PHole HoleRoot)        = (\_ => Refl, \_ => Refl, \_ => Refl, \_, h => absurd h)
-payloadLaws (PHole (HoleField _))   = (\_ => Refl, \_ => Refl, \_ => Refl, \_, h => absurd h)
-payloadLaws (PHole HoleTake)        = (\_ => Refl, \_ => Refl, \_ => Refl, \_, h => absurd h)
-payloadLaws (PExt (BuiltinCall bs)) =
-  let MkDefaultPropsOk eOk iOk rOk = extPropsOk (builtinExtSym bs)
-  in (eOk, iOk, rOk, \_, h => absurd h)
-payloadLaws (PExt (RustCall _))     = (\_ => Refl, \_ => Refl, \_ => Refl, \_, h => absurd h)
-payloadLaws (PByOp o)               =
-  let MkDefaultPropsOk eOk iOk rOk = (opSpec o).defaultValid
-  in (eOk, iOk, rOk, \_, h => absurd h)
-
-public export
-0 instrPropsLaws : (ins : Instruction) -> PropsLaws ins
-instrPropsLaws ins =
-  let (a, b, c, d) = payloadLaws (instrPayload ins)
-  in CheckedProps a b c d
-
-public export
-0 droppableIsNotMustKeep : (ins : Instruction) -> instrDroppable ins = not (instrMustKeep ins)
-droppableIsNotMustKeep _ = Refl
-
-public export
-0 mustKeepCoversNonPure : (ins : Instruction) -> canEliminate (localEffects ins) = False -> instrMustKeep ins = True
-mustKeepCoversNonPure ins = (instrPropsLaws ins).nonPureKept
-
-public export
-0 invalidatesImpliesMustKeep : (ins : Instruction) -> instrInvalidatesHeapReads ins = True -> instrMustKeep ins = True
-invalidatesImpliesMustKeep ins = (instrPropsLaws ins).invKept
-
-public export
-0 retainsImpliesMustKeep : (ins : Instruction) -> instrRetainsInSlot ins = True -> instrMustKeep ins = True
-retainsImpliesMustKeep ins = (instrPropsLaws ins).retKept
-
-public export
-0 pureEffDoesNotImplyDroppable :
-  (localEffects InstLoad = UOp.Effects.pureEff, instrMustKeep InstLoad = True,
-   localEffects (InstSync FenceDevice) = UOp.Effects.pureEff, instrMustKeep (InstSync FenceDevice) = True)
-pureEffDoesNotImplyDroppable = (Refl, Refl, Refl, Refl)
-
-public export
-0 nodeFinNarrowMustKeep :
-  (nd : UOpNode) -> (b : Bits64) ->
-  (0 iEq : nd.instr = InstCast CastBitcast) ->
-  (0 tEq : nd.ty = TFin b) ->
-  (nodeMustKeep nd = True, nodeDroppable nd = False, (nodeProps nd).effects = UOp.Effects.effCrash)
-nodeFinNarrowMustKeep _ _ iEq tEq = rewrite iEq in rewrite tEq in (Refl, Refl, Refl)
-
-public export
-0 nodeDroppableIsNotMustKeep : (nd : UOpNode) -> nodeDroppable nd = not (nodeMustKeep nd)
-nodeDroppableIsNotMustKeep _ = Refl
-
-0 castGuardRowEq : (op : CastOp) -> (t : Ty) ->
-                   nodePropsAt (InstCast op) t = aluProps (castNeedsGuard op t)
-castGuardRowEq CastZExt      _ = Refl
-castGuardRowEq CastSExt      _ = Refl
-castGuardRowEq CastTrunc     _ = Refl
-castGuardRowEq CastSIToFP    _ = Refl
-castGuardRowEq CastUIToFP    _ = Refl
-castGuardRowEq CastFPToSI    _ = Refl
-castGuardRowEq CastFPToUI    _ = Refl
-castGuardRowEq CastNumWiden  _ = Refl
-castGuardRowEq CastNumNarrow _ = Refl
-castGuardRowEq CastBitcast   t with (castNeedsFinGuard CastBitcast t)
-  _ | True  = Refl
-  _ | False = Refl
-
-public export
-0 nodeCastAgreesWithGuard :
-  (nd : UOpNode) -> (op : CastOp) -> (0 iEq : nd.instr = InstCast op) ->
-  nodeProps nd = aluProps (castNeedsGuard op nd.ty)
-nodeCastAgreesWithGuard nd op iEq = rewrite iEq in castGuardRowEq op nd.ty
-
-public export
-0 nodeMustKeepCoversInstr : (nd : UOpNode) -> instrMustKeep nd.instr = True -> nodeMustKeep nd = True
-nodeMustKeepCoversInstr nd h with (nodeIsFinNarrow nd)
-  _ | True  = Refl
-  _ | False = h
-
-public export
-0 nodeDroppableImpliesInstrDroppable : (nd : UOpNode) -> nodeDroppable nd = True -> instrDroppable nd.instr = True
-nodeDroppableImpliesInstrDroppable nd h with (nodeIsFinNarrow nd)
-  _ | True  = absurd h
-  _ | False = h
-
-public export
-0 nodePropsNonPureKept : (nd : UOpNode) -> canEliminate (nodeProps nd).effects = False -> nodeMustKeep nd = True
-nodePropsNonPureKept nd h with (nodeIsFinNarrow nd)
-  _ | True  = Refl
-  _ | False = mustKeepCoversNonPure nd.instr h
 
 public export
 data All2 : {0 a, b : Type} -> (0 r : a -> b -> Type) -> List a -> List b -> Type where

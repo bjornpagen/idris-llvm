@@ -1,3 +1,5 @@
+-- case: empty	\n	\x20\n(f ) (f )\n
+-- case: y	y\n	y y\n(f y) (f y)\n
 module Main
 
 -- A lambda passed where a polymorphic function is asked for, applied at

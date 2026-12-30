@@ -1,3 +1,4 @@
+-- expect-stdout: not collected\n
 module Main
 
 import Prelude

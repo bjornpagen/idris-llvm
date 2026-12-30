@@ -1,3 +1,5 @@
+-- stdin:
+-- expect-stdout: 1\n
 module Main
 
 -- An interface whose methods Idris erases, as the frontend's own `Finite`

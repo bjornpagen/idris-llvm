@@ -177,8 +177,8 @@ openSerialP body extent param mkExit wrapEnd st = do
   Right (StmtBody (bindP param iv s5) body (mkExit step, [])
     (\s6 => wrapEnd (label end (insn ("bra " ++ hdr ++ ";") (op3 "add.u64" iv iv "1" (label step s6))))))
 
-ptxCodegenOps : GpuArtifact p -> GpuCodegenOps PtxFault PtxState PtxCtx PtxValue
-ptxCodegenOps kernel =
+ptxOps : GpuArtifact p -> GpuEmitterOps PtxFault PtxState PtxCtx PtxValue
+ptxOps kernel =
   let spec = artifactSpec kernel
       ig = indexKernel spec
       armLabel : RegionId -> String
@@ -190,7 +190,12 @@ ptxCodegenOps kernel =
       dispatch _ (PSInt w sign) src dest s k =
         let (pm, sa) = rP s
         in Right (insn ("@" ++ pm ++ " bra " ++ dest ++ ";") (op3 (ptxIntEqOpc w sign k) pm src (ptxIntLit w sign k) sa))
-  in MkGpuCodegenOps PtxDevice (\(_, loops) => map fst loops) (.pendingJoins)
+  in MkGpuEmitterOps PtxDevice
+       (.varMap) (\m, s => { varMap := m } s) (.pendingJoins) (\js, s => { pendingJoins := js } s)
+       (\(_, loops) => map fst loops)
+       (\ids, _ => demandP kernel ids)
+       (\r, _ => declareP r)
+       id (\jid, _ => label ("L_join_r" ++ show jid)) (\_ => id)
        markUnitEmittedP
        (\nd, _ => emitExpressionP kernel nd)
        (\b, _ => allocateScratchP spec b)
@@ -263,25 +268,15 @@ ptxCodegenOps kernel =
               let (lp, s2) = freshLbl ("loop_r" ++ show targetR) s1
               in Right (TermBranch (label lp s2) [(id, targetR, (retTgt, (targetR, lp) :: activeLoops), id)] id))
 
-ptxRegionOps : GpuArtifact p -> GpuRegionOps PtxFault PtxState PtxCtx PtxValue
-ptxRegionOps kernel =
-  let cg = ptxCodegenOps kernel
-  in MkGpuRegionOps
-       PtxDevice (.varMap) (\m, s => { varMap := m } s) (.pendingJoins) (\js, s => { pendingJoins := js } s)
-       (\ids, _ => demandP kernel ids)
-       (\r, _ => declareP r)
-       (lowerGpuStmt cg kernel) (lowerGpuTerm cg kernel)
-       id (\jid, _ => label ("L_join_r" ++ show jid)) (\_ => id)
-
 emitPtxBody : {tier : PtxTier} -> (artifact : GpuArtifact (ProfPtx tier)) -> PtxParams artifact ->
               Either PtxFault (PtxBody (ProfPtx tier) artifact)
-emitPtxBody {tier} artifact params = dispatch (artifactSpec artifact).launch Refl
+emitPtxBody {tier} artifact params = dispatch (artifactSpec artifact).launch
   where
     spec : GpuKernelSpec (ProfPtx tier)
     spec = artifactSpec artifact
 
-    ops : GpuRegionOps PtxFault PtxState PtxCtx PtxValue
-    ops = ptxRegionOps artifact
+    ops : GpuEmitterOps PtxFault PtxState PtxCtx PtxValue
+    ops = ptxOps artifact
 
     redStep : RegionId -> String -> AcOp -> PtxScalarTy -> PtxState -> Either PtxFault PtxState
     redStep bodyRgn accReg ac accSc st0 = do
@@ -301,18 +296,17 @@ emitPtxBody {tier} artifact params = dispatch (artifactSpec artifact).launch Ref
       code <- runGpuRegion ops artifact spec.body.root (RetKernel, []) (bindSharedBuffers allocs st)
       Right (Body allocs align mode code)
 
-    dispatch : (lm : LaunchMapping (ProfPtx tier)) -> (0 picked : (artifactSpec artifact).launch = lm) ->
-               Either PtxFault (PtxBody (ProfPtx tier) artifact)
-    dispatch (MapTiledMma m) picked = emitTensorMma artifact params m picked
-    dispatch (MapWarpPerRow n w rp rows wm) picked =
-      emitWarpButterflyReducePlan artifact params wm (RowPerWarp {n} {w} rp rows picked) spanFn redStep
-    dispatch (MapGlobalReduce w out wm) picked =
-      emitWarpButterflyReducePlan artifact params wm (SingleCta {w} out picked) spanFn redStep
-    dispatch (MapGroupPerRow {isMetal = Refl} _ _ _ _ _) _ impossible
-    dispatch (MapSingleGroup {isMetal = Refl} _ _) _ impossible
-    dispatch MapScalar _ = direct RemNone
-    dispatch (MapElement1D _) _ = direct RemExtentBounds
-    dispatch (MapElement2D _ _) _ = direct RemExtentBounds
+    dispatch : LaunchMapping (ProfPtx tier) -> Either PtxFault (PtxBody (ProfPtx tier) artifact)
+    dispatch (MapTiledMma m) = emitTensorMma artifact params m
+    dispatch (MapWarpPerRow _ _ rp rows wm) =
+      emitWarpButterflyReducePlan artifact params wm (RowPerWarp rp rows) spanFn redStep
+    dispatch (MapGlobalReduce _ out wm) =
+      emitWarpButterflyReducePlan artifact params wm (SingleCta out) spanFn redStep
+    dispatch (MapGroupPerRow {isMetal = Refl} _ _ _ _ _) impossible
+    dispatch (MapSingleGroup {isMetal = Refl} _ _) impossible
+    dispatch MapScalar = direct RemNone
+    dispatch (MapElement1D _) = direct RemExtentBounds
+    dispatch (MapElement2D _ _) = direct RemExtentBounds
 
 emitPtxKernelWithPlan : (tier : PtxTier) -> GpuArtifact (ProfPtx tier) -> Either PtxFault (String, PtxBindingPlan)
 emitPtxKernelWithPlan tier artifact = do

@@ -17,9 +17,9 @@ import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Id.Numbered
+import UOp.Literal
 import UOp.Module
 import UOp.Op
-import UOp.Typed
 import UOp.Types
 import UOp.Pass.Destination
 import UOp.Pass.ExpandReuse
@@ -41,10 +41,6 @@ record FrameStats where
   frameCyclesFound, frameOpsMarked : Nat
 
 public export
-Eq FrameStats where
-  a == b = a.frameCyclesFound == b.frameCyclesFound && a.frameOpsMarked == b.frameOpsMarked
-
-public export
 Show FrameStats where
   show s = "FrameStats{cycles=" ++ show s.frameCyclesFound ++ ", frameOps=" ++ show s.frameOpsMarked ++ "}"
 
@@ -63,8 +59,8 @@ slotMode Pinned = Borrow; slotMode (Via _ _) = Borrow; slotMode _ = Owned
 frameSizeAlign : LayoutTable -> Ty -> SizeAlign
 frameSizeAlign layouts = sizeAlignUsing (\sid => case findSum sid layouts of
   Just si => case (si.repr, si.ctors) of
-    (SLZeroWord, [MkCtorLayout _ (CRAtomZero [])]) => MkSizeAlign 0 A1
-    (SLZeroWord, _) => MkSizeAlign 1 A1
+    (Zero, [MkCtorLayout _ (CRAtomZero [])]) => MkSizeAlign 0 A1
+    (Zero, _) => MkSizeAlign 1 A1
     _ => sumReprSizeAlign si.repr
   Nothing => MkSizeAlign wordBytes A8)
 
@@ -220,7 +216,7 @@ emitEmptyST : LayoutTable -> STFnArena s -> Ty -> ST s (Maybe UOpId)
 emitEmptyST _ arena TUnit = Just <$> appendFreshPureST arena TUnit rootId [] (InstConst CUnit)
 emitEmptyST table arena (TSum sid) = case findSum sid table of
   Just si => case (si.repr, si.ctors) of
-    (SLZeroWord, [MkCtorLayout cid (CRAtomZero [])]) => Just <$> appendFreshPureST arena (TSum sid) rootId [] (InstConst (CAtom sid cid))
+    (Zero, [MkCtorLayout cid (CRAtomZero [])]) => Just <$> appendFreshPureST arena (TSum sid) rootId [] (InstConst (CAtom sid cid))
     _ => pure Nothing
   Nothing => pure Nothing
 emitEmptyST _ _ _ = pure Nothing
@@ -423,13 +419,7 @@ canReplaceFastTail lays ty =
       go Z _ (TSum _) = Nothing
       go (S k) seen (TSum sid) =
         if elem sid seen then Nothing
-        else do
-          si <- findSum sid lays
-          case si.repr of
-            SLInlineProd fields _ => sumLeaves k (sid :: seen) (map Builtin.snd fields)
-            SLInlineOption _ _ fields _ => map S (sumLeaves k (sid :: seen) (map Builtin.snd fields))
-            SLInlineEither a _ b _ _ => [| S ([| max (go k (sid :: seen) a) (go k (sid :: seen) b) |]) |]
-            _ => Just 1
+        else findSum sid lays >>= sumFastTailLeaves (go k (sid :: seen)) . (.repr)
       go _ _ (TVec n _) = Just (max 1 n)
       go _ _ _ = Just 1
 
@@ -610,19 +600,6 @@ peelAccumLoopInPlaceST fg = do
 
 -- 4. Capture classification, packing, and continuation splitting
 
-clearDirtyST : STSet (Id space) s -> STVec s (Id space) -> ST s ()
-clearDirtyST bs dirty = do
-  n <- lenSTVec dirty
-  forRangeST 0 n (\i => do mu <- readSTVec dirty i; whenJustST mu (clearBitST bs))
-  clearSTVec dirty
-
-markDirtyST : STSet (Id space) s -> STVec s (Id space) -> Id space -> ST s Bool
-markDirtyST bs dirty x = do
-  False <- testBitST bs x | True => pure False
-  setBitST bs x
-  ignore (pushSTVec dirty x)
-  pure True
-
 record NodeScratch (0 s : Type) where
   constructor MkNodeScratch
   nCap       : Bound Definitions
@@ -698,21 +675,21 @@ ensureNodeScratchST sc curSize = do
 
 resetSplitScratchST : SplitScratch s -> NodeScratch s -> ST s ()
 resetSplitScratchST sc ns = do
-  clearDirtyST sc.inside sc.insideDirty
-  clearDirtyST sc.outerSeen sc.outerDirty
+  clearDirtyBitsST sc.inside sc.insideDirty
+  clearDirtyBitsST sc.outerSeen sc.outerDirty
   nSc <- lenSTVec sc.scopesDirty
   forRangeST 0 nSc (\idx => whenJustST !(readSTVec sc.scopesDirty idx) (deleteST sc.scopes))
   clearSTVec sc.scopesDirty
-  clearDirtyST sc.reachSeen sc.reachDirty
+  clearDirtyBitsST sc.reachSeen sc.reachDirty
   clearSTVec sc.reachWork
-  clearDirtyST sc.remSeen sc.remDirty
+  clearDirtyBitsST sc.remSeen sc.remDirty
   clearSTVec sc.remWork
-  clearDirtyST ns.prior ns.priorDirty
-  clearDirtyST ns.localDefs ns.localDirty
+  clearDirtyBitsST ns.prior ns.priorDirty
+  clearDirtyBitsST ns.localDefs ns.localDirty
   clearSTVec ns.localWork
-  clearDirtyST ns.capBS ns.capDirty
-  clearDirtyST ns.constBS ns.constDirty
-  clearDirtyST ns.rematBS ns.rematDirty
+  clearDirtyBitsST ns.capBS ns.capDirty
+  clearDirtyBitsST ns.constBS ns.constDirty
+  clearDirtyBitsST ns.rematBS ns.rematDirty
   nU <- lenSTVec ns.usersDirty
   forRangeST 0 nU (\idx => whenJustST !(readSTVec ns.usersDirty idx) (deleteST ns.users))
   clearSTVec ns.usersDirty
@@ -729,16 +706,16 @@ roleST arena ns cap reads ledger site u = do
           parents v = map (maybe (Left (unbacked v)) (\ps => if null ps then Left (unbacked v) else Right ps))
                           (map (map loanParents) (lookupNodeST arena v))
           finish : Either OwnershipError SpillRole -> ST s (Either OwnershipError SpillRole)
-          finish res = clearDirtyST ns.roleVis ns.roleDirty >> clearSTVec ns.roleWork >> pure res
+          finish res = clearDirtyBitsST ns.roleVis ns.roleDirty >> clearSTVec ns.roleWork >> pure res
       Right ps0 <- parents u | Left e => pure (Left e)
       roots <- newSTRef (the (List UOpId) [])
       err <- newSTRef (the (Maybe OwnershipError) Nothing)
       clearSTVec ns.roleWork
       let pushSeed : UOpId -> ST s ()
           pushSeed v =
-            ifST (v.ordinal >= cap.size)
+            ifST (v.raw >= cap.limit)
               (writeSTRef err (Just (unbacked v)))
-              (whenST !(markDirtyST ns.roleVis ns.roleDirty v) (ignore (pushSTVec ns.roleWork v)))
+              (whenST !(markBitDirtyST ns.roleVis ns.roleDirty v) (ignore (pushSTVec ns.roleWork v)))
       forEachST ps0 pushSeed
       _ <- whileFuelST (S cap.size) $ do
         Nothing <- readSTRef err | Just _ => pure False
@@ -899,21 +876,21 @@ splitAllST scc counter next labels layouts members source credit reads arena sc 
   clearSTVec sc.reachWork
   foundVec <- newSTVec 16
   whenST (within sc.rCap rn.rgnId) $
-    whenST !(markDirtyST sc.reachSeen sc.reachDirty rn.rgnId) (ignore (pushSTVec sc.reachWork rn.rgnId))
+    whenST !(markBitDirtyST sc.reachSeen sc.reachDirty rn.rgnId) (ignore (pushSTVec sc.reachWork rn.rgnId))
   _ <- whileFuelST (S sc.rCap.size) $ do
     Just rid <- popSTVec sc.reachWork | Nothing => pure False
     whenJustST !(lookupRegionST arena rid) (\cur => do
       whenST (rid /= rn.rgnId) $ do
         ignore (pushSTVec foundVec rid)
-        ignore (markDirtyST sc.inside sc.insideDirty rid)
+        ignore (markBitDirtyST sc.inside sc.insideDirty rid)
       forEachST (reverse (map snd cur.decls)) (\k =>
         whenST (within sc.rCap k) $
-          whenST !(markDirtyST sc.reachSeen sc.reachDirty k) (ignore (pushSTVec sc.reachWork k)))
+          whenST !(markBitDirtyST sc.reachSeen sc.reachDirty k) (ignore (pushSTVec sc.reachWork k)))
       forEachST (cur.term :: reverse cur.stmts) (\nid =>
         whenJustST !(lookupNodeST arena nid) (\nd =>
           forEachST (reverse (nodeRefRegions nd)) (\k =>
             whenST (within sc.rCap k) $
-              whenST !(markDirtyST sc.reachSeen sc.reachDirty k) (ignore (pushSTVec sc.reachWork k))))))
+              whenST !(markBitDirtyST sc.reachSeen sc.reachDirty k) (ignore (pushSTVec sc.reachWork k))))))
     pure True
   putRegionST arena rn
   foundIds <- toListSTVec foundVec
@@ -927,19 +904,19 @@ splitAllST scc counter next labels layouts members source credit reads arena sc 
         insertST sc.scopes k v
       enter : RegionNode -> ST s ()
       enter r = do
-        forEachST r.params (\v => whenST (within ns.nCap v) (ignore (markDirtyST ns.prior ns.priorDirty v)))
-        forEachST r.stmts (\v => whenST (within ns.nCap v) (ignore (markDirtyST ns.prior ns.priorDirty v)))
+        forEachST r.params (\v => whenST (within ns.nCap v) (ignore (markBitDirtyST ns.prior ns.priorDirty v)))
+        forEachST r.stmts (\v => whenST (within ns.nCap v) (ignore (markBitDirtyST ns.prior ns.priorDirty v)))
         setScope r.rgnId rootId
         modifySTRef parents (r ::)
   enter before
   outer <- newSTRef rn.parent
-  whenST (within sc.rCap rn.rgnId) (ignore (markDirtyST sc.outerSeen sc.outerDirty rn.rgnId))
+  whenST (within sc.rCap rn.rgnId) (ignore (markBitDirtyST sc.outerSeen sc.outerDirty rn.rgnId))
   whileFuelST (S cap.size) $ do
     Just p <- readSTRef outer | Nothing => pure False
-    ifST (p.ordinal >= cap.size) (pure False) $ do
+    ifST (p.raw >= cap.limit) (pure False) $ do
       dup <- testBitST sc.outerSeen p
       ifST dup (pure False) $ do
-        ignore (markDirtyST sc.outerSeen sc.outerDirty p)
+        ignore (markBitDirtyST sc.outerSeen sc.outerDirty p)
         Just r <- lookupRegionST arena p | Nothing => pure False
         enter r
         writeSTRef outer r.parent
@@ -952,9 +929,9 @@ splitAllST scc counter next labels layouts members source credit reads arena sc 
   badLocalRef <- newSTRef (the (Maybe UOpId) Nothing)
   let addLocal : UOpId -> ST s ()
       addLocal v =
-        ifST (v.ordinal >= size.size)
+        ifST (v.raw >= size.limit)
           (writeSTRef badLocalRef (Just v))
-          (whenST !(markDirtyST ns.localDefs ns.localDirty v) (ignore (pushSTVec ns.localWork v)))
+          (whenST !(markBitDirtyST ns.localDefs ns.localDirty v) (ignore (pushSTVec ns.localWork v)))
       addUser : UOpNode -> ST s ()
       addUser nd = forEachST nd.src (\v => do
         prev <- lookupST ns.users v
@@ -993,8 +970,8 @@ splitAllST scc counter next labels layouts members source credit reads arena sc 
         False <- (ifST (within ns.nCap v) (testBitST ns.capBS v) (pure False)) | True => pure ()
         sn <- lookupNodeST arena v
         ifST (maybe False isImmortalVal sn)
-          (whenST (within ns.nCap v) (ignore (markDirtyST ns.constBS ns.constDirty v))) $ do
-          whenST (within ns.nCap v) (ignore (markDirtyST ns.capBS ns.capDirty v))
+          (whenST (within ns.nCap v) (ignore (markBitDirtyST ns.constBS ns.constDirty v))) $ do
+          whenST (within ns.nCap v) (ignore (markBitDirtyST ns.capBS ns.capDirty v))
           ifST (maybe False (\n => n.op == OpArrayView) sn)
             (writeSTRef needsViews True)
             (modifySTRef captures (v ::))
@@ -1028,9 +1005,9 @@ splitAllST scc counter next labels layouts members source credit reads arena sc 
     let True = isCheapRematOp n && not (requiresCredit layouts n.ty) && frameSize layouts n.ty > 0
       | False => pure (v :: ks)
     True <- allListST available n.src | False => pure (v :: ks)
-    whenST (within ns.nCap v) (ignore (markDirtyST ns.rematBS ns.rematDirty v))
+    whenST (within ns.nCap v) (ignore (markBitDirtyST ns.rematBS ns.rematDirty v))
     forEachST n.src (\w => whenST !(constant w) $
-      whenST (within ns.nCap w) (ignore (markDirtyST ns.constBS ns.constDirty w)))
+      whenST (within ns.nCap w) (ignore (markBitDirtyST ns.constBS ns.constDirty w)))
     pure ks) [] !(readSTRef captures)
   let needOrig = anyList (\nd => case nd.instr of
         InstReset (TakeFields _ _) => True
@@ -1126,9 +1103,9 @@ splitAllST scc counter next labels layouts members source credit reads arena sc 
       badRemRef <- newSTRef (the (Maybe RegionId) Nothing)
       let addRem : RegionId -> ST s ()
           addRem cr =
-            ifST (cr.ordinal >= sc.rCap.size)
+            ifST (cr.raw >= sc.rCap.limit)
               (writeSTRef badRemRef (Just cr))
-              (whenST !(markDirtyST sc.remSeen sc.remDirty cr) (ignore (pushSTVec sc.remWork cr)))
+              (whenST !(markBitDirtyST sc.remSeen sc.remDirty cr) (ignore (pushSTVec sc.remWork cr)))
           pushOwned : List (Nat, RegionId) -> List UOpId -> ST s ()
           pushOwned ds qs = do
             forEachST ds (\(_, cr) => addRem cr)
@@ -1276,7 +1253,7 @@ runFrameCyclePlanningWithStats mod0 layouts counted = case frameGroups counted o
           lower (S k) (ops + added) rest
     Right stats <- lower 0 0 groups | Left err => pure (Left err)
     added <- map reverse (foldIdMap (\acc, fid, slot => case slot of
-      Generated row => if fid.ordinal >= end.size then row :: acc else acc
+      Generated row => if fid.raw >= end.limit then row :: acc else acc
       Original _    => acc) [] fns)
     let buildOrig : (fs : List FnGraph) ->
                     (resume : (xs : List (Fragment layouts)) -> DeltaRow fs (map Fragment.graph xs) ->

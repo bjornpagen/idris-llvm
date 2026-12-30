@@ -1,3 +1,4 @@
+-- expect-stdout: registered\n
 module Main
 
 import Prelude

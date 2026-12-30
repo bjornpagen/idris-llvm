@@ -1,3 +1,4 @@
+-- expect-stdout: checked\n
 module Main
 
 -- The refused program's equation made true: the left side's inner

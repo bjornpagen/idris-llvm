@@ -1,3 +1,6 @@
+-- case: empty	\n	["!", "", "", "!", "!"]\n[["!", "!"], ["00", "01"], ["10", "11"]]\n["", "", "!", "!"]\n
+-- case: two	x\n	["x!", "x", "xx", "x!", "x!"]\n[["x!", "x!"], ["x00", "x01"], ["x10", "x11"]]\n["x", "xx", "x!", "x!"]\n
+-- case: word	ab\n	["ab!", "ab", "abab", "ab!", "ab!"]\n[["ab!", "ab!"], ["ab00", "ab01"], ["ab10", "ab11"]]\n["ab", "abab", "ab!", "ab!"]\n
 module Main
 
 -- A pad and a growth of arrays whose elements are references (strings

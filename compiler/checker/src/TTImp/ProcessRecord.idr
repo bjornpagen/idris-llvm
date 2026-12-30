@@ -47,13 +47,10 @@ elabRecord {vars} eopts fc env nest newns def_vis mbtot tn_in params0 opts conNa
     = do tn <- inCurrentNS tn_in
          conName <- inCurrentNS conName_in
          params <- preElabAsData tn
-         log "declare.record.parameters" 100 $
-           unlines ("New list of parameters:" :: map (("  " ++) . displayParam) params)
          conty <- elabAsData tn conName params
          defs <- get Ctxt
 
          whenJust mbtot $ \tot => do
-           log "declare.record" 5 $ "setting totality flag for " ++ show tn
            setFlag fc tn (SetTotal tot)
 
          -- Go into new namespace, if there is one, for getters
@@ -134,7 +131,6 @@ elabRecord {vars} eopts fc env nest newns def_vis mbtot tn_in params0 opts conNa
              ty <- case !(lookupTyExact tn (gamma defs)) of
                Just ty => pure ty
                Nothing => processDataLater [] nest env fc def_vis mbtot fc tn (mkDataTy fc params0)
-             log "declare.record" 20 "Obtained type: \{show ty}"
              (_ ** (tyenv, ty)) <- dropLeadingPis vars ty Env.empty
              params <- getParameters !nestDrop [<] tyenv ty
              addMissingNames ([<] <>< map (\x => x.name) params0 ) params []
@@ -152,11 +148,7 @@ elabRecord {vars} eopts fc env nest newns def_vis mbtot tn_in params0 opts conNa
                          Core (vars' : Scope ** (Env Term vars', Term vars'))
         dropLeadingPis [] ty env
           = do unless (null vars) $
-                 logC "declare.record.parameters" 60 $ pure $ unlines
-                   [ "We elaborated \{show tn} in a non-empty local context."
-                   , "  Dropped: \{show vars}"
-                   , "  Remaining type: \{show !(toFullNames ty)}"
-                   ]
+                 pure ()
                pure (_ ** (env, ty))
         dropLeadingPis (var :: vars) (Bind fc n b ty) env
           = dropLeadingPis vars ty (b :: env)
@@ -198,9 +190,7 @@ elabRecord {vars} eopts fc env nest newns def_vis mbtot tn_in params0 opts conNa
           = addMissingNames nms tele (MkWithRigName rest.rig nm rest.val :: acc)
         addMissingNames [<] tele acc
           = do unless (null tele) $
-                 log "declare.record.parameters" 50 $
-                   unlines ( "Decided to bind the following extra parameters:"
-                           :: map (("  " ++) . displayParam) (tele <>> []))
+                 pure ()
                pure (tele <>> acc)
 
         addMissingNames (nms :< nm) [<] acc

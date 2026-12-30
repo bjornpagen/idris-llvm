@@ -137,9 +137,6 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
          Just conty <- lookupTyExact (iconstructor cdata) (gamma defs)
               | Nothing => throw (UndefinedName vfc (iconstructor cdata))
 
-         logTerm "elab.implementation" 3 ("Found interface " ++ show cn) ity
-         logTerm "elab.implementation" 3 "Constructor type: " conty
-         log "elab.implementation" 5 $ "Making implementation " ++ show impName
 
          -- 1. Build the type for the implementation
          -- Make the constraints auto implicit arguments, which can be explicitly
@@ -176,9 +173,7 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
                    let fullty = abstractFullEnvType vfc env ty
                    let declared = gdef.type
                    ok <- convert !(get Ctxt) Env.empty fullty declared
-                   unless ok $ do logTermNF "elab.implementation" 1 "Previous" Env.empty declared
-                                  logTermNF "elab.implementation" 1 "Now" Env.empty fullty
-                                  throw (CantConvert (getFC impTy) (gamma defs) Env.empty fullty declared)
+                   unless ok $ do throw (CantConvert (getFC impTy) (gamma defs) Env.empty fullty declared)
                    -- The body is written with this header's names
                    updateTy tidx fullty
 
@@ -190,7 +185,6 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
                Just impTyc <- (>>= inEnv env) <$> lookupTyExact impName (gamma defs)
                     | Nothing => throw (InternalError ("Can't happen, can't find type of " ++ show impName))
                let imps = ownImplicits impTyc
-               log "elab.implementation" 3 $ "Implicits given to each method: " ++ show imps
 
                -- 1.5. Lookup default definitions and add them to the body
                let (body, missing)
@@ -199,7 +193,6 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
                                       (map (dropNS . (.nameVal)) (methods cdata))
                                       (defaults cdata) body_in
 
-               log "elab.implementation" 5 $ "Missing methods: " ++ show missing
                when (not (isNil missing)) $
                  throw (GenericMsg ifc ("Missing methods in " ++ show iname ++ ": "
                                         ++ showSep ", " (map show missing)))
@@ -207,7 +200,6 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
                -- Add the 'using' hints
                defs <- get Ctxt
                let hs = openHints defs -- snapshot open hint state
-               log "elab.implementation" 10 $ "Open hints: " ++ (show (impName :: nusing))
                traverse_ (\n => do
                  defs <- get Ctxt
                  [(_, i, _)] <- lookupCtxtName n (gamma defs)

@@ -88,15 +88,22 @@ emitLoadM kernel nd indent st0 = do
   iNm <- lookupVarM ready ix
   Right (bindVar nd.nodeId v (emitLine indent ("const " ++ mslType nd.ty ++ " " ++ v ++ " = " ++ bNm ++ "[" ++ iNm ++ "];") ready))
 
-metalCodegenOps : GpuArtifact p -> GpuCodegenOps MetalFault MetalState (Nat, MetalControl) String
-metalCodegenOps kernel =
+metalOps : GpuArtifact p -> GpuEmitterOps MetalFault MetalState (Nat, MetalControl) String
+metalOps kernel =
   let spec = artifactSpec kernel
       ig = indexKernel spec
       route : Nat -> RegionId -> MetalState -> MetalState
       route ind rid = emitLine ind ("dest_r = " ++ show rid ++ "ul;")
       finish : Nat -> MetalControl -> RegionId -> MetalState -> MetalState
       finish ind ctrl rid s = if null ctrl.loops && null s.pendingJoins then s else route ind rid s
-  in MkGpuCodegenOps MetalDevice (\(_, ctrl) => ctrl.loops) (.pendingJoins)
+  in MkGpuEmitterOps MetalDevice
+       (.varMap) (\m, s => { varMap := m } s) (.pendingJoins) (\js, s => { pendingJoins := js } s)
+       (\(_, ctrl) => ctrl.loops)
+       (\ids, (ind, _) => demandM kernel ind ids)
+       (\r, (ind, _) => declareM r ind)
+       (\(ind, ctrl) => (S ind, ctrl))
+       (\jid, (ind, _) => emitLine ind ("} if (dest_r == " ++ show jid ++ "ul) {"))
+       (\(ind, _) => emitLine ind "}")
        (\u => bindVar u "0u")
        (\nd, (ind, _) => emitExpressionM kernel ind nd)
        (\b, (ind, _) => allocateScratch b ind)
@@ -173,25 +180,24 @@ metalCodegenOps kernel =
                   emitLine ind ("} while (dest_r == " ++ show dest ++ "ul);"))] id)
             _ => Right (TermDone (route ind dest copied)))
 
-metalRegionOps : GpuArtifact p -> GpuRegionOps MetalFault MetalState (Nat, MetalControl) String
-metalRegionOps kernel =
-  let cg = metalCodegenOps kernel
-  in MkGpuRegionOps
-       MetalDevice (.varMap) (\m, s => { varMap := m } s) (.pendingJoins) (\js, s => { pendingJoins := js } s)
-       (\ids, (ind, _) => demandM kernel ind ids)
-       (\r, (ind, _) => declareM r ind)
-       (lowerGpuStmt cg kernel) (lowerGpuTerm cg kernel)
-       (\(ind, ctrl) => (S ind, ctrl))
-       (\jid, (ind, _) => emitLine ind ("} if (dest_r == " ++ show jid ++ "ul) {"))
-       (\(ind, _) => emitLine ind "}")
-
 record MetalUnit where
   constructor Rendered
   source : String
   matrix, mpp, scalar, dot, division : Bool
 
 emitMetalKernel : {auto 0 apple : gpuBackend p = BackendMetal} -> GpuArtifact p -> Either MetalFault MetalUnit
-emitMetalKernel artifact = dispatch (artifactSpec artifact).launch Refl
+emitMetalKernel artifact = case (artifactSpec artifact).launch of
+  MapTiledMma m => do
+    st <- emitMetalMma artifact m
+    let coop = case m.engine of Metal4CoopMatrix {} => True; _ => False
+    Right (Rendered (text st) True coop False False False)
+  MapSingleGroup _ plan => enclosed (emitMetalGroup artifact plan Nothing stmtStep redStep)
+  MapGroupPerRow _ _ rp rows plan => enclosed (emitMetalGroup artifact plan (Just (rp, rows)) stmtStep redStep)
+  MapWarpPerRow _ _ rp rows wm => enclosed (emitMetalWarp artifact wm (Right (rp, rows)) stmtStep redStep)
+  MapGlobalReduce _ out wm => enclosed (emitMetalWarp artifact wm (Left out) stmtStep redStep)
+  MapScalar => enclosed direct
+  MapElement1D _ => enclosed direct
+  MapElement2D _ _ => enclosed direct
   where
     spec : GpuKernelSpec p
     spec = artifactSpec artifact
@@ -199,8 +205,8 @@ emitMetalKernel artifact = dispatch (artifactSpec artifact).launch Refl
     text : MetalState -> String
     text st = fastUnlines (("// " ++ spec.name ++ " " ++ formatLaunchDescriptor spec.launch) :: reverse ("}" :: st.linesRev))
 
-    ops : GpuRegionOps MetalFault MetalState (Nat, MetalControl) String
-    ops = metalRegionOps artifact
+    ops : GpuEmitterOps MetalFault MetalState (Nat, MetalControl) String
+    ops = metalOps artifact
 
     redStep : Reduction -> Nat -> String -> MetalState -> Either MetalFault MetalState
     redStep red ind acc = runGpuBody ops artifact red.bodyId (ind, Control (ReduceExit red acc) [])
@@ -219,23 +225,6 @@ emitMetalKernel artifact = dispatch (artifactSpec artifact).launch Refl
     direct st0 =
       let st = if any (not . null . (.decls)) spec.body.regions then emitLine 1 "ulong dest_r;" st0 else st0
       in runGpuRegion ops artifact spec.body.root (1, Control KernelExit []) st
-
-    dispatch : (lm : LaunchMapping p) -> (0 picked : (artifactSpec artifact).launch = lm) -> Either MetalFault MetalUnit
-    dispatch (MapTiledMma m) picked = do
-      st <- emitMetalMma artifact m picked
-      let coop = case m.engine of Metal4CoopMatrix {} => True; _ => False
-      Right (Rendered (text st) True coop False False False)
-    dispatch (MapSingleGroup _ plan) picked =
-      enclosed (emitMetalGroup artifact plan Nothing (rewrite picked in Refl) stmtStep redStep)
-    dispatch (MapGroupPerRow _ _ rp rows plan) picked =
-      enclosed (emitMetalGroup artifact plan (Just (rp, rows)) (rewrite picked in Refl) stmtStep redStep)
-    dispatch (MapWarpPerRow _ _ rp rows wm) picked =
-      enclosed (emitMetalWarp artifact wm (Right (rp, rows)) (rewrite picked in Refl) stmtStep redStep)
-    dispatch (MapGlobalReduce _ out wm) picked =
-      enclosed (emitMetalWarp artifact wm (Left out) (rewrite picked in Refl) stmtStep redStep)
-    dispatch MapScalar _ = enclosed direct
-    dispatch (MapElement1D _) _ = enclosed direct
-    dispatch (MapElement2D _ _) _ = enclosed direct
 
 -- Metal can flush inputs and results. At biased exponent 26 even half
 -- the gap below a power of two exceeds every subnormal. Unsigned offset

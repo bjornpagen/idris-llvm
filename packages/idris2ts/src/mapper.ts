@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-import { spawn } from "node:child_process"
+import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { existsSync, globSync, readFileSync } from "node:fs"
 import { dirname, resolve } from "node:path"
 import { editor, Unsupported } from "./contract.js"
-import { positions, project, toolchain, type Encoding } from "./project.js"
-import { frame, messages } from "./protocol.js"
+import { frame, messages, positions, project, toolchain, type Encoding } from "./project.js"
 
 const isObj = (x: unknown): x is Record<string, unknown> => x !== null && typeof x === "object" && !Array.isArray(x)
 const str = (x: unknown, label: string) => {
@@ -14,26 +13,16 @@ const str = (x: unknown, label: string) => {
   return x
 }
 
-function parseOpts(raw: unknown) {
-  const x = raw ?? {}
+function open(config: string, options: unknown) {
+  const configDir = config ? dirname(config) : process.cwd(), x = options ?? {}
   if (!isObj(x)) throw new TypeError("Expected options object")
   for (const k of Object.keys(x))
     if (k !== "sourceDir" && k !== "compilerRoot" && k !== "packages") throw new TypeError("Unknown option " + k)
-  const out: { sourceDir?: string; compilerRoot?: string; packages?: string[] } = {}
-  if ("sourceDir" in x) out.sourceDir = str(x["sourceDir"], "sourceDir")
-  if ("compilerRoot" in x) out.compilerRoot = str(x["compilerRoot"], "compilerRoot")
-  if ("packages" in x) {
-    const ps = x["packages"]
-    if (!Array.isArray(ps) || ps.some(p => typeof p !== "string" || !p)) throw new TypeError("Invalid packages")
-    out.packages = ps
-  }
-  return out
-}
-
-function open(config: string, options: unknown) {
-  const configDir = config ? dirname(config) : process.cwd(), o = parseOpts(options)
-  const source = resolve(configDir, o.sourceDir ?? ".")
-  const tools = toolchain(o.compilerRoot !== undefined ? resolve(configDir, o.compilerRoot) : undefined, source, o.packages)
+  const source = resolve(configDir, "sourceDir" in x ? str(x["sourceDir"], "sourceDir") : ".")
+  const root = "compilerRoot" in x ? resolve(configDir, str(x["compilerRoot"], "compilerRoot")) : undefined
+  const pkgs = "packages" in x ? x["packages"] : []
+  if (!Array.isArray(pkgs) || pkgs.some(p => typeof p !== "string" || !p)) throw new TypeError("Invalid packages")
+  const tools = toolchain(root, source, pkgs)
   const files = globSync("**/*.idr", { cwd: source, exclude: ["**/node_modules/**", "**/build/**", "**/dist/**"] })
   const watchedFiles = [tools.checker, ...files.sort().map(file => resolve(source, file))]
   const hash = createHash("sha256").update(JSON.stringify([tools.args, watchedFiles]))
@@ -42,28 +31,24 @@ function open(config: string, options: unknown) {
 }
 type Project = ReturnType<typeof open>
 
-async function check(p: Project, file: string, source: string) {
-  const proc = spawn(p.checker, ["--interface", ...p.args, file], { cwd: p.source, env: p.env })
-  const chunks: Buffer[] = []
-  let stderr = ""
-  proc.stdout.on("data", chunk => chunks.push(chunk))
-  proc.stderr.setEncoding("utf8").on("data", chunk => stderr += chunk)
-  const status = await new Promise<number | null>((done, fail) => {
-    proc.once("error", fail); proc.once("close", done); proc.stdin.on("error", fail); proc.stdin.end(source)
-  })
-  if (!chunks.length) throw new Error(stderr.trim() || `Idris checker exited with status ${status}`)
-  const checked = editor(Buffer.concat(chunks))
-  if (status !== 0) throw new Error(stderr.trim() || `Idris checker exited with status ${status}`)
+function check(p: Project, file: string, source: string) {
+  const res = spawnSync(p.checker, ["--interface", ...p.args, file],
+    { cwd: p.source, env: p.env, input: source, encoding: null, maxBuffer: Infinity })
+  if (res.error) throw res.error
+  const fail = (): never => { throw new Error(res.stderr.toString("utf8").trim() || `Idris checker exited with status ${res.status}`) }
+  if (!res.stdout.length) fail()
+  const checked = editor(res.stdout)
+  if (res.status !== 0) fail()
   return checked
 }
 
-async function transform(p: Project, file: string, content: string, encoding: Encoding) {
+function transform(p: Project, file: string, content: string, encoding: Encoding) {
   const pos = positions(content, encoding)
   try {
     const path = resolve(file)
     if (existsSync(path) && readFileSync(path, "utf8") === content) p.edits.delete(path)
     else p.edits.set(path, content)
-    const { contract, release } = await check(p, path, content)
+    const { contract, release } = check(p, path, content)
     for (const dep of contract.dependencies) {
       const fileName = resolve(p.source, dep), edit = p.edits.get(fileName)
       if (fileName === path || edit === undefined) continue
@@ -114,6 +99,6 @@ function dispatch(message: unknown) {
 for await (const message of messages(process.stdin)) {
   const id = message.id
   const send = (reply: unknown) => { if (id !== undefined) process.stdout.write(frame(reply)) }
-  try { send({ jsonrpc: "2.0", id, result: await dispatch(message) }) }
+  try { send({ jsonrpc: "2.0", id, result: dispatch(message) }) }
   catch (e) { send({ jsonrpc: "2.0", id, error: { code: -32602, message: String(e) } }) }
 }

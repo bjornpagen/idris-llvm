@@ -9,11 +9,13 @@ import Data.Maybe
 import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
+import UOp.Module
 import UOp.Op
 import UOp.Pass.Defunc.Collect
+import UOp.Pass.Rewrite.Rules
 import UOp.Pass.Tail.Loop
 import UOp.Switch
-import UOp.Typed
+import UOp.Literal
 import UOp.Types
 
 %hide Prelude.(>>)

@@ -1,3 +1,4 @@
+-- expect-stdout: 0\n
 module Main
 
 -- A subset whose predicate names a list of 2^64 + 1 values, nothing or

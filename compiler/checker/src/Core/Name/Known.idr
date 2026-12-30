@@ -43,9 +43,7 @@ data Known
   | KBits64Type
   | KBits8Type
   | KBool
-  | KBound
   | KBuiltin
-  | KBuiltinNatural
   | KCOVERAGE
   | KCaseBlock
   | KCh
@@ -54,7 +52,6 @@ data Known
   | KDN
   | KDPair
   | KData
-  | KDataCon
   | KDb
   | KDecl
   | KDefImplicit
@@ -74,7 +71,6 @@ data Known
   | KField
   | KFirstSuccess
   | KForeignFn
-  | KFunc
   | KGT
   | KGlobalHint
   | KHint
@@ -95,7 +91,6 @@ data Known
   | KIDef
   | KIDelay
   | KIDelayed
-  | KIFail
   | KIForce
   | KIHole
   | KILam
@@ -105,7 +100,6 @@ data Known
   | KIMustUnify
   | KINamedApp
   | KINamespace
-  | KIO
   | KIParameters
   | KIPi
   | KIPrimVal
@@ -203,7 +197,6 @@ data Known
   | KTotal
   | KTotality
   | KTrue
-  | KTyCon
   | KType
   | KTypes
   | KUN
@@ -213,7 +206,6 @@ data Known
   | KUniqueDefault
   | KUniqueSearch
   | KUnit
-  | KUnknownDot
   | KUnsafe
   | KUseLeft
   | KUseRight
@@ -435,314 +427,306 @@ knownIdent KBits32Type = MkKnownIdent 21 "Bits32Type" Upper
 knownIdent KBits64Type = MkKnownIdent 22 "Bits64Type" Upper
 knownIdent KBits8Type = MkKnownIdent 23 "Bits8Type" Upper
 knownIdent KBool = MkKnownIdent 24 "Bool" Upper
-knownIdent KBound = MkKnownIdent 25 "Bound" Upper
-knownIdent KBuiltin = MkKnownIdent 26 "Builtin" Upper
-knownIdent KBuiltinNatural = MkKnownIdent 27 "BuiltinNatural" Upper
-knownIdent KCOVERAGE = MkKnownIdent 28 "COVERAGE" Upper
-knownIdent KCaseBlock = MkKnownIdent 29 "CaseBlock" Upper
-knownIdent KCh = MkKnownIdent 30 "Ch" Upper
-knownIdent KCharType = MkKnownIdent 31 "CharType" Upper
-knownIdent KCoveringOnly = MkKnownIdent 32 "CoveringOnly" Upper
-knownIdent KDN = MkKnownIdent 33 "DN" Upper
-knownIdent KDPair = MkKnownIdent 34 "DPair" Upper
-knownIdent KData = MkKnownIdent 35 "Data" Upper
-knownIdent KDataCon = MkKnownIdent 36 "DataCon" Upper
-knownIdent KDb = MkKnownIdent 37 "Db" Upper
-knownIdent KDecl = MkKnownIdent 38 "Decl" Upper
-knownIdent KDefImplicit = MkKnownIdent 39 "DefImplicit" Upper
-knownIdent KDefaultedValue = MkKnownIdent 40 "DefaultedValue" Upper
-knownIdent KDeprecate = MkKnownIdent 41 "Deprecate" Upper
-knownIdent KDoubleType = MkKnownIdent 42 "DoubleType" Upper
-knownIdent KEQ = MkKnownIdent 43 "EQ" Upper
-knownIdent KEmptyFC = MkKnownIdent 44 "EmptyFC" Upper
-knownIdent KEqOrd = MkKnownIdent 45 "EqOrd" Upper
-knownIdent KEqual = MkKnownIdent 46 "Equal" Upper
-knownIdent KErasedArg = MkKnownIdent 47 "ErasedArg" Upper
-knownIdent KExplicitArg = MkKnownIdent 48 "ExplicitArg" Upper
-knownIdent KExport = MkKnownIdent 49 "Export" Upper
-knownIdent KExternFn = MkKnownIdent 50 "ExternFn" Upper
-knownIdent KExternal = MkKnownIdent 51 "External" Upper
-knownIdent KFalse = MkKnownIdent 52 "False" Upper
-knownIdent KField = MkKnownIdent 53 "Field" Upper
-knownIdent KFirstSuccess = MkKnownIdent 54 "FirstSuccess" Upper
-knownIdent KForeignFn = MkKnownIdent 55 "ForeignFn" Upper
-knownIdent KFunc = MkKnownIdent 56 "Func" Upper
-knownIdent KGT = MkKnownIdent 57 "GT" Upper
-knownIdent KGlobalHint = MkKnownIdent 58 "GlobalHint" Upper
-knownIdent KHint = MkKnownIdent 59 "Hint" Upper
-knownIdent KI = MkKnownIdent 60 "I" Upper
-knownIdent KI16 = MkKnownIdent 61 "I16" Upper
-knownIdent KI32 = MkKnownIdent 62 "I32" Upper
-knownIdent KI64 = MkKnownIdent 63 "I64" Upper
-knownIdent KI8 = MkKnownIdent 64 "I8" Upper
-knownIdent KIAlternative = MkKnownIdent 65 "IAlternative" Upper
-knownIdent KIApp = MkKnownIdent 66 "IApp" Upper
-knownIdent KIAs = MkKnownIdent 67 "IAs" Upper
-knownIdent KIAutoApp = MkKnownIdent 68 "IAutoApp" Upper
-knownIdent KIBindHere = MkKnownIdent 69 "IBindHere" Upper
-knownIdent KIBindVar = MkKnownIdent 70 "IBindVar" Upper
-knownIdent KICase = MkKnownIdent 71 "ICase" Upper
-knownIdent KIClaim = MkKnownIdent 72 "IClaim" Upper
-knownIdent KIData = MkKnownIdent 73 "IData" Upper
-knownIdent KIDef = MkKnownIdent 74 "IDef" Upper
-knownIdent KIDelay = MkKnownIdent 75 "IDelay" Upper
-knownIdent KIDelayed = MkKnownIdent 76 "IDelayed" Upper
-knownIdent KIFail = MkKnownIdent 77 "IFail" Upper
-knownIdent KIForce = MkKnownIdent 78 "IForce" Upper
-knownIdent KIHole = MkKnownIdent 79 "IHole" Upper
-knownIdent KILam = MkKnownIdent 80 "ILam" Upper
-knownIdent KILet = MkKnownIdent 81 "ILet" Upper
-knownIdent KILocal = MkKnownIdent 82 "ILocal" Upper
-knownIdent KILog = MkKnownIdent 83 "ILog" Upper
-knownIdent KIMustUnify = MkKnownIdent 84 "IMustUnify" Upper
-knownIdent KINamedApp = MkKnownIdent 85 "INamedApp" Upper
-knownIdent KINamespace = MkKnownIdent 86 "INamespace" Upper
-knownIdent KIO = MkKnownIdent 87 "IO" Upper
-knownIdent KIParameters = MkKnownIdent 88 "IParameters" Upper
-knownIdent KIPi = MkKnownIdent 89 "IPi" Upper
-knownIdent KIPrimVal = MkKnownIdent 90 "IPrimVal" Upper
-knownIdent KIQuote = MkKnownIdent 91 "IQuote" Upper
-knownIdent KIQuoteDecl = MkKnownIdent 92 "IQuoteDecl" Upper
-knownIdent KIQuoteName = MkKnownIdent 93 "IQuoteName" Upper
-knownIdent KIRecord = MkKnownIdent 94 "IRecord" Upper
-knownIdent KIRewrite = MkKnownIdent 95 "IRewrite" Upper
-knownIdent KISearch = MkKnownIdent 96 "ISearch" Upper
-knownIdent KISetField = MkKnownIdent 97 "ISetField" Upper
-knownIdent KISetFieldApp = MkKnownIdent 98 "ISetFieldApp" Upper
-knownIdent KITransform = MkKnownIdent 99 "ITransform" Upper
-knownIdent KIType = MkKnownIdent 100 "IType" Upper
-knownIdent KIUpdate = MkKnownIdent 101 "IUpdate" Upper
-knownIdent KIVar = MkKnownIdent 102 "IVar" Upper
-knownIdent KIWithApp = MkKnownIdent 103 "IWithApp" Upper
-knownIdent KIWithUnambigNames = MkKnownIdent 104 "IWithUnambigNames" Upper
-knownIdent KImplicit = MkKnownIdent 105 "Implicit" Upper
-knownIdent KImplicitArg = MkKnownIdent 106 "ImplicitArg" Upper
-knownIdent KImpossibleClause = MkKnownIdent 107 "ImpossibleClause" Upper
-knownIdent KInline = MkKnownIdent 108 "Inline" Upper
-knownIdent KInt16Type = MkKnownIdent 109 "Int16Type" Upper
-knownIdent KInt32Type = MkKnownIdent 110 "Int32Type" Upper
-knownIdent KInt64Type = MkKnownIdent 111 "Int64Type" Upper
-knownIdent KInt8Type = MkKnownIdent 112 "Int8Type" Upper
-knownIdent KIntType = MkKnownIdent 113 "IntType" Upper
-knownIdent KIntegerToNatural = MkKnownIdent 114 "IntegerToNatural" Upper
-knownIdent KIntegerType = MkKnownIdent 115 "IntegerType" Upper
-knownIdent KInteractive = MkKnownIdent 116 "Interactive" Upper
-knownIdent KInvertible = MkKnownIdent 117 "Invertible" Upper
-knownIdent KJust = MkKnownIdent 118 "Just" Upper
-knownIdent KLInf = MkKnownIdent 119 "LInf" Upper
-knownIdent KLLazy = MkKnownIdent 120 "LLazy" Upper
-knownIdent KLT = MkKnownIdent 121 "LT" Upper
-knownIdent KLUnknown = MkKnownIdent 122 "LUnknown" Upper
-knownIdent KLanguage = MkKnownIdent 123 "Language" Upper
-knownIdent KLin = MkKnownIdent 124 "Lin" Upper
-knownIdent KList = MkKnownIdent 125 "List" Upper
-knownIdent KList1 = MkKnownIdent 126 "List1" Upper
-knownIdent KM0 = MkKnownIdent 127 "M0" Upper
-knownIdent KM1 = MkKnownIdent 128 "M1" Upper
-knownIdent KMN = MkKnownIdent 129 "MN" Upper
-knownIdent KMW = MkKnownIdent 130 "MW" Upper
-knownIdent KMain = MkKnownIdent 131 "Main" Upper
-knownIdent KMkDPair = MkKnownIdent 132 "MkDPair" Upper
-knownIdent KMkData = MkKnownIdent 133 "MkData" Upper
-knownIdent KMkFC = MkKnownIdent 134 "MkFC" Upper
-knownIdent KMkFCVal = MkKnownIdent 135 "MkFCVal" Upper
-knownIdent KMkIClaimData = MkKnownIdent 136 "MkIClaimData" Upper
-knownIdent KMkIField = MkKnownIdent 137 "MkIField" Upper
-knownIdent KMkLater = MkKnownIdent 138 "MkLater" Upper
-knownIdent KMkMI = MkKnownIdent 139 "MkMI" Upper
-knownIdent KMkNS = MkKnownIdent 140 "MkNS" Upper
-knownIdent KMkPair = MkKnownIdent 141 "MkPair" Upper
-knownIdent KMkRecord = MkKnownIdent 142 "MkRecord" Upper
-knownIdent KMkTy = MkKnownIdent 143 "MkTy" Upper
-knownIdent KMkUnit = MkKnownIdent 144 "MkUnit" Upper
-knownIdent KNONE = MkKnownIdent 145 "NONE" Upper
-knownIdent KNS = MkKnownIdent 146 "NS" Upper
-knownIdent KName = MkKnownIdent 147 "Name" Upper
-knownIdent KNat = MkKnownIdent 148 "Nat" Upper
-knownIdent KNaturalToInteger = MkKnownIdent 149 "NaturalToInteger" Upper
-knownIdent KNested = MkKnownIdent 150 "Nested" Upper
-knownIdent KNil = MkKnownIdent 151 "Nil" Upper
-knownIdent KNoHints = MkKnownIdent 152 "NoHints" Upper
-knownIdent KNoInline = MkKnownIdent 153 "NoInline" Upper
-knownIdent KNoNewtype = MkKnownIdent 154 "NoNewtype" Upper
-knownIdent KNonLinearVar = MkKnownIdent 155 "NonLinearVar" Upper
-knownIdent KNotConstructor = MkKnownIdent 156 "NotConstructor" Upper
-knownIdent KNothing = MkKnownIdent 157 "Nothing" Upper
-knownIdent KPATTERN = MkKnownIdent 158 "PATTERN" Upper
-knownIdent KPI = MkKnownIdent 159 "PI" Upper
-knownIdent KPair = MkKnownIdent 160 "Pair" Upper
-knownIdent KPartialOK = MkKnownIdent 161 "PartialOK" Upper
-knownIdent KPatClause = MkKnownIdent 162 "PatClause" Upper
-knownIdent KPhysicalIdrSrc = MkKnownIdent 163 "PhysicalIdrSrc" Upper
-knownIdent KPhysicalPkgSrc = MkKnownIdent 164 "PhysicalPkgSrc" Upper
-knownIdent KPrT = MkKnownIdent 165 "PrT" Upper
-knownIdent KPrelude = MkKnownIdent 166 "Prelude" Upper
-knownIdent KPrimIO = MkKnownIdent 167 "PrimIO" Upper
-knownIdent KPrivate = MkKnownIdent 168 "Private" Upper
-knownIdent KPublic = MkKnownIdent 169 "Public" Upper
-knownIdent KRefl = MkKnownIdent 170 "Refl" Upper
-knownIdent KReflection = MkKnownIdent 171 "Reflection" Upper
-knownIdent KS = MkKnownIdent 172 "S" Upper
-knownIdent KSearchBy = MkKnownIdent 173 "SearchBy" Upper
-knownIdent KSpecArgs = MkKnownIdent 174 "SpecArgs" Upper
-knownIdent KSpecifiedValue = MkKnownIdent 175 "SpecifiedValue" Upper
-knownIdent KStr = MkKnownIdent 176 "Str" Upper
-knownIdent KStringType = MkKnownIdent 177 "StringType" Upper
-knownIdent KSyntactic = MkKnownIdent 178 "Syntactic" Upper
-knownIdent KTCInline = MkKnownIdent 179 "TCInline" Upper
-knownIdent KTT = MkKnownIdent 180 "TT" Upper
-knownIdent KTTImp = MkKnownIdent 181 "TTImp" Upper
-knownIdent KTotal = MkKnownIdent 182 "Total" Upper
-knownIdent KTotality = MkKnownIdent 183 "Totality" Upper
-knownIdent KTrue = MkKnownIdent 184 "True" Upper
-knownIdent KTyCon = MkKnownIdent 185 "TyCon" Upper
-knownIdent KType = MkKnownIdent 186 "Type" Upper
-knownIdent KTypes = MkKnownIdent 187 "Types" Upper
-knownIdent KUN = MkKnownIdent 188 "UN" Upper
-knownIdent KUnderAppliedCon = MkKnownIdent 189 "UnderAppliedCon" Upper
-knownIdent KUnderscore = MkKnownIdent 190 "Underscore" Upper
-knownIdent KUnique = MkKnownIdent 191 "Unique" Upper
-knownIdent KUniqueDefault = MkKnownIdent 192 "UniqueDefault" Upper
-knownIdent KUniqueSearch = MkKnownIdent 193 "UniqueSearch" Upper
-knownIdent KUnit = MkKnownIdent 194 "Unit" Upper
-knownIdent KUnknownDot = MkKnownIdent 195 "UnknownDot" Upper
-knownIdent KUnsafe = MkKnownIdent 196 "Unsafe" Upper
-knownIdent KUseLeft = MkKnownIdent 197 "UseLeft" Upper
-knownIdent KUseRight = MkKnownIdent 198 "UseRight" Upper
-knownIdent KUserDotted = MkKnownIdent 199 "UserDotted" Upper
-knownIdent KVarApplied = MkKnownIdent 200 "VarApplied" Upper
-knownIdent KVirtual = MkKnownIdent 201 "Virtual" Upper
-knownIdent KWithBlock = MkKnownIdent 202 "WithBlock" Upper
-knownIdent KWithClause = MkKnownIdent 203 "WithClause" Upper
-knownIdent KWorldType = MkKnownIdent 204 "WorldType" Upper
-knownIdent KWorldVal = MkKnownIdent 205 "WorldVal" Upper
-knownIdent KZ = MkKnownIdent 206 "Z" Upper
-knownIdent KForeign = MkKnownIdent 207 "[foreign]" Other
-knownIdent K_ = MkKnownIdent 208 "_" Other
-knownIdent K__ = MkKnownIdent 209 "__" Other
-knownIdent K__con = MkKnownIdent 210 "__con" Other
-knownIdent K__infixTupleSection = MkKnownIdent 211 "__infixTupleSection" Other
-knownIdent K__leftTupleSection = MkKnownIdent 212 "__leftTupleSection" Other
-knownIdent K_cn = MkKnownIdent 213 "_cn" Other
-knownIdent Ka = MkKnownIdent 214 "a" Lower
-knownIdent Kb = MkKnownIdent 215 "b" Lower
-knownIdent KaltTy = MkKnownIdent 216 "altTy" Lower
-knownIdent Karg = MkKnownIdent 217 "arg" Lower
-knownIdent KargTy = MkKnownIdent 218 "argTy" Lower
-knownIdent Kassert_smaller = MkKnownIdent 219 "assert_smaller" Lower
-knownIdent Kassert_total = MkKnownIdent 220 "assert_total" Lower
-knownIdent Kbind = MkKnownIdent 221 "bind" Lower
-knownIdent KcompareNat = MkKnownIdent 222 "compareNat" Lower
-knownIdent KconArg = MkKnownIdent 223 "conArg" Lower
-knownIdent Kconcat = MkKnownIdent 224 "concat" Lower
-knownIdent Kconstraint = MkKnownIdent 225 "constraint" Lower
-knownIdent Kconv = MkKnownIdent 226 "conv" Lower
-knownIdent KdefArg = MkKnownIdent 227 "defArg" Lower
-knownIdent KdelayTy = MkKnownIdent 228 "delayTy" Lower
-knownIdent Kdelayed = MkKnownIdent 229 "delayed" Lower
-knownIdent KdivNatNZ = MkKnownIdent 230 "divNatNZ" Lower
-knownIdent KdotTm = MkKnownIdent 231 "dotTm" Lower
-knownIdent KequalNat = MkKnownIdent 232 "equalNat" Lower
-knownIdent Kgt = MkKnownIdent 233 "gt" Lower
-knownIdent Kgte = MkKnownIdent 234 "gte" Lower
-knownIdent Kguard = MkKnownIdent 235 "guard" Lower
-knownIdent Ki_con = MkKnownIdent 236 "i_con" Lower
-knownIdent Kimp = MkKnownIdent 237 "imp" Lower
-knownIdent KimpArg = MkKnownIdent 238 "impArg" Lower
-knownIdent Kimplicit_type = MkKnownIdent 239 "implicit_type" Lower
-knownIdent KintegerToNat = MkKnownIdent 240 "integerToNat" Lower
-knownIdent Kinterpolate = MkKnownIdent 241 "interpolate" Lower
-knownIdent Klamc = MkKnownIdent 242 "lamc" Lower
-knownIdent Klcase = MkKnownIdent 243 "lcase" Lower
-knownIdent Klt = MkKnownIdent 244 "lt" Lower
-knownIdent Klte = MkKnownIdent 245 "lte" Lower
-knownIdent Km = MkKnownIdent 246 "m" Lower
-knownIdent Kminus = MkKnownIdent 247 "minus" Lower
-knownIdent KmodNatNZ = MkKnownIdent 248 "modNatNZ" Lower
-knownIdent Kmsg = MkKnownIdent 249 "msg" Lower
-knownIdent Kmult = MkKnownIdent 250 "mult" Lower
-knownIdent KnatToInteger = MkKnownIdent 251 "natToInteger" Lower
-knownIdent Knegate = MkKnownIdent 252 "negate" Lower
-knownIdent KpaRoot = MkKnownIdent 253 "paRoot" Lower
-knownIdent KpairFst = MkKnownIdent 254 "pairFst" Lower
-knownIdent KpairSnd = MkKnownIdent 255 "pairSnd" Lower
-knownIdent KparamBlock = MkKnownIdent 256 "paramBlock" Lower
-knownIdent Kplus = MkKnownIdent 257 "plus" Lower
-knownIdent Kpostpone = MkKnownIdent 258 "postpone" Lower
-knownIdent Kpower = MkKnownIdent 259 "power" Lower
-knownIdent Kprim__integerToNat = MkKnownIdent 260 "prim__integerToNat" Lower
-knownIdent Kpure = MkKnownIdent 261 "pure" Lower
-knownIdent Kq = MkKnownIdent 262 "q" Lower
-knownIdent Kqv = MkKnownIdent 263 "qv" Lower
-knownIdent KrangeFrom = MkKnownIdent 264 "rangeFrom" Lower
-knownIdent KrangeFromThen = MkKnownIdent 265 "rangeFromThen" Lower
-knownIdent KrangeFromThenTo = MkKnownIdent 266 "rangeFromThenTo" Lower
-knownIdent KrangeFromTo = MkKnownIdent 267 "rangeFromTo" Lower
-knownIdent Krec = MkKnownIdent 268 "rec" Lower
-knownIdent KretTy = MkKnownIdent 269 "retTy" Lower
-knownIdent Krwarg = MkKnownIdent 270 "rwarg" Lower
-knownIdent Ksa = MkKnownIdent 271 "sa" Lower
-knownIdent Kscr = MkKnownIdent 272 "scr" Lower
-knownIdent Ksearch = MkKnownIdent 273 "search" Lower
-knownIdent KsearchTy = MkKnownIdent 274 "searchTy" Lower
-knownIdent Kt = MkKnownIdent 275 "t" Lower
-knownIdent Ktmp = MkKnownIdent 276 "tmp" Lower
-knownIdent Ktop = MkKnownIdent 277 "top" Lower
-knownIdent Ku = MkKnownIdent 278 "u" Lower
-knownIdent Kwarg = MkKnownIdent 279 "warg" Lower
-knownIdent Kx = MkKnownIdent 280 "x" Lower
-knownIdent KHeteroEq = MkKnownIdent 281 "~=~" Operator
-knownIdent KInt = MkKnownIdent 282 "Int" Upper
-knownIdent KInt8 = MkKnownIdent 283 "Int8" Upper
-knownIdent KInt16 = MkKnownIdent 284 "Int16" Upper
-knownIdent KInt32 = MkKnownIdent 285 "Int32" Upper
-knownIdent KInt64 = MkKnownIdent 286 "Int64" Upper
-knownIdent KInteger = MkKnownIdent 287 "Integer" Upper
-knownIdent KBits8 = MkKnownIdent 288 "Bits8" Upper
-knownIdent KBits16 = MkKnownIdent 289 "Bits16" Upper
-knownIdent KBits32 = MkKnownIdent 290 "Bits32" Upper
-knownIdent KBits64 = MkKnownIdent 291 "Bits64" Upper
-knownIdent KString = MkKnownIdent 292 "String" Upper
-knownIdent KChar = MkKnownIdent 293 "Char" Upper
-knownIdent KDouble = MkKnownIdent 294 "Double" Upper
-knownIdent Ke = MkKnownIdent 295 "e" Lower
-knownIdent Kcov = MkKnownIdent 296 "cov" Lower
-knownIdent KPercentWorld = MkKnownIdent 297 "%World" Operator
-knownIdent KfromInteger = MkKnownIdent 298 "fromInteger" Lower
-knownIdent KfromDouble = MkKnownIdent 299 "fromDouble" Lower
-knownIdent KDot = MkKnownIdent 300 "." Operator
-knownIdent KLazy = MkKnownIdent 301 "Lazy" Upper
-knownIdent KInf = MkKnownIdent 302 "Inf" Upper
-knownIdent KDelay = MkKnownIdent 303 "Delay" Upper
-knownIdent KForce = MkKnownIdent 304 "Force" Upper
-knownIdent KNatural = MkKnownIdent 305 "Natural" Upper
-knownIdent KElabReflection = MkKnownIdent 306 "ElabReflection" Upper
-knownIdent Kas = MkKnownIdent 307 "as" Lower
-knownIdent Kdo = MkKnownIdent 308 "do" Lower
-knownIdent Kconstructor = MkKnownIdent 309 "constructor" Lower
-knownIdent Kexternal = MkKnownIdent 310 "external" Lower
-knownIdent KnoHints = MkKnownIdent 311 "noHints" Lower
-knownIdent KnoNewtype = MkKnownIdent 312 "noNewtype" Lower
-knownIdent KuniqueSearch = MkKnownIdent 313 "uniqueSearch" Lower
-knownIdent Kon = MkKnownIdent 314 "on" Lower
-knownIdent Koff = MkKnownIdent 315 "off" Lower
-knownIdent Kinfixl = MkKnownIdent 316 "infixl" Lower
-knownIdent Kinfixr = MkKnownIdent 317 "infixr" Lower
-knownIdent Kinfix = MkKnownIdent 318 "infix" Lower
-knownIdent Kprefix = MkKnownIdent 319 "prefix" Lower
-knownIdent KMacro = MkKnownIdent 320 "Macro" Upper
-knownIdent KElab = MkKnownIdent 321 "Elab" Upper
-knownIdent KScriptTy = MkKnownIdent 322 "scriptTy" Lower
-knownIdent KElabScript = MkKnownIdent 323 "[elaborator script]" Other
-knownIdent KElabPure = MkKnownIdent 324 "Pure" Upper
-knownIdent KElabBind = MkKnownIdent 325 "Bind" Upper
-knownIdent KElabAp = MkKnownIdent 326 "Ap" Upper
-knownIdent KElabMap = MkKnownIdent 327 "Map" Upper
-knownIdent KElabQuote = MkKnownIdent 328 "Quote" Upper
-knownIdent KElabCheck = MkKnownIdent 329 "Check" Upper
-knownIdent KElabFail = MkKnownIdent 330 "Fail" Upper
-knownIdent KElabGetFC = MkKnownIdent 331 "GetFC" Upper
-knownIdent KElabTry = MkKnownIdent 332 "Try" Upper
+knownIdent KBuiltin = MkKnownIdent 25 "Builtin" Upper
+knownIdent KCOVERAGE = MkKnownIdent 26 "COVERAGE" Upper
+knownIdent KCaseBlock = MkKnownIdent 27 "CaseBlock" Upper
+knownIdent KCh = MkKnownIdent 28 "Ch" Upper
+knownIdent KCharType = MkKnownIdent 29 "CharType" Upper
+knownIdent KCoveringOnly = MkKnownIdent 30 "CoveringOnly" Upper
+knownIdent KDN = MkKnownIdent 31 "DN" Upper
+knownIdent KDPair = MkKnownIdent 32 "DPair" Upper
+knownIdent KData = MkKnownIdent 33 "Data" Upper
+knownIdent KDb = MkKnownIdent 34 "Db" Upper
+knownIdent KDecl = MkKnownIdent 35 "Decl" Upper
+knownIdent KDefImplicit = MkKnownIdent 36 "DefImplicit" Upper
+knownIdent KDefaultedValue = MkKnownIdent 37 "DefaultedValue" Upper
+knownIdent KDeprecate = MkKnownIdent 38 "Deprecate" Upper
+knownIdent KDoubleType = MkKnownIdent 39 "DoubleType" Upper
+knownIdent KEQ = MkKnownIdent 40 "EQ" Upper
+knownIdent KEmptyFC = MkKnownIdent 41 "EmptyFC" Upper
+knownIdent KEqOrd = MkKnownIdent 42 "EqOrd" Upper
+knownIdent KEqual = MkKnownIdent 43 "Equal" Upper
+knownIdent KErasedArg = MkKnownIdent 44 "ErasedArg" Upper
+knownIdent KExplicitArg = MkKnownIdent 45 "ExplicitArg" Upper
+knownIdent KExport = MkKnownIdent 46 "Export" Upper
+knownIdent KExternFn = MkKnownIdent 47 "ExternFn" Upper
+knownIdent KExternal = MkKnownIdent 48 "External" Upper
+knownIdent KFalse = MkKnownIdent 49 "False" Upper
+knownIdent KField = MkKnownIdent 50 "Field" Upper
+knownIdent KFirstSuccess = MkKnownIdent 51 "FirstSuccess" Upper
+knownIdent KForeignFn = MkKnownIdent 52 "ForeignFn" Upper
+knownIdent KGT = MkKnownIdent 53 "GT" Upper
+knownIdent KGlobalHint = MkKnownIdent 54 "GlobalHint" Upper
+knownIdent KHint = MkKnownIdent 55 "Hint" Upper
+knownIdent KI = MkKnownIdent 56 "I" Upper
+knownIdent KI16 = MkKnownIdent 57 "I16" Upper
+knownIdent KI32 = MkKnownIdent 58 "I32" Upper
+knownIdent KI64 = MkKnownIdent 59 "I64" Upper
+knownIdent KI8 = MkKnownIdent 60 "I8" Upper
+knownIdent KIAlternative = MkKnownIdent 61 "IAlternative" Upper
+knownIdent KIApp = MkKnownIdent 62 "IApp" Upper
+knownIdent KIAs = MkKnownIdent 63 "IAs" Upper
+knownIdent KIAutoApp = MkKnownIdent 64 "IAutoApp" Upper
+knownIdent KIBindHere = MkKnownIdent 65 "IBindHere" Upper
+knownIdent KIBindVar = MkKnownIdent 66 "IBindVar" Upper
+knownIdent KICase = MkKnownIdent 67 "ICase" Upper
+knownIdent KIClaim = MkKnownIdent 68 "IClaim" Upper
+knownIdent KIData = MkKnownIdent 69 "IData" Upper
+knownIdent KIDef = MkKnownIdent 70 "IDef" Upper
+knownIdent KIDelay = MkKnownIdent 71 "IDelay" Upper
+knownIdent KIDelayed = MkKnownIdent 72 "IDelayed" Upper
+knownIdent KIForce = MkKnownIdent 73 "IForce" Upper
+knownIdent KIHole = MkKnownIdent 74 "IHole" Upper
+knownIdent KILam = MkKnownIdent 75 "ILam" Upper
+knownIdent KILet = MkKnownIdent 76 "ILet" Upper
+knownIdent KILocal = MkKnownIdent 77 "ILocal" Upper
+knownIdent KILog = MkKnownIdent 78 "ILog" Upper
+knownIdent KIMustUnify = MkKnownIdent 79 "IMustUnify" Upper
+knownIdent KINamedApp = MkKnownIdent 80 "INamedApp" Upper
+knownIdent KINamespace = MkKnownIdent 81 "INamespace" Upper
+knownIdent KIParameters = MkKnownIdent 82 "IParameters" Upper
+knownIdent KIPi = MkKnownIdent 83 "IPi" Upper
+knownIdent KIPrimVal = MkKnownIdent 84 "IPrimVal" Upper
+knownIdent KIQuote = MkKnownIdent 85 "IQuote" Upper
+knownIdent KIQuoteDecl = MkKnownIdent 86 "IQuoteDecl" Upper
+knownIdent KIQuoteName = MkKnownIdent 87 "IQuoteName" Upper
+knownIdent KIRecord = MkKnownIdent 88 "IRecord" Upper
+knownIdent KIRewrite = MkKnownIdent 89 "IRewrite" Upper
+knownIdent KISearch = MkKnownIdent 90 "ISearch" Upper
+knownIdent KISetField = MkKnownIdent 91 "ISetField" Upper
+knownIdent KISetFieldApp = MkKnownIdent 92 "ISetFieldApp" Upper
+knownIdent KITransform = MkKnownIdent 93 "ITransform" Upper
+knownIdent KIType = MkKnownIdent 94 "IType" Upper
+knownIdent KIUpdate = MkKnownIdent 95 "IUpdate" Upper
+knownIdent KIVar = MkKnownIdent 96 "IVar" Upper
+knownIdent KIWithApp = MkKnownIdent 97 "IWithApp" Upper
+knownIdent KIWithUnambigNames = MkKnownIdent 98 "IWithUnambigNames" Upper
+knownIdent KImplicit = MkKnownIdent 99 "Implicit" Upper
+knownIdent KImplicitArg = MkKnownIdent 100 "ImplicitArg" Upper
+knownIdent KImpossibleClause = MkKnownIdent 101 "ImpossibleClause" Upper
+knownIdent KInline = MkKnownIdent 102 "Inline" Upper
+knownIdent KInt16Type = MkKnownIdent 103 "Int16Type" Upper
+knownIdent KInt32Type = MkKnownIdent 104 "Int32Type" Upper
+knownIdent KInt64Type = MkKnownIdent 105 "Int64Type" Upper
+knownIdent KInt8Type = MkKnownIdent 106 "Int8Type" Upper
+knownIdent KIntType = MkKnownIdent 107 "IntType" Upper
+knownIdent KIntegerToNatural = MkKnownIdent 108 "IntegerToNatural" Upper
+knownIdent KIntegerType = MkKnownIdent 109 "IntegerType" Upper
+knownIdent KInteractive = MkKnownIdent 110 "Interactive" Upper
+knownIdent KInvertible = MkKnownIdent 111 "Invertible" Upper
+knownIdent KJust = MkKnownIdent 112 "Just" Upper
+knownIdent KLInf = MkKnownIdent 113 "LInf" Upper
+knownIdent KLLazy = MkKnownIdent 114 "LLazy" Upper
+knownIdent KLT = MkKnownIdent 115 "LT" Upper
+knownIdent KLUnknown = MkKnownIdent 116 "LUnknown" Upper
+knownIdent KLanguage = MkKnownIdent 117 "Language" Upper
+knownIdent KLin = MkKnownIdent 118 "Lin" Upper
+knownIdent KList = MkKnownIdent 119 "List" Upper
+knownIdent KList1 = MkKnownIdent 120 "List1" Upper
+knownIdent KM0 = MkKnownIdent 121 "M0" Upper
+knownIdent KM1 = MkKnownIdent 122 "M1" Upper
+knownIdent KMN = MkKnownIdent 123 "MN" Upper
+knownIdent KMW = MkKnownIdent 124 "MW" Upper
+knownIdent KMain = MkKnownIdent 125 "Main" Upper
+knownIdent KMkDPair = MkKnownIdent 126 "MkDPair" Upper
+knownIdent KMkData = MkKnownIdent 127 "MkData" Upper
+knownIdent KMkFC = MkKnownIdent 128 "MkFC" Upper
+knownIdent KMkFCVal = MkKnownIdent 129 "MkFCVal" Upper
+knownIdent KMkIClaimData = MkKnownIdent 130 "MkIClaimData" Upper
+knownIdent KMkIField = MkKnownIdent 131 "MkIField" Upper
+knownIdent KMkLater = MkKnownIdent 132 "MkLater" Upper
+knownIdent KMkMI = MkKnownIdent 133 "MkMI" Upper
+knownIdent KMkNS = MkKnownIdent 134 "MkNS" Upper
+knownIdent KMkPair = MkKnownIdent 135 "MkPair" Upper
+knownIdent KMkRecord = MkKnownIdent 136 "MkRecord" Upper
+knownIdent KMkTy = MkKnownIdent 137 "MkTy" Upper
+knownIdent KMkUnit = MkKnownIdent 138 "MkUnit" Upper
+knownIdent KNONE = MkKnownIdent 139 "NONE" Upper
+knownIdent KNS = MkKnownIdent 140 "NS" Upper
+knownIdent KName = MkKnownIdent 141 "Name" Upper
+knownIdent KNat = MkKnownIdent 142 "Nat" Upper
+knownIdent KNaturalToInteger = MkKnownIdent 143 "NaturalToInteger" Upper
+knownIdent KNested = MkKnownIdent 144 "Nested" Upper
+knownIdent KNil = MkKnownIdent 145 "Nil" Upper
+knownIdent KNoHints = MkKnownIdent 146 "NoHints" Upper
+knownIdent KNoInline = MkKnownIdent 147 "NoInline" Upper
+knownIdent KNoNewtype = MkKnownIdent 148 "NoNewtype" Upper
+knownIdent KNonLinearVar = MkKnownIdent 149 "NonLinearVar" Upper
+knownIdent KNotConstructor = MkKnownIdent 150 "NotConstructor" Upper
+knownIdent KNothing = MkKnownIdent 151 "Nothing" Upper
+knownIdent KPATTERN = MkKnownIdent 152 "PATTERN" Upper
+knownIdent KPI = MkKnownIdent 153 "PI" Upper
+knownIdent KPair = MkKnownIdent 154 "Pair" Upper
+knownIdent KPartialOK = MkKnownIdent 155 "PartialOK" Upper
+knownIdent KPatClause = MkKnownIdent 156 "PatClause" Upper
+knownIdent KPhysicalIdrSrc = MkKnownIdent 157 "PhysicalIdrSrc" Upper
+knownIdent KPhysicalPkgSrc = MkKnownIdent 158 "PhysicalPkgSrc" Upper
+knownIdent KPrT = MkKnownIdent 159 "PrT" Upper
+knownIdent KPrelude = MkKnownIdent 160 "Prelude" Upper
+knownIdent KPrimIO = MkKnownIdent 161 "PrimIO" Upper
+knownIdent KPrivate = MkKnownIdent 162 "Private" Upper
+knownIdent KPublic = MkKnownIdent 163 "Public" Upper
+knownIdent KRefl = MkKnownIdent 164 "Refl" Upper
+knownIdent KReflection = MkKnownIdent 165 "Reflection" Upper
+knownIdent KS = MkKnownIdent 166 "S" Upper
+knownIdent KSearchBy = MkKnownIdent 167 "SearchBy" Upper
+knownIdent KSpecArgs = MkKnownIdent 168 "SpecArgs" Upper
+knownIdent KSpecifiedValue = MkKnownIdent 169 "SpecifiedValue" Upper
+knownIdent KStr = MkKnownIdent 170 "Str" Upper
+knownIdent KStringType = MkKnownIdent 171 "StringType" Upper
+knownIdent KSyntactic = MkKnownIdent 172 "Syntactic" Upper
+knownIdent KTCInline = MkKnownIdent 173 "TCInline" Upper
+knownIdent KTT = MkKnownIdent 174 "TT" Upper
+knownIdent KTTImp = MkKnownIdent 175 "TTImp" Upper
+knownIdent KTotal = MkKnownIdent 176 "Total" Upper
+knownIdent KTotality = MkKnownIdent 177 "Totality" Upper
+knownIdent KTrue = MkKnownIdent 178 "True" Upper
+knownIdent KType = MkKnownIdent 179 "Type" Upper
+knownIdent KTypes = MkKnownIdent 180 "Types" Upper
+knownIdent KUN = MkKnownIdent 181 "UN" Upper
+knownIdent KUnderAppliedCon = MkKnownIdent 182 "UnderAppliedCon" Upper
+knownIdent KUnderscore = MkKnownIdent 183 "Underscore" Upper
+knownIdent KUnique = MkKnownIdent 184 "Unique" Upper
+knownIdent KUniqueDefault = MkKnownIdent 185 "UniqueDefault" Upper
+knownIdent KUniqueSearch = MkKnownIdent 186 "UniqueSearch" Upper
+knownIdent KUnit = MkKnownIdent 187 "Unit" Upper
+knownIdent KUnsafe = MkKnownIdent 188 "Unsafe" Upper
+knownIdent KUseLeft = MkKnownIdent 189 "UseLeft" Upper
+knownIdent KUseRight = MkKnownIdent 190 "UseRight" Upper
+knownIdent KUserDotted = MkKnownIdent 191 "UserDotted" Upper
+knownIdent KVarApplied = MkKnownIdent 192 "VarApplied" Upper
+knownIdent KVirtual = MkKnownIdent 193 "Virtual" Upper
+knownIdent KWithBlock = MkKnownIdent 194 "WithBlock" Upper
+knownIdent KWithClause = MkKnownIdent 195 "WithClause" Upper
+knownIdent KWorldType = MkKnownIdent 196 "WorldType" Upper
+knownIdent KWorldVal = MkKnownIdent 197 "WorldVal" Upper
+knownIdent KZ = MkKnownIdent 198 "Z" Upper
+knownIdent KForeign = MkKnownIdent 199 "[foreign]" Other
+knownIdent K_ = MkKnownIdent 200 "_" Other
+knownIdent K__ = MkKnownIdent 201 "__" Other
+knownIdent K__con = MkKnownIdent 202 "__con" Other
+knownIdent K__infixTupleSection = MkKnownIdent 203 "__infixTupleSection" Other
+knownIdent K__leftTupleSection = MkKnownIdent 204 "__leftTupleSection" Other
+knownIdent K_cn = MkKnownIdent 205 "_cn" Other
+knownIdent Ka = MkKnownIdent 206 "a" Lower
+knownIdent Kb = MkKnownIdent 207 "b" Lower
+knownIdent KaltTy = MkKnownIdent 208 "altTy" Lower
+knownIdent Karg = MkKnownIdent 209 "arg" Lower
+knownIdent KargTy = MkKnownIdent 210 "argTy" Lower
+knownIdent Kassert_smaller = MkKnownIdent 211 "assert_smaller" Lower
+knownIdent Kassert_total = MkKnownIdent 212 "assert_total" Lower
+knownIdent Kbind = MkKnownIdent 213 "bind" Lower
+knownIdent KcompareNat = MkKnownIdent 214 "compareNat" Lower
+knownIdent KconArg = MkKnownIdent 215 "conArg" Lower
+knownIdent Kconcat = MkKnownIdent 216 "concat" Lower
+knownIdent Kconstraint = MkKnownIdent 217 "constraint" Lower
+knownIdent Kconv = MkKnownIdent 218 "conv" Lower
+knownIdent KdefArg = MkKnownIdent 219 "defArg" Lower
+knownIdent KdelayTy = MkKnownIdent 220 "delayTy" Lower
+knownIdent Kdelayed = MkKnownIdent 221 "delayed" Lower
+knownIdent KdivNatNZ = MkKnownIdent 222 "divNatNZ" Lower
+knownIdent KdotTm = MkKnownIdent 223 "dotTm" Lower
+knownIdent KequalNat = MkKnownIdent 224 "equalNat" Lower
+knownIdent Kgt = MkKnownIdent 225 "gt" Lower
+knownIdent Kgte = MkKnownIdent 226 "gte" Lower
+knownIdent Kguard = MkKnownIdent 227 "guard" Lower
+knownIdent Ki_con = MkKnownIdent 228 "i_con" Lower
+knownIdent Kimp = MkKnownIdent 229 "imp" Lower
+knownIdent KimpArg = MkKnownIdent 230 "impArg" Lower
+knownIdent Kimplicit_type = MkKnownIdent 231 "implicit_type" Lower
+knownIdent KintegerToNat = MkKnownIdent 232 "integerToNat" Lower
+knownIdent Kinterpolate = MkKnownIdent 233 "interpolate" Lower
+knownIdent Klamc = MkKnownIdent 234 "lamc" Lower
+knownIdent Klcase = MkKnownIdent 235 "lcase" Lower
+knownIdent Klt = MkKnownIdent 236 "lt" Lower
+knownIdent Klte = MkKnownIdent 237 "lte" Lower
+knownIdent Km = MkKnownIdent 238 "m" Lower
+knownIdent Kminus = MkKnownIdent 239 "minus" Lower
+knownIdent KmodNatNZ = MkKnownIdent 240 "modNatNZ" Lower
+knownIdent Kmsg = MkKnownIdent 241 "msg" Lower
+knownIdent Kmult = MkKnownIdent 242 "mult" Lower
+knownIdent KnatToInteger = MkKnownIdent 243 "natToInteger" Lower
+knownIdent Knegate = MkKnownIdent 244 "negate" Lower
+knownIdent KpaRoot = MkKnownIdent 245 "paRoot" Lower
+knownIdent KpairFst = MkKnownIdent 246 "pairFst" Lower
+knownIdent KpairSnd = MkKnownIdent 247 "pairSnd" Lower
+knownIdent KparamBlock = MkKnownIdent 248 "paramBlock" Lower
+knownIdent Kplus = MkKnownIdent 249 "plus" Lower
+knownIdent Kpostpone = MkKnownIdent 250 "postpone" Lower
+knownIdent Kpower = MkKnownIdent 251 "power" Lower
+knownIdent Kprim__integerToNat = MkKnownIdent 252 "prim__integerToNat" Lower
+knownIdent Kpure = MkKnownIdent 253 "pure" Lower
+knownIdent Kq = MkKnownIdent 254 "q" Lower
+knownIdent Kqv = MkKnownIdent 255 "qv" Lower
+knownIdent KrangeFrom = MkKnownIdent 256 "rangeFrom" Lower
+knownIdent KrangeFromThen = MkKnownIdent 257 "rangeFromThen" Lower
+knownIdent KrangeFromThenTo = MkKnownIdent 258 "rangeFromThenTo" Lower
+knownIdent KrangeFromTo = MkKnownIdent 259 "rangeFromTo" Lower
+knownIdent Krec = MkKnownIdent 260 "rec" Lower
+knownIdent KretTy = MkKnownIdent 261 "retTy" Lower
+knownIdent Krwarg = MkKnownIdent 262 "rwarg" Lower
+knownIdent Ksa = MkKnownIdent 263 "sa" Lower
+knownIdent Kscr = MkKnownIdent 264 "scr" Lower
+knownIdent Ksearch = MkKnownIdent 265 "search" Lower
+knownIdent KsearchTy = MkKnownIdent 266 "searchTy" Lower
+knownIdent Kt = MkKnownIdent 267 "t" Lower
+knownIdent Ktmp = MkKnownIdent 268 "tmp" Lower
+knownIdent Ktop = MkKnownIdent 269 "top" Lower
+knownIdent Ku = MkKnownIdent 270 "u" Lower
+knownIdent Kwarg = MkKnownIdent 271 "warg" Lower
+knownIdent Kx = MkKnownIdent 272 "x" Lower
+knownIdent KHeteroEq = MkKnownIdent 273 "~=~" Operator
+knownIdent KInt = MkKnownIdent 274 "Int" Upper
+knownIdent KInt8 = MkKnownIdent 275 "Int8" Upper
+knownIdent KInt16 = MkKnownIdent 276 "Int16" Upper
+knownIdent KInt32 = MkKnownIdent 277 "Int32" Upper
+knownIdent KInt64 = MkKnownIdent 278 "Int64" Upper
+knownIdent KInteger = MkKnownIdent 279 "Integer" Upper
+knownIdent KBits8 = MkKnownIdent 280 "Bits8" Upper
+knownIdent KBits16 = MkKnownIdent 281 "Bits16" Upper
+knownIdent KBits32 = MkKnownIdent 282 "Bits32" Upper
+knownIdent KBits64 = MkKnownIdent 283 "Bits64" Upper
+knownIdent KString = MkKnownIdent 284 "String" Upper
+knownIdent KChar = MkKnownIdent 285 "Char" Upper
+knownIdent KDouble = MkKnownIdent 286 "Double" Upper
+knownIdent Ke = MkKnownIdent 287 "e" Lower
+knownIdent Kcov = MkKnownIdent 288 "cov" Lower
+knownIdent KPercentWorld = MkKnownIdent 289 "%World" Operator
+knownIdent KfromInteger = MkKnownIdent 290 "fromInteger" Lower
+knownIdent KfromDouble = MkKnownIdent 291 "fromDouble" Lower
+knownIdent KDot = MkKnownIdent 292 "." Operator
+knownIdent KLazy = MkKnownIdent 293 "Lazy" Upper
+knownIdent KInf = MkKnownIdent 294 "Inf" Upper
+knownIdent KDelay = MkKnownIdent 295 "Delay" Upper
+knownIdent KForce = MkKnownIdent 296 "Force" Upper
+knownIdent KNatural = MkKnownIdent 297 "Natural" Upper
+knownIdent KElabReflection = MkKnownIdent 298 "ElabReflection" Upper
+knownIdent Kas = MkKnownIdent 299 "as" Lower
+knownIdent Kdo = MkKnownIdent 300 "do" Lower
+knownIdent Kconstructor = MkKnownIdent 301 "constructor" Lower
+knownIdent Kexternal = MkKnownIdent 302 "external" Lower
+knownIdent KnoHints = MkKnownIdent 303 "noHints" Lower
+knownIdent KnoNewtype = MkKnownIdent 304 "noNewtype" Lower
+knownIdent KuniqueSearch = MkKnownIdent 305 "uniqueSearch" Lower
+knownIdent Kon = MkKnownIdent 306 "on" Lower
+knownIdent Koff = MkKnownIdent 307 "off" Lower
+knownIdent Kinfixl = MkKnownIdent 308 "infixl" Lower
+knownIdent Kinfixr = MkKnownIdent 309 "infixr" Lower
+knownIdent Kinfix = MkKnownIdent 310 "infix" Lower
+knownIdent Kprefix = MkKnownIdent 311 "prefix" Lower
+knownIdent KMacro = MkKnownIdent 312 "Macro" Upper
+knownIdent KElab = MkKnownIdent 313 "Elab" Upper
+knownIdent KScriptTy = MkKnownIdent 314 "scriptTy" Lower
+knownIdent KElabScript = MkKnownIdent 315 "[elaborator script]" Other
+knownIdent KElabPure = MkKnownIdent 316 "Pure" Upper
+knownIdent KElabBind = MkKnownIdent 317 "Bind" Upper
+knownIdent KElabAp = MkKnownIdent 318 "Ap" Upper
+knownIdent KElabMap = MkKnownIdent 319 "Map" Upper
+knownIdent KElabQuote = MkKnownIdent 320 "Quote" Upper
+knownIdent KElabCheck = MkKnownIdent 321 "Check" Upper
+knownIdent KElabFail = MkKnownIdent 322 "Fail" Upper
+knownIdent KElabGetFC = MkKnownIdent 323 "GetFC" Upper
+knownIdent KElabTry = MkKnownIdent 324 "Try" Upper
 
 ||| The identifier's id in every session's table.
 public export
@@ -756,7 +740,7 @@ spelling k = let MkKnownIdent _ s _ = knownIdent k in s
 
 ||| Every Known at its position, the table `fromOrdinal` reads.
 public export
-fromOrdinalTable : Vector 333 Known
+fromOrdinalTable : Vector 325 Known
 fromOrdinalTable = fromList
   [ KDollar
   , KMinus
@@ -783,9 +767,7 @@ fromOrdinalTable = fromList
   , KBits64Type
   , KBits8Type
   , KBool
-  , KBound
   , KBuiltin
-  , KBuiltinNatural
   , KCOVERAGE
   , KCaseBlock
   , KCh
@@ -794,7 +776,6 @@ fromOrdinalTable = fromList
   , KDN
   , KDPair
   , KData
-  , KDataCon
   , KDb
   , KDecl
   , KDefImplicit
@@ -814,7 +795,6 @@ fromOrdinalTable = fromList
   , KField
   , KFirstSuccess
   , KForeignFn
-  , KFunc
   , KGT
   , KGlobalHint
   , KHint
@@ -835,7 +815,6 @@ fromOrdinalTable = fromList
   , KIDef
   , KIDelay
   , KIDelayed
-  , KIFail
   , KIForce
   , KIHole
   , KILam
@@ -845,7 +824,6 @@ fromOrdinalTable = fromList
   , KIMustUnify
   , KINamedApp
   , KINamespace
-  , KIO
   , KIParameters
   , KIPi
   , KIPrimVal
@@ -943,7 +921,6 @@ fromOrdinalTable = fromList
   , KTotal
   , KTotality
   , KTrue
-  , KTyCon
   , KType
   , KTypes
   , KUN
@@ -953,7 +930,6 @@ fromOrdinalTable = fromList
   , KUniqueDefault
   , KUniqueSearch
   , KUnit
-  , KUnknownDot
   , KUnsafe
   , KUseLeft
   , KUseRight
@@ -1096,9 +1072,9 @@ fromOrdinalTable = fromList
 ||| The known identifier at an id, if the id is one.
 public export
 fromOrdinal : Int -> Maybe Known
-fromOrdinal i = if i < 0 then Nothing else (\f => fromOrdinalTable !! [<f]) <$> checkIndex 333 (integerToNat (cast i))
+fromOrdinal i = if i < 0 then Nothing else (\f => fromOrdinalTable !! [<f]) <$> checkIndex 325 (integerToNat (cast i))
 
 ||| The first id a text the vocabulary does not spell gets.
 public export
 knownCount : Int
-knownCount = 333
+knownCount = 325

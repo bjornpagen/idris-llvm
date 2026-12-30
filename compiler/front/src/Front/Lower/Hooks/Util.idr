@@ -32,8 +32,8 @@ import Front.Lower.Types
 import Libraries.Data.List.SizeOf
 import UOp.Arena
 import UOp.Bits
+import UOp.Literal
 import UOp.Op
-import UOp.Typed
 import UOp.Types
 
 %default covering

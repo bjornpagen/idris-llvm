@@ -1,3 +1,4 @@
+-- expect-stdout: 1406\n
 module Main
 
 import Prelude

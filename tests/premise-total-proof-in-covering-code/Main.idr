@@ -1,3 +1,6 @@
+-- case: 0	0\n	0\n
+-- case: 1000	1000\n	1498500\n
+-- case: 4	4\n	18\n
 module Main
 
 -- A loop the termination checker does not prove ends (it counts up),

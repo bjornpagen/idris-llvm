@@ -17,7 +17,7 @@ import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Layout
 import UOp.Pass.STTables
-import UOp.Typed
+import UOp.Literal
 import UOp.Types
 
 %hide Prelude.(>>)
@@ -132,16 +132,64 @@ builtinMemory s with (canEliminate s.effects) proof ok
   _ | True  = Element s.mem (Right (canEliminateOnlyPure s.effects ok, Refl))
 
 -- Check every physical argument before projecting any slice payload.
-rustArgList : EmitCtx s -> List Ty -> List LlvmVal -> ST s (Maybe (List (LlvmTy, LlvmVal)))
+-- Only `RustRawSlice` (BorrowedSlice/Receipt) skips the 16B `Buffer` cell header;
+-- `RustBufferCell` (R2I v6 tag 21) passes the `Buffer` cell pointer directly.
+rustArgList : EmitCtx s -> List (Ty, RustExtension) -> List LlvmVal -> ST s (Maybe (List (LlvmTy, LlvmVal)))
 rustArgList _ [] [] = pure (Just [])
-rustArgList ctx (t :: ts) (v :: vs) = do
+rustArgList ctx ((t, ext) :: ts) (v :: vs) = do
   Right expectTy <- pure (llvmTyChecked ctx.mod t)
     | Left err => recordError ctx.mod err >> pure Nothing
   let True = expectTy == v.ty | False => pure Nothing
   Just args <- rustArgList ctx ts vs | Nothing => pure Nothing
-  arg <- ifST (t == TBuffer) (gep8 ctx v (arrayHeaderBytes TBuffer)) (pure v)
+  arg <- ifST (t == TBuffer && ext == RustRawSlice) (gep8 ctx v (arrayHeaderBytes TBuffer)) (pure v)
   pure (Just ((expectTy, arg) :: args))
 rustArgList _ _ _ = pure Nothing
+
+-- Inline 0-tagged 2x TBig fast paths (`#252`): small signed 63-bit ints have
+-- LSB 0 (`v << 1`); heap cells have LSB 1 (`ptr | 1`). Overflow or heap inputs
+-- branch to the corresponding `#[cold]` `@idris_rt_*_slow` fallback.
+callBigSlow : EmitCtx s -> String -> List LlvmVal -> ST s LlvmVal
+callBigSlow ctx sym args =
+  declRtFull ctx.mod sym lI64 "" (map (\_ => (lI64, "")) args) MemWrite False True ""
+    >>= \fn => emitRuntime ctx fn args
+
+emitBigGate : EmitCtx s -> (tag, slowSym : String) -> List LlvmVal -> ST s LlvmVal -> ST s LlvmVal
+emitBigGate ctx tag slowSym args fast = do
+  bits <- case args of
+            [a, b] => emitBinOp ctx "or" a b
+            [a]    => pure a
+            _      => pure (ci64 1)
+  low <- emitBinOp ctx "and" bits (ci64 1)
+  small <- emitICmp ctx "eq" low (ci64 0)
+  emitIfElseValue ctx small ("big." ++ tag) fast (callBigSlow ctx slowSym args)
+
+emitBigOvfFast : EmitCtx s -> (ovfOp, slowSym : String) -> List LlvmVal -> LlvmVal -> LlvmVal -> ST s LlvmVal
+emitBigOvfFast ctx ovfOp slowSym slowArgs a b =
+  emitBigGate ctx ovfOp slowSym slowArgs $ do
+    lhs <- ifST (ovfOp == "smul") (emitBinOpFlags ctx "ashr" "exact" a (ci64 1)) (pure a)
+    pair <- emitIntrinsicCall ctx (IntrOvfI64 ovfOp) [lhs, b]
+    res  <- emitExtractValue ctx pair 0 lI64
+    ovf  <- emitExtractValue ctx pair 1 lI1
+    emitIfElseValue ctx ovf ("big." ++ ovfOp ++ ".ovf") (callBigSlow ctx slowSym slowArgs) (pure res)
+
+tryEmitBigFast : EmitCtx s -> String -> List LlvmVal -> ST s (Maybe LlvmVal)
+tryEmitBigFast ctx sym srcs = case (sym, srcs) of
+  ("idris_rt_big_add", [a, b]) => Just <$> emitBigOvfFast ctx "sadd" "idris_rt_big_add_slow" [a, b] a b
+  ("idris_rt_big_sub", [a, b]) => Just <$> emitBigOvfFast ctx "ssub" "idris_rt_big_sub_slow" [a, b] a b
+  ("idris_rt_big_mul", [a, b]) => Just <$> emitBigOvfFast ctx "smul" "idris_rt_big_mul_slow" [a, b] a b
+  ("idris_rt_big_and", [a, b]) => Just <$> emitBigGate ctx "and" "idris_rt_big_and_slow" [a, b] (emitBinOp ctx "and" a b)
+  ("idris_rt_big_or",  [a, b]) => Just <$> emitBigGate ctx "or"  "idris_rt_big_or_slow"  [a, b] (emitBinOp ctx "or"  a b)
+  ("idris_rt_big_xor", [a, b]) => Just <$> emitBigGate ctx "xor" "idris_rt_big_xor_slow" [a, b] (emitBinOp ctx "xor" a b)
+  ("idris_rt_big_neg", [a]) => Just <$> emitBigOvfFast ctx "ssub" "idris_rt_big_neg_slow" [a] (ci64 0) a
+  ("idris_rt_big_pred", [a]) => Just <$> emitBigGate ctx "pred" "idris_rt_big_pred_slow" [a] (do
+    pos <- emitICmp ctx "sgt" a (ci64 0)
+    dec <- emitBinOp ctx "sub" a (ci64 2)
+    emitSelect ctx pos dec (ci64 0))
+  ("idris_rt_nat_from_big", [a]) => Just <$> emitBigGate ctx "nfb" "idris_rt_nat_from_big_slow" [a]
+    (emitIntrinsicCall ctx (IntrMath "smax" 2 lI64) [a, ci64 0])
+  ("idris_rt_big_to_int", [a]) => Just <$> emitBigGate ctx "ti" "idris_rt_big_to_int_slow" [a]
+    (emitBinOpFlags ctx "ashr" "exact" a (ci64 1))
+  _ => pure Nothing
 
 export
 emitRust : FnCtx s -> UOpNode -> String -> List LlvmVal -> ST s LlvmVal
@@ -154,8 +202,12 @@ emitRust fc nd key srcs = do
     resolve argTys with (parseRustCall fc.emit.mod.opts.rustImports key argTys nd.ty) proof checked
       _ | Left err = failEmitVal fc.emit (ErrTypeMismatch nd.nodeId (TCRExternal err))
       _ | Right leaf = do
-        Just args <- rustArgList fc.emit argTys srcs | Nothing => failEmitVal fc.emit (malformed nd)
-        emitProvider fc.emit key argTys nd.ty leaf checked args
+        fast <- tryEmitBigFast fc.emit leaf.symbol srcs
+        case fast of
+          Just v  => pure v
+          Nothing => do
+            Just args <- rustArgList fc.emit (rustParams leaf) srcs | Nothing => failEmitVal fc.emit (malformed nd)
+            emitProvider fc.emit key argTys nd.ty leaf checked args
 
 public export
 emitExtCall : EmitCtx s -> UOpNode -> BuiltinSym -> List LlvmVal -> ST s LlvmVal

@@ -1,3 +1,5 @@
+-- stdin: 7\n
+-- expect-stdout: t0:7.\nt1:7.\nt2:7.\nt3:7.\nt4:7.\nt5:7.\nt6:7.\nt7:7.\nt8:7.\nt9:7.\nt10:7.\nt11:7.\nt12:7.\nt13:7.\nt14:7.\nt15:7.\nt16:7.\nt17:7.\nt18:7.\nt19:7.\nt20:7.\nt21:7.\nt22:7.\nt23:7.\nt0:7..\nt1:7..\nt2:7..\nt3:7..\n
 -- Twenty-four types, each with an implementation of Nm, and one
 -- implementation with a leading constraint, Nm a => Nm (List a),
 -- dispatched from main at a list of each type and at a list of lists of

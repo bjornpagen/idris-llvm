@@ -1,0 +1,6 @@
+name	stdin	stdout
+equal	3\n3\n	True\nTrue\n
+extremes	-9223372036854775808\n9223372036854775807\n	False\nFalse\n
+leading-zero	3\n03\n	True\nFalse\n
+negative	-1\n-1\n	True\nTrue\n
+unequal	3\n4\n	False\nFalse\n

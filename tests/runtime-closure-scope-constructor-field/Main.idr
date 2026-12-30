@@ -1,3 +1,6 @@
+-- case: b	b\n	b\n
+-- case: empty	\n	\n
+-- case: two-words	a b\n	a b\n
 module Main
 
 import Prelude

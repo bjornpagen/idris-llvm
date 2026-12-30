@@ -1,3 +1,6 @@
+-- case: no-input		one\nzero\nzero\n
+-- case: one	1	one\nzero\none\n
+-- case: zero	0	one\nzero\nzero\n
 module Main
 
 -- An indexed data type at runtime: its index is compile-time information,

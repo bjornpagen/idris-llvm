@@ -1,3 +1,4 @@
+-- expect-stdout: n=7\n\nb\n1\n0\n
 module Main
 
 -- Pattern-matching lambdas, and a lambda over a case, checked at a Lazy

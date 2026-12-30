@@ -1,3 +1,5 @@
+-- stdin: abc\n
+-- expect-stdout: True\n
 module Main
 
 import Data.List

@@ -1,3 +1,5 @@
+-- case: a	a\n	1\n
+-- case: b	b\n	2\n
 module Main
 
 -- A call whose result's index is a function of the indices it is given:

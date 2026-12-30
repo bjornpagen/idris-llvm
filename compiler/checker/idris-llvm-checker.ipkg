@@ -130,7 +130,6 @@ modules =
     Parser.Rule.Source,
     Parser.Source,
     Parser.Support.Escaping,
-    Parser.Unlit,
     Parser.Warning,
     TTImp.BindImplicits,
     TTImp.Elab,

@@ -1,3 +1,4 @@
+-- expect-stdout: plain\n\nhello, world\nworldworld\nnested <world> and empty  end\nescapes tab\there \\{not interpolated}\nred, green and blue\nblue\nmoss (green)\nswatch: brick world (red)\nvoid kept out!\neither\n[red][blue][green]\n
 module Main
 
 -- Every run-time export of Prelude.Interpolation (String, Void, declared, MkInterpolation).

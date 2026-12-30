@@ -1,3 +1,5 @@
+-- stdin: 3\n
+-- expect-stdout: g\n30.30.\n31+30\n31,32\n
 module Main
 
 -- A linear array read through a frozen handle and given back as unshared

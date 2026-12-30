@@ -87,7 +87,7 @@ impl Integer<'_> {
         let big = self.big();
         unsafe {
             let value = idris_rt_big_to_double(big);
-            memory::free_cell(big as *mut u8);
+            if !is_small(big) { memory::free_cell(big_ptr(big).cast()); }
             value
         }
     }

@@ -1,3 +1,6 @@
+-- case: empty	\n	False\nFalse\n
+-- case: minus	-5\n	True\nTrue\n
+-- case: plain	5\n	False\nFalse\n
 module Main
 
 import Prelude

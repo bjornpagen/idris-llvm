@@ -1,3 +1,5 @@
+-- case: empty-line	\n	2\n
+-- case: three-letters	abc\n	5\n
 module Main
 
 -- A constructor's erased binder named only in a field's type, at a

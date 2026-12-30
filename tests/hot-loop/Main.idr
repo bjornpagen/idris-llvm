@@ -1,3 +1,7 @@
+-- case: 7	7\n	1512747498\n
+-- case: byte-01	\x01	504503\n
+-- case: byte-ff	\xff	32513647498\n
+-- case: nul	\0	0\n
 module Main
 
 -- Every iteration of `loop` builds two lists and hands them to `walk`,

@@ -12,7 +12,6 @@ import UOp.Arena
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
-import UOp.Typed
 import UOp.Types
 import UOp.Pass.Destination
 import UOp.Pass.Graph

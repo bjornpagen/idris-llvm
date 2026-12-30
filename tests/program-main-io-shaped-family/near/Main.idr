@@ -1,3 +1,4 @@
+-- expect-stdout: hi\n
 module Main
 
 -- The refused program with main an IO that runs MyIO's action: MyIO is a

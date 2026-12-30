@@ -1,3 +1,4 @@
+-- expect-stdout: 48\n
 module Main
 
 -- Sixteen doublings of a variable, `2 * (2 * ... n)` (as `capacity (S d) =

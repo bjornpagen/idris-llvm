@@ -1,3 +1,6 @@
+-- case: negative	-3\n	[-3, -3, -3, -3, -3, -3, -3, -3, -3, -3, -3, -3]\n[-3, -3, -3, -3, -3, -3, -3, -3, -3, -3, -3, -3]\n
+-- case: seven	7\n	[7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]\n[7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]\n
+-- case: zero	0\n	[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]\n[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]\n
 module Main
 
 -- A tail call whose result has two dynamic axes in its callee's type,

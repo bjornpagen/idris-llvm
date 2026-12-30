@@ -38,7 +38,7 @@ pub(crate) unsafe extern "C" fn release(block: *mut u8) { unsafe { release_on(cu
 #[inline]
 unsafe fn release_on(local: *mut Local, block: *mut u8) { unsafe { heap::idris_sn_dealloc((*local).allocator, block) } }
 
-pub(crate) unsafe fn reallocate(block: *mut u8, size: usize) -> *mut u8 {
+unsafe fn reallocate(block: *mut u8, size: usize) -> *mut u8 {
     unsafe {
         let held = heap::idris_sn_size(block);
         if class_size(size) == held { return block; }
@@ -57,11 +57,24 @@ pub(super) mod cache {
 
     const BINS: usize = 16;
 
-    #[inline(always)]
-    pub(super) const fn capacity_for(index: usize) -> u32 { if index <= 7 { 16_384 } else { 8_192 } }
-
     #[derive(Clone, Copy)]
-    pub(in crate::memory) struct Bin { head: *mut u8, pub(super) count: u32 }
+    pub(in crate::memory) struct Bin { head: *mut u8, count: u32 }
+
+    impl Bin {
+        #[inline(always)]
+        unsafe fn push(&mut self, cell: *mut u8) {
+            unsafe { cell.cast::<*mut u8>().write(self.head); }
+            self.head = cell;
+            self.count += 1;
+        }
+        #[inline(always)]
+        unsafe fn pop(&mut self) -> *mut u8 {
+            let head = self.head;
+            self.head = unsafe { head.cast::<*mut u8>().read() };
+            self.count -= 1;
+            head
+        }
+    }
 
     pub(in crate::memory) type Bins = [Bin; BINS];
     pub(in crate::memory) const EMPTY: Bins = [Bin { head: ptr::null_mut(), count: 0 }; BINS];
@@ -69,78 +82,54 @@ pub(super) mod cache {
     #[inline(always)]
     unsafe fn bin(local: *mut Local, size: usize) -> Option<(*mut Bin, u32)> {
         let index = size.wrapping_sub(1) / size_of::<usize>();
-        (index < BINS).then(|| (unsafe { (&raw mut (*local).bins).cast::<Bin>().add(index) }, capacity_for(index)))
+        (index < BINS).then(|| (
+            unsafe { (&raw mut (*local).bins).cast::<Bin>().add(index) },
+            if index <= 7 { 16_384 } else { 8_192 },
+        ))
     }
 
     #[inline(always)]
     pub(super) unsafe fn pop(local: *mut Local, size: usize) -> *mut u8 {
         unsafe {
-            if let Some((bin, _)) = bin(local, size) {
-                let head = (*bin).head;
-                if !head.is_null() {
-                    (*bin).head = head.cast::<*mut u8>().read();
-                    (*bin).count -= 1;
-                    return head;
-                }
+            match bin(local, size) {
+                Some((b, _)) if !(*b).head.is_null() => (*b).pop(),
+                _ => ptr::null_mut(),
             }
-            ptr::null_mut()
         }
     }
 
     #[cold]
     #[inline(never)]
     unsafe fn drain(local: *mut Local, bin: *mut Bin, keep: u32) {
-        unsafe {
-            while (*bin).count > keep {
-                let head = (*bin).head;
-                (*bin).head = head.cast::<*mut u8>().read();
-                (*bin).count -= 1;
-                release_on(local, head);
-            }
-        }
+        unsafe { while (*bin).count > keep { release_on(local, (*bin).pop()); } }
     }
 
     #[inline(always)]
     pub(in crate::memory) unsafe fn free_spine(mut cell: *mut u8, next_off: usize, size: usize) -> bool {
         let Some(local) = heap::sole() else { return false };
-        let Some((bin, cap)) = (unsafe { bin(local, size) }) else { return false };
+        let Some((b, cap)) = (unsafe { bin(local, size) }) else { return false };
         unsafe {
-            let (mut head, mut count) = ((*bin).head, (*bin).count);
+            let mut cur = *b;
             loop {
                 let next = cell.add(next_off).cast::<*mut u8>().read();
-                if count == cap {
-                    (*bin).head = head;
-                    (*bin).count = count;
-                    drain(local, bin, cap / 2);
-                    head = (*bin).head;
-                    count = (*bin).count;
+                if cur.count == cap {
+                    *b = cur;
+                    drain(local, b, cap / 2);
+                    cur = *b;
                 }
-                cell.cast::<*mut u8>().write(head);
-                head = cell;
-                count += 1;
+                cur.push(cell);
                 if !idris_rt_last_maybe_cell(next) { break; }
                 cell = next;
             }
-            (*bin).head = head;
-            (*bin).count = count;
+            *b = cur;
         }
         true
     }
 
     pub(in crate::memory) unsafe fn drain_all() {
         let local = unsafe { current() };
-        let bins = unsafe { &raw mut (*local).bins };
-        for i in 0..BINS { unsafe { drain(local, bins.cast::<Bin>().add(i), 0); } }
-    }
-
-    #[inline(always)]
-    unsafe fn stash(bin: *mut Bin, cell: *mut u8) {
-        unsafe {
-            let (head, count) = ((*bin).head, (*bin).count);
-            cell.cast::<*mut u8>().write(head);
-            (*bin).head = cell;
-            (*bin).count = count + 1;
-        }
+        let bins = unsafe { (&raw mut (*local).bins).cast::<Bin>() };
+        for i in 0..BINS { unsafe { drain(local, bins.add(i), 0); } }
     }
 
     #[cold]
@@ -155,19 +144,19 @@ pub(super) mod cache {
                     l
                 }
             };
-            let Some((bin, cap)) = bin(local, size) else { return release_on(local, cell); };
-            if (*bin).count == cap { drain(local, bin, cap / 2); }
-            stash(bin, cell);
+            let Some((b, cap)) = bin(local, size) else { return release_on(local, cell); };
+            if (*b).count == cap { drain(local, b, cap / 2); }
+            (*b).push(cell);
         }
     }
 
     #[inline(always)]
     pub(super) unsafe fn push(cell: *mut u8, size: usize) {
         if let Some(local) = heap::sole()
-            && let Some((bin, cap)) = unsafe { bin(local, size) }
-            && unsafe { (*bin).count } < cap
+            && let Some((b, cap)) = unsafe { bin(local, size) }
+            && unsafe { (*b).count } < cap
         {
-            unsafe { stash(bin, cell) };
+            unsafe { (*b).push(cell) };
             return;
         }
         unsafe { push_slow(cell, size) }
@@ -275,40 +264,4 @@ pub(super) unsafe fn free_sized(cell: *mut u8, size: usize) {
     }
     #[cfg(not(idris_rt_checked))]
     unsafe { cache::push(cell, size) }
-}
-
-#[repr(C)]
-pub struct AllocStats {
-    pub committed_chunk_bytes: u64,
-    pub peak_committed_chunk_bytes: u64,
-    pub cached_bin_bytes: u64,
-    pub checked_cells_held: u64,
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn idris_rt_alloc_stats(out: *mut AllocStats) {
-    if out.is_null() { return; }
-    let (mut committed, mut peak) = (0usize, 0usize);
-    unsafe { heap::idris_sn_commit_stats(&raw mut committed, &raw mut peak); }
-    #[cfg(not(idris_rt_checked))]
-    let (cached_bin_bytes, checked_cells_held) = {
-        let mut sum: u64 = 0;
-        let local = unsafe { current() };
-        if !local.is_null() {
-            for (i, b) in unsafe { &(*local).bins }.iter().enumerate() {
-                sum = sum.saturating_add((b.count as u64).saturating_mul(((i + 1) * size_of::<usize>()) as u64));
-            }
-        }
-        (sum, 0)
-    };
-    #[cfg(idris_rt_checked)]
-    let (cached_bin_bytes, checked_cells_held) = (0, CELLS_HELD.load(Ordering::Relaxed));
-    unsafe {
-        out.write(AllocStats {
-            committed_chunk_bytes: committed as u64,
-            peak_committed_chunk_bytes: peak as u64,
-            cached_bin_bytes,
-            checked_cells_held,
-        });
-    }
 }

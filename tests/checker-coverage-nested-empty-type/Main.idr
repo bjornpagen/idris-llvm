@@ -1,3 +1,4 @@
+-- expect-stdout: 1\n1\n0\n
 module Main
 
 -- Covering definitions in which a `Refl` matched inside a pair, or inside a

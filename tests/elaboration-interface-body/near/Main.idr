@@ -1,3 +1,4 @@
+-- expect-stdout: main\n
 module Main
 
 -- The refused program with the data declaration outside the interface.

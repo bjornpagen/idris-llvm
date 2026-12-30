@@ -206,6 +206,26 @@ isEmptyST (Marks b) = isEmptyST b
 export forEachBitST : STSet (Id space) s -> (Id space -> ST s ()) -> ST s ()
 forEachBitST (Marks b) f = forEachBitST b (\i => f (idAt i))
 
+public export
+clearDirtyBitsST : STSet (Id space) s -> STVec s (Id space) -> ST s ()
+clearDirtyBitsST bs dirty = do
+  n <- lenSTVec dirty
+  forRangeST 0 n (\i => whenJustST !(readSTVec dirty i) (clearBitST bs))
+  clearSTVec dirty
+
+export
+markBitDirtyST : STSet (Id space) s -> STVec s (Id space) -> Id space -> ST s Bool
+markBitDirtyST bs dirty x = do
+  False <- testBitST bs x | True => pure False
+  setBitST bs x
+  ignore (pushSTVec dirty x)
+  pure True
+
+export
+discoverST : STSet (Id space) s -> STVec s (Id space) -> STVec s (Id space) -> Id space -> ST s ()
+discoverST seen dirty pending u =
+  whenST !(markBitDirtyST seen dirty u) (ignore (pushSTVec pending u))
+
 -- An identity transfers existing ownership but never starts a reset
 -- obligation. Its parameter still has its declared mode for call lowering.
 export uniqueSumId : BlockArg -> Maybe Nat
@@ -282,19 +302,14 @@ writeIdTable (MkSTIdTable _ arr) i = writeSTArrayNat arr (slot i)
 export modifyIdTable : Key k => STIdTable k s a -> k -> (a -> a) -> ST s ()
 modifyIdTable (MkSTIdTable _ arr) i = modifySTArrayNat arr (slot i)
 
-export fromPairsIdTable : Extent end k => end -> a -> List (k, a) -> ST s (STIdTable k s a)
-fromPairsIdTable end def kvs = do
-  tbl <- newSTIdTable end def
-  forEachST kvs (\(k, v) => writeIdTable tbl k v)
-  pure tbl
-
 -- The same extent that sizes the visited set bounds every scatter key.
 -- Its evidence is computed at quantity zero, including for sparse rows.
 public export
 record IdExtent (0 key : a -> Id space) (0 rows : List a) where
   constructor SizedIds
-  extent : Bound space
-  0 covers : All (\x => LT (key x).ordinal extent.size) rows
+  extent     : Bound space
+  extentSize : Nat
+  0 covers   : All (\x => LT (key x).ordinal extentSize) rows
 
 0 maxBounds : (x, y : Nat) -> (LTE x (max x y), LTE y (max x y))
 maxBounds Z Z = (LTEZero, LTEZero)
@@ -311,16 +326,22 @@ maxBounds (S x) (S y) =
       _ | EQ = Refl
       _ | GT = Refl
 
+maxOrd : (a -> Id space) -> Nat -> List a -> Nat
+maxOrd _ end [] = end
+maxOrd key end (x :: xs) = maxOrd key (max end (S (key x).ordinal)) xs
+
 export
 idExtent : (key : a -> Id space) -> (rows : List a) -> Bound space -> IdExtent key rows
-idExtent key rows start = SizedIds (spanning key start rows) (snd (bounds start rows))
+idExtent key rows start with (maxOrd key start.size rows) proof eq
+  _ | lim = SizedIds (boundAt lim) lim
+              (replace {p = \n => All (\x => LT (key x).ordinal n) rows} eq (snd (bounds start.size rows)))
   where
-    0 bounds : (end : Bound space) -> (xs : List a) ->
-               (LTE end.size (spanning key end xs).size, All (\x => LT (key x).ordinal (spanning key end xs).size) xs)
+    0 bounds : (end : Nat) -> (xs : List a) ->
+               (LTE end (maxOrd key end xs), All (\x => LT (key x).ordinal (maxOrd key end xs)) xs)
     bounds end [] = (reflexive, [])
     bounds end (x :: xs) =
-      let (prev, here) = maxBounds end.size (S (key x).ordinal)
-          (later, rest) = bounds (widen end (key x)) xs
+      let (prev, here) = maxBounds end (S (key x).ordinal)
+          (later, rest) = bounds (max end (S (key x).ordinal)) xs
       in (transitive prev later, transitive here later :: rest)
 
 -- An ordinal is stored as the length of the surviving prefix through
@@ -338,13 +359,13 @@ record Survivors (0 s : Type) k a where
 export
 rankLive : (key : a -> Id space) -> (rows : List a) -> IdExtent key rows ->
            (a -> ST s Bool) -> ST s (Survivors s (Id space) a)
-rankLive key rows (SizedIds end covers) live = do
-  slots <- newSTArray end.size Z
+rankLive key rows (SizedIds _ lim covers) live = do
+  slots <- newSTArray lim Z
   scan slots rows covers [] 0 Refl
   where
-    scan : STArray s end.size Nat -> (xs : List a) -> (0 within : All (\x => LT (key x).ordinal end.size) xs) ->
+    scan : STArray s lim Nat -> (xs : List a) -> (0 within : All (\x => LT (key x).ordinal lim) xs) ->
            (rev : List a) -> (n : Nat) -> (0 exact : n = length rev) -> ST s (Survivors s (Id space) a)
-    scan slots [] _ rev n exact = pure (Kept (MkSTIdTable end.size slots) rev n exact)
+    scan slots [] _ rev n exact = pure (Kept (MkSTIdTable lim slots) rev n exact)
     scan slots (x :: xs) (here :: rest) rev n exact = do
       True <- live x | False => scan slots xs rest rev n exact
       writeSTArray slots (key x).ordinal {ok = here} (S n)
@@ -373,11 +394,6 @@ slotOrd NatSpace n = n
 slotOrd IdSpaceK u = u.ordinal
 
 public export
-slotKey : SlotSpace k -> Nat -> k
-slotKey NatSpace n = n
-slotKey IdSpaceK n = idAt n
-
-public export
 interface DenseExtent end k | end where
   denseSpace : SlotSpace k
   denseCap   : end -> Nat
@@ -391,16 +407,6 @@ public export
 DenseExtent (Bound space) (Id space) where
   denseSpace = IdSpaceK
   denseCap b = b.size
-
-public export
-data EnqueueResult = Enqueued | AlreadySeen | InvalidSlot
-
-public export
-Eq EnqueueResult where
-  Enqueued    == Enqueued    = True
-  AlreadySeen == AlreadySeen = True
-  InvalidSlot == InvalidSlot = True
-  _           == _           = False
 
 ||| Requeueing deduplicating worklist (for monotone fixpoints like `Perceus.drainDomainST`).
 ||| One-shot traversals use `visitOnceCheckedST` or `visitTwoOnceCheckedST`.
@@ -416,15 +422,13 @@ newSTWorklist {e} {k} bound = do
   bs <- newSTBitSet cap
   pure (MkSTWorklist (denseSpace {end = e} {k}) cap stk bs)
 
-export pushWorklist : STWorklist k s -> k -> ST s EnqueueResult
+export pushWorklist : STWorklist k s -> k -> ST s ()
 pushWorklist (MkSTWorklist sp cap stk bs) x =
   let ord = slotOrd sp x
-  in ifST (ord >= cap) (pure InvalidSlot) $ do
-       seen <- testBitST bs ord
-       ifST seen (pure AlreadySeen) $ do
-         setBitST bs ord
-         ignore (pushSTVec stk x)
-         pure Enqueued
+  in unlessST (ord >= cap) $ do
+       False <- testBitST bs ord | True => pure ()
+       setBitST bs ord
+       ignore (pushSTVec stk x)
 
 export popWorklist : STWorklist k s -> ST s (Maybe k)
 popWorklist (MkSTWorklist sp _ stk bs) = do
@@ -722,10 +726,6 @@ txFoldNodesST (MkBodyTx base np _ _ _ _ _) init step = do
   foldIdMap (\st, k, mv => case mv of
     Just n  => if isNothing (bodyNode base k) then step st n else st
     Nothing => st) acc np
-
-export
-txLiveNodesST : BodyTx s ph ds -> ST s (List UOpNode)
-txLiveNodesST tx = reverse <$> txFoldNodesST tx [] (\acc, n => n :: acc)
 
 upsertRows : STMap (Id space) s (Maybe a) -> ST s (List (Id space, a))
 upsertRows m =

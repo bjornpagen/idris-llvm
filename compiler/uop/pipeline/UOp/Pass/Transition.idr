@@ -12,6 +12,7 @@ import Data.SortedSet as SS
 import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
+import UOp.Module
 import UOp.Op
 import UOp.Pass.Body
 import UOp.Pass.Defunc.Graph
@@ -19,7 +20,6 @@ import UOp.Pass.Graph
 import UOp.Pass.STTables
 import UOp.Switch
 import UOp.Types
-import UOp.Typed
 
 %hide Prelude.(>>)
 %default total

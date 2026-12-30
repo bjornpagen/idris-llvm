@@ -1,3 +1,5 @@
+-- case: 0	0\n	(-1, (0, 5))\n0!?\n
+-- case: 7	7\n	(34, (21, 12))\n7!?\n
 module Main
 
 -- Accesses of one slot of an array of mutable memory in one function, with

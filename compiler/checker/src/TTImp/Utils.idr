@@ -470,7 +470,6 @@ implicitsAs : {auto c : Ref Ctxt Defs} ->
               RawImp -> Core RawImp
 implicitsAs n defs ns tm
   = do let implicits = collectScan ScanAllIBinds tm [<] <>> []
-       log "declare.def.lhs.implicits" 30 $ "Found implicits: " ++ show implicits
        setAs (map Just implicits) [] tm
   where
     -- A named argument can discharge either an implicit or an explicit binder.
@@ -491,9 +490,7 @@ implicitsAs n defs ns tm
         -- Use the (already) resolved name rather than the local one
         = case !(lookupTyExact (Resolved n) (gamma defs)) of
             Nothing =>
-               do log "declare.def.lhs.implicits" 30 $
-                    "Could not find variable " ++ show n
-                  pure $ IVar loc nm
+               do pure $ IVar loc nm
             Just ty =>
                do ty' <- nf defs Env.empty ty
                   insertMissing is es ns ty' (IVar loc nm)
@@ -532,9 +529,7 @@ implicitsAs n defs ns tm
                              else INamedApp here hd x (IAs here EmptyFC UseLeft x (Implicit here True))
                     in insertMissing given explicit [] body hd'
         insertMissing _ _ locals _ hd
-          = do log "declare.def.lhs.implicits" 50 $
-                  "Giving up with the following locals left: " ++ show locals
-               pure hd
+          = do pure hd
     setAs is es tm = pure tm
 
 public export

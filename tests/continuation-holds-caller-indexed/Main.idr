@@ -1,3 +1,5 @@
+-- stdin: 5\n
+-- expect-stdout: []\n
 module Main
 
 -- A continuation that closes over values of indexed types, passed to a

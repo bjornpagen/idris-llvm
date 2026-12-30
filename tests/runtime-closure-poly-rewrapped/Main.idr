@@ -1,3 +1,4 @@
+-- expect-stdout: ['z']\n[2]\n
 module Main
 
 -- A polymorphic function taken out of a record's field by a match and put

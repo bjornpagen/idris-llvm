@@ -1,3 +1,5 @@
+-- case: ab	ab\n	["ab", "ab!"]\n
+-- case: x	x\n	["x!"]\n
 module Main
 
 -- The last of a linear array's words gets "!" after it: the word is read

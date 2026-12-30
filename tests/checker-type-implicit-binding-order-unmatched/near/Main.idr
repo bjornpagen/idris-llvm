@@ -1,3 +1,4 @@
+-- expect-stdout: checked\n
 module Main
 
 -- The refused program with its index an append, `rev as ++ bs`, whose

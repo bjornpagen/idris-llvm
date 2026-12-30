@@ -1,0 +1,3 @@
+name	stdin	stdout	stderr	ending
+fits	\n	[True, True, True, True]\n[2, 2, 2, 2]\n[299, 299, 299, 299]\n[0, 1, 2, 3]\n2\n		
+past	x\n	[True, True, True, True]\n[1, 2, 1, 2]\n[299, 299, 299, 299]\n[0, 1, 2, 3]\n	prog: fatal: Main.idr:65:1: a premise no total definition proved does not hold\n	crashed premise_false

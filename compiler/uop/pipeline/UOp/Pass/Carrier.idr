@@ -17,7 +17,7 @@ import UOp.Pass.Layout.Plan
 import UOp.Pass.Layout.Representation
 import UOp.Pass.STTables
 import UOp.Pass.Tail.Loop
-import UOp.Typed
+import UOp.Literal
 import UOp.Types
 
 %hide Prelude.(>>)
@@ -38,13 +38,6 @@ visitCalls scope f act = forEachST f.regions (\r => scan (r.term :: reverse r.st
     scan : List UOpId -> ST s ()
     scan [] = pure ()
     scan (u :: rest) = whenJustST !(lookupST scope.nodes u) (\n => whenST (isCallNode n) (act n rest)) >> scan rest
-
-export singleProducer : CallScope s -> UOpNode -> UOpId -> ST s (Maybe (UOpNode, FnId))
-singleProducer scope site u = do
-  Just first <- lookupST scope.nodes u | Nothing => pure Nothing
-  InstCall fn <- pure first.instr | _ => pure Nothing
-  Just 1 <- readIdTable scope.uses u | _ => pure Nothing
-  pure (if first.home == site.home then Just (first, fn) else Nothing)
 
 -- Propagate rejected fields upward to containers, and propagate Unique ABI
 -- boundaries both upward and downward so nested FreshCell fields inside a

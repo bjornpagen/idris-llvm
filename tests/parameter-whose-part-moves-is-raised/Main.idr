@@ -1,3 +1,5 @@
+-- stdin: 3\n0\n
+-- expect-stdout: [2, 2, 1, 0]\n([1], 2)\n[5, 5]\n([3, 7], 5)\n
 module Main
 
 -- The near miss of parameter-with-a-copied-part-is-not-raised: the same

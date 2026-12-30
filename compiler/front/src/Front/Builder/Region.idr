@@ -26,9 +26,10 @@ import Data.SortedMap
 import Libraries.Data.IntMap
 import UOp.Arena
 import UOp.ExtSym
+import UOp.Literal
+import UOp.Module
 import UOp.Op
-import UOp.Proofs.Alu
-import UOp.Typed
+import UOp.Op.Alu
 import UOp.Types
 import Front.Builder.Signature
 import Front.Builder.Literal
@@ -89,56 +90,31 @@ Eq ScopeFrontier where
   a == b = a.sfFnName == b.sfFnName && a.sfRegionId == b.sfRegionId
         && a.sfStepCount == b.sfStepCount && a.sfTopStep == b.sfTopStep
 
--- Only the body of the resolved declaration can license dropping this call.
+-- Only the certified representation map of the resolved declaration licenses dropping this call.
 export
 data Crossing : (0 w : CheckedWorld) -> (0 gd : GlobalDef) -> (0 args : List (Term vs)) -> Type where
-  Structural : Declaration w gd -> Name -> Name -> SequenceLayout -> (dir : BoundaryDirection) ->
-               (x : Term vs) -> (0 chosen : getAt (operandIndex dir) actuals = Just x) -> Crossing w gd actuals
+  Structural : Declaration w gd -> Name -> Name -> (spec : RepLayout) -> (dir : BoundaryDirection) ->
+               (x : Term vs) -> (0 chosen : getAt (operandIndex spec dir) actuals = Just x) -> Crossing w gd actuals
 
 export
 checkCrossing : {auto c : Ref Ctxt Defs} -> {0 w : CheckedWorld} -> {0 fam : DeclHandle w} ->
                 (gd : GlobalDef) -> Declaration w gd ->
                 (actuals : List (Term vs)) -> (family : Name) ->
-                CertifiedSequence w fam -> BoundaryDirection ->
+                CertifiedRep w fam -> BoundaryDirection ->
                 Core (Maybe (Crossing w gd actuals))
 checkCrossing gd decl actuals family cert dir = do
   let spec = certifiedLayout cert
-  PMDef _ xs body <- pure gd.definition | _ => pure Nothing
+      opIdx = operandIndex spec dir
+  PMDef _ xs _ <- pure gd.definition | _ => pure Nothing
   let ar = length xs
-  True <- pure (ar == S (operandIndex dir) && length actuals == ar) | False => pure Nothing
-  fnTy <- toFullNames gd.type
-  Just (famFromTy, dirFromTy, aPos) <- pure (carrierShapeOf ar fnTy) | Nothing => pure Nothing
-  True <- pure (exactNameEq famFromTy family && dirFromTy == dir) | False => pure Nothing
+  True <- pure (ar == S opIdx && ar == crossingArity spec dir && length actuals == ar) | False => pure Nothing
+  True <- pure (exactNameEq spec.familyName family) | False => pure Nothing
   fn <- toFullNames (declarationName decl)
-  let nonScrutOk : {0 ws : Scope} -> Nat -> (Nat, Term ws) -> Bool
-      nonScrutOk nCargs (k, r) =
-        if k == operandIndex dir then False
-        else NatSet.elem k gd.eraseArgs || isSeqLocalPos (nCargs + ar) k r
-      run : {0 src,dst : Nat} -> Name -> ConsShape src -> Name -> ConsShape dst -> Core (Either () ())
-      run srcNil srcCons dstNil dstCons = matchTwoCtorCase body (operandIndex dir) srcNil srcCons ()
-        (\nCargs, rhs => case unwindApp (stripWrap rhs) of
-          (Ref _ (DataCon 0 1) cn, [argA]) =>
-            if exactNameEq cn dstNil && (isLocalIdx 0 argA || isSeqLocalPos (nCargs + ar) aPos argA)
-              then Right () else Left ()
-          _ => Left ())
-        (\nCargs, h, t, rhs => do
-          (Ref _ (DataCon 1 size) cn, args) <- pure (unwindApp (stripWrap rhs)) | _ => Left ()
-          Just (x,rest) <- pure (fields dstCons.order args) | Nothing => Left ()
-          (Ref _ Func callee, rec) <- pure (unwindApp (stripWrap rest)) | _ => Left ()
-          let recOk = all (\(k, r) => if k == operandIndex dir then isLocalIdx t r
-                                      else nonScrutOk nCargs (k, r))
-                          (zip [0 .. length rec] rec)
-          if exactNameEq cn dstCons.ctorName && size == length args && isLocalIdx h x
-             && exactNameEq callee fn && length rec == ar && recOk
-            then Right () else Left ())
-  Right () <- (case dir of
-    ToCarrier => run spec.sourceNil spec.sourceCons spec.carrier.carrierNil spec.carrier.carrierCons
-    FromCarrier => run spec.carrier.carrierNil spec.carrier.carrierCons spec.sourceNil spec.sourceCons)
-    | Left () => pure Nothing
+  True <- pure (exactNameEq fn (crossingFn spec dir)) | False => pure Nothing
   select spec fn
   where
-    select : SequenceLayout -> Name -> Core (Maybe (Crossing w gd actuals))
-    select spec n with (getAt (operandIndex dir) actuals) proof chosen
+    select : (spec : RepLayout) -> Name -> Core (Maybe (Crossing w gd actuals))
+    select spec n with (getAt (operandIndex spec dir) actuals) proof chosen
       _ | Just x = pure (Just (Structural decl n family spec dir x chosen))
       _ | Nothing = pure Nothing
 
@@ -761,6 +737,7 @@ emitCall loc info args b = do
   atSite loc (checkedCall b info args ty DirectCall)
   pure (emitStmt (InstCall info.fnId) ty args b)
 
+export
 emitExternal : Loc -> RustRegistry -> External -> Ty -> List UOpId -> FnBuilder ->
                Either FrontErr (UOpId, FnBuilder)
 emitExternal loc imports target ret ids b = do
@@ -769,7 +746,16 @@ emitExternal loc imports target ret ids b = do
   pure (emitStmt (InstExtCall target) ret ids b)
 
 export
-emitBuiltin : Loc -> (bs : BuiltinSym) -> {auto 0 nonService : isServiceSym bs = False} ->
+emitRuntime : Loc -> RustRegistry -> String -> List UOpId -> FnBuilder ->
+              Either FrontErr (UOpId, FnBuilder)
+emitRuntime loc imports sym ids b = case resolveImport imports sym of
+  Nothing => Left (badOperand loc ("missing sealed runtime symbol " ++ sym))
+  Just leaf => case leaf.pkgKind of
+    SealedRuntime => emitExternal loc imports (RustCall leaf.symbol) leaf.result ids b
+    _             => Left (badOperand loc ("symbol " ++ sym ++ " is not in SealedRuntime"))
+
+export
+emitBuiltin : Loc -> (bs : BuiltinSym) ->
               List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 emitBuiltin loc bs = emitExternal loc noImports (BuiltinCall bs) (builtinExtSym bs).ret
 
@@ -778,12 +764,6 @@ emitImport : Loc -> (imports : RustRegistry) -> {0 sources : Providers hook w im
              {0 decl : Declaration w gd} -> (leaf : RustLeaf) -> (0 allowed : Granted sources decl (ImportLeaf leaf)) ->
              List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 emitImport loc imports leaf _ = emitExternal loc imports (RustCall leaf.symbol) leaf.result
-
-export
-emitService : Loc -> {0 sources : Providers hook w imports} -> {0 decl : Declaration w gd} ->
-              (sym : BuiltinSym) -> (0 allowed : Granted sources decl (Service sym)) ->
-              List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-emitService loc sym _ = emitExternal loc noImports (BuiltinCall sym) (builtinExtSym sym).ret
 
 export
 emitAllocStmt : Loc -> UOpId -> Ty -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
@@ -886,8 +866,7 @@ coerceFinDirect loc u actTy expTy (FCFinBounded bnd) b0 = do
     then emitCast loc CastNumWiden TBig fv.fvRaw b2
     else emitFinWrapChecked loc fv.fvRaw b2 expTy
 
-||| Total check for `Front.Builder` emitters used by `buildSynthRecipe` and
-||| `Accounted.DerivedSynth`.
+||| Total helper for switching on a sub-region arm in `Front.Builder`.
 export
 switchArmE : FnBuilder -> (FnBuilder -> Either FrontErr RegionEnd) -> Either FrontErr (RegionId, FnBuilder)
 switchArmE b0 f = f (enterArm b0) >>= \end => mapFst (ErrInternal (builderFnName (snd end)) . Misbuilt . show) (finishSubRegion end)

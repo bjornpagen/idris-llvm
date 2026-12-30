@@ -1,3 +1,5 @@
+-- stdin:
+-- expect-stdout: ok\n
 module Main
 
 -- An erased (`0`) function whose clause unifies an index (`n = S k`, or `n = 0`)

@@ -1,3 +1,4 @@
+-- expect-stdout: 1.4142135623730951\n
 module Main
 
 -- The refused program with its function the root, which IEEE 754 rounds

@@ -1,3 +1,5 @@
+-- case: 0	0\n	1\n
+-- case: 4	4\n	15\n
 module Main
 
 -- An array as a type's index: `Below xs` is indexed by the vector `xs`

@@ -22,8 +22,8 @@ Command = List String -> IO ()
 record Layout where
   constructor At
   machine : Target
-  root, bin, dest, gmp, depsArchive, runtimeDir : String
-  cargoToml, stackSh, linkCheckC : String
+  root, bin, dest, depsArchive, runtimeDir : String
+  cargoToml, stackSh, linkCheckC, rust2idris : String
   rustc, cargo, cargoHome, cargoTargetDir : String
   timer : Maybe String
   lockCargo : Bool
@@ -40,6 +40,25 @@ parentOf p = case break (== '/') (reverse (unpack p)) of
   (_, '/' :: rev) => let d = pack (reverse rev) in if d == "" then "/" else d
   _ => "."
 
+export
+buildRust2Idris : String -> String -> Command -> IO String
+buildRust2Idris root timer command = do
+  devPrefix <- fromMaybe (root ++ "/build/dev") <$> getEnv "IDRIS_LLVM_PREFIX"
+  (path, 0) <- System.Escaped.run [timer, "30", "sh", "-c",
+                 "root=$1; . \"$root/tools/toolchain.sh\" && project_rustc", "rust2idris", root]
+    | _ => die "pinned Rust compiler missing or stale; run ./dev bootstrap rust"
+  let rustc = trim path
+      cargo = parentOf rustc ++ "/cargo"
+      cargoHome = root ++ "/.toolchain/cargo"
+      targetDir = devPrefix ++ "/rust2idris/target"
+      manifestPath = root ++ "/packages/rust2idris/Cargo.toml"
+  command ["env", "-u", "CARGO_ENCODED_RUSTFLAGS", "-u", "RUSTFLAGS",
+           "RUSTC=" ++ rustc, "CARGO_HOME=" ++ cargoHome,
+           "CARGO_TARGET_DIR=" ++ targetDir,
+           cargo, "build", "--release", "--frozen", "--offline",
+           "--manifest-path", manifestPath, "--bin", "rust2idris"]
+  pure (targetDir ++ "/release/rust2idris")
+
 layout : String -> String -> String -> Command -> IO Layout
 layout root dest timer command = do
   machine <- target (root ++ "/.toolchain")
@@ -49,12 +68,12 @@ layout root dest timer command = do
     | _ => die "pinned Rust compiler missing or stale; run ./dev bootstrap rust"
   let rustCompiler = trim path
   pure (At machine root (root ++ "/.toolchain/llvm/bin") dest
-           (root ++ "/.toolchain/sysroot/usr/lib/libgmp.a")
            (root ++ "/.toolchain/runtime-libs/lib/libidris_deps.a")
            (root ++ "/runtime")
            (root ++ "/runtime/rust/Cargo.toml")
            (root ++ "/runtime/rust/reactor/stack.sh")
            (root ++ "/runtime/link_check.c")
+           (devPrefix ++ "/rust2idris/target/release/rust2idris")
            rustCompiler (parentOf rustCompiler ++ "/cargo")
            (root ++ "/.toolchain/cargo")
            (devPrefix ++ "/runtime/rust/cargo")
@@ -141,7 +160,7 @@ metal root dest timer command = do
   archive c metalLib objects Nothing
   main <- device c ["-O2"] "Ml/Main.c"
   command (clang c "clang" ++ ["-fuse-ld=lld", "-nostdlib++", main, metalLib, dest ++ "/libidris_rt.a",
-           c.gmp, lib ++ "libc++.a", lib ++ "libc++abi.a", "-framework", "Foundation",
+           lib ++ "libc++.a", lib ++ "libc++abi.a", "-framework", "Foundation",
            "-framework", "Metal", "-lobjc", "-o", dest ++ "/idris-ml-run"])
 
 record CPU where
@@ -302,7 +321,7 @@ linkCheck c label headers lib = do
       whole = if mac then ["-Wl,-force_load," ++ lib] else
               ["-Wl,--whole-archive", lib, "-Wl,--no-whole-archive", "--unwindlib=none", "-lpthread"]
       check = c.dest ++ "/idris_rt_link_check_" ++ label
-  c.command (clang c "clang" ++ headers ++ ["-fuse-ld=lld", c.linkCheckC] ++ whole ++ [c.gmp, "-o", check])
+  c.command (clang c "clang" ++ headers ++ ["-fuse-ld=lld", c.linkCheckC] ++ whole ++ ["-o", check])
   c.command [check]
 
 runtimeWith : Layout -> IO ()
@@ -312,6 +331,12 @@ runtimeWith c = do
   objects c info
   (lib, headers) <- runtimeLib c info False
   (chkLib, chkHeaders) <- runtimeLib c info True
+  c.command [c.rust2idris, "seal-runtime", "--target", c.machine.triple,
+             "--thin-obj", c.dest ++ "/idris_rt.thin.o", "--extra-archive", lib,
+             "--out", c.dest ++ "/idris_rt.r2i", "--llvm-bin", c.bin]
+  c.command [c.rust2idris, "seal-runtime", "--target", "wasm64-unknown-unknown",
+             "--thin-obj", c.dest ++ "/wasm64-unknown-unknown/libidris_rt.a",
+             "--out", c.dest ++ "/wasm64-unknown-unknown/idris_rt.r2i", "--llvm-bin", c.bin]
   linkCheck c "release" headers lib
   linkCheck c "checked" chkHeaders chkLib
   found <- Archive.faultsWith c.timer c.bin c.machine.platform c.dest
@@ -319,10 +344,10 @@ runtimeWith c = do
     traverse_ (putStrLn . ("invalid runtime: " ++)) found
     die "invalid runtime archive"
   putStrLn (c.dest ++ ": runtime libraries checked")
-  -- Complete 6-file runtime manifest matching tools/toolchain.sh and bazel/runtime.bzl.
+  -- Complete 8-file runtime manifest matching tools/toolchain.sh and bazel/runtime.bzl.
   c.command ["sh", "-c",
     "d=\"$1\"; h=$(command -v sha256sum >/dev/null 2>&1 && echo sha256sum || echo 'shasum -a 256'); " ++
-    "(cd \"$d\" && $h libidris_rt.a libidris_rt_checked.a idris_rt.thin.o reactor-stack rust-target wasm64-unknown-unknown/libidris_rt.a > runtime-manifest.sha256.tmp && mv -f runtime-manifest.sha256.tmp runtime-manifest.sha256)",
+    "(cd \"$d\" && $h libidris_rt.a libidris_rt_checked.a idris_rt.thin.o idris_rt.r2i reactor-stack rust-target wasm64-unknown-unknown/libidris_rt.a wasm64-unknown-unknown/idris_rt.r2i > runtime-manifest.sha256.tmp && mv -f runtime-manifest.sha256.tmp runtime-manifest.sha256)",
     "_", c.dest]
 
 export
@@ -341,8 +366,8 @@ preludeVersion path = do
     [] => die ("missing version in " ++ path)
 
 ||| Compose one Chez support image from explicit tool/archive paths.
-chezSupportWith : Target -> String -> String -> String -> String -> String -> List String -> Command -> IO ()
-chezSupportWith machine llvmBin gmp runtimeDir stockSupport outDir providers command = do
+chezSupportWith : Target -> String -> String -> String -> String -> List String -> Command -> IO ()
+chezSupportWith machine llvmBin runtimeDir stockSupport outDir providers command = do
   let inputs = stockSupport :: providers
       isMac = darwin machine.platform
       image = if isMac then "libidris2_support.dylib" else "libidris2_support.so"
@@ -364,7 +389,7 @@ chezSupportWith machine llvmBin gmp runtimeDir stockSupport outDir providers com
       cleanup : IO ()
       cleanup = ignore (System.Escaped.run ["rm", "-rf", stage])
       cmd = [llvmBin ++ "/clang", "--target=" ++ machine.triple, "-fuse-ld=lld"]
-            ++ linkArgs ++ [runtimeDir ++ "/libidris_rt.a", gmp, "-o", stage ++ "/" ++ image]
+            ++ linkArgs ++ [runtimeDir ++ "/libidris_rt.a", "-o", stage ++ "/" ++ image]
   code <- System.runProcessingOutput putStr (escapeCmd cmd)
   unless (code == 0) $ do
     cleanup
@@ -374,7 +399,7 @@ chezSupportWith machine llvmBin gmp runtimeDir stockSupport outDir providers com
   unless (mvCode == 0) $ die ("cannot publish " ++ outDir ++ "/" ++ image ++ ": " ++ mvOut)
 
 ||| Compose one Chez support image from the stock archive, optional provider
-||| archives, and exactly one native runtime + GMP archive.
+||| archives, and exactly one native runtime archive.
 export
 chezSupport : String -> String -> String -> List String -> Command -> IO ()
 chezSupport root runtimeDir outDir providers command = do
@@ -382,8 +407,7 @@ chezSupport root runtimeDir outDir providers command = do
   version <- preludeVersion (root ++ "/.toolchain/idris2/src/libs/prelude/prelude.ipkg")
   let stock = root ++ "/.toolchain/idris2/idris2-" ++ version ++ "/lib/libidris2_support.a"
       llvmBin = root ++ "/.toolchain/llvm/bin"
-      gmp = root ++ "/.toolchain/sysroot/usr/lib/libgmp.a"
-  chezSupportWith machine llvmBin gmp runtimeDir stock outDir providers command
+  chezSupportWith machine llvmBin runtimeDir stock outDir providers command
 
 export
 runChezSupport : List String -> IO Bool
@@ -409,14 +433,14 @@ main : IO ()
 main = do
   args <- getArgs
   case args of
-    [_, "--chez-support", triple, page, outDir, llvmBin, gmp, runtimeDir, stockSupport] => do
+    [_, "--chez-support", triple, page, outDir, llvmBin, runtimeDir, stockSupport] => do
       machine <- mkTarget triple page
-      chezSupportWith machine llvmBin gmp runtimeDir stockSupport outDir [] runCmd
+      chezSupportWith machine llvmBin runtimeDir stockSupport outDir [] runCmd
     [_, "--explicit", triple, page, outside, root, outDir, llvmBin,
-     rustc, cargo, cargoHome, cargoTargetDir, gmp, depsArchive,
-     runtimeDir, cargoToml, stackSh, linkCheckC] => do
+     rustc, cargo, cargoHome, cargoTargetDir, depsArchive,
+     runtimeDir, cargoToml, stackSh, linkCheckC, rust2idris] => do
       machine <- mkTarget triple page
-      runtimeWith (At machine root llvmBin outDir gmp depsArchive runtimeDir
-                      cargoToml stackSh linkCheckC rustc cargo cargoHome
+      runtimeWith (At machine root llvmBin outDir depsArchive runtimeDir
+                      cargoToml stackSh linkCheckC rust2idris rustc cargo cargoHome
                       cargoTargetDir Nothing False (Just outside) runCmd)
-    _ => die "usage: runtime-builder --explicit ... | --chez-support TRIPLE PAGE OUT LLVM_BIN GMP RUNTIME_DIR STOCK_SUPPORT"
+    _ => die "usage: runtime-builder --explicit ... | --chez-support TRIPLE PAGE OUT LLVM_BIN RUNTIME_DIR STOCK_SUPPORT"

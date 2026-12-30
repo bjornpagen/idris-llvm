@@ -35,10 +35,7 @@ mod start;
 
 #[cfg(not(target_arch = "wasm64"))]
 pub(crate) const fn setting(text: &str) -> usize {
-    match usize::from_str_radix(text, 10) {
-        Ok(n) => n,
-        Err(_) => panic!("expected a machine-sized runtime setting"),
-    }
+    match usize::from_str_radix(text, 10) { Ok(n) => n, Err(_) => panic!("expected a machine-sized runtime setting") }
 }
 
 #[cfg(not(target_arch = "wasm64"))]
@@ -46,15 +43,11 @@ const OUTSIDE: usize = setting(env!("IDRIS_RT_OUTSIDE_STACK_BYTES"));
 
 #[cfg(not(target_arch = "wasm64"))]
 #[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    idris_rt_panic()
-}
+fn panic(_: &core::panic::PanicInfo) -> ! { idris_rt_panic() }
 
 // A composed Rust import reaches the same failure path as this crate.
 #[cfg(not(target_arch = "wasm64"))]
 #[unsafe(no_mangle)]
 #[inline(never)]
 #[cold]
-extern "C" fn idris_rt_panic() -> ! {
-    unsafe { end::library_failed(c"runtime invariant violated".as_ptr()) }
-}
+extern "C" fn idris_rt_panic() -> ! { unsafe { end::library_failed(c"runtime invariant violated".as_ptr()) } }

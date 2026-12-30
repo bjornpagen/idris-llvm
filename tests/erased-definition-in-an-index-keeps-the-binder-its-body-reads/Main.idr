@@ -1,3 +1,5 @@
+-- case: digit	0\n	54\n
+-- case: letter	A\n	71\n
 module Main
 
 -- A quantity-0 definition stands in a runtime argument's type: the

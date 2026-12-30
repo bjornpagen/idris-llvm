@@ -1,3 +1,5 @@
+-- case: empty		(0, 1)\n
+-- case: three	abc\n	(3, 4)\n
 module Main
 
 -- A function that returns a closure, point-free, whose input and result

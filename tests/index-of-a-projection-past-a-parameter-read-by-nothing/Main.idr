@@ -1,3 +1,5 @@
+-- case: empty		1\n
+-- case: three	abc\n	1\n
 module Main
 
 -- A constructor whose type's index is a field of an erased record, the

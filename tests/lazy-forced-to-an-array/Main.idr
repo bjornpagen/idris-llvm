@@ -1,3 +1,5 @@
+-- case: 1	1	1\n3\n
+-- case: 5	5	5\n7\n
 module Main
 
 -- A suspension whose value is a value array, forced twice. The first force

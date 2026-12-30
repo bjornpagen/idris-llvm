@@ -1,3 +1,4 @@
+-- expect-stdout: 1594323\n55\n12586269025\n2880067194370816120\n1\n3\n4052555153018976267\n0\n1\n1\n7540113804746346429\n-6246583658587674878\n
 module Main
 
 -- Generic exponentiation by squaring over a user Ring, with a constrained

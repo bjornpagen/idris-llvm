@@ -1,3 +1,4 @@
+-- expect-stdout: 16\n0\n2040\n255\n[128, 17, 200, 0, 255, 85, 102, 119, 136, 153, 170, 187, 204, 221, 238, 255]\n0\n
 module Main
 
 -- base's Data.Buffer as an array of bytes: a new buffer is zero bytes;

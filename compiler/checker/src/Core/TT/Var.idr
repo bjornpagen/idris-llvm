@@ -192,7 +192,6 @@ isVar n [] = Nothing
 isVar n (m :: ms)
     = if n == m then pure first else later <$> isVar n ms
 
--- The same decision indexes the result and its VarLocated proof.
 locatedBy : {idx : Nat} -> (s : SizeOf local) ->
             (0 p : IsVar x idx (local ++ outer)) ->
             Either (So (idx < size s)) (So (not (idx < size s))) ->
@@ -360,18 +359,6 @@ FreelyEmbeddable (NVar {a = Name} nm) where
 ------------------------------------------------------------------------
 -- Corollaries
 
-||| Two proofs that a name is at an index of a scope name one name.
-export
-0 isVarName : IsVar n i vs -> IsVar m i vs -> n = m
-isVarName First First = Refl
-isVarName (Later p) (Later q) = isVarName p q
-
-||| A name is at an index of a scope in one way.
-export
-0 isVarUnique : (p, q : IsVar n i vs) -> p = q
-isVarUnique First First = Refl
-isVarUnique (Later p) (Later q) = cong Later (isVarUnique p q)
-
 ||| The variable at each index below the size of a scope.
 export
 0 varAt : (s : SizeOf vs) -> (j : Nat) -> LT j (size s) -> (w : Var vs ** varIdx w = j)
@@ -382,56 +369,3 @@ varAt (MkSizeOf n hl) j lt = at hl j lt
     at (S h) Z _ = (MkVar First ** Refl)
     at (S h) (S j) (LTESucc lt) = case at h j lt of
       (MkVar q ** same) => (MkVar (Later q) ** cong S same)
-
-export
-0 varAtSame : (0 p : IsVar n i vs) -> (0 q : IsVar m i vs) -> n = m -> MkVar p = MkVar q
-varAtSame p q Refl = cong (\x => MkVar x) (isVarUnique p q)
-
-||| Two variables of a scope at one index are one variable.
-export
-0 sameVar : (v, w : Var vs) -> varIdx v = varIdx w -> v = w
-sameVar (MkVar p) (MkVar q) Refl = varAtSame p q (isVarName p q)
-
-||| A variable's index is below the size of its scope.
-export
-0 varBelowSize : (s : SizeOf vs) -> (v : Var vs) -> LT (varIdx v) (size s)
-varBelowSize (MkSizeOf n hl) (MkVar p) = below hl p
-  where
-    below : HasLength k xs -> IsVar x i xs -> LT i k
-    below Z First impossible
-    below Z (Later _) impossible
-    below (S _) First = LTESucc LTEZero
-    below (S h) (Later q) = LTESucc (below h q)
-
-||| Embedding a variable preserves its de Bruijn index.
-export
-0 embedVarIdx : (v : Var vars) -> varIdx (embed {outer} v) = varIdx v
-embedVarIdx (MkVar First) = Refl
-embedVarIdx (MkVar (Later p)) = cong S (embedVarIdx {outer} (MkVar p))
-
-||| Where `locateVar` puts a variable, by its index.
-public export
-data VarLocated : SizeOf local -> Var (local ++ outer) -> Either (Var local) (Var outer) -> Type where
-  LocatedIn   : (0 _ : varIdx w = varIdx v) -> (0 _ : LT (varIdx v) (size s)) -> VarLocated s v (Left w)
-  LocatedPast : (0 _ : varIdx v = size s + varIdx w) -> VarLocated s v (Right w)
-
-0 notLessIsAtLeast : (m, n : Nat) -> So (not (m < n)) -> LTE n m
-notLessIsAtLeast _ Z _ = LTEZero
-notLessIsAtLeast Z (S _) so = absurd so
-notLessIsAtLeast (S j) (S k) so = LTESucc (notLessIsAtLeast j k so)
-
-0 pastMinus : (n, m : Nat) -> LTE n m -> n + (m `minus` n) = m
-pastMinus Z m _ = minusZeroRight m
-pastMinus (S _) Z lte = absurd lte
-pastMinus (S n) (S m) (LTESucc lte) = cong S (pastMinus n m lte)
-
-0 locatedVarBy : {idx : Nat} -> (s : SizeOf local) -> (0 p : IsVar nm idx (local ++ outer)) ->
-                 (c : Either (So (idx < size s)) (So (not (idx < size s)))) ->
-                 VarLocated {outer} s (MkVar p) (locatedBy {outer} s p c)
-locatedVarBy s p (Left so) = LocatedIn Refl (ltOpReflectsLT idx (size s) so)
-locatedVarBy s p (Right so) = LocatedPast (sym (pastMinus (size s) idx (notLessIsAtLeast idx (size s) so)))
-
-||| What `locateVar` does to a variable's index.
-export
-0 locateVarLocated : (s : SizeOf local) -> (v : Var (local ++ outer)) -> VarLocated {outer} s v (locateVar {outer} s v)
-locateVarLocated s (MkVar {varIdx = idx} p) = locatedVarBy s p (choose (idx < size s))

@@ -1,3 +1,5 @@
+-- case: one	c\n	[2, 4]\n[3]\n[0, 9, 9]\n
+-- case: two	ab\n	[1, 3]\n[1]\n[1, 9, 9]\n
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 -- A literal matched at a type a value computes, and a pattern under a delay

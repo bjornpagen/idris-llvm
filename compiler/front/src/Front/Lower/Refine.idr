@@ -33,8 +33,8 @@ import Libraries.Data.NatSet
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
+import UOp.Literal
 import UOp.Op
-import UOp.Typed
 import UOp.Types
 
 %default covering
@@ -58,10 +58,10 @@ public export total
 hasConAlt : List (CaseAlt' t vars) -> Bool
 hasConAlt = any (\case ConCase {} => True; _ => False)
 
-public export total
-emitPredN : FC -> Nat -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-emitPredN fc Z     u b = Right (u, b)
-emitPredN fc (S d) u b = emitBuiltin (fcToLoc fc) SymBigPred [u] b >>= uncurry (emitPredN fc d)
+emitPredN : RustRegistry -> FC -> Nat -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+emitPredN _   _  Z     u b = Right (u, b)
+emitPredN reg fc (S d) u b =
+  emitRuntime (fcToLoc fc) reg "idris_rt_big_pred" [u] b >>= uncurry (emitPredN reg fc d)
 
 ||| Whether a constructor of this type may build a value of a closed type. False
 ||| is a proof that it does not. A type that is not of the constructor's family says nothing.
@@ -135,13 +135,13 @@ resolveBindings env edges fields = gather (rows fields) (rows (edges ++ map (\(i
           Just v => gather stored rest (foldl (\m, k => SortedMap.insert k v m) acc slots)
 
 ||| Resolve a source data constructor against a lowered `SumInfo`, mapping
-||| certified sequence constructors onto their verified `List` carrier constructors.
+||| certified `CtorIso` constructors onto their verified carrier constructors.
 public export
 resolveSumCtor : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                  FC -> SumInfo -> Name -> Core (Either FrontErr (Maybe (CtorInfo, Name, List Bool)))
 resolveSumCtor fc sinfo fullC = case placeCtor sinfo fullC Nothing of
   Just match => ok (Just match)
-  Nothing => case !(lookupSequenceCtor fullC) of
+  Nothing => case !(lookupRepCtor fullC) of
     Left rej => failE (refuseSequenceRep fc rej)
     Right Nothing => ok Nothing
     Right use => case placeCtor sinfo fullC use of
@@ -226,6 +226,7 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
       fieldByPos = SortedMap.fromList slots
   byIndex <- normaliseHead (closeWithIndexRefs fc lenv scrutTyTerm) >>= observe
   refined <- normaliseHead (closeWithRefinedRefs fc lenv scrutTyTerm) >>= observe
+  stReg <- (.rustImports) <$> get LSt
   let met = byIndex <+> refined
       pairs = distinct (refinements met)
       eqPairs = distinct (concatMap injectiveEqualities (SortedMap.values (rows met.binds)))
@@ -239,7 +240,7 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
         case (d, SortedMap.lookup bPos fieldByPos >>= rtValOf) of
           (Z, Just (u, t)) => Right ((outIdx, u, t) :: rest, b1)
           (_, Just (u, TBig)) => do
-            (pu, b2) <- emitPredN fc d u b1
+            (pu, b2) <- emitPredN stReg fc d u b1
             Right ((outIdx, pu, TBig) :: rest, b2)
           _ => Right (rest, b1)
   Right (fromFields, bOut) <- pure (buildFromFields pairs bIn) | Left err => failE err
@@ -270,7 +271,10 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
                       Right ((outIdx, fUid, fTy) :: rest, b2)
                     _ => skip
             (u, TBig) => case classifyDataCon !(toFullNames cn) of
-              Just DCS => bindL (pure (emitBuiltin (fcToLoc fc) SymBigPred [u] b1)) $ \(pu, b2) => ok ((outIdx, pu, TBig) :: rest, b2)
+              Just DCS => do
+                st <- get LSt
+                bindL (pure (emitRuntime (fcToLoc fc) st.rustImports "idris_rt_big_pred" [u] b1)) $ \(pu, b2) =>
+                  ok ((outIdx, pu, TBig) :: rest, b2)
               _       => skip
             _ => skip
   bindL (resolveExtract pairs bOut) $ \(fromExt, bOut2) =>

@@ -1,0 +1,7 @@
+name	stdin	stdout	stderr	ending
+0	0	before the exit\nno exit\n		
+1	1	before the exit\n		exited 1
+3	3	before the exit\n		exited 3
+9	9	before the exit\n		exited 9
+below-zero	/	before the exit\n	prog: fatal: Main.idr:20:16: exit status -1 cannot be reported\n	crashed exit_status_out_of_range
+no-input		before the exit\n		exited 207

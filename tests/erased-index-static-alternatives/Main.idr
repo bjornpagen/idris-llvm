@@ -1,3 +1,5 @@
+-- case: column	1\n	[3]\n[3]\n
+-- case: literal	0\n	[]\n[]\n
 module Main
 
 import Prelude

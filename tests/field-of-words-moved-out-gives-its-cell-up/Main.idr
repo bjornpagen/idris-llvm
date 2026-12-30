@@ -1,3 +1,4 @@
+-- expect-stdout: [1, 2]\n[2]\n
 module Main
 
 -- A field moved out of a cell taken apart is given on as its type holds

@@ -1,3 +1,6 @@
+-- case: 0	0\n	0\n10\n0\n
+-- case: 1000000000	1000000000\n	1000000000\n1000000010\n4000000000\n
+-- case: 5	5\n	5\n15\n20\n
 module Main
 
 -- A record read out of an IORef and kept while a changed copy is written

@@ -1,3 +1,6 @@
+-- case: a	a	40\n
+-- case: b	b	40\n
+-- case: no-input		40\n
 module Main
 
 import Prelude

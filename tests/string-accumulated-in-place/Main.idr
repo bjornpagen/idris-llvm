@@ -1,3 +1,5 @@
+-- case: no-input		a\xce\xb2z\n4000000\n
+-- case: one-more	x\n	ax\xce\xb2z\n4000001\n
 module Main
 
 -- List concat's right fold would copy eight terabytes of suffixes here.

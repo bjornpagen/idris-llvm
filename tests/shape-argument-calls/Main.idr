@@ -1,3 +1,4 @@
+-- expect-stdout: three\n
 module Main
 
 -- A runtime argument keyed by its shape (the rest of `describe`'s type

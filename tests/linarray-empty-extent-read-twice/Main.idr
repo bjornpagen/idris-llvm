@@ -1,3 +1,5 @@
+-- stdin: 3\n
+-- expect-stdout: none\nnone\n\n
 module Main
 
 -- A linear array of no element whose extent is read twice before it is

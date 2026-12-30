@@ -37,7 +37,7 @@ public export allLabels : (0 a : Type) -> (Finite a, Show a) => Vect (Finite.cou
 allLabels a = map labelOf (allFiniteVect a)
 
 public export tabulateFinite : {0 k : Type} -> Finite k => (k -> v) -> Array [<Finite.count {a = k}] v
-tabulateFinite {k} f = tabulate [<Finite.count {a = k}] (\([<i]) => f (fromFin i))
+tabulateFinite {k} f = tabulate [<Finite.count {a = k}] (\idx => f (fromFin (toFin1 idx)))
 
 public export indexFinite : {0 k : Type} -> Finite k => Array [<Finite.count {a = k}] v -> k -> v
 indexFinite arr key = index1 arr (toFin key)

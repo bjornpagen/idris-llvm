@@ -1,3 +1,5 @@
+-- case: loud	loud\n	HELLO\n
+-- case: quiet	quiet\n	hello\n
 module Main
 
 -- An implementation whose parent implementation is chosen at run time, and

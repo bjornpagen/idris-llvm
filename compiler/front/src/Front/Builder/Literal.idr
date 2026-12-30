@@ -12,8 +12,8 @@ import Data.Nat
 import Front.Lower.Env
 import Front.Prims.Types
 import Libraries.Data.IntMap
+import UOp.Literal
 import UOp.Op
-import UOp.Typed
 import UOp.Types
 
 %default total

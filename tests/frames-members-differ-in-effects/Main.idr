@@ -1,3 +1,6 @@
+-- case: 0	0	0\n
+-- case: 1000000	1000000	750000\n500000\n250000\n0\n1000000\n
+-- case: 3	3	0\n3\n
 module Main
 
 import Prelude

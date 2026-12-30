@@ -1,3 +1,4 @@
+-- expect-stdout: base\n
 module Main
 
 -- A goal met again on its path fails that step and no more: a Way is

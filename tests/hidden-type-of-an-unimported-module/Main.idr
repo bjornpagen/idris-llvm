@@ -1,3 +1,4 @@
+-- expect-stdout: [3, 3]\n
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 -- `Three` unfolds to a type whose index an unknown of Hidden solves, and

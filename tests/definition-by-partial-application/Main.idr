@@ -1,3 +1,5 @@
+-- case: five	5\n	7\n
+-- case: negative	-3\n	-1\n
 module Main
 
 import Prelude

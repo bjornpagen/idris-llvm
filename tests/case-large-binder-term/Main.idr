@@ -1,3 +1,5 @@
+-- stdin:
+-- expect-stdout: 6\n
 module Main
 
 %default total

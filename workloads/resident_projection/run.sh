@@ -54,7 +54,7 @@ lib=$tc/llvm/lib
 "$timeout" 90 "$tc/llvm/bin/clang++" -isysroot "$(xcrun --sdk macosx --show-sdk-path)" \
   -mmacosx-version-min=15.0 -O3 -std=c++23 -fobjc-arc -Wall -Wextra -Werror \
   -fuse-ld=lld -nostdlib++ "$here/consume.mm" "-I$root/runtime" \
-  kernel.o "$runtime/libidris_rt.a" "$tc/sysroot/usr/lib/libgmp.a" \
+  kernel.o "$runtime/libidris_rt.a" \
   "$lib/libc++.a" "$lib/libc++abi.a" -framework Foundation -o consume
 shift 6
 "$timeout" 180 ./consume 41 "$@"

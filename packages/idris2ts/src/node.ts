@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
 import { readFile } from "node:fs/promises"
-import { fetchAsset, loader } from "./host.js"
-export type { ModuleLoadError } from "./host.js"
+import { fetchAsset, loader } from "./browser.js"
+export type { ModuleLoadError } from "./browser.js"
 
-export const load = loader(async (url, signal) => {
-  if (url.protocol !== "file:") return fetchAsset(url, signal)
-  const bytes = await readFile(url, { signal })
-  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length)
-})
+export const load = loader((url, signal) =>
+  url.protocol === "file:" ? readFile(url, { signal }) : fetchAsset(url, signal))

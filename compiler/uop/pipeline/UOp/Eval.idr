@@ -33,8 +33,8 @@ import UOp.Bits
 import UOp.Effects
 import public UOp.Eval.Store
 import UOp.ExtSym
+import UOp.Literal
 import UOp.Op
-import UOp.Typed
 import UOp.Types
 import public UOp.Value
 
@@ -66,9 +66,6 @@ public export
 allocCell : Nat -> Nat -> List Val -> Heap -> (Addr Cells, Heap)
 allocCell sid cid fs = allocate (Cell (MkCtorTag sid cid) (map Whole fs))
 
-public export
-allocStaticCell : CtorTag -> List Val -> Heap -> (Addr Cells, Heap)
-allocStaticCell tag fs = place (Static (Cell tag (map Whole fs)))
 
 public export
 allocArray : {e : Ty} -> List (Value e) -> Heap -> (Addr (Arrays e), Heap)
@@ -305,6 +302,27 @@ children (Hole v)           = toList v
 
 -- Only a freed object spends a heap step. Captures descend structurally.
 public export
+isPlainVal : Val -> Bool
+isPlainVal v = case owns v of Plain => True; Writer => True; _ => False
+
+releaseHoleAt : ValueDropKind -> Addr Holes -> Heap -> Either MachineFault (Contents Holes, Heap)
+releaseHoleAt VDUnshare a _ = Left (FaultUnshareOnUnique a)
+releaseHoleAt _ a h = stateAt a h >>= \case
+  Live _ (Hole Nothing)  => Left (FaultPrematureHoleRead a)
+  Live _ (Hole (Just w)) => Right (Hole (Just w), h)
+  Static _               => Left (FaultDropStatic a)
+  Dead                   => Left (FaultDoubleFree a)
+
+releaseCreditAt : {k : Kind} -> ValueDropKind -> Addr k -> Heap -> Either MachineFault (Either Heap (Contents k, Heap))
+releaseCreditAt dk a h = stateAt a h >>= \case
+  Dead => Left (FaultDoubleFree a)
+  Token _ _ => Left (case dk of VDUnshare => FaultUseAfterFree a; _ => FaultDoubleFree a)
+  Static _ => case dk of VDFull => Right (Left h); VDUnshare => Right (Left h); VDUniqueDeep => Left (FaultDropStatic a)
+  Live extra c => releaseCredit dk a extra h >>= \case
+    (Nothing, h1) => Right (Right (c, h1))
+    (Just k, h1)  => Right (Left (put a (Live k c) h1))
+
+public export
 evalRelease : Nat -> ValueDropKind -> Val -> Heap -> Either MachineFault Heap
 public export
 evalReleaseAll : Nat -> List Val -> Heap -> Either MachineFault Heap
@@ -324,23 +342,8 @@ evalRelease bound dk v h with (owns v)
   evalRelease _ dk _ _ | Storage _ = Left (FaultTokenDropKind (valueDropToKind dk))
   evalRelease bound _ (_ ** VPlain _ _ vs) h | Inline = evalReleaseAll bound vs h
   evalRelease bound _ (_ ** VClosure _ _ vs) h | Captures = evalReleaseAll bound vs h
-  evalRelease _ VDUnshare _ _ | Destination a = Left (FaultUnshareOnUnique a)
-  evalRelease bound _ _ h | Destination a = stateAt a h >>= \case
-    Live _ (Hole Nothing)  => Left (FaultPrematureHoleRead a)
-    Live _ (Hole (Just w)) => evalFree bound a (Hole (Just w)) h
-    Static _               => Left (FaultDropStatic a)
-    Dead                   => Left (FaultDoubleFree a)
-  evalRelease bound dk _ h | Credit a = stateAt a h >>= \case
-    Dead => Left (FaultDoubleFree a)
-    Token _ _ => Left (case dk of VDUnshare => FaultUseAfterFree a; _ => FaultDoubleFree a)
-    Static _ => case dk of VDFull => Right h; VDUnshare => Right h; VDUniqueDeep => Left (FaultDropStatic a)
-    Live extra c => releaseCredit dk a extra h >>= \case
-      (Nothing, h1) => evalFree bound a c h1
-      (Just k, h1)  => Right (put a (Live k c) h1)
-
-public export
-isPlainVal : Val -> Bool
-isPlainVal v = case owns v of Plain => True; Writer => True; _ => False
+  evalRelease bound dk _ h | Destination a = releaseHoleAt dk a h >>= \(c, h1) => evalFree bound a c h1
+  evalRelease bound dk _ h | Credit a = releaseCreditAt dk a h >>= either Right (\(c, h1) => evalFree bound a c h1)
 
 public export
 freeChildren : List Val -> Heap -> Either MachineFault Heap
@@ -363,19 +366,8 @@ dropVal dk v h with (owns v)
   dropVal dk _ _ | Storage _ = Left (FaultTokenDropKind (valueDropToKind dk))
   dropVal _ (_ ** VPlain _ _ vs) h | Inline = dropVals vs h
   dropVal _ (_ ** VClosure _ _ vs) h | Captures = dropVals vs h
-  dropVal VDUnshare _ _ | Destination a = Left (FaultUnshareOnUnique a)
-  dropVal _ _ h | Destination a = stateAt a h >>= \case
-    Live _ (Hole Nothing)  => Left (FaultPrematureHoleRead a)
-    Live _ (Hole (Just w)) => freeNode a (Hole (Just w)) h
-    Static _               => Left (FaultDropStatic a)
-    Dead                   => Left (FaultDoubleFree a)
-  dropVal dk _ h | Credit a = stateAt a h >>= \case
-    Dead => Left (FaultDoubleFree a)
-    Token _ _ => Left (case dk of VDUnshare => FaultUseAfterFree a; _ => FaultDoubleFree a)
-    Static _ => case dk of VDFull => Right h; VDUnshare => Right h; VDUniqueDeep => Left (FaultDropStatic a)
-    Live extra c => releaseCredit dk a extra h >>= \case
-      (Nothing, h1) => freeNode a c h1
-      (Just k, h1)  => Right (put a (Live k c) h1)
+  dropVal dk _ h | Destination a = releaseHoleAt dk a h >>= \(c, h1) => freeNode a c h1
+  dropVal dk _ h | Credit a = releaseCreditAt dk a h >>= either Right (\(c, h1) => freeNode a c h1)
 
 dropVals [] h = Right h
 dropVals [v] h = dropVal VDFull v h
@@ -534,12 +526,6 @@ utf8ByteLength = foldl (\acc, c => acc + utf8ScalarBytes c) 0
 -- The caller has compared the operands with the symbol's signature.
 public export
 builtin : BuiltinSym -> List Val -> Maybe Reply
-builtin SymIoPutStr       [(TStr ** s)] = Just (Prints s)
-builtin SymIoPutChar      [(_ ** VChar c)] = Just (Prints (VStr [c]))
-builtin SymIoPutS         [(TInt _ _ ** n)] = Just (Prints (VStr (unpack (show (number n)))))
-builtin SymIoPutU         [(TInt _ _ ** n)] = Just (Prints (VStr (unpack (show (number n)))))
-builtin SymIoPutF64       [(_ ** VF64 x)] = Just (Prints (VStr (unpack (show (f64BitsToDouble x)))))
-builtin SymIoPutBig       [(_ ** VBig n)] = Just (Prints (VStr (unpack (show n))))
 builtin SymExit           [(TInt _ _ ** n)] = Just (Exits (number n))
 builtin SymStrFreeze      [(_ ** VBuilder s)] = Just (Gives (_ ** VStr s))
 builtin SymStrConcat      vs = map (\parts => Gives (_ ** VStr (foldr (++) [] parts))) (traverse (\case (_ ** VStr s) => Just s; _ => Nothing) vs)
@@ -552,18 +538,30 @@ builtin SymStrPutB        [(_ ** VBuilder b), (_ ** VBig n)] = Just (Gives (_ **
 builtin SymStrLength      [(_ ** VStr s)] = Just (Gives (mkVBits W64 Signed (cast (length s))))
 builtin SymStrBytesLength [(_ ** VStr s)] = Just (Gives (mkVBits W64 Signed (cast (utf8ByteLength s))))
 builtin SymStrScalarBytes [(_ ** VChar c)] = Just (Gives (mkVBits W64 Signed (cast (utf8ScalarBytes c))))
-builtin SymStrCmp         [(_ ** VStr a), (_ ** VStr b)] = Just (Gives (mkVBits W32 Signed (if a < b then -1 else if a > b then 1 else 0)))
-builtin SymBigAdd         [(_ ** VBig a), (_ ** VBig b)] = Just (Gives (_ ** VBig (a + b)))
-builtin SymBigSub         [(_ ** VBig a), (_ ** VBig b)] = Just (Gives (_ ** VBig (a - b)))
-builtin SymBigMul         [(_ ** VBig a), (_ ** VBig b)] = Just (Gives (_ ** VBig (a * b)))
-builtin SymBigNeg         [(_ ** VBig a)] = Just (Gives (_ ** VBig (negate a)))
-builtin SymBigPred        [(_ ** VBig a)] = Just (Gives (_ ** VBig (if a > 0 then a - 1 else 0)))
 builtin SymBigCmp         [(_ ** VBig a), (_ ** VBig b)] = Just (Gives (mkVBits W32 Signed (if a < b then -1 else if a > b then 1 else 0)))
-builtin SymNatFromBig     [(_ ** VBig a)] = Just (Gives (_ ** VBig (max 0 a)))
-builtin SymBigFromIntS    [(TInt _ _ ** n)] = Just (Gives (_ ** VBig (number n)))
-builtin SymBigFromIntU    [(TInt _ _ ** n)] = Just (Gives (_ ** VBig (number n)))
-builtin SymBigToInt       [(_ ** VBig n)] = Just (Gives (mkVBits W64 Signed n))
 builtin _ _ = Nothing
+
+public export
+externalReply : External -> List Val -> Maybe Reply
+externalReply (BuiltinCall s) vs = builtin s vs
+externalReply (RustCall "idris_rt_io_put_str")     [(TStr ** s)] = Just (Prints s)
+externalReply (RustCall "idris_rt_io_put_char")    [(_ ** VChar c)] = Just (Prints (VStr [c]))
+externalReply (RustCall "idris_rt_io_put_s")       [(TInt _ _ ** n)] = Just (Prints (VStr (unpack (show (number n)))))
+externalReply (RustCall "idris_rt_io_put_u")       [(TInt _ _ ** n)] = Just (Prints (VStr (unpack (show (number n)))))
+externalReply (RustCall "idris_rt_io_put_f64")     [(_ ** VF64 x)] = Just (Prints (VStr (unpack (show (f64BitsToDouble x)))))
+externalReply (RustCall "idris_rt_io_put_big")     [(_ ** VBig n)] = Just (Prints (VStr (unpack (show n))))
+externalReply (RustCall "idris_rt_str_cmp")        [(_ ** VStr a), (_ ** VStr b)] = Just (Gives (mkVBits W32 Signed (if a < b then -1 else if a > b then 1 else 0)))
+externalReply (RustCall "idris_rt_big_add")        [(_ ** VBig a), (_ ** VBig b)] = Just (Gives (_ ** VBig (a + b)))
+externalReply (RustCall "idris_rt_big_sub")        [(_ ** VBig a), (_ ** VBig b)] = Just (Gives (_ ** VBig (a - b)))
+externalReply (RustCall "idris_rt_big_mul")        [(_ ** VBig a), (_ ** VBig b)] = Just (Gives (_ ** VBig (a * b)))
+externalReply (RustCall "idris_rt_big_neg")        [(_ ** VBig a)] = Just (Gives (_ ** VBig (negate a)))
+externalReply (RustCall "idris_rt_big_pred")       [(_ ** VBig a)] = Just (Gives (_ ** VBig (if a > 0 then a - 1 else 0)))
+externalReply (RustCall "idris_rt_nat_from_big")    [(_ ** VBig a)] = Just (Gives (_ ** VBig (max 0 a)))
+externalReply (RustCall "idris_rt_big_from_int_s") [(TInt _ _ ** n)] = Just (Gives (_ ** VBig (number n)))
+externalReply (RustCall "idris_rt_big_from_int_u") [(TInt _ _ ** n)] = Just (Gives (_ ** VBig (number n)))
+externalReply (RustCall "idris_rt_small_word")     [(TInt _ _ ** n)] = Just (Gives (_ ** VBig (number n)))
+externalReply (RustCall "idris_rt_big_to_int")     [(_ ** VBig n)] = Just (Gives (mkVBits W64 Signed n))
+externalReply _ _ = Nothing
 
 ||| The numbers of a coordinate or a shape.
 indices : List Val -> Maybe (List Integer)
@@ -973,6 +971,15 @@ nextWith oracle prog self nd operands h = run nd.instr nd.ty operands
     built : (body : RegionId) -> {auto 0 own : Elem body rs} -> {e : Ty} -> List Integer -> Shape t e -> Next rs t
     built body sizes shape = Each body (firstCoordinate sizes) (Building shape []) h
 
+    runExt : External -> (t : Ty) -> List Val -> Next [] t
+    runExt target t vs = case externalReply target vs of
+      Nothing =>
+        let h1 = { traceRev $= (EvOpaque (OpqExt target) vs t ::) } h
+        in Done (oracle (OpqExt target) vs t h1)
+      Just (Prints (VStr s)) => back (Right ((TUnit ** VUnit), { traceRev $= (EvStdout (pack s) ::) } h))
+      Just (Gives v)         => back (Right (v, h))
+      Just (Exits code)      => Done (Left (StopExited (cast code) ({ traceRev $= (EvExit (cast code) ::) } h)))
+
     run : (i : Instruction) -> (t : Ty) -> List Val -> Next (instrRegions i) t
     run i@(InstConst _) t vs = value (evalPure nd.nodeId t i vs)
     run i@(InstAlu _) t vs = value (evalPure nd.nodeId t i vs)
@@ -1090,18 +1097,10 @@ nextWith oracle prog self nd operands h = run nd.instr nd.ty operands
     run (InstFrameOp fk n) t vs = case frameAccess frameWord fk n t vs of
       Just op => back (evalFrameOp op h)
       Nothing => illTyped
-    run (InstExtCall target@(RustCall _)) t vs =
-      let h1 = { traceRev $= (EvOpaque (OpqExt target) vs t ::) } h
-      in Done (oracle (OpqExt target) vs t h1)
-    run (InstExtCall target@(BuiltinCall s)) t vs = case checkExternal noImports target (map DPair.fst vs) t of
+    run (InstExtCall target@(RustCall _)) t vs = runExt target t vs
+    run (InstExtCall target@(BuiltinCall _)) t vs = case checkExternal noImports target (map DPair.fst vs) t of
       Left _ => illTyped
-      Right () => case builtin s vs of
-        Nothing                =>
-          let h1 = { traceRev $= (EvOpaque (OpqExt target) vs t ::) } h
-          in Done (oracle (OpqExt target) vs t h1)
-        Just (Prints (VStr s)) => back (Right ((TUnit ** VUnit), { traceRev $= (EvStdout (pack s) ::) } h))
-        Just (Gives v)         => back (Right (v, h))
-        Just (Exits code)      => Done (Left (StopExited (cast code) ({ traceRev $= (EvExit (cast code) ::) } h)))
+      Right () => runExt target t vs
     run (InstCall callee) _ vs = case find (\f => f.fnId == callee) prog of
       Nothing => step (Left (FaultMissingFn nd.nodeId))
       Just fg => Apart fg fg.root vs h (result fg.root)
@@ -1246,292 +1245,3 @@ runFnChecked fuel prog fg args h =
             Z => OutReturned v h2
             leaked@(S _) => OutFault (FaultMemoryLeak leaked) h2
     other => other
-
-public export
-plainScalarOk : Val -> Bool
-plainScalarOk (_ ** VFin b val) = isValidFinBound b && val < b
-plainScalarOk v = isPlainVal v
-
--- Live/static/token storage checks (rejects `Dead` and absent addresses).
-public export
-stateAlive : Either MachineFault (State k) -> Bool
-stateAlive (Right (Live _ _))  = True
-stateAlive (Right (Static _))  = True
-stateAlive (Right (Token _ _)) = True
-stateAlive _                   = False
-
-public export
-addrAlive : {k : Kind} -> Addr k -> Heap -> Bool
-addrAlive a h = stateAlive (stateAt a h)
-
-public export
-statePresent : Either MachineFault (State k) -> Bool
-statePresent (Right _) = True
-statePresent (Left _)  = False
-
-public export
-addrPresent : {k : Kind} -> Addr k -> Heap -> Bool
-addrPresent a h = statePresent (stateAt a h)
-
-public export
-addrOk : (allowDead : Bool) -> {k : Kind} -> Addr k -> Heap -> Bool
-addrOk False a h = addrAlive a h
-addrOk True  a h = addrPresent a h
-
-public export
-viewInBounds : Integer -> Vect n (Integer, Integer) -> Integer -> Bool
-viewInBounds off axes len =
-  if off < 0 || len < 0 then False
-  else if any (\(ext, _) => ext < 0) (toList axes) then False
-  else if any (\(ext, _) => ext == 0) (toList axes) then True
-  else
-    let (lo, hi) = foldl (\(mn, mx), (ext, str) =>
-          let span = (ext - 1) * str
-          in if span >= 0 then (mn, mx + span) else (mn + span, mx)) (off, off) axes
-    in lo >= 0 && hi < len
-
-public export
-lookupCtorTys : SumRows -> Nat -> Nat -> Maybe (List Ty)
-lookupCtorTys sums sid cid = lookup sid sums >>= getAt cid
-
-public export
-justInj : {0 a : Type} -> {0 x, y : a} -> the (Maybe a) (Just x) = Just y -> x = y
-justInj Refl = Refl
-
--- Unified live/present address-closure checks (False excludes absent AND `Dead`; True allows `Dead` in historical trace events).
-mutual
-  public export
-  allAddrsAt : (allowDead : Bool) -> Heap -> Val -> Bool
-  allAddrsAt ad h (_ ** VCell a)           = addrOk ad a h
-  allAddrsAt ad h (_ ** VArray _ a)        = addrOk ad a h
-  allAddrsAt ad h (_ ** VView a _ _)       = addrOk ad a h
-  allAddrsAt ad h (_ ** VHole a)           = addrOk ad a h
-  allAddrsAt ad h (_ ** VMemo a)           = addrOk ad a h
-  allAddrsAt ad h (_ ** VToken (Just a))   = addrOk ad a h
-  allAddrsAt ad h (_ ** VPlain _ _ vs)     = allAddrsAtList ad h vs
-  allAddrsAt ad h (_ ** VClosure _ _ vs)   = allAddrsAtList ad h vs
-  allAddrsAt _  _ _                        = True
-
-  public export
-  allAddrsAtList : (allowDead : Bool) -> Heap -> List Val -> Bool
-  allAddrsAtList _  _ []        = True
-  allAddrsAtList ad h (v :: vs) = allAddrsAt ad h v && allAddrsAtList ad h vs
-
-public export
-allAddrsLive : Heap -> Val -> Bool
-allAddrsLive = allAddrsAt False
-
-public export
-allAddrsLiveList : Heap -> List Val -> Bool
-allAddrsLiveList = allAddrsAtList False
-
-public export
-eventAddrsPresent : Heap -> Event -> Bool
-eventAddrsPresent h (EvOpaque _ vs _) = allAddrsAtList True h vs
-eventAddrsPresent _ _                 = True
-
-public export
-eventsAddrsPresent : Heap -> List Event -> Bool
-eventsAddrsPresent _ []        = True
-eventsAddrsPresent h (e :: es) = eventAddrsPresent h e && eventsAddrsPresent h es
-
-public export
-heapTraceClosed : Heap -> Bool
-heapTraceClosed h = eventsAddrsPresent h h.traceRev
-
-public export
-stateVals : {k : Kind} -> State k -> List Val
-stateVals (Live _ c)   = children c
-stateVals (Static c)   = children c
-stateVals (Token _ fs) = children (Cell (MkCtorTag 0 0) fs)
-stateVals Dead         = []
-
-public export
-rowsAddrsLive : Heap -> HeapRows -> Bool
-rowsAddrsLive _ [] = True
-rowsAddrsLive h ((_, (_ ** st)) :: rest) = allAddrsLiveList h (stateVals st) && rowsAddrsLive h rest
-
-public export
-heapAddrsClosed : Heap -> Bool
-heapAddrsClosed h = rowsAddrsLive h h.objects
-
--- Unified ownership & aliasing checks on entry arguments.
-mutual
-  public export
-  valAddrs : (linearOnly : Bool) -> Val -> List (k : Kind ** Addr k)
-  valAddrs False (_ ** VCell a)         = [(Cells ** a)]
-  valAddrs False (_ ** VArray _ a)      = [(_ ** a)]
-  valAddrs False (_ ** VView a _ _)     = [(_ ** a)]
-  valAddrs _     (_ ** VHole a)         = [(Holes ** a)]
-  valAddrs False (_ ** VMemo a)         = [(_ ** a)]
-  valAddrs _     (_ ** VToken (Just a)) = [(Cells ** a)]
-  valAddrs l     (_ ** VPlain _ _ vs)   = valAddrsList l vs
-  valAddrs l     (_ ** VClosure _ _ vs) = valAddrsList l vs
-  valAddrs _     _                      = []
-
-  public export
-  valAddrsList : (linearOnly : Bool) -> List Val -> List (k : Kind ** Addr k)
-  valAddrsList _ []        = []
-  valAddrsList l (v :: vs) = valAddrs l v ++ valAddrsList l vs
-
-public export
-ownedAddrs : Val -> List Nat
-ownedAddrs v = map (\(_ ** a) => a.number) (valAddrs False v)
-
-public export
-linearAddrs : Val -> List Nat
-linearAddrs v = map (\(_ ** a) => a.number) (valAddrs True v)
-
-public export
-isUniqueAddr : {k : Kind} -> Addr k -> Heap -> Bool
-isUniqueAddr a h = case stateAt a h of
-  Right (Live Z _) => True
-  _                => False
-
-public export
-allUniqueCredit : Val -> Heap -> Bool
-allUniqueCredit v h = all (\(_ ** a) => isUniqueAddr a h) (valAddrs False v)
-
-public export
-uniqueAddrsOkGo : List BlockArg -> List Val -> Heap -> List Nat -> List Nat -> Bool
-uniqueAddrsOkGo [] [] _ _ _ = True
-uniqueAddrsOkGo (p :: ps') (v :: vs') h seenAll seenStrict =
-  let oa = ownedAddrs v
-      la = linearAddrs v
-      linOk = disjointNats la seenAll
-      uniqOk = case p.argMode of
-                 Unique => allUniqueCredit v h && disjointNats oa seenAll
-                 _      => disjointNats oa seenStrict
-      strict' = case p.argMode of
-                  Unique => oa ++ la ++ seenStrict
-                  _      => la ++ seenStrict
-  in linOk && uniqOk && uniqueAddrsOkGo ps' vs' h (oa ++ seenAll) strict'
-uniqueAddrsOkGo _ _ _ _ _ = False
-
-public export
-uniqueAddrsOk : List BlockArg -> List Val -> Heap -> Bool
-uniqueAddrsOk ps args h = uniqueAddrsOkGo ps args h [] []
-
--- Flat, non-dereferencing computable validity check (O(|heap|), supports cyclic refs).
-public export
-addrMatches : {k : Kind} -> (Contents k -> Bool) -> Addr k -> Heap -> Bool
-addrMatches p a h = case stateAt a h of
-  Right (Live _ c) => p c
-  Right (Static c) => p c
-  _                => False
-
-public export
-isTokenAddr : Addr Cells -> Heap -> Bool
-isTokenAddr a h = case stateAt a h of
-  Right (Token _ _) => True
-  _                 => False
-
-public export
-cellSumIs : Nat -> Contents Cells -> Bool
-cellSumIs sid (Cell tag _) = tag.sumId == sid
-
-public export
-viewFits : {0 n : Nat} -> {0 e : Ty} -> Integer -> Vect n (Integer, Integer) -> Contents (Arrays e) -> Bool
-viewFits off axes (Slots ss) = viewInBounds off axes (cast (length ss))
-
-public export
-holeHasTy : Ty -> Contents Holes -> Bool
-holeHasTy t (Hole mv) = maybe True (\x => fst x == t) mv
-
--- All recursive checks refer to one module and one heap. Neither an object
--- nor its children can substitute a different set of by-value sums.
-parameters (fo : Bool) (sums : SumRows) (plainIds : List Nat) (h : Heap)
-  mutual
-    public export
-    validVal : Val -> Bool
-    validVal v@(_ ** VFin _ _)        = plainScalarOk v
-    validVal (_ ** VPlain sid cid vs) =
-      validVals vs && lookupCtorTys sums sid cid == Just (map DPair.fst vs) &&
-      (case vs of [] => True; _ => elem sid plainIds)
-    validVal (TSum sid ** VCell a)    = addrMatches (cellSumIs sid) a h
-    validVal (_ ** VArray _ a)        = addrMatches (\_ => True) a h
-    validVal (_ ** VView a off axes)  = addrMatches (viewFits off axes) a h
-    validVal (THolePtr t ** VHole a)  = addrMatches (holeHasTy t) a h
-    validVal (_ ** VMemo a)           = not fo && addrMatches (\_ => True) a h
-    validVal (_ ** VClosure fg r cs)  = validVals cs && not fo && isJust (lookupRegion r fg.regions)
-    validVal (_ ** VToken Nothing)    = True
-    validVal (_ ** VToken (Just a))   = isTokenAddr a h
-    validVal _                        = True
-
-    public export
-    validVals : List Val -> Bool
-    validVals []        = True
-    validVals (v :: vs) = validVal v && validVals vs
-
-  public export
-  validField : Ty -> Field -> Bool
-  validField t (Whole v) = validVal v && fst v == t
-  validField t (Open a)  = addrMatches (holeHasTy t) a h
-
-  public export
-  validFields : List Ty -> List Field -> Bool
-  validFields []        []        = True
-  validFields (t :: ts) (f :: fs) = validField t f && validFields ts fs
-  validFields _         _         = False
-
-  public export
-  validContents : {k : Kind} -> Contents k -> Bool
-  validContents (Cell tag fs) =
-    maybe False (\fTys => validFields fTys fs) (lookupCtorTys sums tag.sumId tag.ctorId)
-  validContents c@(Slots _) = validVals (children c)
-  validContents (Delayed fg r cs) = validVals cs && not fo && isJust (lookupRegion r fg.regions)
-  validContents Forcing = not fo
-  validContents {k = Memos t} (Forced v) = validVal (t ** v) && not fo
-  validContents c@(Hole _) = validVals (children c)
-
-  public export
-  validState : {k : Kind} -> State k -> Bool
-  validState (Live _ c)     = validContents c
-  validState (Static c)     = validContents c
-  validState (Token tag fs) = validContents (Cell tag fs)
-  validState Dead           = True
-
-  public export
-  validRows : HeapRows -> Bool
-  validRows [] = True
-  validRows ((_, (_ ** st)) :: rest) = validState st && validRows rest
-
-  public export
-  validHeap : Bool
-  validHeap = distinctKeysBelow h.next h.objects && heapTraceClosed h && validRows h.objects
-
-mutual
-  public export
-  valFns : Val -> List FnGraph
-  valFns (_ ** VPlain _ _ vs)    = valsFns vs
-  valFns (_ ** VClosure fg _ cs) = fg :: valsFns cs
-  valFns _                       = []
-
-  public export
-  valsFns : List Val -> List FnGraph
-  valsFns []        = []
-  valsFns (v :: vs) = valFns v ++ valsFns vs
-
-public export
-contentsFns : {k : Kind} -> Contents k -> List FnGraph
-contentsFns (Delayed fg _ cs) = fg :: valsFns cs
-contentsFns c                 = valsFns (children c)
-
-public export
-rowFns : {k : Kind} -> State k -> List FnGraph
-rowFns (Live _ c)   = contentsFns c
-rowFns (Static c)   = contentsFns c
-rowFns (Token _ fs) = valsFns (map fieldToVal fs)
-rowFns Dead         = []
-
-public export
-heapFns : HeapRows -> List FnGraph
-heapFns [] = []
-heapFns ((_, (_ ** st)) :: rest) = rowFns st ++ heapFns rest
-
-public export
-OutcomeHeap : EvalOutcome -> Heap
-OutcomeHeap (OutReturned _ h)  = h
-OutcomeHeap (OutExited _ h)    = h
-OutcomeHeap (OutCrashed _ _ h) = h
-OutcomeHeap (OutFault _ h)     = h

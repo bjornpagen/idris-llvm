@@ -10,6 +10,7 @@ import Data.Fin
 import Data.List
 import Data.Maybe
 import Data.Nat
+import Data.Singleton
 import Data.So
 import Data.SortedMap as SM
 import UOp.Arena
@@ -202,7 +203,7 @@ CheckedSlots = SM.SortedMap Nat CheckedSlot
 
 observe : Width -> Vector size Nat -> Nat -> Nat -> Either StorageFault IndexBounds
 observe w xs start endExclusive = do
-  let [<len] = shape xs
+  let Val len = extLenS (shape xs)
   Left present <- pure (choose (start < endExclusive)) | _ => Left EmptyWindow
   Left fits <- pure (choose (endExclusive < S len)) | _ => Left OutsideWindow
   let 0 lo = ltOpReflectsLT start endExclusive present
@@ -259,7 +260,7 @@ bindAligned ps args = do
         BufferArg key access t bytes => buffer key 0 bytes bytes (naturalAlignment p) access t Nothing
         SliceArg key off len bytes align access t => buffer key off len bytes align access t Nothing
         IndexArg w key xs =>
-          let [<len] = shape xs
+          let len = extLen (shape xs)
               t = TInt w Signed
               bytes = deviceStride t * len
           in buffer key 0 bytes bytes (deviceStride t) ParamReadOnly (TLArray 1 t) (Just (Snapshot w xs))

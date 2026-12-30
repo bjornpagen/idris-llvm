@@ -190,13 +190,13 @@ static void stringsAndBignums(void) {
   const idris_rt_str *digits = text("123456789012345678901234567890");
   idris_rt_big x = idris_rt_big_from_str(digits);
   prop_drop_cell(digits);
-  check((x & 1) == 0 && count((void *)(uintptr_t)x) == 1 &&
-        hdr((void *)(uintptr_t)x)->info == IDRIS_RT_INFO_UNTAGGED, "large big header");
+  check((x & 1) != 0 && count(idris_rt_big_ptr(x)) == 1 &&
+        hdr(idris_rt_big_ptr(x))->info == IDRIS_RT_INFO_UNTAGGED, "large big header");
   idris_rt_big y = idris_rt_big_mul(x, x), zero = idris_rt_big_sub(y, y);
-  check(zero == 1, "small zero word");
+  check(zero == 0, "small zero word");
   uint64_t untold = live();
   const idris_rt_str *shown = prop_text_big(y);
-  check(count((void *)(uintptr_t)y) == 1 && live() == untold + 1, "big text borrows big");
+  check(count(idris_rt_big_ptr(y)) == 1 && live() == untold + 1, "big text borrows big");
   prop_drop_cell(shown);
   prop_drop_big(zero);
   prop_drop_big(y);

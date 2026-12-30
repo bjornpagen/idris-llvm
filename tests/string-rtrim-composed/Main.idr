@@ -1,3 +1,4 @@
+-- expect-stdout: ['a', 'b', 'c']\nab\n
 module Main
 
 import Prelude

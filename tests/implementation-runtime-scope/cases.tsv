@@ -1,0 +1,6 @@
+name	stdin	stdout
+b	b\n	\\b. \\y. (b y)\n[b, (b b)]\n(b, (q b))\n
+empty	\n	\\. \\y. ( y)\n[, (b )]\n(, (q ))\n
+long	longer_name\n	\\longer_name. \\y. (longer_name y)\n[longer_name, (b longer_name)]\n(longer_name, (q longer_name))\n
+non-ascii	\xce\xbb\xc3\xa9\n	\\\xce\xbb\xc3\xa9. \\y. (\xce\xbb\xc3\xa9 y)\n[\xce\xbb\xc3\xa9, (b \xce\xbb\xc3\xa9)]\n(\xce\xbb\xc3\xa9, (q \xce\xbb\xc3\xa9))\n
+x	x\n	\\x. \\y. (x y)\n[x, (b x)]\n(x, (q x))\n

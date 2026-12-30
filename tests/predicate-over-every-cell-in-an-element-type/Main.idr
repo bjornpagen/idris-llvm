@@ -1,3 +1,5 @@
+-- stdin:
+-- expect-stdout: 0\n
 module Main
 
 -- Subset's predicate, a named definition over a listing of 2^64 cells,

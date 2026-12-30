@@ -19,13 +19,6 @@ data ClosureErrorKind
   | ClosApplyMismatch
 
 public export
-Eq ClosureErrorKind where
-  ClosUndeclaredLambda == ClosUndeclaredLambda = True
-  ClosUndeclaredApply  == ClosUndeclaredApply  = True
-  ClosApplyMismatch    == ClosApplyMismatch    = True
-  _                    == _                    = False
-
-public export
 Show ClosureErrorKind where
   show ClosUndeclaredLambda = "undeclared lambda"
   show ClosUndeclaredApply  = "undeclared application"
@@ -65,42 +58,6 @@ data TypeCheckReason
   | TCRRegionArgMismatch RegionId
   | TCRInvalidOp Op (List Ty) Ty
   | TCRMalformed Op
-
-public export
-Eq TypeCheckReason where
-  TCRMultipleBodyOwners a == TCRMultipleBodyOwners b = a == b
-  TCRInvalidArrayBuild == TCRInvalidArrayBuild = True
-  TCRInvalidArrayUpdate == TCRInvalidArrayUpdate = True
-  TCRSwitchKeyOutOfRange k1 t1 == TCRSwitchKeyOutOfRange k2 t2 = k1 == k2 && t1 == t2
-  TCRCallSigMismatch t1 == TCRCallSigMismatch t2 = t1 == t2
-  TCRUnknownCallee a == TCRUnknownCallee b = a == b
-  TCRUnscheduledBodyOwner == TCRUnscheduledBodyOwner = True
-  TCRUnprovedVariant t1 c1 u1 == TCRUnprovedVariant t2 c2 u2 = t1 == t2 && c1 == c2 && u1 == u2
-  TCRUnprovedNonZero d1 u1 == TCRUnprovedNonZero d2 u2 = d1 == d2 && u1 == u2
-  TCRUnprovedFinite v1 u1 == TCRUnprovedFinite v2 u2 = v1 == v2 && u1 == u2
-  TCRUnprovedFinBound v1 b1 u1 == TCRUnprovedFinBound v2 b2 u2 = v1 == v2 && b1 == b2 && u1 == u2
-  TCRWrongScheduledRegion a == TCRWrongScheduledRegion b = a == b
-  TCRUnprovedRustPrefix n1 b1 == TCRUnprovedRustPrefix n2 b2 = n1 == n2 && b1 == b2
-  TCRMissingRustBufferLen == TCRMissingRustBufferLen = True
-  TCRNonNullaryAtom t1 c1 == TCRNonNullaryAtom t2 c2 = t1 == t2 && c1 == c2
-  TCRStaticConDynamicInput a == TCRStaticConDynamicInput b = a == b
-  TCRUnknownCtor t1 c1 == TCRUnknownCtor t2 c2 = t1 == t2 && c1 == c2
-  TCRHoleMaskOverflow t1 c1 == TCRHoleMaskOverflow t2 c2 = t1 == t2 && c1 == c2
-  TCRConFieldMismatch t1 c1 e1 g1 == TCRConFieldMismatch t2 c2 e2 g2 = t1 == t2 && c1 == c2 && e1 == e2 && g1 == g2
-  TCRInvalidTag a == TCRInvalidTag b = a == b
-  TCRInvalidApplyTarget a == TCRInvalidApplyTarget b = a == b
-  TCRSharedMemoHasCaptures == TCRSharedMemoHasCaptures = True
-  TCRInvalidCafInit == TCRInvalidCafInit = True
-  TCRDupStrictlyLinear a == TCRDupStrictlyLinear b = a == b
-  TCRReuseMaskOverflow t1 c1 == TCRReuseMaskOverflow t2 c2 = t1 == t2 && c1 == c2
-  TCRExternal a == TCRExternal b = a == b
-  TCRReturnMismatch a1 b1 == TCRReturnMismatch a2 b2 = a1 == a2 && b1 == b2
-  TCRArrayViewEscapes == TCRArrayViewEscapes = True
-  TCRUnownedRegion k1 r1 == TCRUnownedRegion k2 r2 = k1 == k2 && r1 == r2
-  TCRRegionArgMismatch a == TCRRegionArgMismatch b = a == b
-  TCRInvalidOp o1 ts1 t1 == TCRInvalidOp o2 ts2 t2 = o1 == o2 && ts1 == ts2 && t1 == t2
-  TCRMalformed a == TCRMalformed b = a == b
-  _ == _ = False
 
 public export
 Show TypeCheckReason where
@@ -169,40 +126,6 @@ data VerifyError
   | ErrDuplicateSwitchKey UOpId Integer
   | ErrTypeMismatch UOpId TypeCheckReason
   | ErrClosureSigMismatch UOpId Nat ClosureErrorKind
-
-public export
-Eq VerifyError where
-  ErrInFunction f a == ErrInFunction g b = f == g && a == b
-  ErrDuplicateFunction f == ErrDuplicateFunction g = f == g
-  ErrDuplicateFnLabel == ErrDuplicateFnLabel = True
-  ErrUnissuedFunction f == ErrUnissuedFunction g = f == g
-  ErrMissingEntryFn f == ErrMissingEntryFn g = f == g
-  ErrResidualClosures == ErrResidualClosures = True
-  ErrOpenType a == ErrOpenType b = a == b
-  ErrDuplicateSum a == ErrDuplicateSum b = a == b
-  ErrMissingRegion a == ErrMissingRegion b = a == b
-  ErrMissingNode a == ErrMissingNode b = a == b
-  ErrMissingFunction a == ErrMissingFunction b = a == b
-  ErrDuplicateNodeId a == ErrDuplicateNodeId b = a == b
-  ErrDuplicateRegionId a == ErrDuplicateRegionId b = a == b
-  ErrBadRootRegion a == ErrBadRootRegion b = a == b
-  ErrCyclicRegionTree a == ErrCyclicRegionTree b = a == b
-  ErrOrphanRegion a == ErrOrphanRegion b = a == b
-  ErrPhaseViolation p1 o1 u1 == ErrPhaseViolation p2 o2 u2 = p1 == p2 && o1 == o2 && u1 == u2
-  ErrNonTerminatorAsTerm o1 u1 == ErrNonTerminatorAsTerm o2 u2 = o1 == o2 && u1 == u2
-  ErrTerminatorInStmts o1 u1 == ErrTerminatorInStmts o2 u2 = o1 == o2 && u1 == u2
-  ErrFloatingStmt o1 u1 == ErrFloatingStmt o2 u2 = o1 == o2 && u1 == u2
-  ErrDuplicateEffectfulStmt a == ErrDuplicateEffectfulStmt b = a == b
-  ErrOperandNotDominating u1 a1 b1 == ErrOperandNotDominating u2 a2 b2 = u1 == u2 && a1 == a2 && b1 == b2
-  ErrUseBeforeDef a1 b1 r1 == ErrUseBeforeDef a2 b2 r2 = a1 == a2 && b1 == b2 && r1 == r2
-  ErrCyclicPureDag a == ErrCyclicPureDag b = a == b
-  ErrBadJumpTarget a1 b1 == ErrBadJumpTarget a2 b2 = a1 == a2 && b1 == b2
-  ErrJumpArgMismatch a1 b1 == ErrJumpArgMismatch a2 b2 = a1 == a2 && b1 == b2
-  ErrBadChildRegion a1 b1 == ErrBadChildRegion a2 b2 = a1 == a2 && b1 == b2
-  ErrDuplicateSwitchKey u1 k1 == ErrDuplicateSwitchKey u2 k2 = u1 == u2 && k1 == k2
-  ErrTypeMismatch u1 r1 == ErrTypeMismatch u2 r2 = u1 == u2 && r1 == r2
-  ErrClosureSigMismatch u1 c1 k1 == ErrClosureSigMismatch u2 c2 k2 = u1 == u2 && c1 == c2 && k1 == k2
-  _ == _ = False
 
 public export
 Show VerifyError where
@@ -275,38 +198,6 @@ data CreditFailure
   | CFUnmatchedFrameOp
 
 public export
-Eq CreditFailure where
-  CFUnknownCallee a == CFUnknownCallee b = a == b
-  CFUnpackSlotMismatch == CFUnpackSlotMismatch = True
-  CFUnpackFieldCount == CFUnpackFieldCount = True
-  CFReleaseCarriesFields == CFReleaseCarriesFields = True
-  CFResetMissingCell == CFResetMissingCell = True
-  CFReuseTagMismatch == CFReuseTagMismatch = True
-  CFReuseMaskUnchanged == CFReuseMaskUnchanged = True
-  CFUnloweredOp a == CFUnloweredOp b = a == b
-  CFInvalidExchange == CFInvalidExchange = True
-  CFInvalidStmt a == CFInvalidStmt b = a == b
-  CFInvalidTerminator == CFInvalidTerminator = True
-  CFMissingInstruction == CFMissingInstruction = True
-  CFMissingSuspension == CFMissingSuspension = True
-  CFCallResultNotCapture == CFCallResultNotCapture = True
-  CFPathDependentCapture a == CFPathDependentCapture b = a == b
-  CFMissingDestinationInstr == CFMissingDestinationInstr = True
-  CFInvalidDestinationUse == CFInvalidDestinationUse = True
-  CFMissingDestinationEntry == CFMissingDestinationEntry = True
-  CFInvalidDestinationEntry == CFInvalidDestinationEntry = True
-  CFUnpairedDestinationLoad == CFUnpairedDestinationLoad = True
-  CFDestinationEscapesScope == CFDestinationEscapesScope = True
-  CFIncompleteDestinationTransfer == CFIncompleteDestinationTransfer = True
-  CFDestinationsNeedLinkedCheck == CFDestinationsNeedLinkedCheck = True
-  CFMissingSuspensionSource == CFMissingSuspensionSource = True
-  CFFrameSlotCountChanged == CFFrameSlotCountChanged = True
-  CFBrokenFrameDestination == CFBrokenFrameDestination = True
-  CFInvalidFrameRoute == CFInvalidFrameRoute = True
-  CFUnmatchedFrameOp == CFUnmatchedFrameOp = True
-  _ == _ = False
-
-public export
 Show CreditFailure where
   show (CFUnknownCallee fn) = "unknown callee f" ++ show fn
   show CFUnpackSlotMismatch = "unpack projection does not match the cell slot"
@@ -354,26 +245,6 @@ data OwnershipError
   | ErrUnverifiedEntry RegionId CreditFailure
 
 public export
-Eq OwnershipError where
-  ErrOwnershipInFunction f a == ErrOwnershipInFunction g b = f == g && a == b
-  ErrUseAfterConsume a == ErrUseAfterConsume b = a == b
-  ErrConsumeBorrowed a == ErrConsumeBorrowed b = a == b
-  ErrDupLinearCapability a == ErrDupLinearCapability b = a == b
-  ErrLeakAtTerminator a r1 == ErrLeakAtTerminator b r2 = a == b && r1 == r2
-  ErrBranchOwnershipMismatch r1 a1 b1 == ErrBranchOwnershipMismatch r2 a2 b2 = r1 == r2 && a1 == a2 && b1 == b2
-  ErrPrematureHoleTake a == ErrPrematureHoleTake b = a == b
-  ErrDoubleHoleFillStatic a == ErrDoubleHoleFillStatic b = a == b
-  ErrShallowResetNotUnique x y == ErrShallowResetNotUnique a b = x == a && y == b
-  ErrShallowResetUnknownTag x y == ErrShallowResetUnknownTag a b = x == a && y == b
-  ErrDropTokenNotNonNull x y == ErrDropTokenNotNonNull a b = x == a && y == b
-  ErrUnshareOnKnownUnique x y == ErrUnshareOnKnownUnique a b = x == a && y == b
-  ErrUnshareNotShared x y == ErrUnshareNotShared a b = x == a && y == b
-  ErrReuseKnownNonNullBadTok x y == ErrReuseKnownNonNullBadTok a b = x == a && y == b
-  ErrUnverifiedCredit x y == ErrUnverifiedCredit a b = x == a && y == b
-  ErrUnverifiedEntry x y == ErrUnverifiedEntry a b = x == a && y == b
-  _ == _ = False
-
-public export
 Show OwnershipError where
   show (ErrOwnershipInFunction fn err) = "@" ++ fn ++ ": " ++ show err
   show (ErrUseAfterConsume u) = "use of already-consumed owned/linear v" ++ show u
@@ -403,18 +274,6 @@ data AdmitError
   | ErrProgramEntryNeedsNoArgs String
   | ErrInvalidContract String
   | ErrKernelOrigin String
-
-public export
-Eq AdmitError where
-  ErrUnterminatedBlock a == ErrUnterminatedBlock b = a == b
-  ErrInvalidPhi b r == ErrInvalidPhi c s = b == c && r == s
-  ErrHelperArity a == ErrHelperArity b = a == b
-  ErrAdmitVerify a             == ErrAdmitVerify b             = a == b
-  ErrDuplicateLabel a          == ErrDuplicateLabel b          = a == b
-  ErrProgramEntryNeedsNoArgs a == ErrProgramEntryNeedsNoArgs b = a == b
-  ErrInvalidContract a         == ErrInvalidContract b         = a == b
-  ErrKernelOrigin a            == ErrKernelOrigin b            = a == b
-  _                            == _                            = False
 
 public export
 Show AdmitError where

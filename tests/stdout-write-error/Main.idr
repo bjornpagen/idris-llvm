@@ -1,3 +1,4 @@
+-- expect-stdout: flush-short: False True True\n70\nwrite-long: False True True\n70\noverflow-short: True True\n70\nwrite-buffer: True True\n70\nputstr-overflow: True True\n70\nputchar-overflow: True True\n70\nstderr-error: False True True\n0\nbroken-pipe: 141\n0\n
 module Main
 
 -- Non-EPIPE write errors on stdout and stderr set the stream's error flag,

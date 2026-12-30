@@ -1,3 +1,5 @@
+-- stdin: abc\n
+-- expect-stdout: 3\n
 module Main
 
 -- An erased accessibility proof over generations of chains, as the

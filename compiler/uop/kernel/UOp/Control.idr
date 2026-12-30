@@ -64,10 +64,6 @@ guardKindFromCode : Bits8 -> Maybe GuardKind
 guardKindFromCode = decodeCodeTable guardKindCode allGuardKinds
 
 public export
-0 guardKindFromCodeCanon : (b : Bits8) -> (g : GuardKind) -> guardKindFromCode b = Just g -> guardKindCode g = b
-guardKindFromCodeCanon = decodeCodeTableCanon guardKindCode allGuardKinds
-
-public export
 Eq GuardKind where
   a == b = guardKindCode a == guardKindCode b
 
@@ -163,10 +159,6 @@ allCrashCauses =
 public export
 crashCauseFromCode : Bits8 -> Maybe CrashCause
 crashCauseFromCode = decodeCodeTable crashCauseCode allCrashCauses
-
-public export
-0 crashCauseFromCodeCanon : (b : Bits8) -> (c : CrashCause) -> crashCauseFromCode b = Just c -> crashCauseCode c = b
-crashCauseFromCodeCanon = decodeCodeTableCanon crashCauseCode allCrashCauses
 
 public export
 Eq CrashCause where
@@ -270,10 +262,6 @@ frameKindFromCode : Bits8 -> Maybe FrameKind
 frameKindFromCode = decodeCodeTable frameKindCode allFrameKinds
 
 public export
-0 frameKindFromCodeCanon : (b : Bits8) -> (f : FrameKind) -> frameKindFromCode b = Just f -> frameKindCode f = b
-frameKindFromCodeCanon = decodeCodeTableCanon frameKindCode allFrameKinds
-
-public export
 Eq FrameKind where
   a == b = frameKindCode a == frameKindCode b
 
@@ -358,10 +346,6 @@ allRegionKinds =
 public export
 rgnKindFromCode : Bits8 -> Maybe RegionKind
 rgnKindFromCode = decodeCodeTable rgnKindCode allRegionKinds
-
-public export
-0 rgnKindFromCodeCanon : (b : Bits8) -> (r : RegionKind) -> rgnKindFromCode b = Just r -> rgnKindCode r = b
-rgnKindFromCodeCanon = decodeCodeTableCanon rgnKindCode allRegionKinds
 
 public export
 Eq RegionKind where

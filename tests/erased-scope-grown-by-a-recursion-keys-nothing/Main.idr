@@ -1,3 +1,5 @@
+-- case: a-name	a\n	4\nJust 8\nNothing\n
+-- case: no-input		4\nJust 8\nNothing\n
 module Main
 
 import Prelude

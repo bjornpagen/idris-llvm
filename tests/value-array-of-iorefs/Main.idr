@@ -1,3 +1,5 @@
+-- case: no-input		0\n[]\n[]\n[]\n[]\n[]\n
+-- case: two	ab\n	2\n[2, 2]\n[195, 197]\n[195, 197]\n[-1, 197]\n[195, 197]\n
 module Main
 
 -- A value array whose elements are IORefs: the array holds each IORef as

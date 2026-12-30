@@ -7,7 +7,6 @@ compile_error!("This runtime requires Memory64 and SIMD128");
 use crate::{frames, memory::buffer::Buffer, strings::Str};
 use core::{arch::wasm64, mem, ptr, slice, str};
 mod codec;
-pub(crate) mod integer;
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! { wasm64::unreachable() }
@@ -49,6 +48,12 @@ impl Call {
         Some(at)
     }
 
+    fn take_blob(&mut self) -> Option<&'static [u8]> {
+        let n = self.word(4) as usize;
+        let src = self.take(n)?;
+        Some(unsafe { slice::from_raw_parts(src as *const u8, n) })
+    }
+
     fn word(&mut self, count: usize) -> u64 {
         let Some(src) = self.take(count) else { return 0 };
         let mut bytes = [0; 8];
@@ -64,11 +69,7 @@ impl Call {
 
     fn text(&mut self, bytes: usize, scalars: usize) -> Option<*mut Str> {
         let cell = self.cell(mem::size_of::<Str>().checked_add(bytes)?)? as *mut Str;
-        unsafe {
-            cell.cast::<u64>().write(1);
-            (*cell).bytes = bytes;
-            (*cell).scalars = scalars;
-        }
+        unsafe { cell.cast::<u64>().write(1); ((*cell).bytes, (*cell).scalars) = (bytes, scalars); }
         Some(cell)
     }
 
@@ -82,6 +83,7 @@ impl Call {
         self.phase = Phase::Output { at, count };
         0
     }
+    fn fail<T>(&mut self, code: u32) -> *mut T { self.phase = Phase::Failed(code); ptr::null_mut() }
 }
 
 #[unsafe(no_mangle)]
@@ -91,38 +93,36 @@ extern "C" fn begin(id: u32, count: usize) -> u32 {
         let Some(epoch) = c.epoch.checked_add(1) else { return 0 };
         c.cursor = (&raw const __heap_base).addr();
         let Some(at) = c.reserve(count) else { return 0 };
-        c.epoch = epoch;
-        c.operation = id;
-        c.phase = Phase::Input { at, remaining: count };
+        (c.epoch, c.operation, c.phase) = (epoch, id, Phase::Input { at, remaining: count });
         epoch
     })
 }
 
+fn active_phase(handle: u32) -> Option<(u32, Phase)> {
+    context(|c| (handle == c.epoch).then_some((c.operation, c.phase)))
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn idris_wasm_operation(handle: u32) -> u32 {
-    context(|c| match c.phase { Phase::Input { .. } if handle == c.epoch => c.operation, _ => u32::MAX })
+    match active_phase(handle) { Some((op, Phase::Input { .. })) => op, _ => u32::MAX }
 }
-
 #[unsafe(no_mangle)]
 extern "C" fn input(handle: u32) -> usize {
-    context(|c| match c.phase { Phase::Input { at, .. } if handle == c.epoch => at, _ => 0 })
+    match active_phase(handle) { Some((_, Phase::Input { at, .. })) => at, _ => 0 }
 }
-
 #[unsafe(no_mangle)]
 extern "C" fn output(handle: u32) -> usize {
-    context(|c| match c.phase { Phase::Output { at, .. } if handle == c.epoch => at, _ => 0 })
+    match active_phase(handle) { Some((_, Phase::Output { at, .. })) => at, _ => 0 }
 }
-
 #[unsafe(no_mangle)]
 extern "C" fn length(handle: u32) -> usize {
-    context(|c| match c.phase { Phase::Output { count, .. } if handle == c.epoch => count, _ => 0 })
+    match active_phase(handle) { Some((_, Phase::Output { count, .. })) => count, _ => 0 }
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn end(handle: u32) {
     let released = context(|c| {
-        if handle == c.epoch && !matches!(c.phase, Phase::Idle) { c.phase = Phase::Idle; return true; }
-        false
+        if handle == c.epoch && !matches!(c.phase, Phase::Idle) { c.phase = Phase::Idle; true } else { false }
     });
     if released { unsafe { frames::release() } }
 }
@@ -139,8 +139,7 @@ extern "C" fn idris_wasm_word(width: u32) -> u64 {
 pub(crate) fn count_utf8(bytes: &[u8]) -> Option<usize> {
     let mut at = 0;
     while bytes.len() - at >= 16 {
-        let block = unsafe { wasm64::v128_load(bytes.as_ptr().add(at).cast()) };
-        if wasm64::i8x16_bitmask(block) != 0 { break; }
+        if wasm64::i8x16_bitmask(unsafe { wasm64::v128_load(bytes.as_ptr().add(at).cast()) }) != 0 { break; }
         at += 16;
     }
     Some(at + str::from_utf8(&bytes[at..]).ok()?.chars().count())
@@ -149,13 +148,21 @@ pub(crate) fn count_utf8(bytes: &[u8]) -> Option<usize> {
 #[unsafe(no_mangle)]
 extern "C" fn idris_wasm_text() -> *mut Str {
     context(|c| {
-        let n = c.word(4) as usize;
-        let Some(src) = c.take(n) else { return ptr::null_mut() };
-        let bytes = unsafe { slice::from_raw_parts(src as *const u8, n) };
-        let Some(scalars) = count_utf8(bytes) else { c.phase = Phase::Failed(INVALID); return ptr::null_mut(); };
-        let Some(s) = c.text(n, scalars) else { c.phase = Phase::Failed(EXHAUSTED); return ptr::null_mut(); };
-        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), Str::data(s).cast_mut(), n) }
+        let Some(bytes) = c.take_blob() else { return ptr::null_mut() };
+        let Some(scalars) = count_utf8(bytes) else { return c.fail(INVALID) };
+        let Some(s) = c.text(bytes.len(), scalars) else { return c.fail(EXHAUSTED) };
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), Str::data(s).cast_mut(), bytes.len()) }
         s
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn idris_wasm_buffer() -> *mut Buffer {
+    context(|c| {
+        let Some(bytes) = c.take_blob() else { return ptr::null_mut() };
+        let Some(cell) = c.cell(mem::size_of::<Buffer>() + bytes.len()) else { return c.fail(EXHAUSTED) };
+        unsafe { Buffer::init(cell as *mut Buffer, bytes.as_ptr(), bytes.len()) };
+        cell as *mut Buffer
     })
 }
 
@@ -168,46 +175,26 @@ extern "C" fn idris_wasm_ready() -> u32 {
     })
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn idris_wasm_reply(word: u64, count: u32) -> u32 {
-    context(|c| c.reply(&[], &word.to_le_bytes()[..count as usize]))
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn idris_wasm_reply_text(s: *const Str) -> u32 {
-    reply_bytes(unsafe { slice::from_raw_parts(Str::data(s), (*s).bytes) })
-}
-
 fn reply_bytes(body: &[u8]) -> u32 {
     let Ok(n) = u32::try_from(body.len()) else { return EXHAUSTED };
     context(|c| c.reply(&n.to_le_bytes(), body))
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn idris_wasm_buffer() -> *mut Buffer {
-    context(|c| {
-        let n = c.word(4) as usize;
-        let Some(src) = c.take(n) else { return ptr::null_mut() };
-        let Some(cell) = c.cell(mem::size_of::<Buffer>() + n) else { c.phase = Phase::Failed(EXHAUSTED); return ptr::null_mut(); };
-        let cell = cell as *mut Buffer;
-        unsafe { Buffer::init(cell, src as *const u8, n) };
-        cell
-    })
+extern "C" fn idris_wasm_reply(word: u64, count: u32) -> u32 {
+    context(|c| c.reply(&[], &word.to_le_bytes()[..count as usize]))
 }
-
 #[unsafe(no_mangle)]
-unsafe extern "C" fn idris_wasm_reply_buffer(b: *const Buffer) -> u32 {
-    reply_bytes(unsafe { Buffer::payload(b) })
-}
+unsafe extern "C" fn idris_wasm_reply_text(s: *const Str) -> u32 { reply_bytes(unsafe { Str::as_bytes(s) }) }
+#[unsafe(no_mangle)]
+unsafe extern "C" fn idris_wasm_reply_buffer(b: *const Buffer) -> u32 { reply_bytes(unsafe { Buffer::payload(b) }) }
 
 pub(crate) fn text(bytes: usize, scalars: usize) -> *mut Str {
     context(|c| c.text(bytes, scalars)).unwrap_or_else(|| wasm64::unreachable())
 }
-
 pub(crate) unsafe fn allocate(count: usize) -> *mut u8 {
     context(|c| c.cell(count)).unwrap_or_else(|| wasm64::unreachable()) as *mut u8
 }
-
 pub(crate) unsafe fn release(cell: *mut u8) {
     context(|c| {
         let base = unsafe { cell.cast::<usize>().sub(1) };

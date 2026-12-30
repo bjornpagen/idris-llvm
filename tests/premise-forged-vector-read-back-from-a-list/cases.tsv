@@ -1,0 +1,5 @@
+name	stdin	stdout	stderr	ending
+empty	\n		prog: fatal: Main.idr:22:12: a premise no total definition proved does not hold\n	crashed premise_false
+one	x\n	120\n		
+one-cell	--a\n		prog: fatal: Main.idr:31:15: a premise no total definition proved does not hold\n	crashed premise_false
+two-cells	--ab\n	195\n		

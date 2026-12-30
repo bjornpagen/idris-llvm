@@ -1,0 +1,7 @@
+name	stdin	stdout
+byte-0	\0	\0!\n
+byte-127	\x7f	\x7f!\n
+byte-128	\x80	\xc2\x80!\n
+byte-195	\xc3	\xc3\x83!\n
+byte-97	a	a!\n
+no-input		\xc3\xbf!\n

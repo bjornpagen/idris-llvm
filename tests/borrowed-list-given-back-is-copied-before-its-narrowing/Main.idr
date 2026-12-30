@@ -1,3 +1,5 @@
+-- case: long	abcde\n	[[5], [5, 6]] [[5], [6]]\n
+-- case: short	ab\n	[[2], [2, 3]] [[2], [3]]\n
 module Main
 
 -- A list a call may give back, a field of a record the caller keeps. `map

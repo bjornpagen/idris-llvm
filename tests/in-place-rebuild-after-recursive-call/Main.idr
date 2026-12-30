@@ -1,3 +1,7 @@
+-- case: 0	0	0\n
+-- case: 1	1	1\n
+-- case: 4	4	1342\n
+-- case: 5	5	13542\n
 module Main
 
 import Prelude

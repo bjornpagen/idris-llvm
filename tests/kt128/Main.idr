@@ -1,3 +1,4 @@
+-- expect-stdout: rfc9861-kat: 15 vectors pass\nwire-fixtures: 9 raw+ttc pairs pass\nle-wire: pass\nranges-and-padding: pass\nchunking-search: pass\ninterleaved-and-dropped: pass\nsegmented-sourcebuf: pass\nALL KT128 CHECKS PASSED\n
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Verification suite for native RFC 9861 KT128 (stage 1 Chez and native --checked).

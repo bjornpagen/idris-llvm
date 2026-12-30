@@ -1,3 +1,4 @@
+-- expect-stdout: (2 ** [1, 2])\n(0 ** [])\n(1 ** [-1])\n
 module Main
 
 -- Showing a dependent pair: its Show takes the constraint

@@ -142,7 +142,6 @@ elabTermSubMarked {vars} defining mode opts nest env env' sub tm ty
          let solvemode = case mode of
                               InLHS _ => inLHS
                               _ => inTerm
-         logTerm "elab" 5 "Looking for delayed in " chktm
          delayed <- get DLY
          catch (retryDelayed solvemode
                              (sortBy (\x, y => compare (fst x) (fst y))
@@ -158,8 +157,7 @@ elabTermSubMarked {vars} defining mode opts nest env env' sub tm ty
          -- On the LHS the constraint solving is used to handle overloading
          when (not incase || isJust (isLHS mode)) $
            -- resolve any default hints
-           do log "elab" 5 "Resolving default hints"
-              solveConstraintsAfter constart solvemode Defaults
+           do solveConstraintsAfter constart solvemode Defaults
               -- perhaps resolving defaults helps...
               -- otherwise, this last go is most likely just to give us more
               -- helpful errors.

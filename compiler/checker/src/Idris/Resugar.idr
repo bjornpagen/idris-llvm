@@ -166,8 +166,6 @@ sugarPrimAppM (PApp fc (PApp fc' (PRef opFC (MkKindedName nt (UN $ Basic n) rn))
          do nm' <- UN . Basic <$> intern (show @{Sugared} f)
             let l'  = (MkFCVal fc' $ NoBinder l)
                 op' = (MkFCVal opFC (OpSymbols $ (MkKindedName nt nm' nm')))
-            log "resugar.var" 80
-                  "Resugaring primitive op \{show n} to \{show nm'}"
             pure . Just $ POp fc l' op' r
       _ => pure Nothing
 sugarPrimAppM _ = pure Nothing

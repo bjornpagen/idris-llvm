@@ -1,3 +1,6 @@
+-- case: a	a\n	1\n1234\n
+-- case: b	b\n	2\n1234\n
+-- case: other	other\n	0\n6170\n
 module Main
 
 -- What Idris erased is no value of the module, so a ghost reaches nothing

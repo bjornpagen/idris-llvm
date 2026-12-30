@@ -1,3 +1,4 @@
+-- expect-stdout: monotonic, not earlier: True\nmonotonic over 100000 readings: True\ngcCPU: Nothing\ngcReal: Nothing\n
 module Main
 
 -- Readings of the monotonic clock, printed only as whether each is not

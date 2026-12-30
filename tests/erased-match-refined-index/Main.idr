@@ -1,3 +1,6 @@
+-- case: four	xxxx\n	out of range\n
+-- case: one	x\n	[1, 9, 3]\n[1]\n
+-- case: zero		[9, 2, 3]\n[9]\n
 module Main
 
 import Prelude

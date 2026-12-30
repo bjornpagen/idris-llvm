@@ -1,3 +1,5 @@
+-- case: ab	ab\n	["ab!", "ab"]\n["one", "one", "one", "ab"]\n
+-- case: empty	\n	["!", "word"]\n["one", "one", "one", ""]\n
 module Main
 
 -- The first of a linear array's two words moves to the second slot and a

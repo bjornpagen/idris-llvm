@@ -1081,7 +1081,6 @@ mutual
   -- has the most distinct constructors (via pickNextViable)
   step {todo = _ :: _} fc fn phase ts clauses err
       = do (n ** MkNVar next) <- pickNextViable fc phase fn ts (getNPs <$> clauses)
-           log "compile.casetree.pick" 25 $ "Picked " ++ show n ++ " as the next split"
            let clauses' = shuffleVars next <$> clauses
            let ps = partition phase clauses'
            Just mix <- mixture fc fn phase (moveCol next ts) ps err
@@ -1379,11 +1378,7 @@ simpleCase : {auto c : Ref Ctxt Defs} ->
              (clauses : List01 True (Unified, ClosedTerm, ClosedTerm)) ->
              Core (args ** (CaseTree args, Bool))
 simpleCase fc phase fn ty clauses
-    = do logC "compile.casetree" 5 $
-                do cs <- traverse (\ (_,c,d) => [| MkPair (toFullNames c) (toFullNames d) |]) (forget clauses)
-                   pure $ "simpleCase: Clauses:\n"
-                        ++ fastConcat (map (\(l, r) => "  " ++ show l ++ " = " ++ show r ++ "\n") cs)
-         ps <- traverseList01 (toPatClause fc fn) clauses
+    = do ps <- traverseList01 (toPatClause fc fn) clauses
          patCompile fc fn phase ty ps
 
 ||| The clauses at the leaves of the defaults no value reaches, once for each
@@ -1417,8 +1412,7 @@ getPMDef : {auto c : Ref Ctxt Defs} ->
 -- for the type, which we can use in coverage checking to ensure that one of
 -- the arguments has an empty type
 getPMDef fc phase fn ty []
-    = do log "compile.casetree.getpmdef" 20 "getPMDef: No clauses!"
-         defs <- get Ctxt
+    = do defs <- get Ctxt
          pure (!(getArgs 0 !(nf defs Env.empty ty)) ** (Unmatched, True, []))
   where
     getArgs : Int -> ClosedNF -> Core (List Name)
@@ -1432,11 +1426,7 @@ getPMDef fc phase fn ty clauses@(_ :: _)
          labelled <- labelPat 0 (fromList clauses)
          let cs = map (toClosed defs) labelled
          (_ ** (t, covers)) <- simpleCase fc phase fn ty cs
-         logC "compile.casetree.getpmdef" 20 $
-           do pure $ "Compiled to: " ++ show !(toFullNames t)
          let reached = clausesIn t
-         log "compile.casetree.clauses" 25 $
-           "Reached clauses: " ++ (show reached)
          extraDefaults <- findExtraDefaults fc defs t
          let unreachable = getUnreachable 0 (reached \\ extraDefaults) clauses
          pure (_ ** (t, covers, unreachable))

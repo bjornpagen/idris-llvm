@@ -1,3 +1,4 @@
+-- expect-stdout: 0\n
 module Main
 
 -- Only the first argument gives `g` its `k`, so the second, refused before

@@ -47,7 +47,7 @@ processFailing eopts nest env fc mmsg decls
          tried <- speculate [dl, s] $ do
               e :: es <- catch blockErrors (\err => pure [err])
                 | [] => pure (Just (FailingDidNotFail fc))
-              wrongFailure "elab.failing" fc mmsg (e ::: es)
+              wrongFailure fc mmsg (e ::: es)
          whenJust !(given tried) throw
   where
     blockErrors : Core (List Error)
@@ -104,8 +104,8 @@ process eopts nest env (ITransform fc n lhs rhs)
     = processTransform eopts nest env fc n lhs rhs
 process eopts nest env (IPragma fc _ p)
     = processPragma fc nest env p
-process eopts nest env (ILog lvl)
-    = addLogLevel (uncurry unsafeMkLogLevel <$> lvl)
+process eopts nest env (ILog _)
+    = pure ()
 process eopts nest env (IBuiltin fc type name)
     = processBuiltin fc type name
 

@@ -19,7 +19,7 @@ import Libraries.Data.NatSet
 import Data.SortedMap
 import Libraries.Data.IntMap
 import UOp.Arena
-import UOp.Typed
+import UOp.Literal
 import UOp.Types
 import Front.Builder.Signature
 import Front.Builder.Sequence
@@ -141,16 +141,18 @@ numbers : SumInfo -> List CtorInfo
 numbers (MkSumInfo _ _ _ (Union arms)) = arms
 numbers _ = []
 
-||| Resolve a data constructor to its certified `CertifiedSequence` and role when
-||| its owning family lowers to `List`. Refuses malformed contracted families.
+||| Resolve a data constructor to its certified `CertifiedRep` and role when
+||| its owning family lowers via `CtorIso`. Refuses malformed contracted families.
 public export
 data CtorProjection : (0 source : Name) -> Type where
   Project : {0 w : CheckedWorld} -> {0 fam : DeclHandle w} -> {0 source : Name} ->
-            (0 rep : CertifiedSequence w fam) -> Name -> Nat -> List Bool -> CtorProjection source
+            (0 rep : CertifiedRep w fam) -> (targetTy : Name) -> (dstCtor : Name) ->
+            (dstTag : Nat) -> (srcErased, dstErased : List Bool) ->
+            (liveFieldMap : List (Nat, Nat)) -> CtorProjection source
 
 public export total
 projTag : CtorProjection source -> Nat
-projTag (Project _ _ tag _) = tag
+projTag (Project _ _ _ tag _ _ _) = tag
 
 ||| A certified source must fit exactly the tag and payload of the selected sum.
 export total
@@ -160,14 +162,14 @@ placeCtor info src Nothing = do
   ci <- find (\c => c.ctorName == src) info.ctors
   guard (ci.ctorSum == info.sumId)
   Just (ci, src, ci.erasedPos)
-placeCtor info src (Just proj@(Project _ name tag mask)) = do
-  guard (isExactListName info.tyName)
+placeCtor info src (Just proj@(Project _ targetTy dstName tag srcMask dstMask _)) = do
+  guard (exactNameEq info.tyName targetTy)
   ci <- getAt tag info.ctors
-  let layout = if tag == 0 then [True] else [True, False, False]
-  guard (ci.ctorName == name && ci.erasedPos == layout &&
-         ci.arity == length layout && S (length ci.fieldTys) == ci.arity &&
+  guard (exactNameEq ci.ctorName dstName && ci.erasedPos == dstMask &&
+         ci.arity == length dstMask &&
+         length (filter not dstMask) == length ci.fieldTys &&
          ci.ctorSum == info.sumId && ci.ctorId == projTag proj)
-  Just (ci, src, mask)
+  Just (ci, src, srcMask)
 
 ||| Single authoritative sum-layout registry indexed by `CheckedWorld`.
 ||| Constructor `MkSumRegistry` is private: every nominal, union, and poly sum

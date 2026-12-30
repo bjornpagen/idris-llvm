@@ -1,3 +1,5 @@
+-- case: empty		([Just v0, Nothing], T2)\n([Nothing, Just v1], \\t3/1)\n
+-- case: three	abc\n	([Just v0, Nothing], T2)\n([Nothing, Just v1], \\t3/4)\n
 module Main
 
 -- Two pairs of implementations in one program: one the program fixes

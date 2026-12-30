@@ -1,3 +1,5 @@
+-- case: 0	0\n	0\n3\n0\n3\n
+-- case: 4	4\n	0\n3\n0\n3\n
 module Main
 
 -- A linear array's cell is read off its type's arguments by the position

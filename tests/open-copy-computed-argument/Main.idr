@@ -1,3 +1,7 @@
+-- case: four	4\n	["ab", "ab!", "ab", "ab"]\n["ab", "ab!", "ab", "ab"]\n
+-- case: no-input		[]\n[]\n
+-- case: two	2\n	["f", "f"]\n["h", "h"]\n
+-- case: zero	0\n	[]\n[]\n
 module Main
 
 -- A tail call between functions that stay functions, whose callee lays

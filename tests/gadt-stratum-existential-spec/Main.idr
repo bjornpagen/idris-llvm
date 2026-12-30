@@ -1,3 +1,5 @@
+-- stdin:
+-- expect-stdout: [empty:,named:s=hi]\n{v=7}\n42\n
 module Main
 
 -- Static specialization of existential-bearing GADT/record universes (`Obj`,

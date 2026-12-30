@@ -13,9 +13,9 @@ import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Graph
-import UOp.Pass.Rewrite.Body
-import UOp.Pass.Rewrite.Pure
-import UOp.Typed
+import UOp.Pass.Rewrite.Engine
+import UOp.Pass.Rewrite.Rules
+import UOp.Literal
 import UOp.Types
 
 %hide Prelude.(>>)

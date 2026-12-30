@@ -1,3 +1,7 @@
+-- case: go	go\n	55\nstay\n
+-- case: gone	gone\n	gone\nstay\n
+-- case: no-input		\nstay\n
+-- case: stay	stay\n	stay\nstay\n
 module Main
 
 -- A loop decided by a string literal, which goes round again passing one

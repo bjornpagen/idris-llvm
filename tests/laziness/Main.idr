@@ -1,3 +1,7 @@
+-- case: A	A	65\n-100\n
+-- case: B	B	100\n66\n
+-- case: E	E	25\n69\n
+-- case: at-sign	@	-100\n64\n
 module Main
 
 import Prelude

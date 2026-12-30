@@ -1,3 +1,4 @@
+-- expect-stdout: 7\n
 module Main
 
 Cell : Integer -> Type

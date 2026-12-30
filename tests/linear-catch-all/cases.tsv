@@ -1,0 +1,6 @@
+name	stdin	stdout
+0	0\n	0\n
+1	1\n	2\n
+10	10\n	65\n
+1000	1000\n	501500\n
+2	2\n	5\n

@@ -5,12 +5,10 @@
 module UOp.Emit.Wasm
 
 import Array
-import Front
 import UOp.Emit.LLVM.PieceLayout
 import Data.DPair
 import Data.List
 import Data.List.Elem
-import Data.SortedSet as SS
 import Data.String
 import Linear.ST
 import UOp.Arena
@@ -54,11 +52,10 @@ primField _ = Nothing
 
 -- Only representations understood by `runtime/rust/wasm/codec.rs` (`%idris_shape`) may cross the wire.
 sumVariantAbi : SumRepr -> Maybe VariantAbi
-sumVariantAbi SLZeroWord = Just VarZero
-sumVariantAbi (SLPureEnum n) = Just (VarTrunc (enumBits n))
-sumVariantAbi SLSingle = Just VarPtr
-sumVariantAbi SLTagged = Just VarPtr
-sumVariantAbi (SLPtrNiche sole atom) = if sole == atom then Just VarPtr else Nothing
+sumVariantAbi Zero = Just VarZero
+sumVariantAbi (ScalarBits w (SDEnum _)) = Just (VarTrunc (widthBits w))
+sumVariantAbi (HeapCell _ _) = Just VarPtr
+sumVariantAbi (NullablePtr atom lim (PPBoxed _)) = if lim == (if atom == 0 then 1 else 0) then Just VarPtr else Nothing
 sumVariantAbi _ = Nothing
 
 checkField : LayoutTable -> String -> WireShape -> Ty -> Either CompileError Field
@@ -101,7 +98,7 @@ replyOf lays entry ok (Just err) = do
   let bad = refuse entry.fnName RefExpectedTaggedEither
   TSum sid <- pure entry.retTy | _ => bad
   Just si <- pure (findSum sid lays) | Nothing => bad
-  (SLTagged, [l, r]) <- pure (si.repr, si.ctors) | _ => bad
+  (HeapCell True 2, [l, r]) <- pure (si.repr, si.ctors) | _ => bad
   (True, [failure], [success]) <- pure (l.ctorId == 0 && r.ctorId == 1 && ctorTotalBytes l >= cellHeaderBytes && ctorTotalBytes r >= cellHeaderBytes, ctorFields l, ctorFields r) | _ => bad
   Fallible <$> checkArm lays entry.fnName l failure err <*> checkArm lays entry.fnName r success ok
 
@@ -125,18 +122,6 @@ signature ctx lays (op, root) = do
   Just sig <- pure (factAt ctx.fnSigs root) | Nothing => refuse (invokeName op.id) RefMissingLibraryRoot
   args <- checkArgs lays sig.graph.fnName op.args sig.graph.params
   MkExported op.id sig args <$> replyOf lays sig.graph op.result op.failure
-
--- Freestanding wasm64 builtins (default-deny for any new BuiltinSym).
-wasmBuiltinCodes : SortedSet Bits8
-wasmBuiltinCodes = SS.fromList $ map symCode
-  [ SymStrLength, SymStrBytesLength, SymStrHead, SymStrTail, SymStrIndex, SymStrReverse, SymStrSubstr
-  , SymStrCmp, SymStrScalarAt, SymStrDropBytes, SymStrScalarBytes, SymStrConcat, SymStrToInt, SymStrToDouble
-  , SymStrFreeze, SymStrPutS, SymStrPutC, SymStrPutI, SymStrPutU, SymStrPutD, SymStrPutB
-  , SymBigFromIntU, SymBigFromIntS, SymNatFromBig, SymBigCmp, SymBigAdd, SymBigPred, SymBigToInt
-  , SymBigSub, SymBigMul, SymBigDiv, SymBigMod, SymBigNeg, SymBigAnd, SymBigOr, SymBigXor, SymBigShl
-  , SymBigShr, SymBigFromDouble, SymBigToDouble, SymBigFromStr, SymSmallWord, SymToInt
-  , SymIoBufferCopy, SymIoBufferSetString, SymIoBufferGetString
-  , SymKt128Init, SymKt128Update, SymKt128Finalize, SymKt128Oneshot ]
 
 isWasmAllowedTy : Ty -> Bool
 isWasmAllowedTy TUnit = True
@@ -168,7 +153,7 @@ checkNode fn n = checkInstr *> checkNodeTy fn n.ty
     checkInstr : Either CompileError ()
     checkInstr = case n.instr of
       InstExtCall (RustCall nm)   => refuse fn (RefNativeRustImport nm)
-      InstExtCall (BuiltinCall s) => if SS.contains (symCode s) wasmBuiltinCodes then Right () else refuse fn (RefUnavailableBuiltin s)
+      InstExtCall (BuiltinCall s) => if s == SymExit then refuse fn (RefUnavailableBuiltin s) else Right ()
       InstAlloc AllocCaf          => refuse fn RefCafLifetime
       InstMemoDelay _ _           => refuse fn RefResidualMemoDelay
       InstMemoForce _             => refuse fn RefResidualMemoForce
@@ -222,7 +207,7 @@ sumSpec lays defIdx si shape = do
   Just _ <- pure (sumVariantAbi si.repr) | Nothing => refuse fn (RefUnsupportedWireTy (TSum si.sumId))
   (kind, ctors) <- variants defIdx shape
   True <- pure (length ctors == length si.ctors) | False => refuse fn RefCtorCountMismatch
-  True <- pure ((kind /= 2 || si.repr == SLPtrNiche 1 1) && ctorsValid 0 (immediateLimit si.repr) si.ctors)
+  True <- pure ((kind /= 2 || si.repr == NullablePtr 0 1 (PPBoxed 1)) && ctorsValid 0 (immediateLimit si.repr) si.ctors)
     | False => refuse fn RefInconsistentShape
   specs <- traverse (ctorSpec lays si) (zip si.ctors ctors)
   let header = fn ++ " = private constant " ++ descriptor "%idris_shape" kind (immediateLimit si.repr) (length ctors) (fn ++ "_ctors")

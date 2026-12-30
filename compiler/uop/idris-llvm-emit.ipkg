@@ -9,11 +9,12 @@ brief = "Typed planning, LLVM emission and replay"
 
 sourcedir = "emit"
 builddir = "build/emit"
-depends = base, typecomb, idris-linear, idris-array, idris-concurrency, idris-llvm-pipeline, idris-llvm-worker, idris-llvm-checker, idris-hash, idris-llvm-foundation, idris-contrib
+depends = base, typecomb, idris-linear, idris-array, idris-concurrency, idris-llvm-pipeline, idris-llvm-checker, idris-hash, idris-llvm-foundation, idris-contrib
 opts = "--total"
 
 modules
-  = UOp.Schedule.Legality, UOp.Schedule.Search
+  = Front.Diag, Front.Kernel.Equality, Front.Kernel.Decode, Front, Front.Request
+  , UOp.Schedule.Legality, UOp.Schedule.Search
   , UOp.Schedule.Contraction, UOp.Schedule.Physical
   , UOp.Emit.LLVM.Contraction
   , UOp.Emit.LLVM.PieceLayout

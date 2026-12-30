@@ -1,3 +1,6 @@
+-- case: 0	0	[1, 1, 1, 1, 1]\n
+-- case: 4	4	[5, 13, 21, 29, 37]\n
+-- case: no-input		[208, 622, 1036, 1450, 1864]\n
 module Main
 
 -- A top-level value that holds functions: a list of partial applications,

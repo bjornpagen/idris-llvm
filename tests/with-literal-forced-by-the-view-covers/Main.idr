@@ -1,3 +1,4 @@
+-- expect-stdout: empty\nnon-empty abc\nempty\nnon-empty xy\n
 module Main
 
 -- A with-block over a view of strings, whose clause for the empty string

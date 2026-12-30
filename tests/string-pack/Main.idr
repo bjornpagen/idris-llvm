@@ -1,3 +1,4 @@
+-- expect-stdout: h\xc3\xa9llo w\xc3\xb6rld\nfast \xe2\x98\x83 pack\n\nab\xc3\xa7de\xe2\x98\x83f\n\n['h', '\\233', 'l', 'l', 'o']\n1000\none\ntwo\nthr\xc3\xa9e\na\xf0\x9f\x98\x80\xf4\x8f\xbf\xbfz\n['a', '\\128512', '\\1114111']\n[]\n(0, 0)\n
 module Main
 
 -- Strings built from lists once: the Prelude's pack, fastPack and

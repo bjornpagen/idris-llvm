@@ -18,21 +18,60 @@ pub(crate) struct Str {
     pub(crate) scalars: usize,
 }
 
-const _: () = {
-    assert!(mem::offset_of!(Str, bytes) == 8);
-    assert!(mem::offset_of!(Str, scalars) == 16);
-    assert!(mem::size_of::<Str>() == 24);
-};
+#[repr(C)]
+struct StaticStr<const N: usize> { header: Str, bytes: [u8; N] }
 
-impl Str {
-    pub(crate) fn data(s: *const Self) -> *const u8 { s.wrapping_add(1).cast() }
-
-    unsafe fn read<'a>(s: *const Self) -> Text<'a> {
-        unsafe { Text { bytes: slice::from_raw_parts(Self::data(s), (*s).bytes), scalars: (*s).scalars } }
+impl<const N: usize> StaticStr<N> {
+    const fn ascii(bytes: &[u8; N]) -> Self {
+        Self { header: Str { count: 0, info: 0, bytes: N, scalars: N }, bytes: *bytes }
     }
 }
 
-struct Text<'a> { bytes: &'a [u8], scalars: usize }
+const _: () = {
+    assert!(mem::offset_of!(Str, bytes) == 8 && mem::offset_of!(Str, scalars) == 16 && mem::size_of::<Str>() == 24);
+    assert!(mem::offset_of!(StaticStr<1>, bytes) == mem::size_of::<Str>());
+};
+
+#[cfg(target_os = "macos")]
+static OS_NAME: StaticStr<6> = StaticStr::ascii(b"darwin");
+#[cfg(target_os = "linux")]
+static OS_NAME: StaticStr<5> = StaticStr::ascii(b"linux");
+#[cfg(target_arch = "wasm64")]
+static OS_NAME: StaticStr<6> = StaticStr::ascii(b"wasm64");
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_arch = "wasm64")))]
+static OS_NAME: StaticStr<4> = StaticStr::ascii(b"unix");
+static CODEGEN_NAME: StaticStr<10> = StaticStr::ascii(b"idris-llvm");
+
+#[unsafe(no_mangle)]
+extern "C" fn idris_rt_io_os() -> *const Str { (&raw const OS_NAME).cast() }
+
+#[unsafe(no_mangle)]
+extern "C" fn idris_rt_io_codegen() -> *const Str { (&raw const CODEGEN_NAME).cast() }
+
+impl Str {
+    pub(crate) fn data(s: *const Self) -> *const u8 { s.wrapping_add(1).cast() }
+    pub(crate) unsafe fn as_bytes<'a>(s: *const Self) -> &'a [u8] { unsafe { slice::from_raw_parts(Self::data(s), (*s).bytes) } }
+    fn ascii(&self) -> bool { self.bytes == self.scalars }
+
+    unsafe fn boundary(s: *const Self, offset: i64) -> usize {
+        let bytes = unsafe { Self::as_bytes(s) };
+        let mut at = (offset.max(0) as usize).min(bytes.len());
+        while let Some(&b) = bytes.get(at) && b & 0xc0 == 0x80 { at -= 1; }
+        at
+    }
+
+    unsafe fn advance(s: *const Self, at: usize, count: usize) -> usize {
+        if unsafe { (*s).ascii() } { at + count } else { unsafe { advance_utf8(Self::data(s), at, count) } }
+    }
+
+    unsafe fn substr(s: *const Self, first: usize, count: usize) -> *const Self {
+        if count == 0 { return unsafe { alloc(0, 0) }; }
+        let begin = unsafe { Self::advance(s, 0, first) };
+        let end = if first + count == unsafe { (*s).scalars } { unsafe { (*s).bytes } }
+            else { unsafe { Self::advance(s, begin, count) } };
+        unsafe { build::copy(Self::data(s).add(begin), end - begin, count) }
+    }
+}
 
 fn width(lead: u8) -> usize {
     1 + (lead >= 0xc0) as usize + (lead >= 0xe0) as usize + (lead >= 0xf0) as usize
@@ -56,34 +95,9 @@ unsafe fn advance_utf8(p: *const u8, mut at: usize, count: usize) -> usize {
     at
 }
 
-impl Text<'_> {
-    fn ascii(&self) -> bool { self.bytes.len() == self.scalars }
-
-    fn boundary(&self, offset: i64) -> usize {
-        let mut at = (offset.max(0) as usize).min(self.bytes.len());
-        while let Some(b) = self.bytes.get(at) && b & 0xc0 == 0x80 { at -= 1; }
-        at
-    }
-
-    unsafe fn advance(&self, at: usize, count: usize) -> usize {
-        if self.ascii() { at + count } else { unsafe { advance_utf8(self.bytes.as_ptr(), at, count) } }
-    }
-
-    unsafe fn substr(&self, first: usize, count: usize) -> *const Str {
-        if count == 0 { return unsafe { alloc(0, 0) }; }
-        let begin = unsafe { self.advance(0, first) };
-        let end = if first + count == self.scalars { self.bytes.len() } else { unsafe { self.advance(begin, count) } };
-        unsafe { build::copy(self.bytes.as_ptr().add(begin), end - begin, count) }
-    }
-}
-
 #[inline(never)]
 unsafe fn str_cmp_slow(a: *const Str, b: *const Str) -> i32 {
-    let (a, b) = unsafe { (Str::read(a).bytes, Str::read(b).bytes) };
-    match (a.split_first(), b.split_first()) {
-        (Some((x, xs)), Some((y, ys))) => x.cmp(y).then_with(|| xs.cmp(ys)) as i32,
-        _ => a.len().cmp(&b.len()) as i32,
-    }
+    unsafe { Str::as_bytes(a).cmp(Str::as_bytes(b)) as i32 }
 }
 
 #[unsafe(no_mangle)]
@@ -91,6 +105,16 @@ unsafe fn str_cmp_slow(a: *const Str, b: *const Str) -> i32 {
 #[inline]
 pub(crate) unsafe extern "C" fn idris_rt_str_cmp(a: *const Str, b: *const Str) -> i32 {
     if a == b { 0 } else { unsafe { str_cmp_slow(a, b) } }
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn idris_rt_str_is_prefix(prefix: *const Str, s: *const Str) -> bool {
+    unsafe { Str::as_bytes(s).starts_with(Str::as_bytes(prefix)) }
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn idris_rt_str_is_suffix(suffix: *const Str, s: *const Str) -> bool {
+    unsafe { Str::as_bytes(s).ends_with(Str::as_bytes(suffix)) }
 }
 
 #[unsafe(no_mangle)]
@@ -119,37 +143,40 @@ unsafe fn index_utf8(p: *const u8, i: usize) -> i32 { unsafe { decode(p.add(adva
 #[expect(unused_attributes)]
 #[inline]
 pub(crate) unsafe extern "C" fn idris_rt_str_index(s: *const Str, index: i64) -> i32 {
-    let text = unsafe { Str::read(s) };
-    if text.ascii() { unsafe { *text.bytes.get_unchecked(index as usize) as i32 } }
-    else { unsafe { index_utf8(text.bytes.as_ptr(), index as usize) } }
+    let p = Str::data(s);
+    if unsafe { (*s).ascii() } { unsafe { *p.add(index as usize) as i32 } }
+    else { unsafe { index_utf8(p, index as usize) } }
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn idris_rt_str_char_at(s: *const Str, index: i64) -> i32 {
+    if (index as usize) < unsafe { (*s).scalars } { unsafe { idris_rt_str_index(s, index) } } else { 0 }
 }
 
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn idris_rt_str_tail(s: *const Str) -> *const Str {
-    let text = unsafe { Str::read(s) };
-    unsafe { text.substr(1, text.scalars - 1) }
+    unsafe { Str::substr(s, 1, (*s).scalars - 1) }
 }
 
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn idris_rt_str_substr(s: *const Str, start: i64, len: i64) -> *const Str {
-    let text = unsafe { Str::read(s) };
-    let first = (start.max(0) as usize).min(text.scalars);
-    unsafe { text.substr(first, (len.max(0) as usize).min(text.scalars - first)) }
+    let scalars = unsafe { (*s).scalars };
+    let first = (start.max(0) as usize).min(scalars);
+    unsafe { Str::substr(s, first, (len.max(0) as usize).min(scalars - first)) }
 }
 
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn idris_rt_str_reverse(s: *const Str) -> *const Str {
-    let text = unsafe { Str::read(s) };
-    let n = text.bytes.len();
-    let out = unsafe { alloc(n, text.scalars) };
+    let (n, scalars, src) = unsafe { ((*s).bytes, (*s).scalars, Str::data(s)) };
+    let out = unsafe { alloc(n, scalars) };
     let dst = Str::data(out).cast_mut();
-    if text.ascii() {
-        for i in 0..n { unsafe { dst.add(i).write(*text.bytes.get_unchecked(n - 1 - i)) }; }
+    if n == scalars {
+        for i in 0..n { unsafe { dst.add(i).write(*src.add(n - 1 - i)) }; }
     } else {
         let mut at = 0;
         while at < n {
-            let step = width(unsafe { *text.bytes.get_unchecked(at) });
-            unsafe { ptr::copy_nonoverlapping(text.bytes.as_ptr().add(at), dst.add(n - at - step), step); }
+            let step = width(unsafe { *src.add(at) });
+            unsafe { ptr::copy_nonoverlapping(src.add(at), dst.add(n - at - step), step); }
             at += step;
         }
     }
@@ -160,11 +187,10 @@ pub(crate) unsafe extern "C" fn idris_rt_str_reverse(s: *const Str) -> *const St
 #[expect(unused_attributes)]
 #[inline]
 pub(crate) unsafe extern "C" fn idris_rt_str_scalar_at(s: *const Str, offset: i64) -> i32 {
-    let text = unsafe { Str::read(s) };
-    match text.bytes.get(offset.max(0) as usize) {
+    match unsafe { Str::as_bytes(s) }.get(offset.max(0) as usize) {
         None => 0,
         Some(&b) if b < 0x80 => b as i32,
-        Some(_) => unsafe { decode(text.bytes.as_ptr().add(text.boundary(offset))) },
+        Some(_) => unsafe { decode(Str::data(s).add(Str::boundary(s, offset))) },
     }
 }
 
@@ -178,9 +204,9 @@ pub(crate) extern "C" fn idris_rt_str_scalar_bytes(c: i32) -> i64 {
 
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn idris_rt_str_drop_bytes(s: *const Str, offset: i64) -> *const Str {
-    let text = unsafe { Str::read(s) };
-    let at = text.boundary(offset);
-    let n = text.bytes.len() - at;
-    let scalars = if n == 0 || text.ascii() { n } else { text.scalars - unsafe { build::idris_rt_utf8_count(text.bytes.as_ptr(), at) } };
-    unsafe { build::copy(text.bytes.as_ptr().add(at), n, scalars) }
+    let at = unsafe { Str::boundary(s, offset) };
+    let (bytes, scalars, src) = unsafe { ((*s).bytes, (*s).scalars, Str::data(s)) };
+    let n = bytes - at;
+    let out_scalars = if n == 0 || bytes == scalars { n } else { scalars - unsafe { build::idris_rt_utf8_count(src, at) } };
+    unsafe { build::copy(src.add(at), n, out_scalars) }
 }

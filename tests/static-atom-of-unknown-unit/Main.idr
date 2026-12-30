@@ -1,3 +1,5 @@
+-- case: halt	ah	1\n
+-- case: pause	bp	3\n
 module Main
 
 import Prelude

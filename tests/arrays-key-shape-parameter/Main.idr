@@ -1,3 +1,5 @@
+-- case: 0	0\n	1\n7\n0\n
+-- case: 9	9\n	10\n16\n27\n
 module Main
 
 -- A data type over a shape its field's array has: Grid's shape is a

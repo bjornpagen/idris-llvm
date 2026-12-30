@@ -248,8 +248,8 @@ findWitnesses {f} label maxCases gen showVal reqs judge =
           idxOf : Nat -> String -> List (a, String) -> Maybe Nat
           idxOf _ _ [] = Nothing
           idxOf i p ((_, q) :: xs) = if p == q then Just i else idxOf (S i) p xs
-          arr = tabulate [<Finite.count {a = Situation f}] (\[<i] =>
-                  SM.lookup (finToNat i) best >>= \(_, p) => idxOf 0 p uniqs)
+          arr = tabulate [<Finite.count {a = Situation f}] (\idx =>
+                  SM.lookup (finToNat (toFin1 idx)) best >>= \(_, p) => idxOf 0 p uniqs)
       in MkWitnessTable (map fst uniqs) arr
 
     go : Seed LabelStream -> Nat -> Nat -> SM.SortedMap Nat () -> SM.SortedMap Nat (a, String)

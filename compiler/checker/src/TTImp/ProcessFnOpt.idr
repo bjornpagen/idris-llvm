@@ -42,8 +42,7 @@ processFnOpt fc True ndef (Hint d)
               | (_, ret) => throw (GenericMsg (getLoc ret) "Can only add hints for concrete return types")
          addHintFor fc target ndef d False
 processFnOpt fc _ ndef (Hint d)
-    = do logC "elab" 5 $ do pure $ "Adding local hint " ++ show !(toFullNames ndef)
-         addLocalHint ndef
+    = do addLocalHint ndef
 processFnOpt fc True ndef (GlobalHint a)
     = addGlobalHint ndef a
 processFnOpt fc _ ndef (GlobalHint True)

@@ -1,3 +1,4 @@
+-- expect-stdout: ready\nBj\xc3\xb8rn\n(7, 23)\n
 module Main
 
 import System

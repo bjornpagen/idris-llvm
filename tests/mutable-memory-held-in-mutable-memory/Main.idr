@@ -1,3 +1,6 @@
+-- case: none	0\n	0\n
+-- case: one	1\n	100\n
+-- case: three	3\n	133\n
 module Main
 
 -- Mutable memory holding mutable memory: a table of the primitives' own

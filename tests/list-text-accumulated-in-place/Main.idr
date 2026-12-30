@@ -1,3 +1,5 @@
+-- case: no-input		3000000\n
+-- case: one-more	x\n	3000003\n
 module Main
 
 -- The Prelude's text of a list: its show' carries the text so far and

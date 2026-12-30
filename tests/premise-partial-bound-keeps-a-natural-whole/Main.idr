@@ -1,3 +1,6 @@
+-- case: 0	0\n	2\n
+-- case: 4	4\n	6\n
+-- case: past-a-word	18446744073709551621\n	18446744073709551623\n
 module Main
 
 -- A natural below an array's extent by a premise a `partial` lemma gives:

@@ -1,3 +1,4 @@
+-- expect-stdout: b/c\nc\n5\n
 module Main
 
 %default total

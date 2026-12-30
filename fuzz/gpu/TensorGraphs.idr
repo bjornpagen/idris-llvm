@@ -16,7 +16,6 @@ import UOp.Bits
 import UOp.Emit.GpuCommon
 import UOp.ExtSym
 import UOp.Op
-import UOp.Typed
 import UOp.Types
 import UOp.Wire
 

@@ -1,3 +1,5 @@
+-- case: a	a	469\n
+-- case: b	b	477\n
 module Main
 
 import Prelude

@@ -1,3 +1,6 @@
+-- case: 0	0\n	0\n
+-- case: 7	7\n	84\n
+-- case: negative	-3\n	-36\n
 module Main
 
 -- A frozen linear array leaves its continuation as the field of `!*`

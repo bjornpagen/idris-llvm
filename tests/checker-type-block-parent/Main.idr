@@ -1,3 +1,4 @@
+-- expect-stdout: checked\n
 module Main
 
 -- Types that are an `if` on a Bool, as base's Data.Bool.Decidable states

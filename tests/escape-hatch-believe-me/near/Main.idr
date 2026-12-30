@@ -1,3 +1,4 @@
+-- expect-stdout: 5\n
 module Main
 import Prelude
 

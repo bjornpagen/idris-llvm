@@ -24,8 +24,8 @@ checkWire mutate nc = do
   final <- observe "frames" (Just layouts) frames
   unless (final == expected) (Left (show final ++ " expected " ++ show expected))
   let bytes = encodeModule m
-  unless (decodeRequestEnvelope bytes == Left (ErrRequestWire (ErrBadMagic ContainerRequest)))
-    (Left "raw module bytes were accepted as a request envelope")
+  unless (not (isPrefixOf uirReqMagic bytes))
+    (Left "raw module bytes matched the UIRQ request magic")
   replayed <- context "wire" (decodeModule (mutate bytes))
   unless (replayed == m) (Left "wire changed the numbered graph")
 

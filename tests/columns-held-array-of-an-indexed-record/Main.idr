@@ -1,3 +1,7 @@
+-- case: 0	0\n	0\n
+-- case: 12	12\n	48\n
+-- case: 5	5\n	20\n
+-- case: no-input		0\n
 module Main
 
 -- An array of records a constructor's field holds is held whole, never as

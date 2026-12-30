@@ -1,0 +1,2 @@
+name	stdout	stderr	ending
+no-input	42\n42\n	prog: fatal: Main.idr:18:19: a suspension forced itself\n	crashed suspension_forced_itself

@@ -1,3 +1,5 @@
+-- case: empty		1\n
+-- case: three	abc\n	3\n
 module Main
 
 -- A suspension given to a call that is partial where it stands: `alt`

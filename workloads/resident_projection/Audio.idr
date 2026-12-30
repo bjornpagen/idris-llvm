@@ -3,6 +3,7 @@
 module Audio
 
 import Array
+import Array.Core
 
 %default total
 
@@ -13,5 +14,5 @@ main : IO ()
 main = do
   sample <- getLine
   let n = length sample
-      ramp = tabulate [<n] (\[<i] => the Int (cast (finToNat i)) - 5)
+      ramp = tabulate [<n] (\idx => the Int (cast (finToNat (toFin1 idx))) - 5)
   printLn (energy ramp)

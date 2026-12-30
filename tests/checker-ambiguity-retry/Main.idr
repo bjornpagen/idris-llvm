@@ -1,3 +1,4 @@
+-- expect-stdout: [0, 0, 2]\n
 module Main
 
 -- `mk` is met at `List ?a`, where two meanings match and rule out the third,

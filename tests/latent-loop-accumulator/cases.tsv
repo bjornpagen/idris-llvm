@@ -1,0 +1,7 @@
+name	stdin	stdout
+2	2\n	(Just 1, (Just 7, Just 0))\n
+3	3\n	(Just 2, (Just 8, Just 0))\n
+5	5\n	(Just 2, (Just 9, Just (-1)))\n
+6	6\n	(Just 2, (Just 5, Just 0))\n
+7	7\n	(Just 2, (Just 5, Just 0))\n
+9	9\n	(Just 2, (Just 5, Just 8))\n

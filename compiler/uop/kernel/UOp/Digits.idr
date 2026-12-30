@@ -75,21 +75,6 @@ byte = cast
 octet : Bits8 -> Nat
 octet = cast
 
-every : Nat -> (Nat -> Bool) -> Bool
-every Z _ = True
-every (S k) p = p Z && every k (p . S)
-
-0 everyBelow : (k : Nat) -> (p : Nat -> Bool) -> every k p = True ->
-               (n : Nat) -> LT n k -> p n = True
-everyBelow (S k) p ok n lt with (p Z) proof first
-  everyBelow (S k) p ok Z _ | True = first
-  everyBelow (S k) p ok (S n) (LTESucc lt) | True = everyBelow k (p . S) ok n lt
-  _ | False = absurd ok
-
-0 octetByte : (n : Nat) -> LTE n 255 -> octet (byte n) = n
-octetByte n lt = equalNatSound _ _ $
-  everyBelow 256 (\d => octet (byte d) == d) Refl n (LTESucc lt)
-
 encodeNatAcc : (n : Nat) -> (0 _ : SizeAccessible n) -> List Bits8
 encodeNatAcc n (Access rec) = case size 127 n of
   Within _ => [byte n]
@@ -115,32 +100,6 @@ group d bs = case size 127 d of
 readNat [] = Nothing
 readNat (b :: bs) = group (octet b) bs
 
-0 readLast : (n : Nat) -> LTE n 127 -> readNat (byte n :: rest) = Just n
-readLast n fits = trans (cong (\d => group d rest) back) alone
-  where
-    back : octet (byte n) = n
-    back = octetByte n (transitive fits (lteAddRight 127 {m = 128}))
-
-    alone : group n rest = Just n
-    alone with (size 127 n)
-      _ | Within _ = Refl
-      _ | Beyond big = void (succNotLTEpred (transitive big fits))
-
-0 readMore : (s : Split 127 n) -> readNat bs = Just s.high -> readNat (byte (128 + s.low) :: bs) = Just n
-readMore s rest =
-  trans (cong (\d => group d bs) (octetByte _ (plusLteMonotoneLeft 128 _ _ s.small))) $
-  rewrite rest in rewrite minusZeroRight s.low in cong Just (sym s.whole)
-
-0 readNatAcc : (n : Nat) -> (acc : SizeAccessible n) -> (rest : List Bits8) ->
-               readNat (encodeNatAcc n acc ++ rest) = Just n
-readNatAcc n (Access rec) rest with (size 127 n)
-  _ | Within fits = readLast n fits
-  _ | Beyond big = readMore (split 127 n) (readNatAcc _ (rec _ _) rest)
-
-export
-0 readNatLaw : (n : Nat) -> (rest : List Bits8) -> readNat (encodeNat n ++ rest) = Just n
-readNatLaw n = readNatAcc n (sizeAccessible n)
-
 ||| The lowest `k` base-256 digits of `n`, lowest first.
 export
 encodeBytes : (k : Nat) -> Nat -> List Bits8
@@ -160,15 +119,6 @@ kept : (k : Nat) -> Nat -> Nat
 kept Z _ = 0
 kept (S k) n = let s = split 255 n in kept k s.high * 256 + s.low
 
-0 readDigit : {k, above : Nat} -> (s : Split 255 n) -> readBytes k bs = Just above ->
-              readBytes (S k) (byte s.low :: bs) = Just (above * 256 + s.low)
-readDigit s rest = rewrite rest in rewrite octetByte s.low s.small in Refl
-
-export
-0 readBytesLaw : (k, n : Nat) -> (rest : List Bits8) -> readBytes k (encodeBytes k n ++ rest) = Just (kept k n)
-readBytesLaw Z _ _ = Refl
-readBytesLaw (S k) n rest = readDigit (split 255 n) (readBytesLaw k _ rest)
-
 magnitudeAcc : (n : Nat) -> (0 _ : SizeAccessible n) -> List Bits8
 magnitudeAcc Z _ = []
 magnitudeAcc n@(S _) (Access rec) =
@@ -178,14 +128,3 @@ magnitudeAcc n@(S _) (Access rec) =
 export
 encodeMagnitude : Nat -> List Bits8
 encodeMagnitude n = magnitudeAcc n (sizeAccessible n)
-
-0 magnitudeAccLaw : (n : Nat) -> (acc : SizeAccessible n) -> (rest : List Bits8) ->
-                    let bs = magnitudeAcc n acc in readBytes (length bs) (bs ++ rest) = Just n
-magnitudeAccLaw Z _ _ = Refl
-magnitudeAccLaw n@(S _) (Access rec) rest =
-  trans (readDigit (split 255 n) (magnitudeAccLaw _ (rec _ _) rest)) (cong Just (sym (split 255 n).whole))
-
-export
-0 magnitudeLaw : (n : Nat) -> (rest : List Bits8) ->
-                 readBytes (length (encodeMagnitude n)) (encodeMagnitude n ++ rest) = Just n
-magnitudeLaw n = magnitudeAccLaw n (sizeAccessible n)

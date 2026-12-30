@@ -1,3 +1,4 @@
+-- expect-stdout: [Just 1, Just 2]\n
 module Main
 
 %default total

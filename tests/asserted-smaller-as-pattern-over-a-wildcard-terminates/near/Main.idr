@@ -1,3 +1,4 @@
+-- expect-stdout: holds\nfree\nrefused: the function holds it\nrefused: a binary application holds it\n
 module Main
 
 -- The refused program with the part it asserted smaller written as the

@@ -16,7 +16,7 @@ import UOp.Bits
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
-import UOp.Typed
+import UOp.Literal
 import UOp.Types
 import UOp.Pass.Destination
 import UOp.Pass.ExpandReuse

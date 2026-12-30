@@ -1,3 +1,4 @@
+-- expect-stdout: 7\nTrue\n7.0\nGT\n[14, 2]\ninterpolated 7\n7\n15\n2\n
 module Main
 
 -- The top module Prelude defines nothing of its own: it re-exports

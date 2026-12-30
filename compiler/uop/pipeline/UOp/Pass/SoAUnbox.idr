@@ -15,7 +15,8 @@ import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
-import UOp.Typed
+import UOp.Literal
+import UOp.Module
 import UOp.Types
 import UOp.Pass.Body
 import UOp.Pass.Graph

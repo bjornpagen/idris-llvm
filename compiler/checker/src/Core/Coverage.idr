@@ -342,7 +342,6 @@ inhabitantsOf defs env nfty tm nodes (Access fewer)
          let own = unknowns tm
          let numbers = take (length own) [0..]
          let question = renamed (renaming own numbers) tm
-         logTerm "coverage.empty" 20 "Has a value" question
          known <- fromMaybe [] . lookup (cast nodes) . answers <$> get Questions
          case lookup question known of
               Just answer =>
@@ -350,8 +349,7 @@ inhabitantsOf defs env nfty tm nodes (Access fewer)
                    others' <- traverse (const newUnknown) others
                    pure (renamedIn (renaming (numbers ++ others) (own ++ others')) answer)
               Nothing =>
-                do logTerm "coverage.empty" 10 "Looking for a value of" question
-                   answer <- ofNames <$> byConstructors cons
+                do answer <- ofNames <$> byConstructors cons
                    -- Numbers are made in order, so another unknown's is past
                    -- those the type's own are given.
                    update Questions { answers $= insertWith (++) (cast nodes)
@@ -541,7 +539,6 @@ buildArgs : {auto c : Ref Ctxt Defs} ->
 buildArgs fc defs next standing (Case idx el ty altsIn)
     = do let fenv = mkEnv fc _
          nfty <- nf defs fenv ty
-         logNF "coverage.missing" 20 "Getting constructors for" fenv nfty
          let alts = if any isDefault altsIn then altsIn else altsIn ++ [DefaultCase Unmatched]
          case standsFor el standing.variables of
               PLoc _ x => do left <- map (leftToDefault alts) <$> getCons defs nfty
@@ -614,8 +611,7 @@ getMissing fc n ty ctree
         pats <- buildArgs fc defs 0 (MkStanding (map (PLoc fc) vars) (unsplit fc vars)) ctree
         pats <- for pats $ trimArgs defs [<] !(nf defs Env.empty ty)
         unless (null pats) $
-          logC "coverage.missing" 20 $ map unlines $
-            for pats $ map show . traverse toFullNames
+          pure ()
         pure (map (apply fc (Ref fc Func n)) pats)
   where
     trimArgs : Defs ->
@@ -712,26 +708,16 @@ export
 checkMatched : {auto c : Ref Ctxt Defs} ->
                (erase : Bool) -> List Clause -> ClosedTerm -> Core (Maybe ClosedTerm)
 checkMatched erase cs ulhs
-    = do logTerm "coverage" 5 "Checking coverage for" ulhs
-         logC "coverage" 10 $ do pure $ "(raw term: " ++ show !(toFullNames ulhs) ++ ")"
-         ulhs <- if erase
+    = do ulhs <- if erase
                     then do ulhs <- eraseApps ulhs
-                            logTerm "coverage" 5 "Erased to" ulhs
                             pure ulhs
                     else pure ulhs
-         logC "coverage" 5 $ do
-            cs <- traverse toFullNames cs
-            pure $ "Against clauses:\n" ++
-                   (show $ indent 2 $ vcat $ map (pretty . show) cs)
          tryClauses cs ulhs
   where
     tryClauses : List Clause -> ClosedTerm -> Core (Maybe ClosedTerm)
     tryClauses [] ulhs
-        = do logTermNF "coverage" 10 "Nothing matches" Env.empty ulhs
-             pure $ Just ulhs
+        = do pure $ Just ulhs
     tryClauses (MkClause env lhs _ _ :: cs) ulhs
         = if !(clauseMatches erase env lhs ulhs)
-             then do logTermNF "coverage" 10 "Yes" env lhs
-                     pure Nothing -- something matches, discared it
-             else do logTermNF "coverage" 10 "No match" env lhs
-                     tryClauses cs ulhs
+             then pure Nothing -- something matches, discared it
+             else tryClauses cs ulhs

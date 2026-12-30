@@ -1,3 +1,4 @@
+-- expect-stdout: allocated\n
 module Main
 
 import Prelude

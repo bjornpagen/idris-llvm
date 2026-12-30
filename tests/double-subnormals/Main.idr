@@ -1,3 +1,7 @@
+-- case: 0	0	nan\n0.0\nnan\nnan\nnan\nnan\nJust (-0.0)\n0.0\n
+-- case: 1	1	5e-324\n5e-324\n-2.5e-310\n1.1125369292536007e-308\n2.225073858507201e-308\n2.2250738585072014e-308\nJust (-5e-324)\n5e-324\n
+-- case: 7	7	5e-324\n3.5e-323\n-2.5e-310\n1.1125369292536007e-308\n2.225073858507201e-308\n2.2250738585072014e-308\nJust (-3.5e-323)\n3.5e-323\n
+-- case: 9	9	5e-324\n4.4e-323\n-2.5e-310\n1.1125369292536007e-308\n2.225073858507201e-308\n2.2250738585072014e-308\nJust (-4.4e-323)\n4.4e-323\n
 module Main
 
 -- A subnormal double is written as any other, with the fewest significant

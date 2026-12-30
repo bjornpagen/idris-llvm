@@ -20,9 +20,9 @@ static idris_rt_big parse(const char *s) {
   return big;
 }
 static const uint64_t *limbs(idris_rt_big big) {
-  return (const uint64_t *)((const idris_rt_bignum *)(uintptr_t)big + 1);
+  return (const uint64_t *)(idris_rt_big_ptr(big) + 1);
 }
-static int64_t size(idris_rt_big big) { return ((const idris_rt_bignum *)(uintptr_t)big)->size; }
+static int64_t size(idris_rt_big big) { return idris_rt_big_ptr(big)->size; }
 
 struct value { const char *text; int small; int64_t word, size; uint64_t limbs[4]; };
 static const struct value values[] = {
@@ -53,8 +53,8 @@ static void checkValue(const struct value *v) {
     prop_drop_big(b);
     return;
   }
-  check(!idris_rt_word_is_small(b), "even word", v->text);
-  check(((const idris_rt_header *)(uintptr_t)b)->info == IDRIS_RT_INFO_UNTAGGED, "bignum header", v->text);
+  check(!idris_rt_word_is_small(b), "odd word", v->text);
+  check(idris_rt_big_ptr(b)->header.info == IDRIS_RT_INFO_UNTAGGED, "bignum header", v->text);
   int64_t n = v->size < 0 ? -v->size : v->size;
   int same = size(b) == v->size;
   check(same, "signed limb count", v->text);
@@ -63,7 +63,7 @@ static void checkValue(const struct value *v) {
 
   struct constant c = {{{IDRIS_RT_START_UNCOUNTED, IDRIS_RT_INFO_UNTAGGED}, v->size}, {0}};
   memcpy(c.limbs, v->limbs, sizeof c.limbs);
-  idris_rt_big laid = (idris_rt_big)(uintptr_t)&c;
+  idris_rt_big laid = idris_rt_big_word(&c.cell);
   check(idris_rt_big_cmp(laid, b) == 0 && shows(laid, v->text), "runtime reads laid cell", v->text);
   c.limbs[0] ^= 1;
   check(idris_rt_big_cmp(laid, b) != 0 && !shows(laid, v->text), "lowest limb one off differs", v->text);

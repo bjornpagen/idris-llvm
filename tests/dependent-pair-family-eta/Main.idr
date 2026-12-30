@@ -1,3 +1,4 @@
+-- expect-stdout: full 3 1 10 LT\nempty\nfull 5 2 -7 EQ\nfull 1 3 0 GT\n
 module Main
 
 -- One type written up to eta in two places: `build` makes its box at

@@ -1,3 +1,4 @@
+-- expect-stdout: 42\n3\n1\n1\n2\n0\n(0, (0, 0))\n(2, (3, 2))\n
 module Main
 
 -- Definitions that run, whose clauses leave a relevant list index, `ws`, to

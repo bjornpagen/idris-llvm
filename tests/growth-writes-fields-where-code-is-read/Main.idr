@@ -1,3 +1,4 @@
+-- expect-stdout: True\nTrue\n
 module Main
 
 -- A site's erased field `max e end` at the pair's Ord names the pair's

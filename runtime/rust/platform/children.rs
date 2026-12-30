@@ -3,27 +3,29 @@
 //! A batch owns its children, never the host's SIGCHLD disposition or unrelated
 //! wait statuses. Completions select one pid. Only its owner may reap it.
 
-use super::{Access, errno, read_some, stat};
+use super::{Access, errno, monotonic_ns, read_some, stat};
 use alloc::{ffi::CString, string::String, vec::Vec};
-use core::{ffi::c_char, mem, ptr};
+use core::{ffi::c_char, fmt, mem, ptr};
 
 pub(crate) struct File(pub(crate) i32);
+
+fn dup3(fd: i32) -> Result<File, i32> {
+    let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if copy < 0 { Err(errno()) } else { Ok(File(copy)) }
+}
 
 impl File {
     pub(crate) fn open(access: Access, path: &str) -> Result<Self, i32> {
         let path = CString::new(path).map_err(|_| libc::EINVAL)?;
         let fd = unsafe { access.open(path.as_ptr()) }?.fd;
-        if fd >= 3 { return Ok(Self(fd)); }
-        let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
-        if copy < 0 { Err(errno()) } else { Ok(Self(copy)) }
+        if fd >= 3 { Ok(Self(fd)) } else { dup3(fd) }
     }
     pub(crate) fn contents(path: &str) -> Result<String, i32> { Self::open(Access::Read, path)?.read_all() }
     pub(crate) fn capture() -> Result<Self, i32> {
         unsafe {
             let stream = libc::tmpfile();
             if stream.is_null() { return Err(errno()); }
-            let fd = libc::fcntl(libc::fileno(stream), libc::F_DUPFD_CLOEXEC, 3);
-            let result = if fd < 0 { Err(errno()) } else { Ok(Self(fd)) };
+            let result = dup3(libc::fileno(stream));
             libc::fclose(stream);
             result
         }
@@ -42,54 +44,32 @@ impl File {
     }
 }
 
-impl Drop for File {
-    fn drop(&mut self) { unsafe { libc::close(self.0); } }
-}
-
-#[cfg(target_vendor = "apple")]
-unsafe extern "C" { fn _NSGetEnviron() -> *mut *mut *mut c_char; }
-#[cfg(target_os = "linux")]
-unsafe extern "C" { static mut environ: *mut *mut c_char; }
+impl Drop for File { fn drop(&mut self) { unsafe { libc::close(self.0); } } }
 
 fn check(code: i32) -> Result<(), i32> { if code == 0 { Ok(()) } else { Err(code) } }
 
 struct Redirect(libc::posix_spawn_file_actions_t);
-impl Drop for Redirect {
-    fn drop(&mut self) { unsafe { libc::posix_spawn_file_actions_destroy(&mut self.0); } }
-}
+impl Drop for Redirect { fn drop(&mut self) { unsafe { libc::posix_spawn_file_actions_destroy(&mut self.0); } } }
 struct Signals(libc::posix_spawnattr_t);
-impl Drop for Signals {
-    fn drop(&mut self) { unsafe { libc::posix_spawnattr_destroy(&mut self.0); } }
-}
+impl Drop for Signals { fn drop(&mut self) { unsafe { libc::posix_spawnattr_destroy(&mut self.0); } } }
 
 fn launch(argv: &[*mut c_char], files: [i32; 3], grouped: bool) -> Result<i32, i32> {
     unsafe {
-        let mut actions = mem::zeroed();
+        let (mut actions, mut attrs, mut mask) = (mem::zeroed(), mem::zeroed(), mem::zeroed());
         check(libc::posix_spawn_file_actions_init(&mut actions))?;
         let mut actions = Redirect(actions);
-        for (n, fd) in files.into_iter().enumerate() {
-            check(libc::posix_spawn_file_actions_adddup2(&mut actions.0, fd, n as i32))?;
-        }
-        let mut attrs = mem::zeroed();
+        for (n, fd) in files.into_iter().enumerate() { check(libc::posix_spawn_file_actions_adddup2(&mut actions.0, fd, n as i32))?; }
         check(libc::posix_spawnattr_init(&mut attrs))?;
         let mut attrs = Signals(attrs);
-        let mut mask = mem::zeroed();
         libc::sigemptyset(&mut mask);
         check(libc::posix_spawnattr_setsigmask(&mut attrs.0, &mask))?;
         libc::sigaddset(&mut mask, libc::SIGPIPE);
         check(libc::posix_spawnattr_setsigdefault(&mut attrs.0, &mask))?;
         let mut flags = libc::POSIX_SPAWN_SETSIGMASK | libc::POSIX_SPAWN_SETSIGDEF;
-        if grouped {
-            check(libc::posix_spawnattr_setpgroup(&mut attrs.0, 0))?;
-            flags |= libc::POSIX_SPAWN_SETPGROUP;
-        }
+        if grouped { check(libc::posix_spawnattr_setpgroup(&mut attrs.0, 0))?; flags |= libc::POSIX_SPAWN_SETPGROUP; }
         check(libc::posix_spawnattr_setflags(&mut attrs.0, flags as _))?;
         let mut pid = 0;
-        #[cfg(target_vendor = "apple")]
-        let env = *_NSGetEnviron();
-        #[cfg(target_os = "linux")]
-        let env = environ;
-        check(libc::posix_spawnp(&mut pid, argv[0], &actions.0, &attrs.0, argv.as_ptr() as _, env as _))?;
+        check(libc::posix_spawnp(&mut pid, argv[0], &actions.0, &attrs.0, argv.as_ptr() as _, super::environ() as _))?;
         Ok(pid)
     }
 }
@@ -105,6 +85,13 @@ pub(crate) struct ReapStats {
     pub(crate) exit_code: i32,
 }
 
+impl fmt::Display for ReapStats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {} {} {} {} {} {}",
+            self.pid, self.start_us, self.end_us, self.user_us, self.sys_us, self.max_rss_kib, self.exit_code)
+    }
+}
+
 pub(crate) struct Child {
     pid: i32,
     start_us: u64,
@@ -115,34 +102,22 @@ pub(crate) struct Child {
     done: bool,
 }
 
-fn timeval_us(tv: libc::timeval) -> u64 {
-    (tv.tv_sec as u64).saturating_mul(1_000_000).saturating_add(tv.tv_usec as u64)
-}
-
 impl Child {
     fn reap(&mut self) -> Result<ReapStats, i32> {
-        let reaped_pid = self.pid;
+        let (pid, us) = (self.pid, |tv: libc::timeval| (tv.tv_sec as u64).saturating_mul(1_000_000).saturating_add(tv.tv_usec as u64));
         loop {
             let (mut code, mut usage) = (0, unsafe { mem::zeroed() });
-            let pid = unsafe { libc::wait4(self.pid, &mut code, 0, &mut usage) };
-            if pid < 0 {
-                let e = errno();
-                if e == libc::EINTR { continue; }
-                if e == libc::ECHILD { self.pid = 0; }
-                return Err(e);
+            if unsafe { libc::wait4(self.pid, &mut code, 0, &mut usage) } < 0 {
+                match errno() { libc::EINTR => continue, libc::ECHILD => { self.pid = 0; return Err(libc::ECHILD); } e => return Err(e) }
             }
             if libc::WIFEXITED(code) || libc::WIFSIGNALED(code) {
                 self.pid = 0;
-                let end_us = Queue::now().unwrap_or(0) / 1000;
+                let end_us = monotonic_ns().unwrap_or(0) / 1000;
                 let exit_code = if libc::WIFEXITED(code) { libc::WEXITSTATUS(code) } else { 128 + libc::WTERMSIG(code) };
-                #[cfg(target_vendor = "apple")]
-                let max_rss_kib = (usage.ru_maxrss as u64) / 1024;
-                #[cfg(not(target_vendor = "apple"))]
-                let max_rss_kib = usage.ru_maxrss as u64;
+                let max_rss_kib = (usage.ru_maxrss as u64) >> if cfg!(target_vendor = "apple") { 10 } else { 0 };
                 return Ok(ReapStats {
-                    pid: reaped_pid, start_us: self.start_us, end_us: end_us.max(self.start_us),
-                    user_us: timeval_us(usage.ru_utime), sys_us: timeval_us(usage.ru_stime),
-                    max_rss_kib, exit_code,
+                    pid, start_us: self.start_us, end_us: end_us.max(self.start_us),
+                    user_us: us(usage.ru_utime), sys_us: us(usage.ru_stime), max_rss_kib, exit_code,
                 });
             }
         }
@@ -167,24 +142,17 @@ pub(crate) struct Queue {
 }
 
 impl Queue {
-    fn now() -> Result<u64, i32> {
-        let (s, ns) = super::clock(libc::CLOCK_MONOTONIC)?;
-        Ok((s as u64).saturating_mul(1_000_000_000).saturating_add(ns as u64))
-    }
-
     pub(crate) fn new(timeout_ms: Option<u64>) -> Result<Self, i32> {
         let mut action: libc::sigaction = unsafe { mem::zeroed() };
         super::status(unsafe { libc::sigaction(libc::SIGCHLD, ptr::null(), &mut action) })?;
-        if action.sa_sigaction == libc::SIG_IGN || action.sa_flags & libc::SA_NOCLDWAIT != 0 {
-            return Err(libc::ECHILD);
-        }
-        let deadline = timeout_ms.map(|ms| Self::now().map(|t| t.saturating_add(ms.saturating_mul(1_000_000)))).transpose()?;
+        if action.sa_sigaction == libc::SIG_IGN || action.sa_flags & libc::SA_NOCLDWAIT != 0 { return Err(libc::ECHILD); }
+        let deadline = timeout_ms.map(|ms| monotonic_ns().map(|t| t.saturating_add(ms.saturating_mul(1_000_000)))).transpose()?;
         #[cfg(target_vendor = "apple")]
         unsafe {
             let fd = libc::kqueue();
             if fd < 0 { return Err(errno()); }
             let queue = File(fd);
-            if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0 { return Err(errno()); }
+            super::status(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC))?;
             Ok(Self { queue, deadline })
         }
         #[cfg(target_os = "linux")]
@@ -193,22 +161,16 @@ impl Queue {
 
     pub(crate) fn remaining(&self) -> Result<Option<libc::timespec>, i32> {
         let Some(end) = self.deadline else { return Ok(None); };
-        let ns = end.saturating_sub(Self::now()?);
+        let ns = end.saturating_sub(monotonic_ns()?);
         if ns == 0 { return Err(libc::ETIMEDOUT); }
         Ok(Some(libc::timespec { tv_sec: (ns / 1_000_000_000) as _, tv_nsec: (ns % 1_000_000_000) as _ }))
     }
 
     pub(crate) fn spawn(&self, args: &[&str], files: [i32; 3]) -> Result<Child, i32> {
         let args = args.iter().map(|&s| CString::new(s)).collect::<Result<Vec<_>, _>>().map_err(|_| libc::EINVAL)?;
-        let mut argv = args.iter().map(|s| s.as_ptr().cast_mut()).collect::<Vec<_>>();
-        argv.push(ptr::null_mut());
-        let grouped = self.deadline.is_some();
-        let start_us = Self::now()? / 1000;
-        let run = || launch(&argv, files, grouped);
-        #[cfg(target_os = "linux")]
-        let pid = unsafe { super::local::with_child_cpus(run) }?;
-        #[cfg(target_vendor = "apple")]
-        let pid = run()?;
+        let argv: Vec<_> = args.iter().map(|s| s.as_ptr().cast_mut()).chain([ptr::null_mut()]).collect();
+        let (grouped, start_us) = (self.deadline.is_some(), monotonic_ns()? / 1000);
+        let pid = unsafe { super::local::with_child_cpus(|| launch(&argv, files, grouped)) }?;
         let mut child = Child {
             pid, start_us, grouped,
             #[cfg(target_vendor = "apple")] done: false,
@@ -221,9 +183,7 @@ impl Queue {
                 fflags: libc::NOTE_EXIT, data: 0, udata: ptr::null_mut(),
             };
             if libc::kevent(self.queue.0, &event, 1, ptr::null_mut(), 0, ptr::null()) < 0 {
-                let e = errno();
-                if e != libc::ESRCH { return Err(e); }
-                child.done = true;
+                match errno() { libc::ESRCH => child.done = true, e => return Err(e) }
             }
         }
         #[cfg(target_os = "linux")]

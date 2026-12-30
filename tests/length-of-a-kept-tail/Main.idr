@@ -1,3 +1,5 @@
+-- case: 0	0	[(0, (1, 0)), (1, (2, 2))]\n
+-- case: 3	3	[(2, (3, 3)), (4, (5, 5))]\n
 module Main
 
 import Prelude

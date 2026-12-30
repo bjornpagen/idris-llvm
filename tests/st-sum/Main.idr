@@ -1,3 +1,4 @@
+-- expect-stdout: 5000050000\n1\n0\n
 module Main
 
 -- A sum in a state thread: Control.Monad.ST's references are IORefs, and

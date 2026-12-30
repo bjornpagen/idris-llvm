@@ -1,3 +1,4 @@
+-- expect-stdout: not taken\n
 module Main
 
 -- A recursion Idris proves ends because it descends on an erased proof of

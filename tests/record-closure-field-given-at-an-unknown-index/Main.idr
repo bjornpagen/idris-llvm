@@ -1,3 +1,5 @@
+-- case: empty		1\n
+-- case: three	abc\n	3\n
 module Main
 
 -- A record whose one field is a function returning a `Grammar c`, so the

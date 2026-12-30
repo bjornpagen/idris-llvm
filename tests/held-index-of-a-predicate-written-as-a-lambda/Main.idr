@@ -1,3 +1,5 @@
+-- case: empty		(0, (0, 2))\n
+-- case: mixed	abca\n	(4, (2, 2))\n
 module Main
 
 -- Constructors applied where their family's key holds an index of a

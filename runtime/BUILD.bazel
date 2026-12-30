@@ -19,4 +19,5 @@ idris_native_runtime(
     stack_sh = "rust/reactor/stack.sh",
     deps_archive = "//tools/runtime-libs:idris_deps",
     runtime_builder = "//tools/idris:runtime_builder",
+    rust2idris = "//packages/rust2idris:rust2idris",
 )

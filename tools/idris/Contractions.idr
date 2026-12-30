@@ -97,7 +97,7 @@ run seed args = do
         ["-O2","-std=c++26","-Wall","-Wextra","-Werror","-UNDEBUG",
          "-ffp-contract=off",here ++ "/runner.cc","-fuse-ld=lld","-nostdlib++",
          runtime ++ "/libidris_ml_metal.a",runtime ++ "/libidris_rt.a",
-         root ++ "/.toolchain/sysroot/usr/lib/libgmp.a",lib ++ "libc++.a",lib ++ "libc++abi.a",
+         lib ++ "libc++.a",lib ++ "libc++abi.a",
          "-framework","Metal","-framework","Foundation","-lobjc","-o",runner])
   (path, 0) <- System.Escaped.run [clock,"15","mktemp","-d",root ++ "/build/contractions.XXXXXXXX"]
     | _ => die "cannot create output directory"

@@ -1,0 +1,4 @@
+name	stdin	stdout	stderr	ending
+branch	0 0\n		prog: fatal: Main.idr:27:23: no clause matched in Prelude.Num.case block in div\n	crashed no_clause_matched
+lambda	1 0\n		prog: fatal: Main.idr:28:34: no clause matched in Prelude.Num.case block in div\n	crashed no_clause_matched
+none	0 5\n	20\n		

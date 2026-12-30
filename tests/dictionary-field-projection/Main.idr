@@ -1,3 +1,7 @@
+-- case: equal	3\n3\n	Int: 3 = 3\nString: "3" = "3"\n
+-- case: leading-zero	3\n03\n	Int: 3 = 3\nString: "3" /= "03"\n
+-- case: negative	-1\n-2\n	Int: -1 /= -2\nString: "-1" /= "-2"\n
+-- case: unequal	3\n4\n	Int: 3 /= 4\nString: "3" /= "4"\n
 module Main
 
 import Prelude

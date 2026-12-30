@@ -1,3 +1,5 @@
+-- case: 0	0\n	2\n
+-- case: 1	5\n	12\n
 module Main
 import Prelude
 import Array

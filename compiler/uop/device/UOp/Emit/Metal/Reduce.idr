@@ -11,7 +11,6 @@ import UOp.Emit.Metal.Types
 import UOp.Op
 import UOp.Schedule.Spec
 import UOp.TargetProofs
-import UOp.Typed
 import UOp.Types
 
 %default total
@@ -90,19 +89,12 @@ openRow a index (rp, rows) st = do
   pure (emitLines 1 ["const long " ++ row ++ " = " ++ index ++ ";",
                      "if (" ++ row ++ " < " ++ rName ++ ") {"] (bindVar rp row root))
 
-public export
-0 groupOf : LaunchMapping p -> Maybe (RowFoldPlan, Maybe (UOpId, UOpId))
-groupOf (MapSingleGroup _ plan) = Just (plan, Nothing)
-groupOf (MapGroupPerRow _ _ rp rows plan) = Just (plan, Just (rp, rows))
-groupOf _ = Nothing
-
 export
 emitMetalGroup : (a : GpuArtifact p) -> (plan : RowFoldPlan) -> (domain : Maybe (UOpId, UOpId)) ->
-                 (0 chosen : groupOf (artifactSpec a).launch = Just (plan, domain)) ->
                  (UOpNode -> Nat -> MetalState -> Either MetalFault MetalState) ->
                  (Reduction -> Nat -> String -> MetalState -> Either MetalFault MetalState) ->
                  MetalState -> Either MetalFault MetalState
-emitMetalGroup a plan domain _ stmt step st = do
+emitMetalGroup a plan domain stmt step st = do
   let parts = show (rowPartialCount (artifactSpec a).blockX)
       init = emitLine 1 ("threadgroup uint partials[" ++ parts ++ "];") st
   start <- maybe (Right (emitLine 1 "{" init)) (\row => openRow a "long(tgid)" row init) domain
@@ -123,20 +115,13 @@ emitMetalGroup a plan domain _ stmt step st = do
       -- All groups must finish reading before any writer reuses the array.
       loops rest (if isNil rest then reduced else emitLine 2 "threadgroup_barrier(mem_flags::mem_threadgroup);" reduced)
 
-public export
-0 warpOf : LaunchMapping p -> Maybe (WarpReduceMatch, Either (Maybe UOpId) (UOpId, UOpId))
-warpOf (MapWarpPerRow _ _ rp rows plan) = Just (plan, Right (rp, rows))
-warpOf (MapGlobalReduce _ out plan) = Just (plan, Left out)
-warpOf _ = Nothing
-
 export
 emitMetalWarp : {auto 0 apple : gpuBackend p = BackendMetal} -> (a : GpuArtifact p) ->
                 (plan : WarpReduceMatch) -> (dest : Either (Maybe UOpId) (UOpId, UOpId)) ->
-                (0 chosen : warpOf (artifactSpec a).launch = Just (plan, dest)) ->
                 (UOpNode -> Nat -> MetalState -> Either MetalFault MetalState) ->
                 (Reduction -> Nat -> String -> MetalState -> Either MetalFault MetalState) ->
                 MetalState -> Either MetalFault MetalState
-emitMetalWarp a plan dest _ stmt step st = do
+emitMetalWarp a plan dest stmt step st = do
   (ind, merge, start) <- the (Either MetalFault (Nat, FoldMerge, MetalState)) $ case dest of
     Left _ => Right (1, GlobalBlock, st)
     Right row => pure (2, RowWarp, !(openRow a "long(tgid) * long(tg_size >> 5u) + long(simd_id)" row st))

@@ -63,7 +63,7 @@ core =
   , ("ExtSym", 15, 2)
   , ("Module", 0, 0)
   , ("Op", 18, 13)
-  , ("Typed", 3, 24)
+  , ("Literal", 2, 4)
   , ("Arena", 14, 101)
   , ("Wire", 2, 15)
   , ("Codec", 10, 2)
@@ -83,7 +83,7 @@ source layer name = "compiler/uop/" ++ layer ++ "/UOp/" ++ name ++ ".idr"
 -- Match the imported module itself, before any local alias.
 entries : List String
 entries = map ("UOp.Pass." ++) ["Pipeline", "Layout", "STTables", "Graph",
-                               "Tail.Loop", "FrameCycles", "Rewrite.Pure"]
+                               "Tail.Loop", "FrameCycles", "Rewrite.Rules"]
 
 privatePass : String -> Bool
 privatePass m = m == "UOp.Pass" || (isPrefixOf "UOp.Pass." m && not (elem m entries))
@@ -98,10 +98,10 @@ privateImport _ = False
 graphs : List (String, Nat)
 graphs =
   [ ("ArraysFuse", 1), ("Borrow", 2), ("Counted", 1), ("Dce", 2), ("Defunc", 1), ("Defunc/Collect", 1)
-  , ("Defunc/Graph", 2), ("Defunc/Lift", 4), ("ExpandReuse/Ledger", 1), ("Fold/Plan", 1)
+  , ("Defunc/Graph", 2), ("Defunc/Lift", 4)
   , ("FrameCycles", 1), ("Graph", 5), ("Inline", 1), ("Inline/Caf", 1), ("Inline/Rules", 1)
   , ("Inline/Specialize", 4), ("Perceus", 2), ("Pipeline", 2), ("Rewrite", 1)
-  , ("Rewrite/Pure", 2), ("StaticPromote", 1), ("StrWriter", 1), ("Sweep", 1)
+  , ("Rewrite/Rules", 2), ("StaticPromote", 1), ("StrWriter", 1), ("Sweep", 1)
   , ("Tail", 2), ("Tail/Loop", 2) ]
 
 results : List String -> List (List String)
@@ -139,7 +139,6 @@ readCode path = do
 family : String -> String -> Bool
 family name path =
   path == source layer name ||
-  (name == "Typed" && path == source "kernel" "Literal") ||
   (elem name ["Arena", "Op"] && isPrefixOf ("compiler/uop/kernel/UOp/" ++ name ++ "/") path)
   where
     layer : String

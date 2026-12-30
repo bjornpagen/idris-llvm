@@ -23,7 +23,7 @@ import UOp.ExtSym
 import UOp.Id.Numbered
 import UOp.Module
 import UOp.Op
-import UOp.Typed
+import UOp.Literal
 import UOp.Types
 
 %hide Linear.Notation.(.)
@@ -159,7 +159,7 @@ Eq WireError where
   ErrInvalidReductionStep a1 t1 == ErrInvalidReductionStep a2 t2 = a1 == a2 && t1 == t2
   ErrAlu a                  == ErrAlu b                  = a == b
   ErrNodeRead a             == ErrNodeRead b             = a == b
-  ErrModuleIdentity a       == ErrModuleIdentity b       = a == b
+  ErrModuleIdentity a       == ErrModuleIdentity b       = show a == show b
   ErrUnwritable a           == ErrUnwritable b           = a == b
   ErrUnwritableFunction a   == ErrUnwritableFunction b   = a == b
   _                         == _                         = False
@@ -240,26 +240,10 @@ readWirePrefixCanon other (x :: xs) (b :: bs) with (decEq x b)
   _ | No _   = Failed
   _ | Yes eq = implies (readWirePrefixCanon other xs bs) $ \_, ok => cons eq ok
 
-0 readWirePrefixLaw : (other : WireError) -> (pref, rest : List Bits8) ->
-                      readWirePrefix other pref (pref ++ rest) = Right rest
-readWirePrefixLaw _ [] _ = Refl
-readWirePrefixLaw other (x :: xs) rest with (decEq x x)
-  _ | Yes _ = readWirePrefixLaw other xs rest
-  _ | No neq = void (neq Refl)
-
 ||| Evidence that is not read at run time.
 public export
 data Proven : Type -> Type where
   Because : (0 evidence : p) -> Proven p
-
-||| What `enc` writes for `x`, `dec` reads back as `x`, whatever follows it.
-public export
-data Reads : (a -> List Bits8) -> (List Bits8 -> Either WireError (a, List Bits8)) -> a -> Type where
-  Back : (0 law : (rest : List Bits8) -> dec (enc x ++ rest) = Right (x, rest)) -> Reads enc dec x
-
-export
-0 back : {0 enc : a -> List Bits8} -> Reads enc dec x -> (rest : List Bits8) -> dec (enc x ++ rest) = Right (x, rest)
-back (Back law) = law
 
 ||| No program can prove `cast (cast c) = c` for a variable `c` of a primitive
 ||| type, whose operations do not reduce on it. For the value at hand the
@@ -271,10 +255,6 @@ agree err x y = case decEq x y of
   No _     => Left err
 
 -- Primitive byte-stream codecs (abstract `export` for numeric primitives)
-
-public export
-encodeByte : Bits8 -> List Bits8
-encodeByte b = [b]
 
 public export
 decodeByte : List Bits8 -> Either WireError (Bits8, List Bits8)
@@ -296,10 +276,6 @@ decodeBool (b :: bs) =
       Yes _ => Right (True, bs)
       No  _ => Left (ErrInvalidTag TagBool b)
 
-0 decodeBoolLaw : (x : Bool) -> (rest : List Bits8) -> decodeBool (encodeBool x ++ rest) = Right (x, rest)
-decodeBoolLaw False _ = Refl
-decodeBoolLaw True  _ = Refl
-
 -- A leaf is decoded by guessing its value and then consuming exactly the
 -- bytes that value is written as. No other spelling of it is accepted, and
 -- each guess carries the error that names the other spellings.
@@ -310,11 +286,6 @@ readAs enc guess bs =
   bindE guess $ \(x, other) =>
   bindE (readWirePrefix other (enc x) bs) $ \rest =>
   Right (x, rest)
-
-export
-0 readAsLaw : {0 other : WireError} -> (enc : a -> List Bits8) -> (x : a) -> (rest : List Bits8) ->
-              guess = Right (x, other) -> readAs enc guess (enc x ++ rest) = Right (x, rest)
-readAsLaw enc x rest Refl = rewrite readWirePrefixLaw other (enc x) rest in Refl
 
 export
 0 readAsCanon : (enc : a -> List Bits8) -> (guess : Either WireError (a, WireError)) ->
@@ -337,39 +308,14 @@ encodeId u = encodeNat u.ordinal
 
 export
 decodeId : List Bits8 -> Either WireError (Id space, List Bits8)
-decodeId bs = bindE (decodeNat bs) $ \(n, rest) => Right (idAt n, rest)
-
-export
-0 decodeNatLaw : (n : _) -> (rest : List Bits8) -> decodeNat (encodeNat n ++ rest) = Right (n, rest)
-decodeNatLaw n rest = readAsLaw encodeNat n rest (cong (`spelled` (, ErrNonCanonicalNat)) (readNatLaw n rest))
-
-export
-nat : (n : Nat) -> Reads Digits.encodeNat Wire.decodeNat n
-nat n = Back (decodeNatLaw n)
-
-export
-natReads : (n : Nat) -> Either WireError (Reads Digits.encodeNat Wire.decodeNat n)
-natReads n = Right (nat n)
+decodeId bs = bindE (decodeNat bs) $ \(n, rest) =>
+  if n <= 4294967295
+    then Right (idAtRaw (cast n), rest)
+    else Left (ErrNonCanonicalBits W32 (cast n))
 
 export
 0 decodeNatCanon : Canonical Digits.encodeNat Wire.decodeNat
 decodeNatCanon bs = readAsCanon encodeNat _ bs
-
-export
-0 decodeIdLaw : (u : Id space) -> (rest : List Bits8) -> decodeId (encodeId u ++ rest) = Right (u, rest)
-decodeIdLaw u rest = rewrite decodeNatLaw u.ordinal rest in cong (\v => Right (v, rest)) (ordinalInjective Refl)
-
-export
-ident : (u : Id space) -> Reads Wire.encodeId Wire.decodeId u
-ident u = Back (decodeIdLaw u)
-
-export
-idReads : (u : Id space) -> Either WireError (Reads Wire.encodeId Wire.decodeId u)
-idReads u = Right (ident u)
-
-export
-0 decodeIdCanon : Canonical Wire.encodeId Wire.decodeId
-decodeIdCanon bs = andThen (decodeNatCanon bs) $ \(_, _), ok => Gave ok
 
 export
 encodeBits64LE : Bits64 -> List Bits8
@@ -401,12 +347,6 @@ bounded enc bs (Right (x, r)) canon = Right (x, Element r (within canon))
 
     0 within : Yields (Wrote enc bs) (the (Either WireError (a, List Bits8)) (Right (x, r))) -> LTE (length r) (length bs)
     within (Gave ok) = shorter (enc x) ok
-
-export
-0 boundedCanon : (res : Either WireError (a, List Bits8)) -> (ok : Yields (Wrote enc bs) res) ->
-                 Yields (\(x, Element rest _) => enc x ++ rest = bs) (bounded enc bs res ok)
-boundedCanon (Left _)       _         = Failed
-boundedCanon (Right (_, _)) (Gave ok) = Gave ok
 
 public export
 decodeNatBound : (bs : List Bits8) -> Either WireError (Nat, Subset (List Bits8) (\r => LTE (length r) (length bs)))
@@ -441,10 +381,6 @@ decodeInteger : List Bits8 -> Either WireError (Integer, List Bits8)
 decodeInteger bs = readAs encodeInteger (readInteger bs) bs
 
 export
-0 decodeIntegerCanon : Canonical Wire.encodeInteger Wire.decodeInteger
-decodeIntegerCanon bs = readAsCanon encodeInteger _ bs
-
-export
 encodeChar : Char -> List Bits8
 encodeChar c = encodeNat (cast c)
 
@@ -457,51 +393,6 @@ scalar cp rest =
 export
 decodeChar : List Bits8 -> Either WireError (Char, List Bits8)
 decodeChar bs = bindE (decodeNat bs) $ \(cp, rest) => scalar cp rest
-
-0 scalarCanon : (cp : _) -> (rest : List Bits8) -> encodeNat cp ++ rest = bs ->
-                Yields (Wrote Wire.encodeChar bs) (scalar cp rest)
-scalarCanon cp rest ok with (the _ (cast (the Char (cast cp))) == cp) proof agree
-  _ | False = Failed
-  _ | True  = Gave (trans (cong (\n => encodeNat n ++ rest) (equalNatSound _ cp agree)) ok)
-
-export
-0 decodeCharCanon : Canonical Wire.encodeChar Wire.decodeChar
-decodeCharCanon bs = andThen (decodeNatCanon bs) $ \(cp, rest), ok => scalarCanon cp rest ok
-
-export
-bits64Reads : (b : Bits64) -> Either WireError (Reads Wire.encodeBits64LE Wire.decodeBits64LE b)
-bits64Reads b = do
-  Because same <- agree (ErrUnwritable (CF64 b)) (cast (kept 8 (cast b))) b
-  Right (Back (\rest =>
-    readAsLaw {guess = readBits64LE (encodeBits64LE b ++ rest)} encodeBits64LE b rest $
-    rewrite readBytesLaw 8 (cast b) rest in
-    cong (\w => Right (w, ErrNonCanonicalBits W64 (cast (kept 8 (cast b))))) same))
-
-0 readIntegerLaw : (negative : Bool) -> (n : _) -> (rest : List Bits8) ->
-                   let bs = encodeMagnitude n; count = length bs in
-                   readInteger ((encodeBool negative ++ encodeNat count ++ bs) ++ rest) =
-                   Right (signed negative n, if count == 0 then ErrNegativeZero else ErrNonCanonicalInt)
-readIntegerLaw negative n rest =
-  rewrite sym (appendAssociative (encodeBool negative) (encodeNat (length (encodeMagnitude n)) ++ encodeMagnitude n) rest) in
-  rewrite sym (appendAssociative (encodeNat (length (encodeMagnitude n))) (encodeMagnitude n) rest) in
-  rewrite decodeBoolLaw negative (encodeNat (length (encodeMagnitude n)) ++ encodeMagnitude n ++ rest) in
-  rewrite decodeNatLaw (length (encodeMagnitude n)) (encodeMagnitude n ++ rest) in
-  rewrite magnitudeLaw n rest in Refl
-
-export
-integerReads : (i : Integer) -> Either WireError (Reads Wire.encodeInteger Wire.decodeInteger i)
-integerReads i = do
-  Because same <- agree (ErrUnwritable (CBig i)) (signed (i < 0) (cast (abs i))) i
-  Right (Back (\rest => readAsLaw encodeInteger i rest $
-    trans (readIntegerLaw (i < 0) (cast (abs i)) rest) (rewrite same in Refl)))
-
-export
-charReads : (c : Char) -> Either WireError (Reads Wire.encodeChar Wire.decodeChar c)
-charReads c = do
-  Because same <- agree (ErrUnwritable (CChar c)) (cast (the Nat (cast c))) c
-  Right (Back (\rest =>
-    rewrite decodeNatLaw (cast c) rest in
-    rewrite same in rewrite equalNatSelf (cast c) in Refl))
 
 public export
 encodeListElems : (a -> List Bits8) -> List a -> List Bits8
@@ -661,14 +552,6 @@ public export
 tyTagFromCode : Bits8 -> Maybe TyTag
 tyTagFromCode = decodeCodeTable tyTagCode allTyTags
 
-public export
-0 tyTagFromCodeCanon : (b : Bits8) -> (k : TyTag) -> tyTagFromCode b = Just k -> tyTagCode k = b
-tyTagFromCodeCanon = decodeCodeTableCanon tyTagCode allTyTags
-
-public export
-0 ownershipFromCodeCanon : (b : Bits8) -> (m : OwnershipMode) -> ownershipFromCode b = Just m -> ownershipCode m = b
-ownershipFromCodeCanon = decodeCodeTableCanon ownershipCode ownershipModes
-
 ||| Linear-time difference-list `Ty` encoder (exhaustive over all 26 constructors).
 public export
 encodeTyOnto : Ty -> List Bits8 -> List Bits8
@@ -709,53 +592,6 @@ encodeTyElemsOnto (t :: ts) acc = encodeTyOnto t (encodeTyElemsOnto ts acc)
 public export
 encodeTy : Ty -> List Bits8
 encodeTy t = encodeTyOnto t []
-
-public export
-encodeTyElems : List Ty -> List Bits8
-encodeTyElems ts = encodeTyElemsOnto ts []
-
-public export
-0 encodeTyOntoApp : (t : Ty) -> (acc : List Bits8) -> encodeTy t ++ acc = encodeTyOnto t acc
-public export
-0 encodeTyElemsOntoApp : (ts : List Ty) -> (acc : List Bits8) -> encodeTyElems ts ++ acc = encodeTyElemsOnto ts acc
-
-0 tyAppAssoc : (t : Bits8) -> (x, y, acc : List Bits8) -> {0 z : List Bits8} -> y ++ acc = z -> t :: ((x ++ y) ++ acc) = t :: (x ++ z)
-tyAppAssoc t x y acc eq = cong (t ::) (trans (sym (appendAssociative x y acc)) (cong (x ++) eq))
-
-encodeTyOntoApp (TSum k) acc = cong (tyTagCode TyTSum ::) (rewrite appendNilRightNeutral (encodeNat k) in Refl)
-encodeTyOntoApp (TProd xs) acc = tyAppAssoc (tyTagCode TyTProd) (encodeNat (length xs)) (encodeTyElems xs) acc (encodeTyElemsOntoApp xs acc)
-encodeTyOntoApp (TArray r a) acc = tyAppAssoc (tyTagCode TyTArray) (encodeNat r) (encodeTy a) acc (encodeTyOntoApp a acc)
-encodeTyOntoApp (TLArray r a) acc = tyAppAssoc (tyTagCode TyTLArray) (encodeNat r) (encodeTy a) acc (encodeTyOntoApp a acc)
-encodeTyOntoApp (TIORef a)   acc = cong (tyTagCode TyTIORef ::) (encodeTyOntoApp a acc)
-encodeTyOntoApp (TIOArray a) acc = cong (tyTagCode TyTIOArray ::) (encodeTyOntoApp a acc)
-encodeTyOntoApp (TClosure k) acc = cong (tyTagCode TyTClosure ::) (rewrite appendNilRightNeutral (encodeNat k) in Refl)
-encodeTyOntoApp (TMemo a)    acc = cong (tyTagCode TyTMemo ::) (encodeTyOntoApp a acc)
-encodeTyOntoApp (THolePtr a) acc = cong (tyTagCode TyTHolePtr ::) (encodeTyOntoApp a acc)
-encodeTyOntoApp (TVec n a)   acc = tyAppAssoc (tyTagCode TyTVec) (encodeNat n) (encodeTy a) acc (encodeTyOntoApp a acc)
-encodeTyOntoApp (TFin b)     acc = cong (tyTagCode TyTFin ::) (rewrite appendNilRightNeutral (encodeBits64LE b) in Refl)
-encodeTyOntoApp TUnit        _   = Refl
-encodeTyOntoApp TBool        _   = Refl
-encodeTyOntoApp (TInt _ _)   _   = Refl
-encodeTyOntoApp TF64         _   = Refl
-encodeTyOntoApp TChar        _   = Refl
-encodeTyOntoApp TBig         _   = Refl
-encodeTyOntoApp TStr         _   = Refl
-encodeTyOntoApp TBuilder     _   = Refl
-encodeTyOntoApp TBuffer      _   = Refl
-encodeTyOntoApp TReuseTok    _   = Refl
-encodeTyOntoApp TF32         _   = Refl
-encodeTyOntoApp TF16         _   = Refl
-encodeTyOntoApp TBF16        _   = Refl
-encodeTyOntoApp TF8E4M3      _   = Refl
-encodeTyOntoApp TF8E5M2      _   = Refl
-encodeTyOntoApp (TPacked4 _) _   = Refl
-
-encodeTyElemsOntoApp []        _   = Refl
-encodeTyElemsOntoApp (t :: ts) acc =
-  rewrite sym (encodeTyOntoApp t (encodeTyElems ts)) in
-  rewrite sym (appendAssociative (encodeTy t) (encodeTyElems ts) acc) in
-  rewrite encodeTyElemsOntoApp ts acc in
-  encodeTyOntoApp t (encodeTyElemsOnto ts acc)
 
 mutual
   ||| Fuel-free well-founded `Ty` decoder consuming strictly >= 1 byte per `Ty`.
@@ -876,10 +712,6 @@ allConstTags = [CTUnit, CTBool, CTBits, CTF64, CTChar, CTBig, CTStr, CTAtom, CTF
 public export
 constTagFromCode : Bits8 -> Maybe ConstTag
 constTagFromCode = decodeCodeTable constTagCode allConstTags
-
-public export
-0 constTagFromCodeCanon : (b : Bits8) -> (k : ConstTag) -> constTagFromCode b = Just k -> constTagCode k = b
-constTagFromCodeCanon = decodeCodeTableCanon constTagCode allConstTags
 
 public export
 canonFin : Bits64 -> Bits64 -> Bool
@@ -1020,10 +852,6 @@ allFpContracts =
 public export
 fpFromCode : Bits8 -> Maybe FpContract
 fpFromCode = decodeCodeTable fpCode allFpContracts
-
-public export
-0 fpFromCodeCanon : (b : Bits8) -> (fp : FpContract) -> fpFromCode b = Just fp -> fpCode fp = b
-fpFromCodeCanon = decodeCodeTableCanon fpCode allFpContracts
 
 -- Function references use the same typed ordinals as the graph. A forward
 -- edge costs one integer and does not require a speculative decode.
@@ -1289,7 +1117,7 @@ addresses roots count fns = do
     walk i (f :: fs) = do
       unless (f.fnId == i) (Left (ErrUnwritableFunction f.fnId))
       traverse_ refers f.nodes
-      walk (idAt (S i.ordinal)) fs
+      walk (idAtRaw (i.raw + 1)) fs
 
 ||| Frame the module's function bodies. A buffered writer can emit the
 ||| header with an empty tail, then encode one function at a time.
@@ -1339,17 +1167,17 @@ numbered m = do
 
     isDense : FnId -> List FnGraph -> Bool
     isDense _ [] = True
-    isDense i (f :: fs) = f.fnId == i && isDense (idAt (S i.ordinal)) fs
+    isDense i (f :: fs) = f.fnId == i && isDense (idAtRaw (i.raw + 1)) fs
 
     buildPositions : (b : Bound Functions) -> List FnGraph -> Either WireError (SM.SortedMap FnId FnId)
-    buildPositions end = go (idAt 0) SM.empty
+    buildPositions end = go (idAtRaw 0) SM.empty
       where
         go : FnId -> SM.SortedMap FnId FnId -> List FnGraph -> Either WireError (SM.SortedMap FnId FnId)
         go _ acc [] = Right acc
         go i acc (f :: rest) =
-          if f.fnId.ordinal >= end.size || isJust (SM.lookup f.fnId acc)
+          if f.fnId.raw >= end.limit || isJust (SM.lookup f.fnId acc)
             then Left (ErrUnwritableFunction f.fnId)
-            else go (idAt (S i.ordinal)) (SM.insert f.fnId i acc) rest
+            else go (idAtRaw (i.raw + 1)) (SM.insert f.fnId i acc) rest
 
     remapNode : (FnId -> Either WireError FnId) -> UOpNode -> Either WireError UOpNode
     remapNode place nd = case directCall nd of

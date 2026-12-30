@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
 
-use super::{NONE, Str, memory, platform, saved, streams::{self, Channel}, strings};
+use super::{NONE, Str, end, memory, platform, saved, streams::{self, Channel}, strings};
+use alloc::vec::Vec;
 use core::{mem, ptr};
 
 pub(super) const ENV: i64 = 3;
@@ -18,13 +19,10 @@ pub(super) enum Slot {
 }
 
 const SEED: [Slot; 4] = [Slot::Input, Slot::Output, Slot::Error, Slot::Kept(ptr::null())];
-const SHIFT: u32 = SEED.len().trailing_zeros();
-const BLOCKS: usize = (usize::BITS - SHIFT) as usize;
 
 pub(crate) struct Table {
     seed: [Slot; SEED.len()],
-    extra: [*mut Slot; BLOCKS],
-    used: usize,
+    extra: Vec<Slot>,
     free: i64,
     pub(super) error: i32,
     pub(crate) process: bool,
@@ -33,8 +31,7 @@ pub(crate) struct Table {
 impl Table {
     pub(crate) const EMPTY: Self = Self {
         seed: [Slot::Free(NONE), Slot::Free(NONE), Slot::Free(NONE), Slot::Kept(ptr::null())],
-        extra: [ptr::null_mut(); BLOCKS],
-        used: SEED.len(),
+        extra: Vec::new(),
         free: NONE,
         error: 0,
         process: false,
@@ -47,36 +44,26 @@ impl Table {
 pub(super) unsafe fn table() -> *mut Table { unsafe { &raw mut (*memory::current()).io } }
 
 unsafe fn at(i: usize) -> *mut Slot {
-    unsafe {
-        if i < SEED.len() { return (&raw mut (*table()).seed).cast::<Slot>().add(i); }
-        let shift = i.ilog2();
-        let block = *(&raw const (*table()).extra).cast::<*mut Slot>().add((shift - SHIFT) as usize);
-        block.add(i - (1 << shift))
-    }
+    let t = unsafe { &mut *table() };
+    if i < SEED.len() { &raw mut t.seed[i] } else { &raw mut t.extra[i - SEED.len()] }
 }
 
 pub(super) unsafe fn slot(handle: i64) -> Slot {
-    unsafe { if (handle as usize) < (*table()).used { *at(handle as usize) } else { Slot::Free(NONE) } }
+    let (t, i) = (unsafe { &*table() }, handle as usize);
+    if i < SEED.len() { t.seed[i] } else { t.extra.get(i - SEED.len()).copied().unwrap_or(Slot::Free(NONE)) }
 }
 
 pub(super) unsafe fn new_slot(item: Slot) -> i64 {
     unsafe {
-        let t = table();
-        let i = if let Slot::Free(next) = slot((*t).free) && (*t).free != NONE {
-            let free = (*t).free as usize;
-            (*t).free = next;
-            free
-        } else {
-            let n = (*t).used;
-            if n.is_power_of_two() {
-                let Some(size) = n.checked_mul(mem::size_of::<Slot>()) else { crate::end::oom() };
-                *(&raw mut (*t).extra).cast::<*mut Slot>().add((n.ilog2() - SHIFT) as usize) =
-                    memory::allocate(size).cast();
-            }
-            (*t).used = n + 1;
-            n
-        };
-        at(i).write(item);
+        let t = &mut *table();
+        if let Slot::Free(next) = slot(t.free) && t.free != NONE {
+            let free = t.free;
+            t.free = next;
+            at(free as usize).write(item);
+            return free;
+        }
+        let i = SEED.len() + t.extra.len();
+        t.extra.push(item);
         i as i64
     }
 }
@@ -87,15 +74,6 @@ pub(super) unsafe fn keep(handle: i64, text: *const Str) {
             memory::drop_leaf(old.cast_mut().cast());
         }
         at(handle as usize).write(Slot::Kept(text));
-    }
-}
-
-pub(super) unsafe fn new_directory(dir: *mut libc::DIR) -> i64 {
-    unsafe {
-        let handle = new_slot(Slot::Directory(dir, NONE));
-        let entry = new_slot(Slot::Kept(ptr::null()));
-        at(handle as usize).write(Slot::Directory(dir, entry));
-        handle
     }
 }
 
@@ -114,16 +92,16 @@ unsafe fn release(item: Slot) -> Result<i32, i32> {
 
 unsafe fn free(handle: i64, item: Slot) -> Result<i32, i32> {
     unsafe {
-        let t = table();
-        at(handle as usize).write(Slot::Free((*t).free));
-        (*t).free = handle;
+        let t = &mut *table();
+        at(handle as usize).write(Slot::Free(t.free));
+        t.free = handle;
         release(item)
     }
 }
 
 pub(super) unsafe fn close(handle: i64, item: Slot) -> i64 {
     unsafe {
-        let child = matches!(item, Slot::File(c) if (*c).is_pipe());
+        let child = matches!(item, Slot::File(c) if (*c).file.is_pipe());
         let result = free(handle, item);
         if let Slot::Directory(_, entry) = item { let _ = free(entry, slot(entry)); }
         if !child { streams::check_pipe(result.map(|_| ())); }
@@ -133,16 +111,11 @@ pub(super) unsafe fn close(handle: i64, item: Slot) -> i64 {
 
 pub(crate) unsafe fn release_handles() {
     unsafe {
-        let t = table();
-        for i in 0..(*t).used { let _ = release(*at(i)); }
-        let mut first = SEED.len();
-        while first < (*t).used {
-            memory::release(at(first).cast());
-            first *= 2;
-        }
-        (*t).seed = Table::EMPTY.seed;
-        (*t).used = SEED.len();
-        (*t).free = NONE;
+        let t = &mut *table();
+        let seed = mem::replace(&mut t.seed, Table::EMPTY.seed);
+        let extra = mem::take(&mut t.extra);
+        t.free = NONE;
+        for item in seed.into_iter().chain(extra) { let _ = release(item); }
     }
 }
 
@@ -151,18 +124,21 @@ unsafe extern "C" fn idris_rt_handle_holds_string(handle: i64) -> bool {
     matches!(unsafe { slot(handle) }, Slot::Kept(_) | Slot::Owned(_))
 }
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_handle_string(handle: i64) -> *const Str {
+unsafe fn read_string(handle: i64, strict: bool) -> *const Str {
     unsafe {
         match slot(handle) {
-            Slot::Owned(s) | Slot::Kept(s) if !s.is_null() => {
-                memory::inc_cell(s.cast_mut().cast());
-                s
-            }
+            Slot::Owned(s) | Slot::Kept(s) if !s.is_null() => { memory::inc_cell(s.cast_mut().cast()); s }
+            _ if strict && !idris_rt_handle_holds_string(handle) => end::crash_cause(7),
             _ => strings::alloc(0, 0),
         }
     }
 }
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn idris_rt_handle_string(handle: i64) -> *const Str { unsafe { read_string(handle, false) } }
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn idris_rt_handle_get_string(handle: i64) -> *const Str { unsafe { read_string(handle, true) } }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_io_handle_free(handle: i64) {

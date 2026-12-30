@@ -1,3 +1,4 @@
+-- expect-stdout: False\n
 module Main
 
 -- A refutation read out of a decision whose erased indices are ghosts of

@@ -1,3 +1,6 @@
+-- case: 0	0\n	0\n5\n
+-- case: 1	1\n	1\n6\n
+-- case: 1000	1000\n	1000\n1005\n
 module Main
 
 -- An IORef of functions: each step writes back the function it read,

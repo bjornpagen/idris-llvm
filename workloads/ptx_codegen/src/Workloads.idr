@@ -14,7 +14,6 @@ import UOp.Schedule.Contraction
 import UOp.Schedule.Legality
 import UOp.Schedule.Spec
 import UOp.TargetProofs
-import UOp.Typed
 import UOp.Types
 
 %default total

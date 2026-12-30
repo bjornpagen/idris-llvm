@@ -1,3 +1,4 @@
+-- expect-stdout: 1\n
 module Main
 
 -- A function given unapplied to `pass`, `pick`, whose erased binder's

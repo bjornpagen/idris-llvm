@@ -1,0 +1,3 @@
+name	stdin	stdout	stderr	ending
+no-input		[1, 1]\n[11, 31]\n[1, 1, 1, 7, 7, 20]\n	prog: fatal: Main.idr:10:1: no clause matched in Main.boom\n	crashed no_clause_matched
+strict	1		prog: fatal: Main.idr:10:1: no clause matched in Main.boom\n	crashed no_clause_matched

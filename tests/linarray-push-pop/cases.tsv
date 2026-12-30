@@ -1,0 +1,8 @@
+name	stdin	stdout
+0	0\n	[]\n[Nothing]\n(0, 0)\n0\n
+1	1\n	[(1, 4)]\n[Just 0, Nothing]\n(0, 4)\n0\n
+10	10\n	[(1, 4), (2, 4), (3, 4), (4, 4), (5, 8), (6, 8), (7, 8), (8, 8), (9, 16), (10, 16)]\n[Just 81, Just 64, Just 49, Just 36, Just 25, Just 16, Just 9, Just 4, Just 1, Just 0, Nothing]\n(0, 16)\n0\n
+16	16\n	[(1, 4), (2, 4), (3, 4), (4, 4), (5, 8), (6, 8), (7, 8), (8, 8), (9, 16), (10, 16), (11, 16), (12, 16), (13, 16), (14, 16), (15, 16), (16, 16)]\n[Just 225, Just 196, Just 169, Just 144, Just 121, Just 100, Just 81, Just 64, Just 49, Just 36, Just 25, Just 16, Just 9, Just 4, Just 1, Just 0, Nothing]\n(0, 16)\n0\n
+17	17\n	[(1, 4), (2, 4), (3, 4), (4, 4), (5, 8), (6, 8), (7, 8), (8, 8), (9, 16), (10, 16), (11, 16), (12, 16), (13, 16), (14, 16), (15, 16), (16, 16), (17, 32)]\n[Just 256, Just 225, Just 196, Just 169, Just 144, Just 121, Just 100, Just 81, Just 64, Just 49, Just 36, Just 25, Just 16, Just 9, Just 4, Just 1, Just 0, Nothing]\n(0, 32)\n0\n
+4	4\n	[(1, 4), (2, 4), (3, 4), (4, 4)]\n[Just 9, Just 4, Just 1, Just 0, Nothing]\n(0, 4)\n0\n
+5	5\n	[(1, 4), (2, 4), (3, 4), (4, 4), (5, 8)]\n[Just 16, Just 9, Just 4, Just 1, Just 0, Nothing]\n(0, 8)\n0\n

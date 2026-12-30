@@ -1,3 +1,4 @@
+-- expect-stdout: (False, 'c')\n(False, 'c')\n
 module Main
 
 -- A pair shown twice: each printLn's call is copied for the shape it

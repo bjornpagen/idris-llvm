@@ -1,3 +1,4 @@
+-- expect-stdout: [1, 0, 0, 0, 1]\n
 module Main
 
 -- The pointer casts applied below their arity, as functions handed to map:

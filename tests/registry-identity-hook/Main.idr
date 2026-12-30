@@ -1,3 +1,6 @@
+-- case: 0	\0	0\n0\n
+-- case: A	A	65\n65\n
+-- case: no-input		255\n255\n
 module Main
 
 -- A value moved along an equality is the value itself: `replace` and

@@ -211,7 +211,6 @@ caseBlock {vars} rigc elabinfo fc nest env opts scr scrtm scrty caseRig alts exp
          est <- get EST
          fullImps <- getToBind fc (elabMode elabinfo)
                                (implicitMode elabinfo) env []
-         log "elab.case" 5 $ "Doing a case under unbound implicits " ++ show (map fst fullImps)
 
          scrn <- genVarName (known Kscr)
          owner <- blockOwner (defining est)
@@ -249,8 +248,6 @@ caseBlock {vars} rigc elabinfo fc nest env opts scr scrtm scrty caseRig alts exp
          casefnty <- normaliseHoles defs Env.empty casefnty
          (casefnty, taking) <- takenAs splitOn casefnty
 
-         logEnv "elab.case" 10 "Case env" env
-         logTermNF "elab.case" 2 ("Case function type: " ++ show casen) Env.empty casefnty
          traverse_ addToSave (keys (getMetas casefnty))
 
          -- If we've had to add implicits to the case type (because there
@@ -268,9 +265,6 @@ caseBlock {vars} rigc elabinfo fc nest env opts scr scrtm scrty caseRig alts exp
          -- set the totality of the case block to be the same as that
          -- of the parent function
          let tot = fromMaybe PartialOK $ do findSetTotal (flags !parentDef)
-         log "elab.case" 5 $
-           unwords [ "Setting totality requirement for", show casen
-                   , "to", show tot]
          setFlag fc (Resolved cidx) (SetTotal tot)
          let caseRef : Term vars = Ref fc Func (Resolved cidx)
 
@@ -279,7 +273,6 @@ caseBlock {vars} rigc elabinfo fc nest env opts scr scrtm scrty caseRig alts exp
 
          let nested = map (getNestData env) (names nest)
          let alts' = map (updateClause casen taking nested) alts
-         logTermNF "elab.case" 2 "Case application" env appTm
 
          -- Start with empty nested names, since we've extended the rhs with
          -- ICaseLocal so they'll get rebuilt with the right environment
@@ -531,7 +524,6 @@ checkCaseDelayed rig elabinfo nest env fc opts scr scrty_in alts dl exp = do
       u <- uniVar
       (scrtyv, scrtyt) <- check erased elabinfo nest env scrty_exp
                                 (Just (gType fc u))
-      logTerm "elab.case" 10 "Expected scrutinee type" scrtyv
       -- Try checking at the given multiplicity; if that doesn't work,
       -- try checking at Rig1 (meaning that we're using a linear variable
       -- so the scrutinee should be linear)
@@ -547,7 +539,6 @@ checkCaseDelayed rig elabinfo nest env fc opts scr scrty_in alts dl exp = do
                   else throw e
 
       scrty <- getTerm gscrty
-      logTermNF "elab.case" 5 "Scrutinee type" env scrty
       -- The case block's type is built from the scrutinee's, so a
       -- scrutinee whose type is still unknown is an error.
       when (unknown !(solvedType gscrty scrty)) $

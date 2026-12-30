@@ -171,25 +171,6 @@ public export
 localOf : FC -> Maybe Bool -> Var vars -> Term vars
 localOf fc r (MkVar p) = Local fc r _ p
 
-||| A term that is the local at index `i`, whatever its proof.
-public export
-data LocalAt : FC -> Maybe Bool -> Nat -> Term vars -> Type where
-  IsLocalAt : {0 p : IsVar nm i vars} -> LocalAt fc r i (Local fc r i p)
-
-0 localSameName : (0 p : IsVar n i vars) -> (0 q : IsVar m i vars) -> n = m ->
-                  Local fc r i p = Local fc r i q
-localSameName p q Refl = cong (\x => Local fc r i x) (isVarUnique p q)
-
-||| Two terms that are the local at one index, at one location with one hint, are one term.
-export
-0 localAtSame : LocalAt fc r i t -> LocalAt fc r i u -> t = u
-localAtSame (IsLocalAt {p}) (IsLocalAt {p = q}) = localSameName p q (isVarName p q)
-
-||| The local at a variable's index is the local at that index.
-export
-0 localOfIdx : (w : Var vars) -> LocalAt fc r (varIdx w) (localOf fc r w)
-localOfIdx (MkVar p) = IsLocalAt
-
 ------------------------------------------------------------------------
 -- Binding names inserts slots like weakening, but can also resolve a
 -- bound reference or meta into one of the new slots. Substitution

@@ -1,3 +1,6 @@
+-- case: five	5\n	not three\n
+-- case: three	3\n	three\n
+-- case: zero	0\n	not three\n
 module Main
 
 -- `decEq` on naturals (base's DecEq Nat) builds its proof with

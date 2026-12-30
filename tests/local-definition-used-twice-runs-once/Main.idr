@@ -1,3 +1,5 @@
+-- case: ten	10\n	110\n
+-- case: zero	0\n	0\n
 module Main
 
 -- A typed local definition used twice is a function the program calls at

@@ -1,3 +1,7 @@
+-- case: four	4\n	["ab", "ab!", "ab", "ab"]\n["ab", "ab!", "ab", "ab"]\n["ab", "ab!", "ab", "ab"]\n["4", "4!", "4", "4"]\n["4", "4!", "4", "4"]\n
+-- case: no-input		[]\n[]\n[]\n[]\n["0", "0!", "0", "0"]\n
+-- case: two	2\n	["f", "f"]\n["f", "f"]\n["2", "2"]\n["2", "2"]\n["2", "2!", "2", "2"]\n
+-- case: zero	0\n	[]\n[]\n[]\n[]\n["0", "0!", "0", "0"]\n
 module Main
 
 -- A tail call whose callee lays its result out otherwise than its caller

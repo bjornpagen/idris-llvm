@@ -1,3 +1,5 @@
+-- case: 0	0	even\nodd\n
+-- case: 3	3	odd\neven\n
 module Main
 
 -- A result read where a match decides on it, though no case reads what the

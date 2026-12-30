@@ -1,0 +1,8 @@
+name	stdin	stdout	stderr	ending
+an-integer	4\n	[0, 4]\n	prog: fatal: Main.idr:35:12: a premise no total definition proved does not hold\n	crashed premise_false
+made-past-the-bound	100000000000000000001\n		prog: fatal: Main.idr:29:10: array index out of bounds\n	crashed index_out_of_bounds
+past-a-word	99999999999999999999\n	[0, 99999999999999999999]\n		
+past-the-bound	100000000000000000000\n		prog: fatal: Main.idr:26:11: a premise no total definition proved does not hold\n	crashed premise_false
+three	3\n		prog: fatal: Main.idr:23:12: a premise no total definition proved does not hold\n	crashed premise_false
+two	2\n	2\nJust 1\n	prog: fatal: Main.idr:52:49: a premise no total definition proved does not hold\n	crashed premise_false
+zero	0\n	0\n		

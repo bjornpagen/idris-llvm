@@ -1,3 +1,6 @@
+-- case: byte-97	a	[yes]\n
+-- case: byte-98	b	[no: b]\n
+-- case: no-input		[no: \xc3\xbf]\n
 module Main
 
 -- A line whose middle is an if: the string the if gives is read only as a

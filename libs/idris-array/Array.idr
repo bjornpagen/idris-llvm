@@ -53,30 +53,29 @@ namespace Coordinates
     Lin : Coordinates [<]
     (:<) : Coordinates s -> Integer -> Coordinates (s :< n)
 
-data RevIndex : List Nat -> Type where
-  RNil : RevIndex []
-  RCons : Fin n -> RevIndex ns -> RevIndex (n :: ns)
-
-snocIndex : Index f -> RevIndex ns -> Index (f <>< ns)
-snocIndex acc RNil = acc
-snocIndex acc (RCons j rest) = snocIndex (acc :< j) rest
-
-indexOfAcc : Extents f -> Coordinates f -> RevIndex ns -> Maybe (Index (f <>< ns))
-indexOfAcc [<] [<] suf = Just (snocIndex [<] suf)
-indexOfAcc (e :< n) (is :< i) suf = case coordinate n i of
-  Nothing => Nothing
-  Just j => indexOfAcc e is (RCons j suf)
-
-||| The index coordinates name, when each is a position of its axis.
 indexOf : Extents s -> Coordinates s -> Maybe (Index s)
-indexOf [<] [<] = Just [<]
-indexOf ([<] :< n) ([<] :< i) = map (\j => [<j]) (coordinate n i)
-indexOf ([<] :< m :< n) ([<] :< i :< j) = case coordinate m i of
-  Nothing => Nothing
-  Just fi => case coordinate n j of
+indexOf Ext0 [<] = Just Idx0
+indexOf (Ext1 n0 eq0) ([<] :< i) =
+  map (\j => idx1 (replace {p = Fin} eq0 j)) (coordinate (dimNat n0) i)
+indexOf (Ext2 n0 n1 eq0 eq1) ([<] :< i :< j) =
+  case coordinate (dimNat n0) i of
     Nothing => Nothing
-    Just fj => Just [<fi, fj]
-indexOf e is = indexOfAcc e is RNil
+    Just fi => case coordinate (dimNat n1) j of
+      Nothing => Nothing
+      Just fj => Just (idx2 (replace {p = Fin} eq0 fi) (replace {p = Fin} eq1 fj))
+indexOf (Ext3 n0 n1 n2 eq0 eq1 eq2) ([<] :< i :< j :< k) = do
+  fi <- coordinate (dimNat n0) i
+  fj <- coordinate (dimNat n1) j
+  fk <- coordinate (dimNat n2) k
+  pure (Idx0 :< replace {p = Fin} eq0 fi :< replace {p = Fin} eq1 fj :< replace {p = Fin} eq2 fk)
+indexOf (Ext4 n0 n1 n2 n3 eq0 eq1 eq2 eq3) ([<] :< i :< j :< k :< l) = do
+  fi <- coordinate (dimNat n0) i
+  fj <- coordinate (dimNat n1) j
+  fk <- coordinate (dimNat n2) k
+  fl <- coordinate (dimNat n3) l
+  pure (Idx0 :< replace {p = Fin} eq0 fi :< replace {p = Fin} eq1 fj
+             :< replace {p = Fin} eq2 fk :< replace {p = Fin} eq3 fl)
+indexOf (ExtN _ _ _ _ _ _) _ = Nothing
 
 ||| The element at coordinates computed from integers: `Nothing` for a
 ||| negative coordinate, or one at or past its axis's length.
@@ -161,7 +160,7 @@ writeFrom arr done (x :: xs) fills =
 
 ||| The empty axis has no position, so nothing is ever read from it.
 noIndex : Index [<Z] -> a
-noIndex [<j] = absurd j
+noIndex i = absurd (toFin1 i)
 
 ||| The list's elements in order along one axis as long as the list. An
 ||| empty list has no element to fill slots with, and an array of no element

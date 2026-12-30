@@ -247,10 +247,6 @@ acOpFromCode : Bits8 -> Maybe AcOp
 acOpFromCode = decodeCodeTable acOpCode allAcOps
 
 public export
-0 acOpFromCodeCanon : (b : Bits8) -> (a : AcOp) -> acOpFromCode b = Just a -> acOpCode a = b
-acOpFromCodeCanon = decodeCodeTableCanon acOpCode allAcOps
-
-public export
 Eq AcOp where
   a == b = acOpCode a == acOpCode b
 
@@ -374,10 +370,6 @@ allOps =
 public export
 opFromCode : Bits8 -> Maybe Op
 opFromCode = decodeCodeTable opCode allOps
-
-public export
-0 opFromCodeCanon : (b : Bits8) -> (o : Op) -> opFromCode b = Just o -> opCode o = b
-opFromCodeCanon = decodeCodeTableCanon opCode allOps
 
 public export
 Eq Op where

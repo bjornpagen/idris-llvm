@@ -60,16 +60,12 @@ refDecision : {auto c : Ref Ctxt Defs} ->
               Defs -> Evaluation -> LookupScope -> Asked -> Core Decided
 refDecision defs ev scope a
     = do Just res <- shownOrLiteral
-           | Nothing => do logC "eval.stuck.outofscope" 5 $ do n' <- toFullNames (askedName a)
-                                                               pure $ "Stuck function: " ++ show n'
-                           pure (waits a)
+           | Nothing => do pure (waits a)
          let Nothing = literalMade a (flags res) (definition res)
            | Just (m, i) => pure (Literal m i)
          if unfolds defs ev res
             then pure (defDecision ev a res)
-            else do logC "eval.stuck" 5 $ do n' <- toFullNames (askedName a)
-                                             pure $ "Stuck function: \{show n'}"
-                    pure (waits a)
+            else do pure (waits a)
   where
     effective : LookupScope
     effective = case scope of
@@ -258,7 +254,6 @@ parameters {auto c : Ref Ctxt Defs} {0 free : Scope}
     evalAlts : {0 args : Scope} -> {0 t : Scoped} -> (asked : AskedOf) -> LocalEnv free args ->
                NF free -> List (CaseAlt' t args) -> Core (Walked t free args)
     evalAlts asked loc val [] = do
-      log "eval.casetree.stuck" 2 "Ran out of alternatives"
       pure (StuckWith (rebase asked (blockerOf env val)) loc)
     evalAlts asked loc (NErased _ (Dotted tm)) alts = evalAlts asked loc !(opened tm) alts
     evalAlts asked loc (NBind fc _ (Lam {}) sc) alts
@@ -368,19 +363,13 @@ parameters {auto c : Ref Ctxt Defs} {0 free : Scope}
     evalBody : Stays free -> (args : Scope) -> Body args -> Stack free -> Core (NF free)
     evalBody s args body start = case argsFromStack args start of
       ShortBy more =>
-        do logC "eval.def.underapplied" 50 $ do
-             n <- toFullNames (staysName s)
-             pure "Cannot reduce under-applied \{show n}"
-           pure (stuckValue s (UnderApplied more) start)
+        do pure (stuckValue s (UnderApplied more) start)
       AllGiven locs rest =>
         do chargeWork defs.gamma.sessionTrace { definitionRuns $= S }
            walkTree body (\leaf, tree =>
              do AtLeaf locs' leafAt <- evalTree locs tree
                   | StuckWith b locs' =>
-                      do logC "eval.def.stuck" 50 $ do
-                           n <- toFullNames (staysName s)
-                           pure "evalTree failed on \{show n}"
-                         pure (stuckValue s b (respine start locs'))
+                      do pure (stuckValue s b (respine start locs'))
                 eval Leaf locs' !(leafTerm leaf leafAt) rest)
 
 evalAt defs ev scope env = eval defs ev scope env

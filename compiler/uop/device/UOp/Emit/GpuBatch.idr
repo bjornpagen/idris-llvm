@@ -14,24 +14,25 @@ import Data.Bits
 import Data.List
 import Data.List1
 import Data.Maybe
+import Data.Nat
 import Data.SortedSet as SS
 import Data.String
 import Data.Vect
 import UOp.Arena
 import UOp.Bits
+import UOp.Codec
 import UOp.ExtSym
+import UOp.Literal
 import UOp.Module
 import UOp.Op
 import UOp.Pass.Pipeline
 import UOp.Schedule.Apply
 import UOp.Target
 import UOp.TargetProofs
-import UOp.Typed
 import UOp.Types
 import UOp.Wire
 
 %default total
-%hide UOp.SumIndex.ImmWork.rev
 %hide UOp.TargetProofs.MmaGeom.m
 %hide UOp.TargetProofs.Tcgen05DenseInstr.m
 
@@ -49,13 +50,11 @@ Show DigestKind where
 public export
 data BatchError
   = BatchRowOverflow Nat
-  | BatchLengthMismatch Nat Nat
   | BatchSentinelUncleared Nat
   | BatchInvalidCode Nat Int32
   | BatchRowOutOfRange Nat Nat
   | BatchDuplicateRow Nat
   | BatchNonCanonicalRow Nat Nat
-  | BatchProposalMismatch Nat Nat Nat
   | BatchDuplicateFn FnId
   | BatchMissingFn FnId
   | BatchWrongFunction FnId FnId
@@ -83,13 +82,11 @@ data BatchError
 public export
 Show BatchError where
   show (BatchRowOverflow n)        = "column batch row count overflows I32: " ++ show n
-  show (BatchLengthMismatch e g)   = "proposal buffer length " ++ show g ++ " /= expected " ++ show e
   show (BatchSentinelUncleared r)  = "output slot " ++ show r ++ " retained no-write sentinel -1"
   show (BatchInvalidCode r c)      = "output slot " ++ show r ++ " holds invalid proposal code " ++ show c
   show (BatchRowOutOfRange r n)    = "row " ++ show r ++ " outside [0, " ++ show n ++ ")"
   show (BatchDuplicateRow r)       = "duplicate proposal for row " ++ show r
   show (BatchNonCanonicalRow p g)  = "non-canonical proposal row " ++ show g ++ " follows row " ++ show p
-  show (BatchProposalMismatch r fp om) = "proposal mismatch starting at row " ++ show r ++ " (fp=" ++ show fp ++ ", om=" ++ show om ++ ")"
   show (BatchDuplicateFn f)        = "duplicate function id " ++ show f ++ " in column batch"
   show (BatchMissingFn f)          = "proposal references missing function id " ++ show f
   show (BatchWrongFunction e g)    = "proposal function id " ++ show g ++ " /= span owner " ++ show e
@@ -161,13 +158,7 @@ data ColumnBatch : (0 rev : Bits64) -> (0 m : UIRModule) -> Type where
     (opTag, intWidth, lhsRow, rhsRow, isZeroInt : AC.Vector (S defCount) Int32) ->
     ColumnBatch rev m
 
-export batchRevision  : ColumnBatch rev m -> Bits64;  batchRevision  (MkColumnBatch r _ _ _ _ _ _ _ _ _) = r
-export 0 batchRevisionEq : (b : ColumnBatch rev m) -> batchRevision b = rev
-batchRevisionEq (MkColumnBatch _ prf _ _ _ _ _ _ _ _) = prf
-export batchFnSpans   : ColumnBatch rev m -> List FnSpan; batchFnSpans (MkColumnBatch _ _ s _ _ _ _ _ _ _) = s
 export batchDefCount  : ColumnBatch rev m -> Nat;     batchDefCount  (MkColumnBatch _ _ _ n _ _ _ _ _ _) = n
-export batchRowMeta   : (b : ColumnBatch rev m) -> AC.Vector (batchDefCount b) RowEntry
-batchRowMeta   (MkColumnBatch _ _ _ _ rm _ _ _ _ _) = rm
 export batchOpTag     : (b : ColumnBatch rev m) -> AC.Vector (S (batchDefCount b)) Int32
 batchOpTag     (MkColumnBatch _ _ _ _ _ op _ _ _ _) = op
 export batchIntWidth  : (b : ColumnBatch rev m) -> AC.Vector (S (batchDefCount b)) Int32
@@ -179,13 +170,17 @@ batchRhsRow    (MkColumnBatch _ _ _ _ _ _ _ _ r _) = r
 export batchIsZeroInt : (b : ColumnBatch rev m) -> AC.Vector (S (batchDefCount b)) Int32
 batchIsZeroInt (MkColumnBatch _ _ _ _ _ _ _ _ _ z) = z
 
-||| O(1) bounds-checked vector lookup shared with `UOp.Emit.GpuBatch.Oracle`.
+||| O(1) bounds-checked vector lookup.
 export
 vecAt : {n : Nat} -> Nat -> AC.Vector n a -> Maybe a
 vecAt {n} i v = map (AC.index1 v) (Arr.checkIndex n i)
 
-vecOfLen : (xs : List a) -> {0 n : Nat} -> (0 eq : length xs = n) -> AC.Vector n a
-vecOfLen xs Refl = Arr.fromList xs
+revFill : (a -> b) -> (xs : List a) -> (tail : List b) -> AC.Vector (length tail + length xs) b
+revFill f xs tail = go xs tail Refl
+  where
+    go : (rem : List a) -> (acc : List b) -> (0 _ : length acc + length rem = length tail + length xs) -> AC.Vector (length tail + length xs) b
+    go [] acc eq = replace {p = \k => AC.Vector k b} (trans (sym (plusZeroRightNeutral (length acc))) eq) (Arr.fromList acc)
+    go (y :: ys) acc eq = go ys (f y :: acc) (trans (plusSuccRightSucc (length acc) (length ys)) eq)
 
 intTypeCode : Ty -> Int32
 intTypeCode (TInt w s) = (if s == Unsigned then 100 else 0) + cast (widthBits w)
@@ -201,6 +196,12 @@ isEligibleAdd cb nd =
   not (bodyHasPosition cb nd.nodeId) && nd.instr == InstAlu AluAdd
   && intTypeCode nd.ty > 0 && length nd.src == 2
 
+record RowCols where
+  constructor MkRowCols
+  opTag, intW : Int32
+  lhs, rhs    : Maybe Int32
+  isZ         : Int32
+
 ||| Sole module-indexed producer of `ColumnBatch rev m`.
 export
 extractLinkedColumnBatch :
@@ -208,37 +209,21 @@ extractLinkedColumnBatch :
   (rev : Bits64) -> LinkedProof PhPostArrays imports m ->
   Either BatchError (ColumnBatch rev m)
 extractLinkedColumnBatch rev lp = do
-  (spansRev, totalDefs, rowsRev) <- go 0 SS.empty [] [] (linkedBodies lp)
-  check (totalDefs < 2147483647) (BatchRowOverflow totalDefs)
-  let sent : Int32 = cast totalDefs
-  Right (packCols rev Refl (reverse spansRev) sent 0 [] Refl [0] [0] [sent] [sent] [0]
-           Refl Refl Refl Refl Refl rowsRev)
+  (spansRev, rowsRev) <- go 0 SS.empty [] [] (linkedBodies lp)
+  check (length rowsRev < 2147483647) (BatchRowOverflow (length rowsRev))
+  let sent : Int32 = cast (length rowsRev)
+  Right (MkColumnBatch rev Refl (reverse spansRev) (length rowsRev) (revFill fst rowsRev [])
+           (revFill ((.opTag) . snd) rowsRev [0]) (revFill ((.intW) . snd) rowsRev [0])
+           (revFill (fromMaybe sent . (.lhs) . snd) rowsRev [sent])
+           (revFill (fromMaybe sent . (.rhs) . snd) rowsRev [sent])
+           (revFill ((.isZ) . snd) rowsRev [0]))
   where
-    RowTuple : Type
-    RowTuple = (Int32, Int32, Maybe Int32, Maybe Int32, Int32)
-
-    packCols :
-      {0 rIdx : Bits64} -> {0 mIdx : UIRModule} ->
-      (rVal : Bits64) -> (0 rEq : rVal = rIdx) -> List FnSpan -> Int32 -> (n : Nat) ->
-      (meta : List RowEntry) -> (0 _ : length meta = n) ->
-      (ops, ws, ls, rs, zs : List Int32) ->
-      (0 _ : length ops = S n) -> (0 _ : length ws = S n) ->
-      (0 _ : length ls = S n) -> (0 _ : length rs = S n) -> (0 _ : length zs = S n) ->
-      List (RowEntry, RowTuple) -> ColumnBatch rIdx mIdx
-    packCols rVal rEq spans _ n meta mEq ops ws ls rs zs opEq wEq lEq rEqL zEq [] =
-      MkColumnBatch rVal rEq spans n (vecOfLen meta mEq) (vecOfLen ops opEq)
-        (vecOfLen ws wEq) (vecOfLen ls lEq) (vecOfLen rs rEqL) (vecOfLen zs zEq)
-    packCols rVal rEq spans sent n meta mEq ops ws ls rs zs opEq wEq lEq rEqL zEq ((e, (t, w, l, r, z)) :: rest) =
-      packCols rVal rEq spans sent (S n) (e :: meta) (cong S mEq)
-        (t :: ops) (w :: ws) (fromMaybe sent l :: ls) (fromMaybe sent r :: rs) (z :: zs)
-        (cong S opEq) (cong S wEq) (cong S lEq) (cong S rEqL) (cong S zEq) rest
-
     numberWith : (a -> UOpId) -> Nat -> List a -> List (UOpId, Int32) -> (Nat, List (UOpId, Int32))
     numberWith _ c [] acc = (c, acc)
     numberWith keyOf c (x :: xs) acc = numberWith keyOf (S c) xs ((keyOf x, cast c) :: acc)
 
     encodeFn : Nat -> CheckedBody PhPostArrays (linkedDeclarations lp) ->
-               List (RowEntry, RowTuple) -> (FnSpan, Nat, List (RowEntry, RowTuple))
+               List (RowEntry, RowCols) -> (FnSpan, Nat, List (RowEntry, RowCols))
     encodeFn cursor cb rowsAcc =
       let fg            = checkedGraph cb
           fid           = fg.fnId
@@ -247,23 +232,20 @@ extractLinkedColumnBatch rev lp = do
           (endRow, p2)  = numberWith (.argId) nodeEnd fnArgs p1
           sp            = MkFnSpan fid cursor nodeEnd endRow
           rowOf         = byIdFromPairsWithSize (minus endRow cursor) p2
-          pushNode : List (RowEntry, RowTuple) -> UOpNode -> List (RowEntry, RowTuple)
+          pushNode : List (RowEntry, RowCols) -> UOpNode -> List (RowEntry, RowCols)
           pushNode acc n =
             let lhs = case n.src of (a :: _) => atId a rowOf; [] => Nothing
                 rhs = case n.src of (_ :: b :: _) => atId b rowOf; _ => Nothing
-                row : RowTuple
-                row = ( if isEligibleAdd cb n then 1 else 0
-                      , intTypeCode n.ty, lhs, rhs
-                      , if isZeroIntConst n then 1 else 0 )
+                row = MkRowCols (if isEligibleAdd cb n then 1 else 0) (intTypeCode n.ty) lhs rhs (if isZeroIntConst n then 1 else 0)
             in (MkRowEntry fid n.nodeId sp, row) :: acc
-          pushArg : List (RowEntry, RowTuple) -> BlockArg -> List (RowEntry, RowTuple)
-          pushArg acc a = (MkRowEntry fid a.argId sp, (0, intTypeCode a.argTy, Nothing, Nothing, 0)) :: acc
+          pushArg : List (RowEntry, RowCols) -> BlockArg -> List (RowEntry, RowCols)
+          pushArg acc a = (MkRowEntry fid a.argId sp, MkRowCols 0 (intTypeCode a.argTy) Nothing Nothing 0) :: acc
       in (sp, endRow, foldl pushArg (foldl pushNode rowsAcc fg.nodes) fnArgs)
 
-    go : Nat -> SS.SortedSet FnId -> List FnSpan -> List (RowEntry, RowTuple) ->
+    go : Nat -> SS.SortedSet FnId -> List FnSpan -> List (RowEntry, RowCols) ->
          List (CheckedBody PhPostArrays (linkedDeclarations lp)) ->
-         Either BatchError (List FnSpan, Nat, List (RowEntry, RowTuple))
-    go cursor _ spans rowsRev [] = Right (spans, cursor, rowsRev)
+         Either BatchError (List FnSpan, List (RowEntry, RowCols))
+    go _ _ spans rowsRev [] = Right (spans, rowsRev)
     go cursor seen spans rowsRev (cb :: rest) = do
       let fid = (checkedGraph cb).fnId
       check (not (SS.contains fid seen)) (BatchDuplicateFn fid)
@@ -336,32 +318,26 @@ fnvNamedVec {n} h0 name = AC.foldlArray fnvInt32LE (fnvNameAndLen h0 name (n * 4
 
 ||| Byte-for-byte FNV-1a matching `Runner.mm::hashNamedBuffers` over the 5
 ||| canonical input buffers sorted lexicographically by id.
-export
 columnInputsHash : ColumnBatch rev m -> Bits64
-columnInputsHash b =
+columnInputsHash (MkColumnBatch _ _ _ _ _ opTag intW lhs rhs isZ) =
   fnvNamedVec (fnvNamedVec (fnvNamedVec (fnvNamedVec (fnvNamedVec fnvOffset64
-    "intWidth" (batchIntWidth b)) "isZeroInt" (batchIsZeroInt b))
-    "lhsRow" (batchLhsRow b)) "opTag" (batchOpTag b)) "rhsRow" (batchRhsRow b)
+    "intWidth" intW) "isZeroInt" isZ) "lhsRow" lhs) "opTag" opTag) "rhsRow" rhs
 
 ||| Byte-for-byte FNV-1a matching `Runner.mm::hashNamedBuffers` over `"out"`.
-export
 outputSlotsHash : List Int32 -> Bits64
 outputSlotsHash xs = foldl fnvInt32LE (fnvNameAndLen fnvOffset64 "out" (length xs * 4)) xs
 
 ||| Deterministic 64-bit FNV-1a fingerprint over batch metadata and columns.
-export
 columnBatchDigest : ColumnBatch rev m -> Bits64
-columnBatchDigest b =
-  let h0 = mix64 (mix64 (mix64 fnvOffset64 (batchRevision b)) (cast (batchDefCount b)))
-                 (cast (length (batchFnSpans b)))
-      h1 = foldl (\h, sp => mix64 (mix64 (mix64 (mix64 h (cast sp.fnId.ordinal)) (cast sp.startRow)) (cast sp.nodeEnd)) (cast sp.endRow))
-                 (mix64 h0 0x1111111111111111) (batchFnSpans b)
-      h2 = AC.foldlArray (\h, rm => mix64 (mix64 h (cast rm.fnId.ordinal)) (cast rm.defId.ordinal))
-                         (mix64 h1 0x2222222222222222) (batchRowMeta b)
-      hCol : Bits64 -> AC.Vector (S (batchDefCount b)) Int32 -> Bits64
+columnBatchDigest (MkColumnBatch rev _ spans defCount meta opTag intW lhs rhs isZ) =
+  let h0 = mix64 (mix64 (mix64 fnvOffset64 rev) (cast defCount)) (cast (length spans))
+      h1 = foldl (\h, sp => mix64 (mix64 (mix64 (mix64 h (cast {to = Bits64} sp.fnId.raw)) (cast sp.startRow)) (cast sp.nodeEnd)) (cast sp.endRow))
+                 (mix64 h0 0x1111111111111111) spans
+      h2 = AC.foldlArray (\h, rm => mix64 (mix64 h (cast {to = Bits64} rm.fnId.raw)) (cast {to = Bits64} rm.defId.raw))
+                         (mix64 h1 0x2222222222222222) meta
+      hCol : Bits64 -> AC.Vector (S defCount) Int32 -> Bits64
       hCol hc = AC.foldlArray (\h, v => mix64 h (cast {to = Bits64} (cast {to = Integer} v))) (mix64 hc 0x9e3779b97f4a7c15)
-  in hCol (hCol (hCol (hCol (hCol (mix64 h2 0x3333333333333333)
-       (batchOpTag b)) (batchIntWidth b)) (batchLhsRow b)) (batchRhsRow b)) (batchIsZeroInt b)
+  in hCol (hCol (hCol (hCol (hCol (mix64 h2 0x3333333333333333) opTag) intW) lhs) rhs) isZ
 
 hexDigit : Bool -> Char -> Maybe Bits64
 hexDigit allowUpper c =
@@ -435,13 +411,7 @@ parseDecimalDouble s =
 
 export
 hex16 : Bits64 -> String
-hex16 w = "0x" ++ pack (go 16 [] w)
-  where
-    nibble : Bits64 -> Char
-    nibble v = let n : Int = cast (v .&. 0xF) in chr (if n < 10 then ord '0' + n else ord 'a' + (n - 10))
-    go : Nat -> List Char -> Bits64 -> List Char
-    go Z acc _ = acc
-    go (S k) acc cur = go k (nibble cur :: acc) (shiftR cur 4)
+hex16 w = "0x" ++ pack (hexDigits 16 w [])
 
 -- Shared sealed pin / receipt identity fields.
 record DispatchMeta where
@@ -466,43 +436,30 @@ record PinData where
   d2hBytes    : Nat
   destination : String
 
-Eq PinData where
-  a == b = a.meta == b.meta && a.dispatches == b.dispatches
-        && a.rowCount == b.rowCount && a.h2dBytes == b.h2dBytes
-        && a.d2hBytes == b.d2hBytes && a.destination == b.destination
-
 ||| Sealed pin extracted from a verified installed `plan.gpup` binary.
 export
 data InstalledPlanPin : Type where
   MkInstalledPlanPin : PinData -> InstalledPlanPin
 
 export planProfile        : InstalledPlanPin -> GpuProfileId; planProfile        (MkInstalledPlanPin p) = p.meta.profile
-export planGrant          : InstalledPlanPin -> FpContract;   planGrant          (MkInstalledPlanPin p) = p.meta.grant
 export planPlanDigest     : InstalledPlanPin -> String;       planPlanDigest     (MkInstalledPlanPin p) = p.meta.planDigest
 export planRequestsDigest : InstalledPlanPin -> String;       planRequestsDigest (MkInstalledPlanPin p) = p.meta.requestsDigest
 export planBuildDigest    : InstalledPlanPin -> String;       planBuildDigest    (MkInstalledPlanPin p) = p.meta.buildDigest
-export planDispatches     : InstalledPlanPin -> Nat;          planDispatches     (MkInstalledPlanPin p) = p.dispatches
 export planRowCount       : InstalledPlanPin -> Nat;          planRowCount       (MkInstalledPlanPin p) = p.rowCount
 export planH2dBytes       : InstalledPlanPin -> Nat;          planH2dBytes       (MkInstalledPlanPin p) = p.h2dBytes
 export planD2hBytes       : InstalledPlanPin -> Nat;          planD2hBytes       (MkInstalledPlanPin p) = p.d2hBytes
-export planDestination    : InstalledPlanPin -> String;       planDestination    (MkInstalledPlanPin p) = p.destination
 
-export
-Eq InstalledPlanPin where
-  MkInstalledPlanPin a == MkInstalledPlanPin b = a == b
+checkMeta : DispatchMeta -> DispatchMeta -> Either BatchError ()
+checkMeta want got = do
+  check (got.profile == want.profile) (BatchWrongDevice want.profile got.profile)
+  check (got.grant == want.grant) (BatchWrongGrant want.grant got.grant)
+  check (isHex64 want.planDigest && got.planDigest == want.planDigest) (BatchBadDigest PlanDigest)
+  check (isHex64 want.requestsDigest && got.requestsDigest == want.requestsDigest) (BatchBadDigest RequestsDigest)
+  check (isHex64 want.buildDigest && got.buildDigest == want.buildDigest) (BatchBadDigest BuildDigest)
 
-export
-Show InstalledPlanPin where
-  show p = "InstalledPlanPin(profile=" ++ show (planProfile p)
-        ++ ", grant=" ++ fpContractName (planGrant p)
-        ++ ", plan=" ++ planPlanDigest p
-        ++ ", requests=" ++ planRequestsDigest p
-        ++ ", build=" ++ planBuildDigest p
-        ++ ", dispatches=" ++ show (planDispatches p)
-        ++ ", rows=" ++ show (planRowCount p)
-        ++ ", h2d=" ++ show (planH2dBytes p)
-        ++ ", d2h=" ++ show (planD2hBytes p)
-        ++ ", dst=" ++ planDestination p ++ ")"
+checkTransfers : Nat -> Nat -> Nat -> Nat -> Either BatchError ()
+checkTransfers expH2d gotH2d expD2h gotD2h =
+  check (gotH2d == expH2d && gotD2h == expD2h) (BatchTransferBytesMismatch expH2d gotH2d expD2h gotD2h)
 
 validDestination : String -> Bool
 validDestination s =
@@ -524,9 +481,7 @@ verifyInstalledPlanPin profile grant planDig reqDig bldDig dispatches rowCount h
   check (dispatches == 1) (BatchWrongDispatchCount 1 dispatches)
   check (rowCount /= 0) (BatchRowCountMismatch 1 0)
   check (rowCount < 2147483647) (BatchRowOverflow rowCount)
-  let expH2d = expectedAddZeroH2dBytes rowCount
-      expD2h = expectedAddZeroD2hBytes rowCount
-  check (h2d == expH2d && d2h == expD2h) (BatchTransferBytesMismatch expH2d h2d expD2h d2h)
+  checkTransfers (expectedAddZeroH2dBytes rowCount) h2d (expectedAddZeroD2hBytes rowCount) d2h
   check (validDestination dst) (BatchInvalidPlan "invalid destination path")
   Right (MkInstalledPlanPin (MkPinData (MkDispatchMeta profile grant planDig reqDig bldDig) dispatches rowCount h2d d2h dst))
 
@@ -538,35 +493,11 @@ data ExpectedDispatchJob : (0 plan : InstalledPlanPin) -> (0 rev : Bits64) -> (0
     (expectedDispatchOrdinal : Nat) -> (inputsHash, batchDigest : Bits64) ->
     (0 revEq : revisionId = rev) -> ExpectedDispatchJob pin rev m
 
-jobPin : ExpectedDispatchJob plan rev m -> InstalledPlanPin
-jobPin (MkExpectedDispatchJob p _ _ _ _ _ _) = p
 export jobRevisionId      : ExpectedDispatchJob plan rev m -> Bits64; jobRevisionId      (MkExpectedDispatchJob _ r _ _ _ _ _) = r
 export jobRegistryId      : ExpectedDispatchJob plan rev m -> Bits64; jobRegistryId      (MkExpectedDispatchJob _ _ r _ _ _ _) = r
 export jobExpectedOrdinal : ExpectedDispatchJob plan rev m -> Nat;    jobExpectedOrdinal (MkExpectedDispatchJob _ _ _ o _ _ _) = o
 export jobInputsHash      : ExpectedDispatchJob plan rev m -> Bits64; jobInputsHash      (MkExpectedDispatchJob _ _ _ _ h _ _) = h
 export jobBatchDigest     : ExpectedDispatchJob plan rev m -> Bits64; jobBatchDigest     (MkExpectedDispatchJob _ _ _ _ _ d _) = d
-0 jobRevisionEq : (j : ExpectedDispatchJob plan rev m) -> jobRevisionId j = rev
-jobRevisionEq (MkExpectedDispatchJob _ _ _ _ _ _ prf) = prf
-0 jobPinEq : (j : ExpectedDispatchJob plan rev m) -> jobPin j = plan
-jobPinEq (MkExpectedDispatchJob _ _ _ _ _ _ _) = Refl
-
-export
-Eq (ExpectedDispatchJob plan rev m) where
-  a == b = jobPin a == jobPin b && jobRevisionId a == jobRevisionId b
-        && jobRegistryId a == jobRegistryId b && jobExpectedOrdinal a == jobExpectedOrdinal b
-        && jobInputsHash a == jobInputsHash b && jobBatchDigest a == jobBatchDigest b
-
-export
-Show (ExpectedDispatchJob plan rev m) where
-  show j = let pin = jobPin j in
-    "ExpectedDispatchJob(rev=" ++ show (jobRevisionId j)
-        ++ ", device=" ++ show (planProfile pin)
-        ++ ", grant=" ++ fpContractName (planGrant pin)
-        ++ ", reg=" ++ hex16 (jobRegistryId j)
-        ++ ", ord=" ++ show (jobExpectedOrdinal j)
-        ++ ", dispatches=" ++ show (planDispatches pin)
-        ++ ", rows=" ++ show (planRowCount pin)
-        ++ ", dst=" ++ planDestination pin ++ ")"
 
 export
 expectedAddZeroJob :
@@ -574,30 +505,26 @@ expectedAddZeroJob :
   (plan : InstalledPlanPin) -> (registryId : Bits64) ->
   (expectedDispatchOrdinal : Nat) -> (batch : ColumnBatch rev m) ->
   Either BatchError (ExpectedDispatchJob plan rev m)
-expectedAddZeroJob plan reg ord batch = do
+expectedAddZeroJob (MkInstalledPlanPin p) reg ord batch@(MkColumnBatch rVal revEq _ n _ _ _ _ _ _) = do
   check (reg /= 0) (BatchWrongRegistry 1 0)
   check (ord /= 0) BatchMissingDispatch
-  let n = batchDefCount batch
-  check (n == planRowCount plan) (BatchRowCountMismatch (planRowCount plan) n)
-  Right (MkExpectedDispatchJob plan (batchRevision batch) reg ord
-            (columnInputsHash batch) (columnBatchDigest batch) (batchRevisionEq batch))
+  check (n == p.rowCount) (BatchRowCountMismatch p.rowCount n)
+  Right (MkExpectedDispatchJob (MkInstalledPlanPin p) rVal reg ord (columnInputsHash batch) (columnBatchDigest batch) revEq)
 
-export
 expectedJobHeader : String
 expectedJobHeader =
   "revision_id\tdevice_target\tgrant\tregistry_id\tdispatch_ordinal\texpected_dispatches\tplan_digest\trequests_digest\tbuild_digest\trow_count\th2d_bytes\td2h_bytes\tinputs_hash\tbatch_digest\tdestination\tdispatch_status"
 
 export
 formatExpectedJobTsv : ExpectedDispatchJob plan rev m -> String
-formatExpectedJobTsv j =
-  let pin = jobPin j in
+formatExpectedJobTsv (MkExpectedDispatchJob (MkInstalledPlanPin p) rVal reg ord inH dig _) =
   expectedJobHeader ++ "\n"
   ++ joinBy "\t"
-       [ show (jobRevisionId j), show (planProfile pin), show (fpCode (planGrant pin))
-       , hex16 (jobRegistryId j), show (jobExpectedOrdinal j), show (planDispatches pin)
-       , planPlanDigest pin, planRequestsDigest pin, planBuildDigest pin
-       , show (planRowCount pin), show (planH2dBytes pin), show (planD2hBytes pin)
-       , hex16 (jobInputsHash j), hex16 (jobBatchDigest j), planDestination pin, "PREPARED_UNRUN" ]
+       [ show rVal, show p.meta.profile, show (fpCode p.meta.grant)
+       , hex16 reg, show ord, show p.dispatches
+       , p.meta.planDigest, p.meta.requestsDigest, p.meta.buildDigest
+       , show p.rowCount, show p.h2dBytes, show p.d2hBytes
+       , hex16 inH, hex16 dig, p.destination, "PREPARED_UNRUN" ]
   ++ "\n"
 
 ||| Strictly parse a 16-column job TSV and bind every field against `plan` and `batch`.
@@ -606,13 +533,13 @@ parseBoundExpectedJobTsv :
   {0 rev : Bits64} -> {0 m : UIRModule} ->
   (plan : InstalledPlanPin) -> (batch : ColumnBatch rev m) ->
   String -> Either BatchError (ExpectedDispatchJob plan rev m)
-parseBoundExpectedJobTsv plan batch txt = do
+parseBoundExpectedJobTsv (MkInstalledPlanPin p) batch@(MkColumnBatch bRev _ _ _ _ _ _ _ _ _) txt = do
   cols <- case filter (/= "") (lines txt) of
     [hdr, row] => check (hdr == expectedJobHeader) (BatchMalformedJob "header mismatch")
                $> forget (Data.String.split (== '\t') row)
     _ => Left (BatchMalformedJob "expected header and single job row")
   let fld : {0 a : Type} -> (String -> Maybe a) -> String -> String -> Either BatchError a
-      fld p nm = reqJust (BatchMalformedJob ("invalid " ++ nm)) . p
+      fld pr nm = reqJust (BatchMalformedJob ("invalid " ++ nm)) . pr
       chkHex : String -> String -> Either BatchError ()
       chkHex nm s = check (isHex64 s) (BatchMalformedJob ("invalid " ++ nm))
   case cols of
@@ -629,24 +556,16 @@ parseBoundExpectedJobTsv plan batch txt = do
       d2h    <- fld parseBatchNat       "d2h_bytes"           d2hS
       inH    <- fld parseHex16Lower     "inputs_hash"         inHS
       dig    <- fld parseHex16Lower     "batch_digest"        digS
-      check (validDestination dstS) (BatchMalformedJob "invalid destination")
-      check (revVal == batchRevision batch) (BatchStaleRevision (batchRevision batch) revVal)
-      check (dev == planProfile plan)       (BatchWrongDevice (planProfile plan) dev)
-      check (grant == planGrant plan)       (BatchWrongGrant (planGrant plan) grant)
-      check (reg /= 0)                      (BatchWrongRegistry 1 0)
-      check (ord /= 0)                      BatchMissingDispatch
-      check (expDsp == planDispatches plan) (BatchWrongDispatchCount (planDispatches plan) expDsp)
-      check (planS == planPlanDigest plan)     (BatchBadDigest PlanDigest)
-      check (reqS  == planRequestsDigest plan) (BatchBadDigest RequestsDigest)
-      check (bldS  == planBuildDigest plan)    (BatchBadDigest BuildDigest)
-      check (rows == planRowCount plan)        (BatchRowCountMismatch (planRowCount plan) rows)
-      check (rows == batchDefCount batch)      (BatchRowCountMismatch (batchDefCount batch) rows)
-      check (h2d == planH2dBytes plan && d2h == planD2hBytes plan)
-            (BatchTransferBytesMismatch (planH2dBytes plan) h2d (planD2hBytes plan) d2h)
-      job <- expectedAddZeroJob plan reg ord batch
+      check (validDestination dstS)  (BatchMalformedJob "invalid destination")
+      check (revVal == bRev)         (BatchStaleRevision bRev revVal)
+      checkMeta p.meta (MkDispatchMeta dev grant planS reqS bldS)
+      check (expDsp == p.dispatches) (BatchWrongDispatchCount p.dispatches expDsp)
+      check (rows == p.rowCount)     (BatchRowCountMismatch p.rowCount rows)
+      checkTransfers p.h2dBytes h2d p.d2hBytes d2h
+      job <- expectedAddZeroJob (MkInstalledPlanPin p) reg ord batch
       check (inH == jobInputsHash job)  (BatchInputMismatch (jobInputsHash job) inH)
       check (dig == jobBatchDigest job) (BatchInputMismatch (jobBatchDigest job) dig)
-      check (dstS == planDestination plan) (BatchWrongDestination (planDestination plan) dstS)
+      check (dstS == p.destination)     (BatchWrongDestination p.destination dstS)
       Right job
     _ => Left (BatchMalformedJob "expected 16 tab-separated columns ending in PREPARED_UNRUN")
 
@@ -659,11 +578,9 @@ record ReceiptData where
   skippedEmpty      : Nat
   gpuStartSec       : Double
   gpuEndSec         : Double
-  compileMs         : Double
   transferMs        : Double
   gpuMs             : Double
   readbackMs        : Double
-  wallMs            : Double
   h2dBytes          : Nat
   d2hBytes          : Nat
   outputsDownloaded : Nat
@@ -671,57 +588,14 @@ record ReceiptData where
   inputsHash        : Bits64
   outputsHash       : Bits64
 
-Eq ReceiptData where
-  a == b = a.meta == b.meta && a.registryId == b.registryId
-        && a.dispatchOrdinal == b.dispatchOrdinal && a.dispatches == b.dispatches
-        && a.skippedEmpty == b.skippedEmpty && a.gpuStartSec == b.gpuStartSec
-        && a.gpuEndSec == b.gpuEndSec && a.compileMs == b.compileMs
-        && a.transferMs == b.transferMs && a.gpuMs == b.gpuMs
-        && a.readbackMs == b.readbackMs && a.wallMs == b.wallMs
-        && a.h2dBytes == b.h2dBytes && a.d2hBytes == b.d2hBytes
-        && a.outputsDownloaded == b.outputsDownloaded && a.outputsTotal == b.outputsTotal
-        && a.inputsHash == b.inputsHash && a.outputsHash == b.outputsHash
-
 ||| Sealed runner receipt parsed strictly from `Runner.mm`'s `[receipt]` line.
 export
 data ObservedDispatchReceipt : Type where
   MkObservedDispatchReceipt : ReceiptData -> ObservedDispatchReceipt
 
-export receiptDeviceTarget      : ObservedDispatchReceipt -> GpuProfileId; receiptDeviceTarget      (MkObservedDispatchReceipt r) = r.meta.profile
-export receiptGrant             : ObservedDispatchReceipt -> FpContract;   receiptGrant             (MkObservedDispatchReceipt r) = r.meta.grant
-export receiptRegistryId        : ObservedDispatchReceipt -> Bits64;       receiptRegistryId        (MkObservedDispatchReceipt r) = r.registryId
-export receiptPlanDigest        : ObservedDispatchReceipt -> String;       receiptPlanDigest        (MkObservedDispatchReceipt r) = r.meta.planDigest
-export receiptRequestsDigest    : ObservedDispatchReceipt -> String;       receiptRequestsDigest    (MkObservedDispatchReceipt r) = r.meta.requestsDigest
-export receiptBuildDigest       : ObservedDispatchReceipt -> String;       receiptBuildDigest       (MkObservedDispatchReceipt r) = r.meta.buildDigest
-export receiptDispatchOrdinal   : ObservedDispatchReceipt -> Nat;          receiptDispatchOrdinal   (MkObservedDispatchReceipt r) = r.dispatchOrdinal
-export receiptDispatches        : ObservedDispatchReceipt -> Nat;          receiptDispatches        (MkObservedDispatchReceipt r) = r.dispatches
-export receiptSkippedEmpty      : ObservedDispatchReceipt -> Nat;          receiptSkippedEmpty      (MkObservedDispatchReceipt r) = r.skippedEmpty
-export receiptGpuStartSec       : ObservedDispatchReceipt -> Double;       receiptGpuStartSec       (MkObservedDispatchReceipt r) = r.gpuStartSec
-export receiptGpuEndSec         : ObservedDispatchReceipt -> Double;       receiptGpuEndSec         (MkObservedDispatchReceipt r) = r.gpuEndSec
-export receiptCompileMs         : ObservedDispatchReceipt -> Double;       receiptCompileMs         (MkObservedDispatchReceipt r) = r.compileMs
-export receiptTransferMs        : ObservedDispatchReceipt -> Double;       receiptTransferMs        (MkObservedDispatchReceipt r) = r.transferMs
-export receiptGpuMs             : ObservedDispatchReceipt -> Double;       receiptGpuMs             (MkObservedDispatchReceipt r) = r.gpuMs
-export receiptReadbackMs        : ObservedDispatchReceipt -> Double;       receiptReadbackMs        (MkObservedDispatchReceipt r) = r.readbackMs
-export receiptWallMs            : ObservedDispatchReceipt -> Double;       receiptWallMs            (MkObservedDispatchReceipt r) = r.wallMs
-export receiptH2dBytes          : ObservedDispatchReceipt -> Nat;          receiptH2dBytes          (MkObservedDispatchReceipt r) = r.h2dBytes
-export receiptD2hBytes          : ObservedDispatchReceipt -> Nat;          receiptD2hBytes          (MkObservedDispatchReceipt r) = r.d2hBytes
-export receiptOutputsDownloaded : ObservedDispatchReceipt -> Nat;          receiptOutputsDownloaded (MkObservedDispatchReceipt r) = r.outputsDownloaded
-export receiptOutputsTotal      : ObservedDispatchReceipt -> Nat;          receiptOutputsTotal      (MkObservedDispatchReceipt r) = r.outputsTotal
-export receiptInputsHash        : ObservedDispatchReceipt -> Bits64;       receiptInputsHash        (MkObservedDispatchReceipt r) = r.inputsHash
-export receiptOutputsHash       : ObservedDispatchReceipt -> Bits64;       receiptOutputsHash       (MkObservedDispatchReceipt r) = r.outputsHash
-
-export
-Eq ObservedDispatchReceipt where
-  MkObservedDispatchReceipt a == MkObservedDispatchReceipt b = a == b
-
-export
-Show ObservedDispatchReceipt where
-  show o = "ObservedDispatchReceipt(target=" ++ show (receiptDeviceTarget o)
-        ++ ", grant=" ++ fpContractName (receiptGrant o)
-        ++ ", reg=" ++ hex16 (receiptRegistryId o)
-        ++ ", ord=" ++ show (receiptDispatchOrdinal o)
-        ++ ", dispatches=" ++ show (receiptDispatches o)
-        ++ ", skipped=" ++ show (receiptSkippedEmpty o) ++ ")"
+export receiptTransferMs : ObservedDispatchReceipt -> Double; receiptTransferMs (MkObservedDispatchReceipt r) = r.transferMs
+export receiptGpuMs      : ObservedDispatchReceipt -> Double; receiptGpuMs      (MkObservedDispatchReceipt r) = r.gpuMs
+export receiptReadbackMs : ObservedDispatchReceipt -> Double; receiptReadbackMs (MkObservedDispatchReceipt r) = r.readbackMs
 
 ||| Sealed completed output observation derived from the downloaded output buffer.
 export
@@ -730,12 +604,6 @@ data CompletedBatchOutput : Type where
     (observedRowCount, observedOutBytes : Nat) -> (outputsHash : Bits64) ->
     (firstUnclearedSentinel : Maybe Nat) -> (rawSlots : List Int32) ->
     CompletedBatchOutput
-
-export completedRowCount      : CompletedBatchOutput -> Nat;        completedRowCount      (MkCompletedBatchOutput n _ _ _ _) = n
-export completedOutBytes      : CompletedBatchOutput -> Nat;        completedOutBytes      (MkCompletedBatchOutput _ b _ _ _) = b
-export completedOutputsHash   : CompletedBatchOutput -> Bits64;     completedOutputsHash   (MkCompletedBatchOutput _ _ h _ _) = h
-export completedFirstSentinel : CompletedBatchOutput -> Maybe Nat;  completedFirstSentinel (MkCompletedBatchOutput _ _ _ s _) = s
-export completedRawSlots      : CompletedBatchOutput -> List Int32; completedRawSlots      (MkCompletedBatchOutput _ _ _ _ rs) = rs
 
 export
 observeBatchOutput : List Int32 -> CompletedBatchOutput
@@ -784,11 +652,11 @@ decodeReceiptData pfx kvs = do
   skip <- reqF "skipped_empty"    parseBatchNat
   stS  <- reqF "gpu_start_s"      parseDecimalDouble
   enS  <- reqF "gpu_end_s"        parseDecimalDouble
-  cMs  <- reqF "compile_ms"       parseDecimalDouble
+  _    <- reqF "compile_ms"       parseDecimalDouble
   hMs  <- reqF "h2d_ms"           parseDecimalDouble
   gMs  <- reqF "gpu_ms"           parseDecimalDouble
   dMs  <- reqF "d2h_ms"           parseDecimalDouble
-  wMs  <- reqF "wall_ms"          parseDecimalDouble
+  _    <- reqF "wall_ms"          parseDecimalDouble
   h2d  <- reqF "h2d"              parseBatchNat
   d2h  <- reqF "d2h"              parseBatchNat
   _    <- reqF "allocs"           parseBatchNat
@@ -797,7 +665,7 @@ decodeReceiptData pfx kvs = do
   outH <- reqF "outputs_hash"     parseHex16Lower
   (dl, tot) <- reqF "outputs"     parseOut
   Right (MkReceiptData (MkDispatchMeta tgt gr plS reqStr bldS) reg ord dsp skip
-           stS enS cMs hMs gMs dMs wMs h2d d2h dl tot inH outH)
+           stS enS hMs gMs dMs h2d d2h dl tot inH outH)
 
 ||| Parse exact `[receipt] ...` lines emitted by `Runner.mm`.
 export
@@ -837,52 +705,6 @@ parseRunnerReceipt txt = do
             other     => Left (BatchMalformedReceipt ("unknown phase: " ++ other))
         _ => collect rest preps execs
 
-||| Cross-boundary check joining plan-bound job, column batch, receipt, and output buffer.
-export
-verifyDispatchCompletion :
-  {0 plan : InstalledPlanPin} -> {0 rev : Bits64} -> {0 m : UIRModule} ->
-  ExpectedDispatchJob plan rev m -> ColumnBatch rev m ->
-  ObservedDispatchReceipt -> CompletedBatchOutput -> Either BatchError ()
-verifyDispatchCompletion job batch obs completed = do
-  let pin = jobPin job
-      expH2d = expectedAddZeroH2dBytes (planRowCount pin)
-      expD2h = expectedAddZeroD2hBytes (planRowCount pin)
-      actualDig = columnBatchDigest batch
-      actualInH = columnInputsHash batch
-  check (batchDefCount batch == planRowCount pin) (BatchRowCountMismatch (planRowCount pin) (batchDefCount batch))
-  check (planH2dBytes pin == expH2d && planD2hBytes pin == expD2h)
-        (BatchTransferBytesMismatch expH2d (planH2dBytes pin) expD2h (planD2hBytes pin))
-  check (jobBatchDigest job == actualDig) (BatchInputMismatch (jobBatchDigest job) actualDig)
-  check (jobInputsHash job == actualInH)  (BatchInputMismatch (jobInputsHash job) actualInH)
-  check (receiptDeviceTarget obs == planProfile pin) (BatchWrongDevice (planProfile pin) (receiptDeviceTarget obs))
-  check (receiptGrant obs == planGrant pin)          (BatchWrongGrant (planGrant pin) (receiptGrant obs))
-  check (jobRegistryId job /= 0 && receiptRegistryId obs == jobRegistryId job)
-        (BatchWrongRegistry (jobRegistryId job) (receiptRegistryId obs))
-  check (isHex64 (planPlanDigest pin) && receiptPlanDigest obs == planPlanDigest pin) (BatchBadDigest PlanDigest)
-  check (isHex64 (planRequestsDigest pin) && receiptRequestsDigest obs == planRequestsDigest pin) (BatchBadDigest RequestsDigest)
-  check (isHex64 (planBuildDigest pin) && receiptBuildDigest obs == planBuildDigest pin) (BatchBadDigest BuildDigest)
-  check (jobExpectedOrdinal job /= 0 && receiptDispatchOrdinal obs /= 0 && receiptDispatches obs /= 0)
-        BatchMissingDispatch
-  check (receiptDispatches obs == planDispatches pin && receiptSkippedEmpty obs == 0)
-        (BatchWrongDispatchCount (planDispatches pin) (receiptDispatches obs))
-  check (receiptDispatchOrdinal obs == jobExpectedOrdinal job)
-        (BatchWrongOrdinal (jobExpectedOrdinal job) (receiptDispatchOrdinal obs))
-  check (receiptGpuStartSec obs > 0.0 && receiptGpuEndSec obs > receiptGpuStartSec obs)
-        (BatchInvalidTimestamps (receiptGpuStartSec obs) (receiptGpuEndSec obs))
-  check (receiptOutputsDownloaded obs /= 0 && receiptOutputsDownloaded obs == receiptOutputsTotal obs)
-        (BatchMalformedReceipt "missing downloaded output")
-  check (receiptH2dBytes obs == planH2dBytes pin && receiptD2hBytes obs == planD2hBytes pin)
-        (BatchTransferBytesMismatch (planH2dBytes pin) (receiptH2dBytes obs) (planD2hBytes pin) (receiptD2hBytes obs))
-  check (receiptInputsHash obs /= 0 && receiptInputsHash obs == jobInputsHash job)
-        (BatchInputMismatch (jobInputsHash job) (receiptInputsHash obs))
-  check (completedRowCount completed == planRowCount pin)
-        (BatchRowCountMismatch (planRowCount pin) (completedRowCount completed))
-  check (completedOutBytes completed == receiptD2hBytes obs)
-        (BatchTransferBytesMismatch (planH2dBytes pin) (receiptH2dBytes obs) (receiptD2hBytes obs) (completedOutBytes completed))
-  check (receiptOutputsHash obs /= 0 && completedOutputsHash completed == receiptOutputsHash obs)
-        (BatchOutputMismatch (receiptOutputsHash obs) (completedOutputsHash completed))
-  maybe (Right ()) (Left . BatchSentinelUncleared) (completedFirstSentinel completed)
-
 ||| One function-qualified candidate rewrite decoded from a checked GPU completion.
 public export
 record AddZeroProposal where
@@ -894,49 +716,36 @@ record AddZeroProposal where
   survivingOperand : UOpId
   candidateBits    : Bits32
 
-public export
-Eq AddZeroProposal where
-  a == b = a.revisionId == b.revisionId && a.fnId == b.fnId && a.row == b.row
-        && a.nodeId == b.nodeId && a.survivingOperand == b.survivingOperand
-        && a.candidateBits == b.candidateBits
-
-public export
-Show AddZeroProposal where
-  show p = "AddZero(rev=" ++ show p.revisionId ++ ", fn=" ++ show p.fnId ++ ", row=" ++ show p.row
-        ++ ", v" ++ show p.nodeId ++ " -> v" ++ show p.survivingOperand
-        ++ ", code=" ++ show p.candidateBits ++ ")"
-
 decodeProposalsInternal : ColumnBatch rev m -> List Int32 -> Either BatchError (List AddZeroProposal)
-decodeProposalsInternal batch raw =
-  go (batchDefCount batch) (batchRevision batch) (batchRowMeta batch)
-     (batchLhsRow batch) (batchRhsRow batch) (batchIsZeroInt batch) 0 raw []
+decodeProposalsInternal (MkColumnBatch bRev _ _ bLen meta _ _ lhs rhs isZ) raw =
+  go bLen bRev meta lhs rhs isZ 0 raw []
   where
-    checkOperand : (bLen : Nat) -> FnSpan -> AC.Vector bLen RowEntry -> Nat -> Either BatchError RowEntry
-    checkOperand bLen sp meta idx = do
+    checkOperand : (n : Nat) -> FnSpan -> AC.Vector n RowEntry -> Nat -> Either BatchError RowEntry
+    checkOperand n sp meta idx = do
       check (idx >= sp.startRow && idx < sp.endRow) (BatchCrossFunctionRow idx sp.fnId)
-      ent <- reqJust (BatchRowOutOfRange idx bLen) (vecAt idx meta)
+      ent <- reqJust (BatchRowOutOfRange idx n) (vecAt idx meta)
       check (ent.fnId == sp.fnId) (BatchWrongFunction sp.fnId ent.fnId)
       Right ent
 
-    go : (bLen : Nat) -> Bits64 -> AC.Vector bLen RowEntry ->
-         AC.Vector (S bLen) Int32 -> AC.Vector (S bLen) Int32 -> AC.Vector (S bLen) Int32 ->
+    go : (n : Nat) -> Bits64 -> AC.Vector n RowEntry ->
+         AC.Vector (S n) Int32 -> AC.Vector (S n) Int32 -> AC.Vector (S n) Int32 ->
          Nat -> List Int32 -> List AddZeroProposal -> Either BatchError (List AddZeroProposal)
     go _ _ _ _ _ _ _ [] acc = Right (reverse acc)
-    go bLen bRev meta lhs rhs isZ r (c :: cs) acc =
-      if c == 0 then go bLen bRev meta lhs rhs isZ (S r) cs acc
+    go n bRev meta lhs rhs isZ r (c :: cs) acc =
+      if c == 0 then go n bRev meta lhs rhs isZ (S r) cs acc
       else if c == 1 || c == 2 then do
         MkRowEntry rowFn nid sp <- reqJust (BatchForgedRow r) (vecAt r meta)
         check (r >= sp.startRow && r < sp.nodeEnd) (BatchForgedRow r)
         check (rowFn == sp.fnId) (BatchWrongFunction sp.fnId rowFn)
         let (sCol, zCol) = if c == 1 then (lhs, rhs) else (rhs, lhs)
-        sRow <- reqJust (BatchRowOutOfRange r bLen) (vecAt r sCol)
-        zRow <- reqJust (BatchRowOutOfRange r bLen) (vecAt r zCol)
-        check (sRow >= 0 && zRow >= 0) (BatchRowOutOfRange r bLen)
+        sRow <- reqJust (BatchRowOutOfRange r n) (vecAt r sCol)
+        zRow <- reqJust (BatchRowOutOfRange r n) (vecAt r zCol)
+        check (sRow >= 0 && zRow >= 0) (BatchRowOutOfRange r n)
         let sIdx : Nat = cast sRow; zIdx : Nat = cast zRow
-        sEnt <- checkOperand bLen sp meta sIdx
-        _    <- checkOperand bLen sp meta zIdx
+        sEnt <- checkOperand n sp meta sIdx
+        _    <- checkOperand n sp meta zIdx
         check (not (c == 2 && vecAt sIdx isZ == Just 1 && vecAt zIdx isZ == Just 1)) (BatchInvalidCode r c)
-        go bLen bRev meta lhs rhs isZ (S r) cs (MkAddZeroProposal bRev sp.fnId r nid sEnt.defId (cast c) :: acc)
+        go n bRev meta lhs rhs isZ (S r) cs (MkAddZeroProposal bRev sp.fnId r nid sEnt.defId (cast c) :: acc)
       else Left (BatchInvalidCode r c)
 
 ||| Only proposals decoded from the exact verified buffer survive at runtime.
@@ -947,13 +756,10 @@ data CheckedCompletion :
   MkCheckedCompletion :
     (0 job : ExpectedDispatchJob plan rev m) -> (0 obs : ObservedDispatchReceipt) ->
     (0 completed : CompletedBatchOutput) -> (decoded : List AddZeroProposal) ->
-    (0 revEq : jobRevisionId job = rev) -> (0 devEq : planProfile (jobPin job) = dev) ->
-    CheckedCompletion plan rev dev m batch
+    CheckedCompletion plan rev (planProfile plan) m batch
 
-export checkedProposals : CheckedCompletion plan rev dev m batch -> List AddZeroProposal
-checkedProposals (MkCheckedCompletion _ _ _ ps _ _) = ps
-
-||| Sole boundary turning raw completed GPU output into a `CheckedCompletion`.
+||| Sole boundary turning raw completed GPU output into a `CheckedCompletion`,
+||| checking plan-bound job, column batch, runner receipt, and output buffer.
 export
 checkCompletion :
   {0 plan : InstalledPlanPin} -> {0 rev : Bits64} -> {0 m : UIRModule} ->
@@ -961,9 +767,35 @@ checkCompletion :
   (obs : ObservedDispatchReceipt) -> (completed : CompletedBatchOutput) ->
   Either BatchError (CheckedCompletion plan rev (planProfile plan) m batch)
 checkCompletion job batch obs completed = do
-  verifyDispatchCompletion job batch obs completed
-  decoded <- decodeProposalsInternal batch (completedRawSlots completed)
-  Right (MkCheckedCompletion job obs completed decoded (jobRevisionEq job) (cong planProfile (jobPinEq job)))
+  let MkExpectedDispatchJob (MkInstalledPlanPin pin) _ jReg jOrd jInH jDig _ = job
+      MkColumnBatch _ _ _ n _ _ _ _ _ _ = batch
+      MkObservedDispatchReceipt r = obs
+      MkCompletedBatchOutput outRows outBytes outHash firstSent rawSlots = completed
+      actualDig = columnBatchDigest batch
+      actualInH = columnInputsHash batch
+  check (n == pin.rowCount) (BatchRowCountMismatch pin.rowCount n)
+  checkTransfers (expectedAddZeroH2dBytes pin.rowCount) pin.h2dBytes (expectedAddZeroD2hBytes pin.rowCount) pin.d2hBytes
+  check (jDig == actualDig) (BatchInputMismatch jDig actualDig)
+  check (jInH == actualInH) (BatchInputMismatch jInH actualInH)
+  checkMeta pin.meta r.meta
+  check (jReg /= 0 && r.registryId == jReg) (BatchWrongRegistry jReg r.registryId)
+  check (jOrd /= 0 && r.dispatchOrdinal /= 0 && r.dispatches /= 0) BatchMissingDispatch
+  check (r.dispatches == pin.dispatches && r.skippedEmpty == 0)
+        (BatchWrongDispatchCount pin.dispatches r.dispatches)
+  check (r.dispatchOrdinal == jOrd) (BatchWrongOrdinal jOrd r.dispatchOrdinal)
+  check (r.gpuStartSec > 0.0 && r.gpuEndSec > r.gpuStartSec)
+        (BatchInvalidTimestamps r.gpuStartSec r.gpuEndSec)
+  check (r.outputsDownloaded /= 0 && r.outputsDownloaded == r.outputsTotal)
+        (BatchMalformedReceipt "missing downloaded output")
+  checkTransfers pin.h2dBytes r.h2dBytes pin.d2hBytes r.d2hBytes
+  check (r.inputsHash /= 0 && r.inputsHash == jInH) (BatchInputMismatch jInH r.inputsHash)
+  check (outRows == pin.rowCount) (BatchRowCountMismatch pin.rowCount outRows)
+  check (outBytes == r.d2hBytes)
+        (BatchTransferBytesMismatch pin.h2dBytes r.h2dBytes r.d2hBytes outBytes)
+  check (r.outputsHash /= 0 && outHash == r.outputsHash) (BatchOutputMismatch r.outputsHash outHash)
+  maybe (Right ()) (Left . BatchSentinelUncleared) firstSent
+  decoded <- decodeProposalsInternal batch rawSlots
+  Right (MkCheckedCompletion job obs completed decoded)
 
 ||| Separate work accounting for one batched add-zero edit.
 public export
@@ -974,24 +806,6 @@ record BatchEditAccounting where
   untouchedBodies : Nat
   inputNodeCount  : Nat
   outputNodeCount : Nat
-
-public export
-Eq BatchEditAccounting where
-  a == b = a.inputEdges == b.inputEdges
-        && a.editMetrics.inputEdgeVisits == b.editMetrics.inputEdgeVisits
-        && a.editMetrics.bodyRebuilds == b.editMetrics.bodyRebuilds
-        && a.untouchedBodies == b.untouchedBodies
-        && a.inputNodeCount == b.inputNodeCount
-        && a.outputNodeCount == b.outputNodeCount
-
-public export
-Show BatchEditAccounting where
-  show a = "BatchEditAccounting(edges=" ++ show a.inputEdges
-        ++ ", visits=" ++ show a.editMetrics.inputEdgeVisits
-        ++ ", rebuilds=" ++ show a.editMetrics.bodyRebuilds
-        ++ ", untouched=" ++ show a.untouchedBodies
-        ++ ", inNodes=" ++ show a.inputNodeCount
-        ++ ", outNodes=" ++ show a.outputNodeCount ++ ")"
 
 moduleNodeCount : List FnGraph -> Nat
 moduleNodeCount = foldl (\acc, fg => acc + length fg.nodes) 0
@@ -1008,8 +822,6 @@ data ValidatedAddZeroBatch :
 
 export validatedAccounting : ValidatedAddZeroBatch imports rev dev m -> BatchEditAccounting
 validatedAccounting (MkValidatedAddZeroBatch _ _ acc) = acc
-export validatedRevision : ValidatedAddZeroBatch imports rev dev m -> BodyRevision m.fns
-validatedRevision (MkValidatedAddZeroBatch r _ _) = r
 
 ||| Validate and apply decoded add-zero proposals via `editAddZeroBatchMeasured`.
 export
@@ -1018,7 +830,7 @@ validateProposalsForEditor :
   (m : UIRModule) -> (lp : LinkedProof PhPostArrays imports m) ->
   {0 batch : ColumnBatch rev m} -> CheckedCompletion plan rev dev m batch ->
   Either BatchError (ValidatedAddZeroBatch imports rev dev m)
-validateProposalsForEditor m lp (MkCheckedCompletion _ _ _ props _ _) = do
+validateProposalsForEditor m lp (MkCheckedCompletion _ _ _ props) = do
   (fnList, totalEdges) <- groupProps Nothing SS.empty Nothing [] 0 props
   let reqMap = byIdFromPairsWithSize (length fnList) fnList
       requestsFor : CheckedBody PhPostArrays (linkedDeclarations lp) -> List AddZeroRequest

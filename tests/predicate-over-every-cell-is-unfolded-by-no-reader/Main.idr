@@ -1,3 +1,5 @@
+-- stdin:
+-- expect-stdout: 1\n
 module Main
 
 -- Subset's predicate is a position no runtime field reads: it types the

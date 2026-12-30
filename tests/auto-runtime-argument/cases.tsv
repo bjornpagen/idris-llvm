@@ -1,0 +1,10 @@
+name	stdin	stdout
+0	0\n	Hi, world\n\nx\n
+1	1\n	Hi, world\nab\nx..\n
+2	2\n	Hi, world\nabab\nx....\n
+3	3\n	Hello, world\nababab\nx......\n
+40	40\n	Hello, world\nabababababababababababababababababababababababababababababababababababababababab\nx................................................................................\n
+empty-line	\n	Hi, world\n\nx\n
+negative	-4\n	Hi, world\n\nx\n
+no-input		Hi, world\n\nx\n
+not-a-number	three\n	Hi, world\n\nx\n

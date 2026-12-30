@@ -9,7 +9,6 @@ import Data.String
 
 import Idris.Package.Types
 
-import Parser.Unlit
 import System.Path
 
 import System.Directory
@@ -65,12 +64,9 @@ extraSearchDirectories =
 
 ------------------------------------------------------------------------
 
-||| List of valid extensions in Idris as strings.
-|||
-||| Extensions have a leading "." separator *and* may include multiple extensions to support literate mode extensions for the form ".org.idr".
-|||
+||| List of valid Idris source extensions.
 listOfExtensionsStr : List String
-listOfExtensionsStr = listOfExtensionsLiterate ++ [".idr"]
+listOfExtensionsStr = [".idr"]
 
 -- Collect every readable candidate matching a module's source extensions.
 -- Reject non-absence I/O errors immediately instead of conflating them with
@@ -79,8 +75,7 @@ collectLocalSources : {auto c : Ref Ctxt Defs} ->
                       List String -> List String -> Core (List String)
 collectLocalSources [] acc = pure (reverse acc)
 collectLocalSources (f :: fs) acc
-    = do log "import.file" 30 $ "Attempting to read " ++ f
-         Right ok <- coreLift $ openFile f Read
+    = do Right ok <- coreLift $ openFile f Read
                | Left FileNotFound => collectLocalSources fs acc
                | Left err => throw (FileErr f err)
          coreLift $ closeFile ok
@@ -179,17 +174,6 @@ inSystemNamed : String -> Core String
 inSystemNamed path = case splitParent path of
   Just (dir, file) => (</> file) <$> systemNamed dir
   Nothing => pure path
-
-||| Compare a declared root and the project winner in the same directory.
-||| Keep the filename and extension so a new shadow is still observable.
-export
-sameProjectSource : String -> String -> Core Bool
-sameProjectSource a b = do
-  wd <- getWorkingDir
-  let here = \s => lexicalPath (wd </> s)
-  pure $ case (here a, here b) of
-    (Just left, Just right) => left == right
-    _ => False
 
 -- Given a filename in the working directory + source directory, return the correct
 -- namespace for it. Its parts are a file's path, so they become identifiers

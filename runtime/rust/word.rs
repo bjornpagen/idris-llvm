@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
 
-//! A signed 63-bit integer is the odd word 2x+1. Any other value is the
-//! address of a counted cell of normalized, least-significant-first limbs.
+//! A signed 63-bit integer is the even word 2x (LSB = 0, ZERO = 0).
+//! Any other value is a counted cell of least-significant-first limbs tagged
+//! with LSB = 1 (`ptr | 1`).
 
 use crate::memory;
 use core::{cmp::Ordering, mem, slice};
@@ -11,17 +12,27 @@ use core::{cmp::Ordering, mem, slice};
 pub(crate) mod bitwise;
 pub(crate) use bitwise::Logic;
 
+#[path = "numeric/limbs.rs"]
+pub(crate) mod limbs;
+
 #[path = "numeric/numeral.rs"]
 mod numeral;
 
-#[cfg(not(target_arch = "wasm64"))]
-use crate::numeric as limbs;
-#[cfg(target_arch = "wasm64")]
-use crate::wasm::integer as limbs;
-
-pub(crate) const ZERO: i64 = 1;
-pub(crate) const ONE: i64 = 3;
+pub(crate) const ZERO: i64 = 0;
+pub(crate) const ONE: i64 = 2;
+pub(crate) const NEG_ONE: i64 = -2;
 pub(crate) const LIMIT: u64 = 1 << 62;
+
+#[inline(always)]
+pub(crate) fn is_small(word: i64) -> bool { word & 1 == 0 }
+#[inline(always)]
+pub(crate) fn both_small(a: i64, b: i64) -> bool { (a | b) & 1 == 0 }
+#[inline(always)]
+fn any_small(a: i64, b: i64) -> bool { (a & b) & 1 == 0 }
+#[inline(always)]
+pub(crate) fn big_ptr(word: i64) -> *mut Big { (word & !1) as *mut Big }
+#[inline(always)]
+fn tag_big(ptr: *mut Big) -> i64 { (ptr as i64) | 1 }
 
 #[repr(C)]
 pub(crate) struct Big { pub(crate) count: u32, pub(crate) info: u32, pub(crate) size: i64 }
@@ -35,11 +46,11 @@ pub(crate) struct Operand<'a> { pub(crate) neg: bool, pub(crate) d: &'a [u64] }
 
 impl<'a> Operand<'a> {
     pub(crate) unsafe fn read(word: i64, scratch: &'a mut u64) -> Self {
-        if word & 1 != 0 {
+        if is_small(word) {
             *scratch = (word >> 1).unsigned_abs();
             return Self { neg: word < 0, d: &slice::from_ref(scratch)[..usize::from(word != ZERO)] };
         }
-        let p = word as *const Big;
+        let p = big_ptr(word);
         unsafe {
             let size = (*p).size;
             Self { neg: size < 0, d: slice::from_raw_parts(p.add(1).cast(), size.unsigned_abs() as usize) }
@@ -91,7 +102,7 @@ impl Made {
                 }
             }
             (*self.0).size = if neg { -(n as i64) } else { n as i64 };
-            self.0 as i64
+            tag_big(self.0)
         }
     }
 }
@@ -109,7 +120,7 @@ fn large(neg: bool, n: u64) -> i64 {
         cell.add(1).cast::<u64>().write(n);
         (*cell).size = if neg { -1 } else { 1 };
     }
-    cell as i64
+    tag_big(cell)
 }
 
 #[inline]
@@ -118,7 +129,7 @@ pub(crate) fn single(neg: bool, n: u64) -> i64 { immediate(neg, n).unwrap_or_els
 #[unsafe(no_mangle)]
 #[expect(unused_attributes)]
 #[inline(always)]
-pub(crate) extern "C" fn idris_rt_small_word(v: i64) -> i64 { (v << 1) | 1 }
+pub(crate) extern "C" fn idris_rt_small_word(v: i64) -> i64 { v << 1 }
 
 #[unsafe(no_mangle)]
 #[expect(unused_attributes)]
@@ -132,10 +143,11 @@ pub(crate) extern "C" fn idris_rt_big_from_int_s(v: i64) -> i64 {
 #[inline(always)]
 pub(crate) extern "C" fn idris_rt_big_from_int_u(v: u64) -> i64 { single(false, v) }
 
+#[unsafe(no_mangle)]
 #[inline(never)]
 #[cold]
-unsafe fn to_int_large(v: i64) -> i64 {
-    let p = v as *const Big;
+pub(crate) unsafe extern "C" fn idris_rt_big_to_int_slow(v: i64) -> i64 {
+    let p = big_ptr(v);
     unsafe {
         let low = p.add(1).cast::<i64>().read();
         if (*p).size < 0 { low.wrapping_neg() } else { low }
@@ -146,14 +158,14 @@ unsafe fn to_int_large(v: i64) -> i64 {
 #[expect(unused_attributes)]
 #[inline(always)]
 pub(crate) unsafe extern "C" fn idris_rt_big_to_int(v: i64) -> i64 {
-    if v & 1 != 0 { v >> 1 } else { unsafe { to_int_large(v) } }
+    if is_small(v) { v >> 1 } else { unsafe { idris_rt_big_to_int_slow(v) } }
 }
 
 #[inline(never)]
 #[cold]
 unsafe fn compare_mixed(a: i64, b: i64) -> i32 {
-    let a_big = (a & 1) == 0;
-    let p = (if a_big { a } else { b }) as *const Big;
+    let a_big = !is_small(a);
+    let p = big_ptr(if a_big { a } else { b });
     if a_big ^ unsafe { (*p).size < 0 } { 1 } else { -1 }
 }
 
@@ -172,12 +184,10 @@ unsafe fn compare_large(a: i64, b: i64) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-#[expect(unused_attributes)]
-#[inline(always)]
-pub(crate) unsafe extern "C" fn idris_rt_big_cmp(a: i64, b: i64) -> i32 {
-    if a == b { return 0; }
-    if a & b & 1 != 0 { return if a < b { -1 } else { 1 }; }
-    if (a | b) & 1 != 0 {
+#[inline(never)]
+#[cold]
+pub(crate) unsafe extern "C" fn idris_rt_big_cmp_slow(a: i64, b: i64) -> i32 {
+    if any_small(a, b) {
         let r = unsafe { compare_mixed(a, b) };
         unsafe { core::hint::assert_unchecked(r != 0) };
         return r;
@@ -188,44 +198,76 @@ pub(crate) unsafe extern "C" fn idris_rt_big_cmp(a: i64, b: i64) -> i32 {
 #[unsafe(no_mangle)]
 #[expect(unused_attributes)]
 #[inline(always)]
-pub(crate) unsafe extern "C" fn idris_rt_big_add(a: i64, b: i64) -> i64 {
-    if a & b & 1 != 0 && let Some(v) = a.checked_add(b - 1) { return v; }
+pub(crate) unsafe extern "C" fn idris_rt_big_cmp(a: i64, b: i64) -> i32 {
+    if a == b { return 0; }
+    if both_small(a, b) { return if a < b { -1 } else { 1 }; }
+    unsafe { idris_rt_big_cmp_slow(a, b) }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[cold]
+pub(crate) unsafe extern "C" fn idris_rt_big_add_slow(a: i64, b: i64) -> i64 {
     unsafe { limbs::sum(a, b, false) }
 }
 
 #[unsafe(no_mangle)]
 #[expect(unused_attributes)]
 #[inline(always)]
-pub(crate) unsafe extern "C" fn idris_rt_big_sub(a: i64, b: i64) -> i64 {
-    if a & b & 1 != 0 && let Some(v) = a.checked_sub(b - 1) { return v; }
+pub(crate) unsafe extern "C" fn idris_rt_big_add(a: i64, b: i64) -> i64 {
+    if both_small(a, b) && let Some(v) = a.checked_add(b) { return v; }
+    unsafe { idris_rt_big_add_slow(a, b) }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[cold]
+pub(crate) unsafe extern "C" fn idris_rt_big_sub_slow(a: i64, b: i64) -> i64 {
     unsafe { limbs::sum(a, b, true) }
 }
 
 #[unsafe(no_mangle)]
 #[expect(unused_attributes)]
 #[inline(always)]
-pub(crate) unsafe extern "C" fn idris_rt_big_mul(a: i64, b: i64) -> i64 {
-    if a & b & 1 != 0 && let Some(v) = (a >> 1).checked_mul(b - 1) { return v | 1; }
+pub(crate) unsafe extern "C" fn idris_rt_big_sub(a: i64, b: i64) -> i64 {
+    if both_small(a, b) && let Some(v) = a.checked_sub(b) { return v; }
+    unsafe { idris_rt_big_sub_slow(a, b) }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[cold]
+pub(crate) unsafe extern "C" fn idris_rt_big_mul_slow(a: i64, b: i64) -> i64 {
     unsafe { limbs::mul(a, b) }
 }
 
+#[unsafe(no_mangle)]
+#[expect(unused_attributes)]
+#[inline(always)]
+pub(crate) unsafe extern "C" fn idris_rt_big_mul(a: i64, b: i64) -> i64 {
+    if both_small(a, b) && let Some(v) = (a >> 1).checked_mul(b) { return v; }
+    unsafe { idris_rt_big_mul_slow(a, b) }
+}
+
+#[unsafe(no_mangle)]
 #[inline(never)]
 #[cold]
-unsafe fn pred_large(v: i64) -> i64 {
-    unsafe { if (*(v as *const Big)).size < 0 { ZERO } else { limbs::sum(v, ONE, true) } }
+pub(crate) unsafe extern "C" fn idris_rt_big_pred_slow(v: i64) -> i64 {
+    unsafe { if (*big_ptr(v)).size < 0 { ZERO } else { limbs::sum(v, ONE, true) } }
 }
 
 #[unsafe(no_mangle)]
 #[expect(unused_attributes)]
 #[inline(always)]
 pub(crate) unsafe extern "C" fn idris_rt_big_pred(v: i64) -> i64 {
-    if v & 1 != 0 { if v > ZERO { v - 2 } else { ZERO } } else { unsafe { pred_large(v) } }
+    if is_small(v) { if v > ZERO { v - 2 } else { ZERO } } else { unsafe { idris_rt_big_pred_slow(v) } }
 }
 
+#[unsafe(no_mangle)]
 #[inline(never)]
 #[cold]
-unsafe fn nat_from_large(v: i64) -> i64 {
-    let p = v as *mut Big;
+pub(crate) unsafe extern "C" fn idris_rt_nat_from_big_slow(v: i64) -> i64 {
+    let p = big_ptr(v);
     unsafe {
         if (*p).size < 0 { return ZERO; }
         memory::inc_cell(p.cast());
@@ -237,12 +279,13 @@ unsafe fn nat_from_large(v: i64) -> i64 {
 #[expect(unused_attributes)]
 #[inline(always)]
 pub(crate) unsafe extern "C" fn idris_rt_nat_from_big(v: i64) -> i64 {
-    if v & 1 != 0 { v.max(ZERO) } else { unsafe { nat_from_large(v) } }
+    if is_small(v) { v.max(ZERO) } else { unsafe { idris_rt_nat_from_big_slow(v) } }
 }
 
+#[unsafe(no_mangle)]
 #[inline(never)]
 #[cold]
-unsafe fn negate(a: i64) -> i64 {
+pub(crate) unsafe extern "C" fn idris_rt_big_neg_slow(a: i64) -> i64 {
     let mut scratch = 0;
     let x = unsafe { Operand::read(a, &mut scratch) };
     fresh(!x.neg, x.d)
@@ -252,18 +295,18 @@ unsafe fn negate(a: i64) -> i64 {
 #[expect(unused_attributes)]
 #[inline(always)]
 unsafe extern "C" fn idris_rt_big_neg(a: i64) -> i64 {
-    if a & 1 != 0 && let Some(v) = 2i64.checked_sub(a) { return v; }
-    unsafe { negate(a) }
+    if is_small(a) && let Some(v) = 0i64.checked_sub(a) { return v; }
+    unsafe { idris_rt_big_neg_slow(a) }
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_big_div(a: i64, b: i64) -> i64 {
-    if a & b & 1 != 0 { idris_rt_big_from_int_s((a >> 1).div_euclid(b >> 1)) } else { unsafe { limbs::quotient(a, b) } }
+    if both_small(a, b) { idris_rt_big_from_int_s((a >> 1).div_euclid(b >> 1)) } else { unsafe { limbs::quotient(a, b) } }
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_big_mod(a: i64, b: i64) -> i64 {
-    if a & b & 1 != 0 { idris_rt_small_word((a >> 1).rem_euclid(b >> 1)) } else { unsafe { limbs::remainder(a, b) } }
+    if both_small(a, b) { idris_rt_small_word((a >> 1).rem_euclid(b >> 1)) } else { unsafe { limbs::remainder(a, b) } }
 }
 
 #[unsafe(no_mangle)]
@@ -273,7 +316,7 @@ extern "C" fn idris_rt_big_from_double(x: f64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn idris_rt_big_to_double(v: i64) -> f64 {
-    if v & 1 != 0 { return (v >> 1) as f64; }
+    if is_small(v) { return (v >> 1) as f64; }
     let mut scratch = 0;
     let Operand { neg, d } = unsafe { Operand::read(v, &mut scratch) };
     let magnitude = match d.len() {

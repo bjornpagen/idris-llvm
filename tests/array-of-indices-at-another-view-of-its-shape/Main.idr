@@ -1,3 +1,5 @@
+-- case: empty		(0, ([0, 0], []))\n
+-- case: three	abc\n	(3, ([3, 0], []))\n
 module Main
 
 -- Arrays of positions built by a function that knows nothing of their

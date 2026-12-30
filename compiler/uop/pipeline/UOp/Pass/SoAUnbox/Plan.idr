@@ -11,7 +11,6 @@ import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.Op
-import UOp.Typed
 import UOp.Types
 import UOp.Pass.Graph
 import UOp.Pass.Layout

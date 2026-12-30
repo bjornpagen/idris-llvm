@@ -1,3 +1,5 @@
+-- stdin:
+-- expect-stdout: 41\n7\n
 module Main
 
 -- A `failing` block elaborates speculatively and is discarded once it fails,

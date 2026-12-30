@@ -1,3 +1,6 @@
+-- case: given	20\n100000\n	20\n100000\n100000\n
+-- case: one	1\n1\n	1\n1\n1\n
+-- case: zero	0\n0\n	0\n0\n0\n
 module Main
 
 -- A successor of a recursive result is an accumulator, so length is a

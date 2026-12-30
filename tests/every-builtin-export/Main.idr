@@ -1,3 +1,4 @@
+-- expect-stdout: (1, "one")\n(2, "three")\n('f', 4)\nTrue\n(7, "seven")\n(7, "seven")\n11\n(8, "eight")\n42\n'c'\n2.5\n"literal"\n9\n19\n10\n
 module Main
 
 -- Every run-time export of Builtin (pairs, dependent pairs, Unit, laziness, literal defaults, transport).

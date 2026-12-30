@@ -58,8 +58,6 @@ delayElab {vars} fc rig env exp pri elab
          expected <- mkExpected exp
          ty <- getTerm expected
          (ci, dtm) <- newDelayed fc rig env nm ty
-         logGlueNF "elab.delay" 5 ("Postponing elaborator " ++ show nm ++
-                      " for") env expected
          defs <- get Ctxt
          update DLY ((pri, ci, localHints defs, retrying nos fc env ty elab) :: )
          pure (dtm, expected)
@@ -96,8 +94,7 @@ delayOnFailure : {vars : _} ->
 delayOnFailure fc rig env expected pred pri elab
     = recover [dl, e] (elab dl False expected) $ \err =>
         if pred err
-           then do log "elab.delay" 10 ("Due to an error at " ++ show (getErrorLoc err))
-                   delayElab fc rig env (Just expected) pri (\dl => elab dl True)
+           then delayElab fc rig env (Just expected) pri (\dl => elab dl True)
            else throw err
 
 export
@@ -289,8 +286,7 @@ retryDelayed' keep p fs undos acc (d@(_, i, hints, elab) :: ds)
          let nosNow = noSolveKeys ust
          let Nothing = knownFailure fs i before nosNow
               | Just f =>
-                 do logC "elab.retry" 5 $ do pure $ "Not retrying unchanged delayed hole " ++ show !(getFullName (Resolved i))
-                    failed f
+                 failed f
          Right (nested, undoEst) <- attempt [dl] resolve
               | Left err => failed (MkFailed before nosNow err)
          retryDelayed' keep True (delete i fs) (undoEst :: undos) acc (reverse nested ++ ds)
@@ -304,9 +300,7 @@ retryDelayed' keep p fs undos acc (d@(_, i, hints, elab) :: ds)
     -- or, where it says little, a more helpful one a later elaborator gives.
     failed : Failed -> Core (Bool, Failures, List (Core ()), DelayedElabs)
     failed f
-        = do logC "elab" 5 $ do pure $ "Error in " ++ show !(getFullName (Resolved i))
-                                       ++ " at " ++ show (getErrorLoc (failure f))
-             if !(keep (failure f))
+        = do if !(keep (failure f))
                 then retryDelayed' keep p (insert i f fs) undos (d :: acc) ds
                 else if not (saysLittle (failure f))
                 then undoAll undos *> throw (failure f)
@@ -324,16 +318,14 @@ retryDelayed' keep p fs undos acc (d@(_, i, hints, elab) :: ds)
     -- if publication fails.
     resolve : Core (DelayedElabs, Core ())
     resolve
-        = do logC "elab.retry" 5 $ do pure $ "Retrying delayed hole " ++ show !(getFullName (Resolved i))
-             put DLY (the DelayedElabs [])
+        = do put DLY (the DelayedElabs [])
              oldHints <- localHints <$> get Ctxt
              update Ctxt { localHints := hints }
              undoEst <- catch (runDelayedElab elab $ \amb, tm => do
                                  update Ctxt { localHints := oldHints }
                                  True <- publishDelayedSolution (getLoc tm) i amb tm
                                    | False => throw (GenericMsg (getLoc tm) "Rejected delayed hole solution")
-                                 logTerm "elab.update" 5 ("Resolved delayed hole " ++ show i) tm
-                                 logTermNF "elab.update" 5 ("Resolved delayed hole NF " ++ show i) Env.empty tm)
+                                 pure ())
                               (\err => update Ctxt { localHints := oldHints } *> throw err)
              pure (!(get DLY), undoEst)
 
@@ -373,7 +365,6 @@ runDelays pri elab
          tm <- catch elab (\err => put DLY olddelayed *> throw err)
          (now, later) <- partition hasPri <$> get DLY
          put DLY (the DelayedElabs [])
-         log "elab.delay" 2 $ "Rerunning delayed in elaborator"
          (_, _, _, waiting) <- recover [dl]
            (retryDelayed' keep False IntMap.empty [] [] (reverse now))
            (\err => put DLY olddelayed *> throw err)

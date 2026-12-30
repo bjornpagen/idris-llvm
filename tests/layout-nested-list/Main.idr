@@ -1,3 +1,4 @@
+-- expect-stdout: 17\n
 module Main
 
 data Wrapper a = Stored a

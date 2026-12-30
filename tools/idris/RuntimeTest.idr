@@ -408,6 +408,39 @@ runBuilderFramed budget env tmp = do
     when (rc /= 0) (putStrLn (cpu ++ ": not compiled"))
   pure True
 
+runRuntimeLimbs : Budget -> Env -> String -> IO Bool
+runRuntimeLimbs budget env tmp = do
+  Right rustc <- projectRustc env | Left err => fail err
+  let src = env.dir ++ "/exhaustive.rs"
+      buildBin : String -> List String -> IO Bool
+      buildBin out extra =
+        runChecked (Limit env.timer (min 60 budget.seconds)) ("rustc " ++ baseName out) tmp tmp
+          ([rustc, "--edition", "2024", "-Dwarnings", "-O",
+            "-C", "linker=" ++ env.llvmBin ++ "/clang", "-C", "link-arg=-fuse-ld=lld"]
+           ++ extra ++ [src, "-o", out])
+      hostBin = tmp ++ "/limbs-host"
+  True <- buildBin hostBin [] | False => pure False
+  Right r <- invoke (Limit env.timer (min 120 budget.seconds)) "run limbs-host" tmp "/dev/null"
+               (tmp ++ "/limbs.out") (tmp ++ "/limbs.err") [hostBin]
+    | Left e => fail (snd (report e))
+  unless (r.status == 0) $ ignore (fail ("limbs-host exit " ++ show r.status ++ ": " ++ !(diagnostic r)))
+  if r.status /= 0 then pure False else do
+    outText <- text r.output
+    case env.platform of
+      LinuxX64 => do
+        let adxBin = tmp ++ "/limbs-adx"
+        True <- buildBin adxBin ["-C", "target-feature=+bmi2,+adx"] | False => pure False
+        (_, cpuRc) <- System.Escaped.run ["sh", "-c", "grep -qw bmi2 /proc/cpuinfo && grep -qw adx /proc/cpuinfo"]
+        when (cpuRc == 0) $ do
+          Right r2 <- invoke (Limit env.timer (min 120 budget.seconds)) "run limbs-adx" tmp "/dev/null"
+                        (tmp ++ "/limbs-adx.out") (tmp ++ "/limbs-adx.err") [adxBin]
+            | Left e => die (snd (report e))
+          unless (r2.status == 0) $ die ("limbs-adx exit " ++ show r2.status ++ ": " ++ !(diagnostic r2))
+          adxOut <- text r2.output
+          unless (adxOut == outText) $ die "limbs-adx output differed from baseline limbs-host"
+        putStr outText $> True
+      _ => putStr outText $> True
+
 dispatch : String -> Budget -> Env -> String -> IO Bool
 dispatch "runtime-bigs" budget env tmp = runProp budget env tmp "bigs.cc" "bigs" 20000
 dispatch "runtime-doubles" budget env tmp = runProp budget env tmp "doubles.cc" "doubles" 1000
@@ -421,6 +454,7 @@ dispatch "big-cell" budget env tmp = runBigCell budget env tmp
 dispatch "big-past-gmp" budget env tmp = runBigPastGmp budget env tmp
 dispatch "heap-region" budget env tmp = runHeapRegion budget env tmp
 dispatch "runtime-shard" budget env tmp = runRuntimeShard budget env tmp
+dispatch "runtime-limbs" budget env tmp = runRuntimeLimbs budget env tmp
 dispatch "ordered-admission" budget env tmp = runOrderedAdmission budget env tmp
 dispatch "idris2ts" budget env tmp = runIdris2ts budget env tmp False
 dispatch "idris2ts-browser" budget env tmp = runIdris2ts budget env tmp True
@@ -439,7 +473,7 @@ run [test, compiler, packages, runtimeDir, dir] = do
   tc <- fromMaybe (root ++ "/.toolchain") <$> getEnv "IDRIS_LLVM_TOOLCHAIN"
   t <- target tc
   let env = MkEnv root tc t.triple (tc ++ "/llvm/bin") (tc ++ "/sysroot") t.platform compiler packages runtimeDir dir timer
-      budget = Limit timer (if isPrefixOf "idris2ts" test then 240 else 30)
+      budget = Limit timer (if isPrefixOf "idris2ts" test then 240 else if test == "runtime-limbs" then 180 else 30)
   rc <- scratch $ \tmp => do
     ok <- dispatch test budget env tmp
     pure (if ok then 0 else 1)

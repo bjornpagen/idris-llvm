@@ -1,3 +1,7 @@
+-- case: 0	0	0\n
+-- case: 1	1	2000000\n
+-- case: 3	3	6000000\n
+-- case: minus-one	/	0\n
 module Main
 
 -- An accumulating loop on naturals, a million steps read at runtime: each

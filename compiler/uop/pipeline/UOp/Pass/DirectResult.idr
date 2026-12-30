@@ -13,15 +13,12 @@ import UOp.Op
 import UOp.Pass.Body
 import UOp.Pass.Carrier
 import public UOp.Pass.DirectResult.Transfer
-import UOp.Pass.Fold.Plan
 import UOp.Pass.FrameCycles
 import UOp.Pass.Layout
 import UOp.Pass.STTables
-import UOp.Pass.Tail
 import UOp.Pass.Tail.Loop
 import UOp.Pass.ExpandReuse
 import UOp.TargetProofs
-import UOp.Typed
 import UOp.Types
 
 %default total
@@ -32,21 +29,6 @@ eachOkST f (x :: xs) = case !(f x) of
   Left err => pure (Left err)
   Right () => eachOkST f xs
 
-||| Evidence of whether the pre-transfer module already has linked uniqueness.
-public export
-data BeforeSubject : (0 imports : RustRegistry) -> (0 before : UIRModule) -> Type where
-  BeforeLinked    : {0 imports : RustRegistry} -> {0 before : UIRModule} ->
-                    (0 ok : LinkedProof PhPostArrays imports before) -> BeforeSubject imports before
-  BeforeUntrusted : {0 imports : RustRegistry} -> {0 before : UIRModule} ->
-                    BeforeSubject imports before
-
-beforeEvidence : {0 imports : RustRegistry} ->
-                 (0 calls : PromotedCalls imports) ->
-                 (fs : Maybe (FoldSynthesis (demandProgram (originalCalls calls)))) ->
-                 BeforeSubject imports (maybe (demandProgram (originalCalls calls)) (.afterMod) fs)
-beforeEvidence calls Nothing  = BeforeLinked (promotedCallsOk calls)
-beforeEvidence _     (Just _) = BeforeUntrusted
-
 record WorkerObs (0 ds : Declarations) where
   constructor MkWorkerObs
   beforeWorker : Maybe FnGraph
@@ -54,23 +36,14 @@ record WorkerObs (0 ds : Declarations) where
   afterCaller  : Maybe (CheckedBody PhPostArrays ds)
 
 ||| Verify every direct-result transfer against a linked `after` module in a
-||| single fused pass per side, consuming established uniqueness from
-||| `BeforeLinked` and `afterOk` without rebuilding duplicate function maps.
+||| single fused pass per side, relying on established uniqueness from linked inputs.
 export
 checkDirectTransfers : {0 imports : RustRegistry} ->
-                       (before : UIRModule) -> (beforeSubj : BeforeSubject imports before) ->
+                       (before : UIRModule) -> (0 beforeOk : LinkedProof PhPostArrays imports before) ->
                        (after : UIRModule) -> (afterOk : LinkedProof PhPostArrays imports after) ->
                        List DirectTransferStep -> Either DirectError ()
-checkDirectTransfers before beforeSubj after afterOk [] = case beforeSubj of
-  BeforeLinked _  => Right ()
-  BeforeUntrusted => runST (\s => do
-    seen <- newSTTable {s} before.nextFn
-    eachOkST (\fg => do
-      dup <- containsST seen fg.fnId
-      if dup then pure (Left (LostWorker fg.fnName)) else do
-        insertST seen fg.fnId ()
-        pure (Right ())) before.fns)
-checkDirectTransfers before beforeSubj after afterOk steps = runST (\s => do
+checkDirectTransfers _ _ _ _ [] = Right ()
+checkDirectTransfers before _ after afterOk steps = runST (\s => do
   workers <- newSTTable {s} {a = (DirectTransferStep, STRef s (WorkerObs (linkedDeclarations afterOk)))} after.nextFn
   Right () <- eachOkST (addWorker workers) steps | Left err => pure (Left err)
   Right () <- eachOkST (checkRoot workers) (forget before.roots) | Left err => pure (Left err)
@@ -78,10 +51,7 @@ checkDirectTransfers before beforeSubj after afterOk steps = runST (\s => do
                  then pure (Right ())
                  else eachOkST (checkRoot workers) (forget after.roots))
     | Left err => pure (Left err)
-  mSeen <- case beforeSubj of
-    BeforeLinked _  => pure Nothing
-    BeforeUntrusted => map Just (newSTTable {s} {a = ()} before.nextFn)
-  Right () <- eachOkST (scanBefore mSeen workers) before.fns | Left err => pure (Left err)
+  Right () <- eachOkST (scanBefore workers) before.fns | Left err => pure (Left err)
   Right () <- eachOkST (scanAfter workers) (linkedBodies afterOk) | Left err => pure (Left err)
   eachOkST (checkStep workers) steps)
   where
@@ -122,16 +92,8 @@ checkDirectTransfers before beforeSubj after afterOk steps = runST (\s => do
                   Just _  => pure (Left (LostIncoming fg.fnName))
               else pure (Left (LostIncoming fg.fnName))
 
-    scanBefore : Maybe (STMap FnId s ()) -> WorkerTbl s -> FnGraph -> ST s (Either DirectError ())
-    scanBefore mSeen workers fg = do
-      Right () <- case mSeen of
-        Nothing => pure (Right ())
-        Just seen =>
-          if !(containsST seen fg.fnId) then pure (Left (LostWorker fg.fnName))
-          else do
-            insertST seen fg.fnId ()
-            pure (Right ())
-        | Left err => pure (Left err)
+    scanBefore : WorkerTbl s -> FnGraph -> ST s (Either DirectError ())
+    scanBefore workers fg = do
       case !(lookupST workers fg.fnId) of
         Nothing => pure ()
         Just (_, selfRef) => do
@@ -196,32 +158,13 @@ record RoutePlan (0 before : UIRModule) where
   constructor MkRoutePlan
   selected    : Demands
   obligations : Footprint
-  foldSynth   : Maybe (FoldSynthesis before)
   transfers   : List VerifiedTransfer
   delta       : DeltaRow before.fns (demandProgram selected).fns
   0 sameRoots : (demandProgram selected).roots = before.roots
 
 routes : (calls : PromotedCalls imports) ->
          Either DirectError (Maybe (RoutePlan (demandProgram (originalCalls calls))))
-routes calls = do
-  Just fs <- pure (synthesizeFolds calls)
-    | Nothing => routeDirect (originalCalls calls)
-                   (\ds, laws, steps, delta, same => MkRoutePlan ds laws Nothing steps delta same)
-  afterFold fs (observeCalls fs.afterMod)
-    (replace {p = \xs => DeltaRow (demandProgram (originalCalls calls)).fns xs}
-             (sym (cong (.fns) (callsGraph fs.afterMod))) fs.delta)
-    (trans (cong (.roots) (callsGraph fs.afterMod)) fs.sameRoots)
-  where
-    afterFold : {0 m : UIRModule} -> FoldSynthesis m -> (ds : Demands) ->
-                DeltaRow m.fns (demandProgram ds).fns ->
-                (0 same : (demandProgram ds).roots = m.roots) -> Either DirectError (Maybe (RoutePlan m))
-    afterFold fs ds foldDelta same = do
-      let laws : Footprint -> Footprint
-          laws initial = foldl (\acc, (f, ty, form) => SM.insert f.fnId (f.fnName, ObserveAs ty form) acc) initial fs.observed
-      Just routed <- routeDirect ds (\out, obs, steps, d2, eq =>
-                        MkRoutePlan out (laws obs) (Just fs) steps (composeDelta foldDelta d2) (trans eq same))
-        | Nothing => pure (Just (MkRoutePlan ds (laws SM.empty) (Just fs) [] foldDelta same))
-      pure (Just routed)
+routes calls = routeDirect (originalCalls calls) MkRoutePlan
 
 export
 data DirectReturns : (0 src : PassInput hw imports) -> (0 calls : PromotedCalls imports) -> (0 selected : Demands) -> Type where
@@ -233,8 +176,8 @@ data DirectReturns : (0 src : PassInput hw imports) -> (0 calls : PromotedCalls 
     (0 exact : routes calls = Right (Just plan)) ->
     (ok : LinkedProof PhPostArrays imports (demandProgram plan.selected)) ->
     (0 certified : checkDirectTransfers
-                     (maybe (demandProgram (originalCalls calls)) (.afterMod) plan.foldSynth)
-                     (beforeEvidence calls plan.foldSynth)
+                     (demandProgram (originalCalls calls))
+                     (promotedCallsOk calls)
                      (demandProgram plan.selected)
                      ok
                      (map {f=List} (\(MkVerifiedTransfer s) => s) plan.transfers) = Right ()) ->
@@ -265,9 +208,7 @@ export
 isDirectTransfer : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
                    {0 src : PassInput hw imports} -> {0 calls : PromotedCalls imports} -> {0 selected : Demands} ->
                    DirectReturns src calls selected -> FnId -> Bool
-isDirectTransfer returns fn = case SM.lookup fn (footprint returns) of
-  Just (_, TransferFields _) => True
-  _ => False
+isDirectTransfer returns fn = isJust (SM.lookup fn (footprint returns))
 
 certifyRoute : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
                {0 src : PassInput hw imports} -> (calls : PromotedCalls imports) ->
@@ -277,8 +218,8 @@ certifyRoute : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
                Either DirectError (d : Demands ** DirectReturns src calls d)
 certifyRoute calls plan exact ok
   with (checkDirectTransfers
-          (maybe (demandProgram (originalCalls calls)) (.afterMod) plan.foldSynth)
-          (beforeEvidence calls plan.foldSynth)
+          (demandProgram (originalCalls calls))
+          (promotedCallsOk calls)
           (demandProgram plan.selected)
           ok
           (map {f=List} (\(MkVerifiedTransfer s) => s) plan.transfers)) proof cert
@@ -311,59 +252,27 @@ auditReturns : {0 table : LayoutTable} -> {0 sigs : Callees} ->
   {0 original : UIRModule} -> {0 credits : Counted table sigs original} ->
   {0 src : PassInput hw imports} -> {0 calls : PromotedCalls imports} -> {0 selected : Demands} ->
   DirectReturns src calls selected -> (m : UIRModule) -> FrameLoans table sigs original credits m -> Either DirectError ()
-auditReturns returns m loans =
+auditReturns returns m _ =
   if null promised then Right () else runST (\s => do
-    callerWrappers <- newSTTable {s} {a = List (Activation table)} m.nextFn
-    forEachST (mapMaybe sentinel (activations loans)) (\a => consNatMap callerWrappers a.caller a)
     seen <- newSTTable {s} {a = FnGraph} m.nextFn
-    entries <- newSTTable {s} {a = FnId} m.nextFn
     reached <- newSTTable {s} {a = ()} m.nextFn
-    forEachST m.fns (\g => do
-      if isJust (SM.lookup g.fnId promised) then insertST seen g.fnId g else pure ()
-      ws <- lookupNatMapOr callerWrappers g.fnId []
-      forEachST ws (\a => case find (\n => n.nodeId == a.site) g.nodes of
-        Just nd => case nd.instr of
-          InstCall target => insertST entries target a.original
-          _ => pure ()
-        Nothing => pure ()))
-    Right () <- eachOkST (scanFn entries reached) m.fns | Left err => pure (Left err)
+    forEachST m.fns (\g => whenST (isJust (SM.lookup g.fnId promised)) (insertST seen g.fnId g))
+    Right () <- eachOkST (scanFn reached) m.fns | Left err => pure (Left err)
     eachOkST (check seen reached) (SM.toList promised))
   where
     promised : Footprint
     promised = footprint returns
 
-    -- Only the sentinel's actual call identifies the worker behind a scalar wrapper.
-    sentinel : Activation table -> Maybe (Activation table)
-    sentinel a = do
-      Sentinel _ <- pure a.continuation | _ => Nothing
-      (_, ObserveAs _ ScalarWorker) <- SM.lookup a.original promised | _ => Nothing
-      pure a
+    visit : STMap FnId s () -> FnGraph -> FnId -> Bool -> ST s (Either DirectError ())
+    visit reached f callee tail = case SM.lookup callee promised of
+      Nothing => pure (Right ())
+      Just (name, _) =>
+        if tail
+          then do whenST (f.fnId /= callee) (insertST reached callee ()); pure (Right ())
+          else pure (Left (LostTail f.fnName name))
 
-    visit : STMap FnId s FnId -> STMap FnId s () -> FnGraph -> FnId -> Bool -> ST s (Either DirectError ())
-    visit entries reached f callee tail =
-      let owner = f.fnId in
-      case SM.lookup callee promised of
-        Nothing => case !(lookupST entries callee) of
-          Just outer =>
-            if tail && owner /= outer && owner /= callee
-              then do
-                insertST reached outer ()
-                pure (Right ())
-              else pure (Right ())
-          Nothing => pure (Right ())
-        Just (name, law) => case law of
-          TransferFields _ =>
-            if tail
-              then do
-                if owner /= callee then insertST reached callee () else pure ()
-                pure (Right ())
-              else pure (Left (LostTail f.fnName name))
-          ObserveAs _ _ => do
-            if owner /= callee then insertST reached callee () else pure ()
-            pure (Right ())
-
-    scanFn : STMap FnId s FnId -> STMap FnId s () -> FnGraph -> ST s (Either DirectError ())
-    scanFn entries reached f = do
+    scanFn : STMap FnId s () -> FnGraph -> ST s (Either DirectError ())
+    scanFn reached f = do
       leavesRef <- newSTRef (the (LeafCache s) Uncached)
       let isLeafRgn : RegionId -> ST s Bool
           isLeafRgn r = do
@@ -372,39 +281,22 @@ auditReturns returns m loans =
               AllLeaves => pure True
               OnlyLeaves bs => testBitST bs r
               Uncached => ifST (not (anyList (isValueSubRgnKind . (.kind)) f.regions))
-                (do writeSTRef leavesRef AllLeaves
-                    pure True)
+                (writeSTRef leavesRef AllLeaves >> pure True)
                 (do regions <- loadRgnTblST f.regions
                     bs <- computeFnRetRgnsST regions f.regions (regionCapacity f)
                     writeSTRef leavesRef (OnlyLeaves bs)
                     testBitST bs r)
       eachOkST (\nd => case nd.instr of
-        InstCall callee => visit entries reached f callee False
-        InstTailCall callee => do
-          hit <- ifST (isJust (SM.lookup callee promised)) (pure True) (containsST entries callee)
-          ifST hit
-            (do isLeaf <- isLeafRgn nd.home
-                visit entries reached f callee isLeaf)
+        InstCall callee => visit reached f callee False
+        InstTailCall callee =>
+          ifST (isJust (SM.lookup callee promised))
+            (isLeafRgn nd.home >>= visit reached f callee)
             (pure (Right ()))
         _ => pure (Right ())) f.nodes
 
-    isClosedOrStrengthReduced : FnGraph -> Bool
-    isClosedOrStrengthReduced g =
-      isClosedLoop g ||
-      (not (any (\n => elem n.op [OpFrameOp, OpCall, OpTailCall, OpExtCall, OpCon, OpReuse, OpAlloc, OpHole, OpDup, OpDrop,
-                                  OpLoad, OpStore, OpExchange, OpArrayUpdate, OpArrayBuild, OpMemoForce, OpMemoDelay, OpSync]) g.nodes) &&
-       any (\n => n.op == OpAlu) g.nodes &&
-       any (\r => r.kind == RgnJoin) g.regions)
-
-    check : STMap FnId s FnGraph -> STMap FnId s () -> (FnId, String, ReturnLaw) -> ST s (Either DirectError ())
-    check seen reached (fn, name, law) = do
+    check : STMap FnId s FnGraph -> STMap FnId s () -> (FnId, String, Nat) -> ST s (Either DirectError ())
+    check seen reached (fn, name, sid) = do
       Just g <- lookupST seen fn | Nothing => pure (Left (LostWorker name))
       hit <- containsST reached fn
-      if not hit then pure (Left (LostIncoming name)) else pure $ case law of
-        ObserveAs ty form => do
-          when (g.retTy /= ty) (Left (LostResult name ty g.retTy))
-          case form of
-            ScalarWorker => Right ()
-            ClosedLoop => unless (isClosedOrStrengthReduced g) (Left (LostLoop name))
-        TransferFields sid =>
-          when (g.retTy == TSum sid || any (allocatesResultCell sid) g.nodes) (Left (RebuiltSum name sid))
+      if not hit then pure (Left (LostIncoming name))
+        else pure (when (g.retTy == TSum sid || any (allocatesResultCell sid) g.nodes) (Left (RebuiltSum name sid)))

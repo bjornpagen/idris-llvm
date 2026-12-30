@@ -27,7 +27,6 @@ import UOp.Pass.SoAUnbox
 import UOp.Pass.Tail
 import UOp.Schedule.Apply
 import UOp.TargetProofs
-import UOp.Typed
 import UOp.Types
 import UOp.Wire
 import FuzzUOp.Model
@@ -105,22 +104,22 @@ special f =
 recheck : LayoutTable -> UIRModule -> Either String ()
 recheck layouts m =
   if any (any (\n => case n.instr of InstReset (TakeFields _ _) => True; _ => False) . (.nodes)) m.fns then do
-    linked <- context "recheck" (checkLinked PhPostTRMC noImports m)
+    linked <- context "recheck" (checkLinked PhPostTRMC fuzzImports m)
     map (const ()) (context "credits" (verifySpecializations layouts m linked))
   else do
-    linked <- context "recheck" (checkLinked PhPostMemory noImports m)
+    linked <- context "recheck" (checkLinked PhPostMemory fuzzImports m)
     charged <- context "credits" (verifyModulePerceus layouts m linked)
     edits <- context "reuse" (runDropSpecAndExpandReuse layouts m charged)
     unless (m == revisedModule m edits) (Left "specialization changed on second application")
 
 export
-admitted : UIRModule -> Either String (SourceGraph UOp.ExtSym.noImports)
-admitted = context "admission" . admitSource noImports ProgramImage "generated"
+admitted : UIRModule -> Either String (SourceGraph FuzzUOp.Model.fuzzImports)
+admitted = context "admission" . admitSource fuzzImports ProgramImage "generated"
 
 export
-physical : HwTarget -> SourceGraph UOp.ExtSym.noImports -> Either String (LayoutTable, UIRModule, UIRModule, PipelineStats)
+physical : HwTarget -> SourceGraph FuzzUOp.Model.fuzzImports -> Either String (LayoutTable, UIRModule, UIRModule, PipelineStats)
 physical hw src = do
-  ready <- context "prepare" (prepareMiddleEnd hw noImports src)
+  ready <- context "prepare" (prepareMiddleEnd hw fuzzImports src)
   result <- context "finish" (execute (PlanFrames ready))
   let memory = memoryProgram ready
   recheck (emissionLayouts result) memory.mod
@@ -148,7 +147,7 @@ checkPipeline fp = do
   checkAt expected "defunc" closed
   ((inlined, _), _) <- context "inline" (refined closed)
   checkAt expected "inline" inlined
-  ready <- context "columns" (verifyModule PhPostDefunc noImports inlined)
+  ready <- context "columns" (verifyModule PhPostDefunc fuzzImports inlined)
   let split = columns ready
       baseline = fst (runArraysPassWithStats split)
   checkAt expected "no scalar rewrite" baseline
@@ -157,7 +156,7 @@ checkPipeline fp = do
   skipped <- observe "independent memory" (Just table) plain
   (loops, _) <- context "independent tails" (tailed table plain)
   looped <- observe "independent tails" (Just table) loops
-  scheduled <- context "schedule" (execute (ScheduleSource defaultPipelineOptions targetAppleM6 noImports src))
+  scheduled <- context "schedule" (execute (ScheduleSource defaultPipelineOptions targetAppleM6 fuzzImports src))
   let arrays = arrayModule scheduled
   checkAt expected "schedule" arrays
   (rewritten, _) <- context "scalar" (simplified targetAppleM6 arrays)
@@ -301,4 +300,4 @@ mutations =
   where
     source, lowered : UIRModule -> Bool
     source = isRight . admitted
-    lowered = isRight . verifyModule PhPostArrays noImports
+    lowered = isRight . verifyModule PhPostArrays fuzzImports

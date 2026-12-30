@@ -1,0 +1,6 @@
+name	stdin	stdout	stderr	ending
+empty	\n		prog: fatal: Prog.idr:8:11: head of an empty string\n	crashed head_of_empty_string
+four-bytes	\xf0\x9f\x98\x80\n	'\\128512'\n		
+one	a\n	'a'\n		
+two	ab\n	'a'\n		
+two-bytes	\xce\xbbx\n	'\\955'\n		

@@ -1,0 +1,7 @@
+name	stdin	stdout
+1	1\n	(Nothing, Nothing)\n-3\n[-3]\n
+2	2\n	(Nothing, Nothing)\n-1\n[0, -1]\n
+3	3\n	(Nothing, Nothing)\n1\n[3, -1, -2]\n
+5	5\n	(Nothing, Nothing)\n5\n[9, -1, -2, -6, -11]\n
+8	8\n	(Nothing, Nothing)\n11\n[18, -1, -2, -6, -11, -22, -46, -91]\n
+9	9\n	(Nothing, Nothing)\n6\n[0, -1, -2, -6, -11, -22, -46, -91, -182]\n

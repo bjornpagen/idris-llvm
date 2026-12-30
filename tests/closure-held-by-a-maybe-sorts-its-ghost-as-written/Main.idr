@@ -1,3 +1,5 @@
+-- stdin: 4
+-- expect-stdout: 12\n
 module Main
 
 -- A closure over an erased binder (`{0 s : List Bool} -> ...`), held by a

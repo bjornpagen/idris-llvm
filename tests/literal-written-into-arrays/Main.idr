@@ -1,3 +1,5 @@
+-- stdin: 5\n
+-- expect-stdout: 99,5\n99,5\n
 module Main
 
 -- A literal written into an array, linear and mutable, then read back. A

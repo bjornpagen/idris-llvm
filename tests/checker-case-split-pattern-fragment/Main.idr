@@ -1,3 +1,4 @@
+-- expect-stdout: [[2, 3], []]\nJust 8\nNothing\n()\n3\n0\n
 module Main
 
 -- Case blocks that split a bound variable an unsolved metavariable made

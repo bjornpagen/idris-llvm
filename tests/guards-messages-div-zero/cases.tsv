@@ -1,0 +1,12 @@
+name	stdin	stdout	stderr	ending
+both-negative	-7\n-2\n	4\n		
+by-minus-one	10\n-1\n	-10\n		
+by-minus-two	7\n-2\n	-3\n		
+by-one	10\n1\n	10\n		
+by-zero	10\n0\n		prog: fatal: Prog.idr:8:16: division by zero\n	crashed division_by_zero
+least-by-minus-one	-9223372036854775808\n-1\n	-9223372036854775808\n		
+least-by-zero	-9223372036854775808\n0\n		prog: fatal: Prog.idr:8:16: division by zero\n	crashed division_by_zero
+negative-by-two	-7\n2\n	-4\n		
+negative-smaller	-10\n11\n	-1\n		
+smaller-than-divisor	10\n11\n	0\n		
+zero-by-zero	0\n0\n		prog: fatal: Prog.idr:8:16: division by zero\n	crashed division_by_zero

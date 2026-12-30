@@ -1,3 +1,5 @@
+-- stdin: A
+-- expect-stdout: 65\n
 module Main
 
 -- A family indexed by a type, matched at an instance whose index is

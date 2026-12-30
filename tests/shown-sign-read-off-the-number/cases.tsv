@@ -1,0 +1,6 @@
+name	stdin	stdout
+greatest	9223372036854775807\n	Just 9223372036854775807\n
+least	-9223372036854775808\n	Just (-9223372036854775808)\n
+negative	-7\n	Just (-7)\n
+positive	42\n	Just 42\n
+zero	0\n	Just 0\n

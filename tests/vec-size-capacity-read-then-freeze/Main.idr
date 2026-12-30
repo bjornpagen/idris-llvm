@@ -1,3 +1,5 @@
+-- stdin: ab\n
+-- expect-stdout: (3, 4)\n["ab-1", "ab-2", "ab-3"]\n
 module Main
 
 -- A growable linear vector read for its size and its capacity, which gives

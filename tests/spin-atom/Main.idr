@@ -1,3 +1,5 @@
+-- case: 0	0\n	7\n
+-- case: no-input		7\n
 module Main
 
 -- A loop that decides on a box goes round on one constructor and reads its

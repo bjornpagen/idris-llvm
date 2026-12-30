@@ -67,6 +67,39 @@ case_of holds-output/near 5 expected-stdout 21
 mkdir "$work/typo-header"
 printf '%s\n' '-- expect: cycle' '-- mesage: loop' 'module Main' 'main : IO ()' 'main = pure ()' > "$work/typo-header/Main.idr"
 
+inline_of() {
+  name=$1
+  mkdir -p "$work/$name"
+  shift
+  {
+    while [ "$#" -gt 0 ]; do
+      printf '%s\n' "$1"
+      shift
+    done
+    cat "$here/Main.idr"
+  } > "$work/$name/Main.idr"
+}
+inline_of inline-flat-holds '-- stdin: 5\n' '-- expect-stdout: 20\n'
+inline_of inline-flat-wrong '-- stdin: 4\n' '-- expect-stdout: 20\n'
+inline_of inline-cases-holds \
+  "$(printf -- '-- case: five\t5\\n\t20\\n')" \
+  "$(printf -- '-- case: seven\t7\\n\t14\\n\t\texited 7')"
+inline_of inline-cases-dup \
+  "$(printf -- '-- case: same\t5\\n\t20\\n')" \
+  "$(printf -- '-- case: same\t4\\n\t25\\n')"
+fixture tsv-holds
+printf 'name\tstdin\tstdout\tstderr\tending\nfive\t\\x35\\n\t20\\n\t\t\nseven\t7\\n\t14\\n\t\texited 7\ncrash\t0\\n\t\t%s\\n\tcrashed division_by_zero\n' "$fatal" > "$work/tsv-holds/cases.tsv"
+fixture tsv-bad-col
+printf 'name\tstdot\na\t20\\n\n' > "$work/tsv-bad-col/cases.tsv"
+fixture tsv-col-mismatch
+printf 'name\tstdin\tstdout\na\t5\\n\n' > "$work/tsv-col-mismatch/cases.tsv"
+fixture tsv-bad-hex
+printf 'name\tstdin\tstdout\na\t\\xZZ\\n\t20\\n\n' > "$work/tsv-bad-hex/cases.tsv"
+inline_of mixed-inline-tsv '-- expect-stdout: 20\n'
+printf 'name\tstdin\tstdout\na\t5\\n\t20\\n\n' > "$work/mixed-inline-tsv/cases.tsv"
+mkdir "$work/lost-tsv"
+printf 'name\tstdin\tstdout\na\t5\\n\t20\\n\n' > "$work/lost-tsv/cases.tsv"
+
 rc=0
 "${IDRIS_LLVM_TOOL:-$root/dev}" contracts --suite "$work" --checked --filter='*' -v > "$work/timed" || rc=$?
 sed -E "s/ \([0-9.]+s\)//g; s|$work/||" "$work/timed" | tee "$work/seen"

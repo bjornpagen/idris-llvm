@@ -1,3 +1,4 @@
+-- expect-stdout: (1, 2)\n(1, 2)\n
 module Main
 
 -- Definitions whose clauses leave a constructor's implicit argument to the

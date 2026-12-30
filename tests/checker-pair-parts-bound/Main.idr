@@ -1,3 +1,4 @@
+-- expect-stdout: injective\n
 module Main
 
 -- Pairs in a type whose parts are bound implicitly, as base's

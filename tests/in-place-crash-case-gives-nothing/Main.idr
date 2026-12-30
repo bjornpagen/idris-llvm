@@ -1,3 +1,5 @@
+-- case: 0	0	no list\n
+-- case: 3	3	12\n
 module Main
 
 import Prelude

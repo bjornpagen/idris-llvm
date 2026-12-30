@@ -8,21 +8,11 @@ use core::{ffi::{CStr, c_char}, ptr, slice};
 
 #[path = "../platform/cgroup_paths.rs"]
 mod paths;
+#[path = "../platform/sys.rs"]
+mod sys;
 use paths::{File, Group, Path};
+use sys::{errno, read_some};
 const PAGE: usize = libc::PATH_MAX as usize;
-
-fn errno() -> i32 {
-    unsafe { *libc::__errno_location() }
-}
-
-unsafe fn read_some(fd: i32, p: *mut u8, n: usize) -> Result<usize, i32> {
-    loop {
-        let got = unsafe { libc::read(fd, p.cast(), n) };
-        if got >= 0 { return Ok(got as usize); }
-        let error = errno();
-        if error != libc::EINTR { return Err(error); }
-    }
-}
 
 fn decimal(input: &[u8]) -> Option<u64> {
     let digits = input.strip_suffix(b"\n").unwrap_or(input);
@@ -34,8 +24,7 @@ fn decimal(input: &[u8]) -> Option<u64> {
 fn rate(path: &Path, unified: bool) -> Option<(u64, u64)> {
     let mut buf = [0; 48];
     let (budget, period) = if unified {
-        let row = path.read_item(b"/cpu.max", &mut buf)?;
-        let mut words = row.split(|&c| c == b' ');
+        let mut words = path.read_item(b"/cpu.max", &mut buf)?.split(|&c| c == b' ');
         (decimal(words.next()?)?, decimal(words.next()?)?)
     } else {
         (decimal(path.read_item(b"/cpu.cfs_quota_us", &mut buf)?)?,
@@ -64,26 +53,21 @@ pub(super) fn quota() -> (u64, u64) {
 fn contains(mask: &[u64], cpu: u32) -> bool {
     mask.get(cpu as usize / 64).is_some_and(|bits| bits & (1 << (cpu % 64)) != 0)
 }
-
 fn include(mask: &mut [u64], cpu: u32) {
     if let Some(bits) = mask.get_mut(cpu as usize / 64) { *bits |= 1 << (cpu % 64); }
 }
-
 fn first(mask: &[u64], preferred: u32) -> Option<u32> {
     if contains(mask, preferred) { return Some(preferred); }
     mask.iter().enumerate().find_map(|(i, &w)| (w != 0).then(|| i as u32 * 64 + w.trailing_zeros()))
 }
-
 fn remove(mask: &mut [u64], used: &[u64]) {
     for (word, taken) in mask.iter_mut().zip(used) { *word &= !taken; }
 }
 
 fn read_list(fd: libc::c_int, mask: &mut [u64]) -> bool {
-    let mut bytes = [0u8; 64];
-    let (mut start, mut value) = (None, None);
+    let (mut bytes, mut start, mut value) = ([0u8; 64], None, None);
     loop {
-        let Ok(n) = (unsafe { read_some(fd, bytes.as_mut_ptr(), bytes.len()) }) else { return false };
-        if n == 0 { return false; }
+        let Ok(n @ 1..) = (unsafe { read_some(fd, bytes.as_mut_ptr(), bytes.len()) }) else { return false };
         for &ch in &bytes[..n] {
             if ch.is_ascii_digit() {
                 let cpu = value.unwrap_or(0) * 10 + usize::from(ch - b'0');
@@ -115,8 +99,7 @@ fn name(cpu: u32, field: &CStr, index: u32) -> Option<Name> {
 }
 
 fn open_sysfs(cpu: u32, field: &CStr, index: u32) -> Option<File> {
-    let path = name(cpu, field, index)?;
-    let fd = unsafe { libc::open(path.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    let fd = unsafe { libc::open(name(cpu, field, index)?.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
     (fd >= 0).then_some(File(fd))
 }
 
@@ -126,48 +109,39 @@ fn list(cpu: u32, field: &CStr, index: u32, mask: &mut [u64]) -> bool {
     read_list(file.0, mask) && contains(mask, cpu)
 }
 
-fn core_cpus(cpu: u32, mask: &mut [u64]) -> bool {
-    list(cpu, c"/sys/devices/system/cpu/cpu%u/topology/core_cpus_list", 0, mask)
-        || list(cpu, c"/sys/devices/system/cpu/cpu%u/topology/thread_siblings_list", 0, mask)
-}
-
 fn indices(cpu: u32, path: &CStr, prefix: &[u8], mut visit: impl FnMut(u32)) {
     let Some(path) = name(cpu, path, 0) else { return };
     let dir = unsafe { libc::opendir(path.as_ptr().cast::<c_char>()) };
     if dir.is_null() { return; }
     while let Some(entry) = unsafe { libc::readdir(dir).as_ref() } {
         let key = unsafe { CStr::from_ptr(entry.d_name.as_ptr()) }.to_bytes();
-        if let Some(n) = key.strip_prefix(prefix).and_then(decimal).and_then(|n| u32::try_from(n).ok()) {
-            visit(n);
-        }
+        if let Some(n) = key.strip_prefix(prefix).and_then(decimal).and_then(|n| u32::try_from(n).ok()) { visit(n); }
     }
     unsafe { libc::closedir(dir) };
 }
 
-enum Level { Package, Node, Cache }
-
-fn group(cpu: u32, level: Level, parent: &[u64], mask: &mut [u64]) {
+fn group(cpu: u32, level: usize, parent: &[u64], mask: &mut [u64]) {
     let known = match level {
-        Level::Package => {
-            list(cpu, c"/sys/devices/system/cpu/cpu%u/topology/package_cpus_list", 0, mask)
-                || list(cpu, c"/sys/devices/system/cpu/cpu%u/topology/core_siblings_list", 0, mask)
-        }
-        Level::Node => {
+        0 => list(cpu, c"/sys/devices/system/cpu/cpu%u/topology/package_cpus_list", 0, mask)
+            || list(cpu, c"/sys/devices/system/cpu/cpu%u/topology/core_siblings_list", 0, mask),
+        1 => {
             let mut found = false;
             indices(cpu, c"/sys/devices/system/cpu/cpu%u", b"node", |i| {
                 if !found { found = list(cpu, c"/sys/devices/system/cpu/cpu%u/node%u/cpulist", i, mask); }
             });
             found
         }
-        Level::Cache => {
+        _ => {
             let mut best = None;
             indices(cpu, c"/sys/devices/system/cpu/cpu%u/cache", b"index", |i| {
                 let mut buf = [0; 24];
-                let depth = open_sysfs(cpu, c"/sys/devices/system/cpu/cpu%u/cache/index%u/level", i)
-                    .and_then(|f| decimal(f.small(&mut buf)?.strip_suffix(b"\n")?));
-                let kind = open_sysfs(cpu, c"/sys/devices/system/cpu/cpu%u/cache/index%u/type", i);
-                if let (Some(d), Some(f)) = (depth, kind)
-                    && matches!(f.small(&mut buf).and_then(|b| b.strip_suffix(b"\n")), Some(b"Unified" | b"Data"))
+                if let Some(d) = open_sysfs(cpu, c"/sys/devices/system/cpu/cpu%u/cache/index%u/level", i)
+                    .and_then(|f| decimal(f.small(&mut buf)?.strip_suffix(b"\n")?))
+                    && matches!(
+                        open_sysfs(cpu, c"/sys/devices/system/cpu/cpu%u/cache/index%u/type", i)
+                            .and_then(|f| f.small(&mut buf)?.strip_suffix(b"\n")),
+                        Some(b"Unified" | b"Data")
+                    )
                 {
                     best = best.max(Some((d, i)));
                 }
@@ -175,9 +149,7 @@ fn group(cpu: u32, level: Level, parent: &[u64], mask: &mut [u64]) {
             best.is_some_and(|(_, i)| list(cpu, c"/sys/devices/system/cpu/cpu%u/cache/index%u/shared_cpu_list", i, mask))
         }
     };
-    for (w, allowed) in mask.iter_mut().zip(parent) {
-        *w = if known { *w & allowed } else { *allowed };
-    }
+    for (w, allowed) in mask.iter_mut().zip(parent) { *w = if known { *w & allowed } else { *allowed }; }
 }
 
 fn representatives(pending: &mut [u64], seen: &mut [u64], reps: &mut [u64], current: u32) -> bool {
@@ -186,39 +158,56 @@ fn representatives(pending: &mut [u64], seen: &mut [u64], reps: &mut [u64], curr
         while candidates != 0 {
             let cpu = i as u32 * 64 + candidates.trailing_zeros();
             candidates &= candidates - 1;
-            if core_cpus(cpu, seen) {
-                let chosen = if contains(pending, current) && contains(seen, current) { current } else { cpu };
-                include(reps, chosen);
+            if list(cpu, c"/sys/devices/system/cpu/cpu%u/topology/core_cpus_list", 0, seen)
+                || list(cpu, c"/sys/devices/system/cpu/cpu%u/topology/thread_siblings_list", 0, seen)
+            {
+                include(reps, if contains(pending, current) && contains(seen, current) { current } else { cpu });
                 remove(pending, seen);
                 candidates &= pending[i];
             }
         }
     }
     let mut verified = true;
-    for (output, extra) in reps.iter_mut().zip(pending) {
-        verified &= *extra == 0;
-        *output |= *extra;
-    }
+    for (output, extra) in reps.iter_mut().zip(pending) { verified &= *extra == 0; *output |= *extra; }
     verified
 }
 
 struct Place { cpu: u32, locality: Locality }
 
-pub(super) struct Placement {
-    original: Option<Mapping>,
-    plan: Mapping,
-    bytes: usize,
-    count: u32,
-    known: bool,
+fn partition(
+    level: usize, parent: &mut [u64], scratch: &mut [&mut [u64]],
+    current: u32, count: u32, places: *mut Place, next: &mut u32,
+) -> Option<()> {
+    if level == 3 {
+        while let Some(cpu) = first(parent, current) {
+            *parent.get_mut(cpu as usize / 64)? &= !(1 << (cpu % 64));
+            if *next == count { return None; }
+            unsafe { places.add(*next as usize).write(Place { cpu, locality: Locality::floating(count) }) };
+            *next += 1;
+        }
+        return Some(());
+    }
+    let (sub, rest) = scratch.split_first_mut()?;
+    while let Some(cpu) = first(parent, current) {
+        group(cpu, level, parent, sub);
+        remove(parent, sub);
+        let start = *next;
+        partition(level + 1, sub, rest, current, count, places, next)?;
+        for i in start..*next {
+            let loc = unsafe { &mut (*places.add(i as usize)).locality };
+            *match level { 0 => &mut loc.package, 1 => &mut loc.node, _ => &mut loc.cache } = start..*next;
+        }
+    }
+    Some(())
 }
+
+pub(super) struct Placement { original: Option<Mapping>, plan: Mapping, bytes: usize, pub(super) count: u32, pub(super) known: bool }
 
 fn affinity() -> Option<Mapping> {
     let mut bytes = size_of::<libc::cpu_set_t>();
     while bytes <= (u32::MAX as usize + 1) / 8 {
         let map = Mapping::new(2 * bytes)?;
-        if unsafe { libc::sched_getaffinity(0, bytes, map.base.as_ptr().cast()) } == 0 {
-            return Some(map);
-        }
+        if unsafe { libc::sched_getaffinity(0, bytes, map.base.as_ptr().cast()) } == 0 { return Some(map); }
         if errno() != libc::EINVAL { break; }
         bytes *= 2;
     }
@@ -243,35 +232,10 @@ impl Placement {
         let plan = Mapping::new(bytes + count as usize * size_of::<Place>())?;
         let places = unsafe { plan.base.as_ptr().add(bytes).cast::<Place>() };
         let mut next = 0u32;
-        while let Some(cpu) = first(reps, current) {
-            group(cpu, Level::Package, reps, package);
-            remove(reps, package);
-            let socket_start = next;
-            while let Some(cpu) = first(package, current) {
-                group(cpu, Level::Node, package, node);
-                remove(package, node);
-                let node_start = next;
-                while let Some(cpu) = first(node, current) {
-                    group(cpu, Level::Cache, node, cache);
-                    remove(node, cache);
-                    let cache_start = next;
-                    while let Some(cpu) = first(cache, current) {
-                        *cache.get_mut(cpu as usize / 64)? &= !(1 << (cpu % 64));
-                        if next == count { return None; }
-                        unsafe { places.add(next as usize).write(Place { cpu, locality: Locality::floating(count) }) };
-                        next += 1;
-                    }
-                    for i in cache_start..next { unsafe { (*places.add(i as usize)).locality.cache = cache_start..next; } }
-                }
-                for i in node_start..next { unsafe { (*places.add(i as usize)).locality.node = node_start..next; } }
-            }
-            for i in socket_start..next { unsafe { (*places.add(i as usize)).locality.package = socket_start..next; } }
-        }
+        partition(0, reps, &mut [package, node, cache], current, count, places, &mut next)?;
         (next == count).then_some(Self { original: Some(original), plan, bytes, count, known: verified })
     }
 
-    pub(super) fn len(&self) -> u32 { self.count }
-    pub(super) fn verified(&self) -> bool { self.known }
     pub(super) fn cpu(&self, i: u32) -> u32 { self.place(i).cpu }
 
     fn place(&self, i: u32) -> &Place {
@@ -286,16 +250,11 @@ impl Placement {
     }
 
     fn mask(&mut self, i: u32) -> *const libc::cpu_set_t {
-        let cpu = self.place(i).cpu;
-        let bits = unsafe { slice::from_raw_parts_mut(self.plan.base.as_ptr().cast(), self.bytes / 8) };
-        bits.fill(0);
-        include(bits, cpu);
-        bits.as_ptr().cast()
+        single_mask(self.plan.base.as_ptr(), self.bytes, self.place(i).cpu)
     }
 
     pub(super) fn bind(&mut self, i: u32, attr: *mut libc::pthread_attr_t) -> Result<(), i32> {
-        let status = unsafe { libc::pthread_attr_setaffinity_np(attr, self.bytes, self.mask(i)) };
-        if status == 0 { Ok(()) } else { Err(status) }
+        match unsafe { libc::pthread_attr_setaffinity_np(attr, self.bytes, self.mask(i)) } { 0 => Ok(()), s => Err(s) }
     }
 
     pub(super) fn lease(&mut self) -> Result<Lease, i32> {
@@ -307,10 +266,14 @@ impl Placement {
     }
 }
 
-pub(super) struct Lease {
-    thread: libc::pthread_t,
-    saved: Mapping,
+fn single_mask(base: *mut u8, bytes: usize, cpu: u32) -> *const libc::cpu_set_t {
+    let bits = unsafe { slice::from_raw_parts_mut(base.cast(), bytes / 8) };
+    bits.fill(0);
+    include(bits, cpu);
+    bits.as_ptr().cast()
 }
+
+pub(super) struct Lease { thread: libc::pthread_t, saved: Mapping }
 
 impl Lease {
     pub(super) fn place(&self, inherited: bool) -> i32 {
@@ -322,15 +285,10 @@ impl Lease {
 
     pub(super) fn attach(&self, cpu: u32) -> bool {
         let Some(mask) = Mapping::new(self.saved.bytes / 2) else { return false };
-        let bits = unsafe { slice::from_raw_parts_mut(mask.base.as_ptr().cast(), mask.bytes / 8) };
-        include(bits, cpu);
-        unsafe { libc::sched_setaffinity(0, mask.bytes, bits.as_ptr().cast()) == 0 }
+        unsafe { libc::sched_setaffinity(0, mask.bytes, single_mask(mask.base.as_ptr(), mask.bytes, cpu)) == 0 }
     }
 }
 
 impl Drop for Lease {
-    fn drop(&mut self) {
-        let status = self.place(true);
-        require(status == 0 || status == libc::EINVAL);
-    }
+    fn drop(&mut self) { let s = self.place(true); require(s == 0 || s == libc::EINVAL); }
 }

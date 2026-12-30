@@ -12,7 +12,6 @@ import UOp.Op
 import UOp.Pass
 import public UOp.Pass.Carrier
 import UOp.Pass.StaticPromote
-import UOp.Typed
 import UOp.Types
 
 %hide Prelude.(>>)

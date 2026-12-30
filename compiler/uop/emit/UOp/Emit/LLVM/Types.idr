@@ -7,7 +7,6 @@ module UOp.Emit.LLVM.Types
 import Control.Monad.Identity
 
 import Array
-import Front
 import Data.Bits
 import Data.Buffer
 import Data.DPair
@@ -29,7 +28,7 @@ import public UOp.Emit.Stack
 import UOp.Op
 import UOp.ExtSym
 import UOp.TargetProofs
-import UOp.Typed
+import UOp.Literal
 import UOp.Types
 import UOp.Pass.FrameCycles
 import UOp.Pass.Layout
@@ -226,20 +225,21 @@ buildPhysSumTable tbl order = runST (\s => do
         readLT = translateLlvmTyM onSum
         readLTList = translateLlvmTyListM onSum
     eLt <- case si.repr of
-      SLZeroWord                   => pure (Right lI8)
-      SLPureEnum nc                => pure (Right (LInt (enumBits nc)))
-      SLNullPtrOption _ _ _ pty    => pure (Right (if nullOptionIsInt64 pty then lI64 else lPtr))
-      SLScalarNiche _ _ _ _ nw _   => pure (Right (LInt (widthBits nw)))
-      SLScalarEither _ _ _ _ _ w _ => pure (Right (LInt (widthBits w)))
-      SLBitPacked _ w _            => pure (Right (LInt (widthBits w)))
-      SLInlineProd slots _         => map (map (LStruct False)) (readLTList (map snd slots))
-      SLInlineOption _ _ slots _   => map (map (LStruct False . (lI8 ::))) (readLTList (map snd slots))
-      SLInlineEither t0 _ _ _ _    => map (map (\et => LStruct False [lI8, et])) (readLT t0)
-      _                            => pure (Right lPtr)
+      Zero                              => pure (Right lI8)
+      ScalarBits w _                    => pure (Right (LInt (widthBits w)))
+      NullablePtr _ _ (PPDirect _ _ ty) => pure (Right (if nullOptionIsInt64 ty then lI64 else lPtr))
+      InlineUnion UTNone [(_, ty)] _    => readLT ty
+      InlineUnion UTNone slots _        => map (map (LStruct False)) (readLTList (map snd slots))
+      InlineUnion (UTOption _ _) ss _   => map (map (LStruct False . (lI8 ::))) (readLTList (map snd ss))
+      InlineUnion (UTEither True) ((_, t0) :: _) _ => map (map (\et => LStruct False [lI8, et])) (readLT t0)
+      InlineUnion (UTEither False) [(_, t0), (_, t1)] _ => do
+        Right lt0 <- readLT t0 | Left e => pure (Left e)
+        map (map (\lt1 => LStruct False [lI8, lt0, lt1])) (readLT t1)
+      _                                 => pure (Right lPtr)
     case eLt of
       Left e   => pure (Left e)
       Right lt => case si.repr of
-        SLNullPtrOption _ _ _ (TSum inner) => case slotOfSum tbl inner of
+        NullablePtr _ _ (PPDirect _ _ (TSum inner)) => case slotOfSum tbl inner of
           Just sl => do
             (_, innerPf) <- readSlot sl
             pure (Right (lt, MkPtrPhysicalFacts False innerPf.align 0))
@@ -279,7 +279,7 @@ nullPtr = mkConst lPtr "null"
 
 public export
 nullOptionVal : Ty -> LlvmVal
-nullOptionVal pty = if nullOptionIsInt64 pty then mkConstInt 64 0 else nullPtr
+nullOptionVal pty = if nullOptionIsInt64 pty then mkConstInt 64 bigNullSentinel else nullPtr
 
 public export
 zeroVal : LlvmTy -> LlvmVal
@@ -420,9 +420,11 @@ showAbiExt (ExtSRet t) = "sret(" ++ showLlvmTy t ++ ")"
 
 public export
 rustExtToAbi : RustExtension -> AbiExt
-rustExtToAbi RustPlain   = ExtNone
-rustExtToAbi RustZeroExt = ExtZExt
-rustExtToAbi RustSignExt = ExtSExt
+rustExtToAbi RustPlain      = ExtNone
+rustExtToAbi RustZeroExt    = ExtZExt
+rustExtToAbi RustSignExt    = ExtSExt
+rustExtToAbi RustRawSlice   = ExtNone
+rustExtToAbi RustBufferCell = ExtNone
 
 public export
 record AbiSlot where
@@ -572,31 +574,19 @@ targetBaseFnAttrs opts =
 ||| the exact sealed `UIRModule` whose `fns` contains `fg`.
 ||| Drives body parameters, return attributes, calling convention, linkage,
 ||| cross-CGU declarations, worker call checks, and Wasm wrappers.
-export
-data FnEmitSig : (0 m : UIRModule) -> Type where
-  Resolved : {0 m : UIRModule} -> (fg : FnGraph) -> (0 inMod : Elem fg m.fns) ->
-             String -> CallConv -> RetAbi -> List FnParamSpec ->
-             FnOptTier -> Bool -> LocalFnAttrs -> FnLinkage -> FnEmitSig m
-
-namespace FnEmitSig
-  export (.graph) : FnEmitSig m -> FnGraph
-  (.graph) (Resolved v _ _ _ _ _ _ _ _ _) = v
-  export (.globalRef) : FnEmitSig m -> String
-  (.globalRef) (Resolved _ _ v _ _ _ _ _ _ _) = v
-  export (.cc) : FnEmitSig m -> CallConv
-  (.cc) (Resolved _ _ _ v _ _ _ _ _ _) = v
-  export (.ret) : FnEmitSig m -> RetAbi
-  (.ret) (Resolved _ _ _ _ v _ _ _ _ _) = v
-  export (.params) : FnEmitSig m -> List FnParamSpec
-  (.params) (Resolved _ _ _ _ _ v _ _ _ _) = v
-  export (.optTier) : FnEmitSig m -> FnOptTier
-  (.optTier) (Resolved _ _ _ _ _ _ v _ _ _) = v
-  export (.noInline) : FnEmitSig m -> Bool
-  (.noInline) (Resolved _ _ _ _ _ _ _ v _ _) = v
-  export (.localAttrs) : FnEmitSig m -> LocalFnAttrs
-  (.localAttrs) (Resolved _ _ _ _ _ _ _ _ v _) = v
-  export (.linkage) : FnEmitSig m -> FnLinkage
-  (.linkage) (Resolved _ _ _ _ _ _ _ _ _ v) = v
+public export
+record FnEmitSig (0 m : UIRModule) where
+  constructor Resolved
+  graph      : FnGraph
+  0 inMod    : Elem graph m.fns
+  globalRef  : String
+  cc         : CallConv
+  ret        : RetAbi
+  params     : List FnParamSpec
+  optTier    : FnOptTier
+  noInline   : Bool
+  localAttrs : LocalFnAttrs
+  linkage    : FnLinkage
 
 export (.retTy) : FnEmitSig m -> LlvmTy
 (.retTy) sig = sig.ret.ty
@@ -618,16 +608,10 @@ roleTier Overflow = (OptColdSize, True)
 roleTier Shadowed = (OptColdSize, False)
 roleTier Shared   = (OptSize, False)
 
-||| Whether `tp` requires `zeroext`/`signext` on small (`i1`/`i8`/`i16`) C-ABI integers.
-public export
-needsSmallIntExt : TargetProfile -> Bool
-needsSmallIntExt tp =
-  isX86Target tp.targetId || tp.isDarwin || hwBackend tp.hw == BackendWasm64 || isArm64Target tp.targetId
-
-||| Small-integer C-ABI extension for a source type on `tp`.
-||| Required on BOTH declarations and call sites across macOS arm64, Linux, and Wasm64.
+||| Small-integer C-ABI extension (`zeroext`/`signext`) for a source type on `tp`.
+||| Required on BOTH declarations and call sites across every supported target.
 cAbiExt : TargetProfile -> Ty -> AbiExt
-cAbiExt tp ty = if not (needsSmallIntExt tp) then ExtNone else case ty of
+cAbiExt _ ty = case ty of
   TBool             => ExtZExt
   TInt W8 Unsigned  => ExtZExt
   TInt W8 Signed    => ExtSExt

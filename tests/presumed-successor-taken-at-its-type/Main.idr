@@ -1,3 +1,6 @@
+-- case: one	1\n	2\n
+-- case: two	2\n	3\n
+-- case: zero	0\n	1\n
 module Main
 
 -- A bounded number rewritten by an unproved equation of bounds is

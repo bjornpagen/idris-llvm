@@ -14,7 +14,7 @@ modules
   = UOp.DisplayName, UOp.Codec
   , UOp.Schedule.Spec, UOp.Schedule.Apply
   , UOp.Eval.Store, UOp.Eval
-  , UOp.Pass.STTables, UOp.Pass.Rewrite.Pure
+  , UOp.Pass.STTables, UOp.Pass.Rewrite.Rules
   , UOp.Pass.OptNotes
   , UOp.Pass.Layout.Representation, UOp.Pass.Layout.Plan, UOp.Pass.Layout
   , UOp.Pass.Defunc.Graph, UOp.Pass.Defunc.Lift, UOp.Pass.Defunc.Collect, UOp.Pass.Defunc
@@ -27,12 +27,12 @@ modules
   , UOp.Pass
   , UOp.Pass.Sweep
   , UOp.Pass.Dce
-  , UOp.Pass.Rewrite.Body, UOp.Pass.Rewrite, UOp.Pass.StrWriter
+  , UOp.Pass.Rewrite.Engine, UOp.Pass.Rewrite, UOp.Pass.StrWriter
   , UOp.Pass.SoAUnbox.Types, UOp.Pass.SoAUnbox.Plan, UOp.Pass.SoAUnbox, UOp.Pass.ArraysFuse
   , UOp.Pass.StaticPromote, UOp.Pass.Borrow, UOp.Pass.Perceus.Live
   , UOp.Pass.Perceus
-  , UOp.Pass.ExpandReuse.Ledger, UOp.Pass.ExpandReuse, UOp.Pass.Tail.Loop
-  , UOp.Pass.Destination, UOp.Pass.Tail.Trmc, UOp.Pass.Tail, UOp.Pass.Fold.Plan, UOp.Pass.Counted
+  , UOp.Pass.ExpandReuse, UOp.Pass.Tail.Loop
+  , UOp.Pass.Destination, UOp.Pass.Tail.Trmc, UOp.Pass.Tail, UOp.Pass.Counted
   , UOp.Pass.FrameCycles, UOp.Pass.FrameCredits
   , UOp.Pass.DirectResult.Transfer, UOp.Pass.DirectResult
   , UOp.Pass.Pipeline

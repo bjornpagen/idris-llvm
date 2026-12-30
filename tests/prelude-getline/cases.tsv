@@ -1,0 +1,8 @@
+name	stdin	stdout
+cr-at-end	a\r	2:a\r\n1\n
+crlf-only	\r\n	0\n
+empty-line-first	\nabc\n	0\n
+given	hello\nwor\rld\r\ncr\r\r\n\xc3\xa9t\xe9\nlast	5:hello\n6:wor\rld\n3:cr\r\n3:\xc3\xa9t\xef\xbf\xbd\n4:last\n5\n
+no-final-newline	abc	3:abc\n1\n
+no-input		0\n
+two-lines	x\r\ny\n	1:x\n1:y\n2\n

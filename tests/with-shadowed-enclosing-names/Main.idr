@@ -1,3 +1,5 @@
+-- case: seven	7\n	15\n0\n15\n101\n15\n212\n19\n
+-- case: zero	0\n	1\n0\n1\n101\n1\n205\n12\n
 module Main
 
 -- A `where` helper whose `with` clause binds pattern names that shadow

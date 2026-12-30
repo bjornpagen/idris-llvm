@@ -1,3 +1,4 @@
+-- expect-stdout: 2\n[1, 2]\n[4]\n[1, 2, 3]\n[1]\n
 module Main
 
 import Prelude

@@ -85,8 +85,6 @@ getVarType elabMode rigc nest env fc x
                              do let ty = ndef.type
                                 let gty = GlueClosed env (getArgs tm) ty
                                 whenJust (checkVisibility defs fc ndef) throw
-                                logGlue "elab" 5 ("Type of " ++ show n') gty
-                                logTerm "elab" 5 ("Expands to") tm
                                 pure (tm, gty)
 
 export
@@ -179,8 +177,7 @@ checkValidPattern : {vars : Scope} ->
                     (Term vars, Glued vars) ->
                     Core (Term vars, Glued vars)
 checkValidPattern (InLHS _) rig env fc (tm, ty)
-    = do log "elab.app.lhs" 50 $ "Checking that " ++ show tm ++ " is a valid pattern"
-         case tm of
+    = do case tm of
               Bind _ _ (Lam {}) _ => registerDot rig env fc NotConstructor tm ty
               _ => pure (tm, ty)
 checkValidPattern _ _ _ _ res = pure res
@@ -302,8 +299,7 @@ settleArg : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} 
             ElabInfo -> Env Term vars -> FC -> (idx : Int) -> (metaval, argv : Term vars) ->
             Spine vars -> Core (Spine vars)
 settleArg elabinfo env fc idx metaval argv spine@(Applied tm gty pending)
-    = do logTerm "elab" 10 ("Solving " ++ show metaval ++ " with") argv
-         ok <- solveIfUndefined env metaval argv
+    = do ok <- solveIfUndefined env metaval argv
          let settled = case elabMode elabinfo of
                InType => Applied (checkedArg idx argv tm) gty pending
                _ => spine
@@ -425,12 +421,10 @@ parameters {vars : Scope}
                           nm <- genMVName x
                           metaty <- quoteType defs env aty
                           (idx, metaval) <- argVar (getFC arg) argRig env nm metaty
-                          logTerm "elab" 10 "...as" metaval
                           fnty <- applyScope defs sc (toClosure defaultOpts env metaval)
                           whole <- checkAppWith (App fc tm metaval) fnty expargs autoargs namedargs (case rest of { Known _ => Known True; _ => rest })
                           defs <- get Ctxt
                           aty' <- nf defs env metaty
-                          logNF "elab" 10 ("Now trying " ++ show nm) env aty'
 
                           -- On the LHS, checking an argument can't resolve its own type,
                           -- it must be resolved from elsewhere. Otherwise we might match
@@ -470,18 +464,10 @@ parameters {vars : Scope}
         checkLtoR : Glued vars -> Rest -> Core (Spine vars)
         checkLtoR argument rest
           = do defs <- get Ctxt
-               logNF "elab" 10 ("Full function type") env
-                        (NBind fc x (Pi fc argRig Explicit aty) sc)
-               logC "elab" 10
-                       (do ety <- maybe (pure Nothing)
-                                       (\t => pure (Just !(toFullNames !(getTerm t))))
-                                       expty
-                           pure ("Overall expected type: " ++ show ety))
                res <- check argRig ({ topLevel := False } elabinfo)
                                      nest env arg (Just argument)
                (argv, argt) <- checkValidPattern (elabMode elabinfo) argRig env fc res
 
-               logGlueNF "elab" 10 "Got arg type" env argt
                defs <- get Ctxt
                let fntm = App fc tm argv
                fnty <- applyScope defs sc (toClosure defaultOpts env argv)
@@ -548,9 +534,7 @@ parameters {vars : Scope}
     checkAppWith' tm ty (arg :: expargs) autoargs namedargs rest
         = -- Invent a function type, and hope that we'll know enough to solve it
           -- later when we unify with expty
-          do logNF "elab.with" 10 "Function type" env ty
-             logTerm "elab.with" 10 "Function " tm
-             argn <- genName (known KargTy)
+          do argn <- genName (known KargTy)
              retn <- genName (known KretTy)
              ulvl <- uniVar
              argTy <- metaVar fc erased env argn (TType fc ulvl)
@@ -562,8 +546,6 @@ parameters {vars : Scope}
              defs <- get Ctxt
              fnty <- nf defs env retTy -- (Bind fc argn (Let RigW argv argTy) retTy)
              let expfnty = gnf env (Bind fc argn (Pi fc top Explicit argTy) (weaken retTy))
-             logGlue "elab.with" 10 "Expected function type" expfnty
-             whenJust expty (logGlue "elab.with" 10 "Expected result type")
              res@(Applied body ty' pending) <- checkAppWith' fntm fnty expargs autoargs namedargs rest
              cres <- Check.convert fc elabinfo env (glueBack env ty) expfnty
              pure (Applied body ty' !(joinPostponed pending (constraints cres)))
@@ -754,19 +736,6 @@ checkApp rig elabinfo nest env fc (IVar fc' n) expargs autoargs namedargs exp
         (ntm, nty_in) <- getVarType elabinfo.elabMode rig nest env fc' n
         nty <- getNF nty_in
 
-        logC "elab" 10
-                (do defs <- get Ctxt
-                    fnty <- quote defs env nty
-                    exptyt <- maybe (pure Nothing)
-                                       (\t => do ety <- getTerm t
-                                                 etynf <- normaliseHoles defs env ety
-                                                 pure (Just !(toFullNames etynf)))
-                                       exp
-                    pure ("Checking application of " ++ show !(getFullName n) ++
-                          " (" ++ show n ++ ")" ++
-                          "\n\tFunction type " ++
-                          (show !(toFullNames fnty)) ++ "\n\tExpected app type "
-                                ++ show exptyt))
         app <- checkAppWith rig elabinfo nest env fc exp ntm nty expargs autoargs namedargs Unread
         (tm, ty) <- guardSpine rig env fc app
         result <- readLiteralAt (elabMode elabinfo) tm $

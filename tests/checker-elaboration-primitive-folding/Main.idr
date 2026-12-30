@@ -1,3 +1,4 @@
+-- expect-stdout: 0\ninf\n\xc3\xa9\n0\n42\n
 module Main
 
 -- The stock Idris folds a primitive applied to constants while it

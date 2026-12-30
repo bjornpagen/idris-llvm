@@ -24,7 +24,7 @@ packageName (Library name) = name
 packageName (Executable Compiler) = "idris-llvm-front"
 packageName (Executable Proofs) = "idris-llvm-uop"
 
-data Product = Configure | Runtime | MetalRunner | Seed (List String) (List Program)
+data Product = Configure | Rust2Idris | Runtime | MetalRunner | Seed (List String) (List Program)
              | InstallClients | ArchiveContracts | VerifyPrefix | SelfHost
 
 record Environment where
@@ -146,6 +146,7 @@ install cfg name = do
 
 execute : Environment -> Product -> IO ()
 execute cfg Configure = exec cfg ["sh","tools/verify-pins.sh","llvm","sysroot"]
+execute cfg Rust2Idris = ignore (Native.buildRust2Idris cfg.root cfg.timeout (exec cfg))
 execute cfg Runtime = Native.runtime cfg.root cfg.runtimeDir cfg.timeout (exec cfg)
 execute cfg MetalRunner = Native.metal cfg.root cfg.runtimeDir cfg.timeout (exec cfg)
 execute cfg (Seed roots programs) = do
@@ -183,19 +184,20 @@ execute cfg SelfHost = do
 
 plan : String -> Maybe (List Product)
 plan target =
-  let build = [Configure, Runtime, Seed clientRoots [Compiler], InstallClients] in
+  let build = [Configure, Rust2Idris, Runtime, Seed clientRoots [Compiler], InstallClients] in
   case target of
     "configure" => Just [Configure]
-    "runtime" => Just [Configure, Runtime]
-    "metal-run" => Just [Configure, Runtime, MetalRunner]
+    "rust2idris" => Just [Rust2Idris]
+    "runtime" => Just [Configure, Rust2Idris, Runtime]
+    "metal-run" => Just [Configure, Rust2Idris, Runtime, MetalRunner]
     "devices" => Just [Seed ["idris-array-device", "idris-ml-metal"] []]
     "compiler" => Just build
     "uop-check" => Just [Seed [] [Proofs]]
     "check-archive" => Just [ArchiveContracts]
     "verify-prefix" => Just [VerifyPrefix]
     "build" => Just build
-    "test" => Just [Configure,Runtime,Seed clientRoots [Compiler,Proofs],InstallClients]
-    "self" => Just [Configure, Runtime, Seed clientRoots [Compiler], SelfHost]
+    "test" => Just [Configure,Rust2Idris,Runtime,Seed clientRoots [Compiler,Proofs],InstallClients]
+    "self" => Just [Configure, Rust2Idris, Runtime, Seed clientRoots [Compiler], SelfHost]
     _ => Nothing
 
 export

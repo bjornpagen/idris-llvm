@@ -1,3 +1,4 @@
+-- expect-stdout: 9\n[-1, 0, 9223372036854775807, -9223372036854775808]\n
 module Main
 import Prelude
 

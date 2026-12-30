@@ -1,3 +1,5 @@
+-- case: 0	0	6\n0\n
+-- case: 4	4	6\n20\n
 module Main
 
 -- A function of a vector at any length, written point-free: its value is

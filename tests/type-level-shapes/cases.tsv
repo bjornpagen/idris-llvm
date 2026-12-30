@@ -1,0 +1,6 @@
+name	stdin	stdout
+0	0\n	succ 0 5\nzero z\ntwo 0 3\none o\nzero z\n10\n4\n0\n
+1	1\n	succ 1 5\nzero z\ntwo 1 3\none o\nzero z\n13\n4\n1\n
+1000	1000\n	succ 1000 5\nzero z\ntwo 1000 3\none o\nzero z\n3010\n4\n1000\n
+41	41\n	succ 41 5\nzero z\ntwo 41 3\none o\nzero z\n133\n4\n41\n
+no-input		succ 0 5\nzero z\ntwo 0 3\none o\nzero z\n10\n4\n0\n

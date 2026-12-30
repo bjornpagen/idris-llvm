@@ -1,0 +1,6 @@
+name	stdin	stdout
+0	0	"two" 1\n1 "two"\n1 "two"\n1 "two"\n
+1	1	"two" 1\n1 "two"\n1 "two"\n"two" 1\n
+8	8	"two" 1\n1 "two"\n1 "two"\n1 "two"\n
+minus-one	/	"two" 1\n1 "two"\n1 "two"\n1 "two"\n
+no-input		"two" 1\n1 "two"\n1 "two"\n"two" 1\n

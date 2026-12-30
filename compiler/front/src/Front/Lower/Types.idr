@@ -86,9 +86,12 @@ mutual
              VRefined _ _ _    => True
              VStaticCap _ caps => not (isNil caps)
              _                 => False
-  hasRuntimeArg lenv (Bind _ _ (Lam {}) sc)           = hasRuntimeArg (LCons VErased lenv) sc
-  hasRuntimeArg lenv (Bind _ _ (Let _ rig val _) sc)  = checkLet lenv rig val sc
-  hasRuntimeArg lenv (Bind _ _ (PLet _ rig val _) sc) = checkLet lenv rig val sc
+  hasRuntimeArg lenv (Bind _ _ (Lam {}) sc) = hasRuntimeArg (LCons VErased lenv) sc
+  hasRuntimeArg lenv (Bind _ _ b sc) = case letBinder b of
+    Just (_, rig, val, _) => do
+      False <- (if isErased rig then pure False else hasRuntimeArg lenv val) | True => pure True
+      hasRuntimeArg (LCons VErased lenv) sc
+    Nothing => pure False
   hasRuntimeArg lenv (As _ _ _ p)                     = hasRuntimeArg lenv p
   hasRuntimeArg lenv (TDelay _ _ _ a)                 = hasRuntimeArg lenv a
   hasRuntimeArg lenv (TForce _ _ t)                   = hasRuntimeArg lenv t
@@ -113,21 +116,16 @@ mutual
       checkCallArgs fn xs = lookupCtxtExact fn (!(get Ctxt)).gamma >>= maybe (anyM (hasRuntimeArg lenv) xs) (walkPiArgs xs . begin . (.type))
   hasRuntimeArg _ _ = pure False
 
-  checkLet : {auto c : Ref Ctxt Defs} -> LocalEnv vars -> RigCount -> Term vars -> Term (x :: vars) -> Core Bool
-  checkLet lenv rig val sc = do
-    False <- (if isErased rig then pure False else hasRuntimeArg lenv val) | True => pure True
-    hasRuntimeArg (LCons VErased lenv) sc
-
 export
 shapeRank : Term vs -> Maybe Nat
 shapeRank = go 0
   where
     go : Nat -> Term vs -> Maybe Nat
-    go acc tm = case unwindApp tm of
-      (Ref _ (DataCon _ _) dn, [_, xs, _]) => if classifyDataCon dn == Just DCSnoc then go (S acc) xs else Nothing
-      (Ref _ (DataCon _ _) dn, [xs, _])    => if classifyDataCon dn == Just DCSnoc then go (S acc) xs else Nothing
-      (Ref _ (DataCon _ _) dn, _)          => if classifyDataCon dn == Just DCLin then Just acc else Nothing
-      _                                    => Nothing
+    go acc tm = case snocTail tm of
+      Just xs => go (S acc) xs
+      Nothing => case unwindApp tm of
+        (Ref _ (DataCon _ _) dn, _) => toMaybe (classifyDataCon dn == Just DCLin) acc
+        _                           => Nothing
 
 ||| Replace each axis extent of a snoc-list array shape with a placeholder so
 ||| monomorphization depends on rank alone, not element extents.
@@ -155,24 +153,23 @@ isNonRecTypeAlias fullN = do
   True <- returnsType gdef.type | False => pure False
   not . elem fullN <$> traverse toFullNames (map fst (refersTo gdef))
 
-containsErased : Term vs -> Bool
-containsErased (Erased _ Placeholder) = True
-containsErased (Erased _ (Dotted t))  = containsErased t
-containsErased (App _ f a)            = containsErased f || containsErased a
-containsErased (TDelayed _ _ t)       = containsErased t
-containsErased (TDelay _ _ ty a)      = containsErased ty || containsErased a
-containsErased (TForce _ _ t)         = containsErased t
-containsErased (As _ _ _ p)           = containsErased p
-containsErased _                      = False
+hasErased : Bool -> Term vs -> Bool
+hasErased _    (Erased _ Placeholder)      = True
+hasErased inPi (Erased _ (Dotted t))       = hasErased inPi t
+hasErased inPi (App _ f a)                 = hasErased inPi f || hasErased inPi a
+hasErased inPi (TDelayed _ _ t)            = hasErased inPi t
+hasErased inPi (TDelay _ _ ty a)           = hasErased inPi ty || hasErased inPi a
+hasErased inPi (TForce _ _ t)              = hasErased inPi t
+hasErased inPi (As _ _ _ p)                = hasErased inPi p
+hasErased True (Bind _ _ (Pi _ _ _ d) s)   = hasErased True d || hasErased True s
+hasErased _    _                           = False
 
 ||| Whether a closed type holds a part a run does not know, a function type's
 ||| parts among it. One that holds none and does not compute is undefined, or
 ||| waits on a match its patterns do not decide.
 export
 holdsUnknown : Term vs -> Bool
-holdsUnknown (Bind _ _ (Pi _ _ _ d) s) = holdsUnknown d || holdsUnknown s
-holdsUnknown (App _ f a) = holdsUnknown f || holdsUnknown a
-holdsUnknown t = containsErased t
+holdsUnknown = hasErased True
 
 mentionsTType : Term vs -> Bool
 mentionsTType (TType _ _)            = True
@@ -189,7 +186,7 @@ returnsConcreteData rawTy = case !(normaliseHead rawTy) of
 
 isStuckDataCall : {auto c : Ref Ctxt Defs} -> Name -> Term vs -> Core Bool
 isStuckDataCall fullN tm = do
-  True <- pure (containsErased tm) | False => pure False
+  True <- pure (hasErased False tm) | False => pure False
   defs <- get Ctxt
   Just gd <- lookupCtxtExact fullN defs.gamma | Nothing => pure False
   returnsConcreteData gd.type

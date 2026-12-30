@@ -11,8 +11,8 @@ import Data.SortedMap as SM
 import UOp.Arena
 import UOp.Bits
 import UOp.Emit.GpuCommon
+import UOp.Literal
 import UOp.Op
-import UOp.Typed
 import UOp.Types
 import UOp.Value
 

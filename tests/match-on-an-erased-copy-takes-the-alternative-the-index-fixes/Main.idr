@@ -1,3 +1,5 @@
+-- stdin: 4
+-- expect-stdout: 5\n7\n11\n
 module Main
 
 -- A match on a constructor's runtime field (`Leveled k (InNormal t)`)

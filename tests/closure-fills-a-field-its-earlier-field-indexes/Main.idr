@@ -1,3 +1,6 @@
+-- case: blue	other\n	2\n
+-- case: green	g\n	1\n
+-- case: red	r\n	0\n
 module Main
 
 -- `complete`'s type is indexed by the record's earlier field `every`,

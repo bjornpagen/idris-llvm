@@ -1,3 +1,4 @@
+-- expect-stdout: yes\nno\n
 module Main
 
 -- A closure read out of a family's field, used where its caller's type

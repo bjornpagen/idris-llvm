@@ -184,31 +184,36 @@ roleArg s@(CaseArgs args depth) (Bind fc x (Lam lfc rig p dom) body) = do
   pure (Bind fc x (Lam lfc rig p' d') (weaken b'))
 roleArg _ _ = Nothing
 
+extractPositions : NatSet -> (Term vars -> Core (Maybe ClosedTerm)) -> List (Term vars) -> Core (List (Nat, ClosedTerm))
+extractPositions positions read args =
+  if NatSet.isEmpty positions then pure [] else go 0 args
+  where
+    go : Nat -> List (Term vars) -> Core (List (Nat, ClosedTerm))
+    go _ [] = pure []
+    go i (a :: as) = do
+      rest <- go (S i) as
+      if not (NatSet.elem i positions) then pure rest
+        else maybe rest (\v => (i, v) :: rest) <$> read a
+
 extractAt : {auto c : Ref Ctxt Defs} -> NatSet -> List (Nat, ClosedTerm) -> List (Term vars) ->
             Core (List (Nat, ClosedTerm))
-extractAt positions hoBinds args =
-  if NatSet.isEmpty positions then pure [] else go 0 positions args
+extractAt positions hoBinds = extractPositions positions read
   where
     normRef : FC -> NameType -> Name -> Core ClosedTerm
     normRef fc nt n = toFullNames n >>= normaliseHead . Ref fc nt
 
-    go : Nat -> NatSet -> List (Term vars) -> Core (List (Nat, ClosedTerm))
-    go _ _ [] = pure []
-    go i hoPos (a :: as) = do
-      rest <- go (S i) hoPos as
-      if not (NatSet.elem i hoPos) then pure rest
-        else case a of
-        Local _ _ k _ => pure (maybe rest (\v => (i, v) :: rest) (lookup k hoBinds))
-        Ref fc nt n   => (\v => (i, v) :: rest) <$> normRef fc nt n
-        Bind lfc lx (Lam bfc rig _ _) body =>
-          let mkLam = \b => Bind lfc lx (Lam bfc rig Explicit (Erased EmptyFC Placeholder)) b in
-          case body of
-            Local vfc nt 0 _ => pure ((i, mkLam (Local vfc nt 0 First)) :: rest)
-            _ => if not (NatSet.elem 0 (freeIndicesSet 0 body)) then pure ((i, mkLam (Erased EmptyFC Placeholder)) :: rest)
-                 else case body of
-                   App _ (Ref fc nt n) (Local _ _ 0 _) => (\v => (i, v) :: rest) <$> normRef fc nt n
-                   _ => pure (maybe rest (\cBody => (i, mkLam cBody) :: rest) (roleArg BinderOnly body))
-        _ => pure rest
+    read : Term vars -> Core (Maybe ClosedTerm)
+    read (Local _ _ k _) = pure (lookup k hoBinds)
+    read (Ref fc nt n)   = Just <$> normRef fc nt n
+    read (Bind lfc lx (Lam bfc rig _ _) body) =
+      let mkLam = \b => Bind lfc lx (Lam bfc rig Explicit (Erased EmptyFC Placeholder)) b in
+      case body of
+        Local vfc nt 0 _ => pure (Just (mkLam (Local vfc nt 0 First)))
+        _ => if not (NatSet.elem 0 (freeIndicesSet 0 body)) then pure (Just (mkLam (Erased EmptyFC Placeholder)))
+             else case body of
+               App _ (Ref fc nt n) (Local _ _ 0 _) => Just <$> normRef fc nt n
+               _ => pure (map mkLam (roleArg BinderOnly body))
+    read _ = pure Nothing
 
 public export
 extractHoInst : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
@@ -226,22 +231,16 @@ extractHoInstClosed : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState
                       Name -> List ClosedTerm -> Core (List (Nat, ClosedTerm))
 extractHoInstClosed fullN args = do
   hoPos <- hoParamPositions fullN !(family fullN)
-  if NatSet.isEmpty hoPos then pure [] else go 0 hoPos args
+  extractPositions hoPos normHo args
   where
-    normHo : ClosedTerm -> Core ClosedTerm
+    normHo : ClosedTerm -> Core (Maybe ClosedTerm)
     normHo a = do
       v <- normaliseHead a
       case getFnArgs v of
         (Ref _ Func fn, [_, _, _, f, g]) => do
           fnFull <- toFullNames fn
-          pure (if isBasicsCompose fnFull then mkComposeLam EmptyFC f g else v)
-        _ => pure v
-
-    go : Nat -> NatSet -> List ClosedTerm -> Core (List (Nat, ClosedTerm))
-    go _ _ [] = pure []
-    go i hoPos (a :: as) = do
-      rest <- go (S i) hoPos as
-      if NatSet.elem i hoPos then (\v => (i, v) :: rest) <$> normHo a else pure rest
+          pure (Just (if isBasicsCompose fnFull then mkComposeLam EmptyFC f g else v))
+        _ => pure (Just v)
 
 data RelBatch : Type where
 
@@ -569,9 +568,18 @@ mutual
   -- function observes its argument whole, even across that phantom layer.
   carries : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> {auto rb : Ref RelBatch Dependencies} ->
             Bool -> List (Nat, ClosedTerm) -> Nat -> Term vs -> Core Bool
-  carries observing _ i (Local _ _ j _) = pure (not observing && i == j)
   carries observing hb i tm =
     if not (NatSet.elem i (freeIndicesSet 0 tm)) then pure False else carriesGo observing hb i tm
+
+  transportRoles : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
+                   {auto rb : Ref RelBatch Dependencies} ->
+                   Name -> Nat -> List (Nat, ClosedTerm) -> Core (Maybe (NatSet, NatSet))
+  transportRoles n arity heads = do
+    Just full <- transportFamily n arity | Nothing => pure Nothing
+    fam <- family full
+    stored <- discoverRelPos (Left False) full fam heads
+    observed <- discoverRelPos (Left True) full fam heads
+    pure (Just (stored, observed))
 
   carriesGo : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> {auto rb : Ref RelBatch Dependencies} ->
               Bool -> List (Nat, ClosedTerm) -> Nat -> Term vs -> Core Bool
@@ -583,13 +591,11 @@ mutual
     False <- pure (case h of Local _ _ j _ => i == j; _ => False) | True => pure True
     Just head <- pure (transportHead hb h) | _ => pure True
     let (Ref _ (TyCon _) n, captured) = getFnArgs head | _ => pure True
-    let start = length captured
+        start = length captured
         arity = start + length args
-    Just full <- transportFamily n arity | Nothing => pure True
-    let slots = zip [start .. arity] args
+        slots = zip [start .. arity] args
         heads = mapMaybe (\(k, a) => map (k,) (transportHead hb a)) slots
-    stored <- discoverRelPos (Left False) full !(family full) heads
-    observed <- discoverRelPos (Left True) full !(family full) heads
+    Just (stored, observed) <- transportRoles n arity heads | Nothing => pure True
     anyM (\(k, a) => if NatSet.elem k observed then pure (NatSet.elem i (freeIndicesSet 0 a))
                      else if NatSet.elem k stored then carries observing hb i a else pure False) slots
 
@@ -657,19 +663,11 @@ mutual
   scanTermWritten acc (TDelay _ _ ty x) = scanTermWritten (scanTermWritten acc ty) x
   scanTermWritten acc (TForce _ _ t) = scanTermWritten acc t
   scanTermWritten acc (Erased _ (Dotted t)) = scanTermWritten acc t
-  scanTermWritten acc (Bind _ _ b sc) = scanTermWritten (scanBinderWritten acc b) sc
-    where
-      scanPi : {0 ws : Scope} -> (Nat, List Name) -> PiInfo (Term ws) -> (Nat, List Name)
-      scanPi a (DefImplicit t) = scanTermWritten a t
-      scanPi a _ = a
-
-      scanBinderWritten : {0 ws : Scope} -> (Nat, List Name) -> Binder (Term ws) -> (Nat, List Name)
-      scanBinderWritten a (Pi _ _ p t)   = scanTermWritten (scanPi a p) t
-      scanBinderWritten a (Lam _ _ p t)  = scanTermWritten (scanPi a p) t
-      scanBinderWritten a (Let _ _ x t)  = scanTermWritten (scanTermWritten a x) t
-      scanBinderWritten a (PLet _ _ x t) = scanTermWritten (scanTermWritten a x) t
-      scanBinderWritten a (PVar _ _ p t) = scanTermWritten (scanPi a p) t
-      scanBinderWritten a (PVTy _ _ t)   = scanTermWritten a t
+  scanTermWritten acc (Bind _ _ b sc) =
+    let acc1 = case letBinder b of
+          Just (_, _, x, t) => scanTermWritten (scanTermWritten acc x) t
+          Nothing => scanTermWritten (case piInfo b of DefImplicit t => scanTermWritten acc t; _ => acc) (binderType b)
+    in scanTermWritten acc1 sc
   scanTermWritten acc _ = acc
 
   scanTreeWritten : {0 t : Scoped} -> {0 vs : Scope} -> Leaves t -> (Nat, List Name) -> CaseTree' t vs -> Core (Nat, List Name)
@@ -898,9 +896,9 @@ mutual
     in case b of
          Pi _ rig _ dom => if isErased rig then scK else checkPair domMode seen hb idx dom scK
          Lam _ _ _ dom  => checkPair domMode seen hb idx dom scK
-         Let _ _ v t    => checkPair domMode seen hb idx v (checkPair domMode seen hb idx t scK)
-         PLet _ _ v t   => checkPair domMode seen hb idx v (checkPair domMode seen hb idx t scK)
-         _              => pure False
+         _              => case letBinder b of
+           Just (_, _, v, t) => checkPair domMode seen hb idx v (checkPair domMode seen hb idx t scK)
+           Nothing           => pure False
   isRelevantInTypeWith mode seen hb idx (TDelayed _ _ inner)  = isRelevantInTypeWith (upgradeForTyCon mode) seen hb idx inner
   isRelevantInTypeWith mode seen hb idx (TDelay _ _ ty a)     = checkPair (upgradeForTyCon mode) seen hb idx ty (isRelevantInTypeWith (upgradeForTyCon mode) seen hb idx a)
   isRelevantInTypeWith mode seen hb idx (TForce _ _ inner)    = isRelevantInTypeWith mode seen hb idx inner
@@ -1167,11 +1165,8 @@ termsAgreeForTransport hb a b =
       fa <- toFullNames na
       fb <- toFullNames nb
       True <- pure (fa == fb && length as == length bs) | False => pure False
-      Just full <- transportFamily fa (length as) | Nothing => pure False
       heads <- collectHeads 0 as bs
-      fam <- family full
-      stored <- discoverRelPos (Left False) full fam heads
-      observed <- discoverRelPos (Left True) full fam heads
+      Just (stored, observed) <- transportRoles fa (length as) heads | Nothing => pure False
       checkSlots 0 stored observed as bs
     _ => pure False
   where
@@ -1298,7 +1293,7 @@ mutual
   readsTypeGo i tm = case tm of
     Bind _ _ (Pi {}) _ => pure False
     Bind _ _ b sc => if isErased (multiplicity b) then readsTypeGo (S i) sc else
-      anyM id [isRelevantInType i (binderType b), maybe (pure False) (readsTypeGo i) (letValue b), readsTypeGo (S i) sc]
+      anyM id [isRelevantInType i (binderType b), maybe (pure False) (\(_, _, v, _) => readsTypeGo i v) (letBinder b), readsTypeGo (S i) sc]
     TDelay _ _ ty a => anyM id [isRelevantInType i ty, readsTypeGo i a]
     TForce _ _ a => readsTypeGo i a
     As _ _ _ a => readsTypeGo i a
@@ -1310,11 +1305,6 @@ mutual
       (h, args) => anyM (readsTypeGo i) (h :: args)
     _ => pure False
     where
-      letValue : Binder (Term vars) -> Maybe (Term vars)
-      letValue (Let _ _ val _)  = Just val
-      letValue (PLet _ _ val _) = Just val
-      letValue _                = Nothing
-
       arguments : Name -> Nat -> List ArgSlot -> List (Term vars) -> Core Bool
       arguments _ _ _ [] = pure False
       arguments _ _ [] rest = anyM (readsTypeGo i) rest
@@ -1390,12 +1380,14 @@ mutual
       plainParamsCount : Nat -> ClosedTerm -> Core Nat
       plainParamsCount k ty = case !(normaliseHead ty) of
         Bind _ _ (Pi _ _ _ dom) sc => case getFn !(normaliseHead dom) of
-          Ref _ (TyCon _) _ => if NatSet.elem 0 (freeIndicesSet 0 sc) then pure (S k)
-                               else plainParamsCount (S k) (subst (Erased EmptyFC Placeholder) sc)
-          PrimVal _ _ => if NatSet.elem 0 (freeIndicesSet 0 sc) then pure (S k)
-                         else plainParamsCount (S k) (subst (Erased EmptyFC Placeholder) sc)
+          Ref _ (TyCon _) _ => step k sc
+          PrimVal _ _       => step k sc
           _ => pure k
         _ => pure k
+        where
+          step : Nat -> Term [x] -> Core Nat
+          step k sc = if NatSet.elem 0 (freeIndicesSet 0 sc) then pure (S k)
+                      else plainParamsCount (S k) (subst (Erased EmptyFC Placeholder) sc)
 
   -- Whether an argument may be a type that hides one, read off the arguments
   -- as they stand: a value of a data type is none, however large.

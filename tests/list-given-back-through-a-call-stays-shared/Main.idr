@@ -1,3 +1,5 @@
+-- case: 0	0\n	(0, 0)\n
+-- case: 3	3\n	(9, 3)\n
 module Main
 
 -- The near miss of a result that claims what its body proves: a recursion

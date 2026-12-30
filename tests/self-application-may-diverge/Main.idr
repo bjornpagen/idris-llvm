@@ -1,3 +1,5 @@
+-- stdin: 0
+-- expect-stdout: not taken\n
 module Main
 
 -- A type that is not strictly positive, D, whose one constructor holds a

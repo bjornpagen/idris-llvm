@@ -1,3 +1,5 @@
+-- case: differ	b	differ\ndiffer\n
+-- case: same	a	same\nsame\n
 module Main
 
 -- Equality decided at `Fin 18446744073709551616`, base's `DecEq (Fin n)`

@@ -780,8 +780,6 @@ newMetaLets : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState
               Bool -> Bool -> Core (Int, Term vars)
 newMetaLets fc rig env n ty def nocyc lets
     = do (idx, hty, tm) <- registerEntry HoleEntry (if lets then KeepLets else DropLets) nocyc fc rig env n ty def
-         log "unify.meta" 5 $ "Adding new meta " ++ show (n, fc, rig)
-         logTerm "unify.meta" 10 ("New meta type " ++ show n) hty
          pure (idx, tm)
 
 export
@@ -806,10 +804,6 @@ mkConstantCount fc env tm = go Z env tm
     go {vs = x :: _} n (b :: env) tm =
       go (S n) env (Bind fc x (Lam (binderLoc b) (multiplicity b) Explicit (binderType b)) tm)
 
-export
-mkConstant : {vars : _} -> FC -> Env Term vars -> Term vars -> ClosedTerm
-mkConstant fc env tm = fst (mkConstantCount fc env tm)
-
 -- Given a term and a type, add a new guarded constant to the global context
 -- by applying the term to the current environment.
 export
@@ -822,8 +816,6 @@ newConstant fc rig env tm ty constrs
          let (closedTm, amb) = mkConstantCount fc env tm
          let def = Guess closedTm amb (postponedIds constrs)
          (_, defty, res) <- registerEntry GuessEntry DropLets False fc rig env cn ty def
-         log "unify.constant" 5 $ "Adding new constant " ++ show (cn, fc, rig)
-         logTerm "unify.constant" 10 ("New constant type " ++ show cn) defty
          pure res
 
 -- Create a new search with the given name and return type,
@@ -834,8 +826,6 @@ newSearch : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} 
             Core (Int, Term vars)
 newSearch fc rig def env n ty
     = do (idx, hty, tm) <- registerEntry GuessEntry SearchLets False fc rig env n ty (BySearch rig def)
-         log "unify.search" 10 $ "Adding new search " ++ show fc ++ " " ++ show n
-         logTermNF "unify.search" 10 "New search type" Env.empty hty
          pure (idx, tm)
 
 -- Add a hole which stands for a delayed elaborator
@@ -845,7 +835,6 @@ newDelayed : {vars : _} -> {auto u : Ref UST UState} -> {auto c : Ref Ctxt Defs}
              Core (Int, Term vars)
 newDelayed fc rig env n ty
     = do (idx, _, tm) <- registerEntry HoleEntry DropLets False fc rig env n ty Delayed
-         log "unify.delay" 10 $ "Added delayed elaborator " ++ show (n, idx)
          pure (idx, tm)
 
 ||| The additional mutable references beside `UST` (`UState`) and `Ctxt`
@@ -1010,7 +999,6 @@ checkUserHolesAfter base now
     = do ust <- get UST
          defs <- get Ctxt
          let gs = toList (allGuesses (guesses ust))
-         log "unify.unsolved" 10 $ "Unsolved guesses " ++ show gs
          List.traverse_ (checkValid ust defs) gs
          let hs = toList (currentHoles ust)
          when (now && not (isNil hs)) $

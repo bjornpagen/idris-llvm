@@ -1,3 +1,5 @@
+-- stdin:
+-- expect-stdout: 6\n
 module Main
 
 -- A walk given, erased, a listing of 2^64 cells through an erased `let`,

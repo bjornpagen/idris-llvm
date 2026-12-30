@@ -1,3 +1,5 @@
+-- case: empty		0\n
+-- case: three	abc\n	3\n
 module Main
 
 -- A list of proofs built a cell a level, each cell's tail the self call's

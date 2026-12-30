@@ -1,3 +1,6 @@
+-- case: seven	7\n	70,71,72,73,74,75,76,77\n8\n\n0\n
+-- case: two	2\n	20,21,22\n3\n\n0\n
+-- case: zero	0\n	0\n1\n\n0\n
 module Main
 
 -- `seeded k n` is `range {len = n}` mapped, once at a length the input

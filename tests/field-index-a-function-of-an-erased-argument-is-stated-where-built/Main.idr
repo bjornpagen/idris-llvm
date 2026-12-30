@@ -1,3 +1,5 @@
+-- stdin: 4
+-- expect-stdout: 0\n0\n15\n3\n5\n8\n
 module Main
 
 -- A field's type names a function of its constructor's erased argument

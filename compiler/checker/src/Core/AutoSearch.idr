@@ -330,9 +330,7 @@ solveSubgoals fc defaults trying ispair track def top env head args
              top' <- if ispair then normaliseScope defs Env.empty gdef.type else pure top
              andThen (searchType fc (argRig arg) defaults trying track def False top' env
                                  !(normaliseScope defs env (argType arg))) $ \argdef =>
-               do logTermNF "auto" 5 "Solved arg" env argdef
-                  logTermNF "auto" 5 "Arg meta" env (metaApp arg)
-                  ok <- solveIfUndefined env (metaApp arg) argdef
+               do ok <- solveIfUndefined env (metaApp arg) argdef
                   if ok then pure (Found ())
                      else do vs <- unify inTerm fc env (metaApp arg) argdef
                              let Nothing = constraints vs | _ => cantSolve fc top
@@ -529,17 +527,12 @@ searchLocalVars fc rig defaults trying track def top env target
         findDirect : SnocList (Name, Closure vars, Closure vars) -> NF vars -> Core (Searched (Term vars))
         findDirect path ty
             = do when (clash ty target) $ cantSolve fc top
-                 logTermNF "auto" 10 "Trying" env prf
-                 logNF "auto" 10 "Type" env ty
-                 logNF "auto" 10 "For target" env target
                  (args, _) <- unifyCandidate fc rig top env target ty
                  if !(usableLocal !(get Ctxt) defaults env ty)
                     then do head <- part path
-                            logTermNF "auto" 10 "Local var candidate " env (apply fc head (map metaApp args))
                             solveSubgoals fc defaults trying False ({ via := ByLocal } track)
                                           def top (clearEnvType var loc env) head args
-                    else do logNF "auto" 10 "Can't use " env ty
-                            cantSolve fc top
+                    else cantSolve fc top
 
         findPos : SnocList (Name, Closure vars, Closure vars) -> NF vars -> Core (Searched (Term vars))
         findPos path ty@(NTCon _ pn _ [(_, xty), (_, yty)])
@@ -624,13 +617,11 @@ searchNames fc rigc defaults trying track defining topty env policy names target
     searchOne (n, ndef)
         = do defs <- get Ctxt
              nty <- nfClosed defs env ndef.type
-             logNF "auto" 10 ("Searching Name " ++ show n) env nty
              (args, appTy) <- unifyCandidate fc rigc topty env target nty
              ispair <- case appTy of
                             NTCon _ pn _ _ => isPairType pn
                             _ => pure False
              let head = Ref fc (getDefNameType ndef) n
-             logTermNF "auto" 10 "Candidate " env (apply fc head (map metaApp args))
              solveSubgoals fc defaults trying ispair ({ via := ByHint n } track) defining topty env head args
 
     -- Filter visibility, blocked hints, erased types, and read-only `mayUnify`
@@ -662,9 +653,6 @@ concreteDets _ _ _ _ _ _ [] = pure ()
 concreteDets {vars} defs fc env top pos dets ((_, arg) :: args)
     = do when (pos `elem` dets) $ do
            argnf <- evalClosure defs arg
-           logNF "auto.determining" 10
-             "Checking that the following argument is concrete"
-             env argnf
            concrete argnf TopDet
          concreteDets defs fc env top (1 + pos) dets args
   where
@@ -703,9 +691,6 @@ checkConcreteDetsWith defs fc defaults env top tyn dets args
                 checkSub !(evalClosure defs bty)
            _ =>
              do let active = if defaults then NatSet.empty else dets
-                logC "auto.determining" 10 $
-                  do pure $ "Determining arguments for " ++ show !(toFullNames tyn)
-                                ++ " " ++ show active
                 unless (NatSet.isEmpty active) $
                   concreteDets defs fc env top 0 active args
   where
@@ -746,20 +731,18 @@ searchType {vars} fc rigc defaults trying track def checkdets top env target
               case nty of
                    NTCon tfc tyn a args =>
                        if a == length args
-                          then do logNF "auto" 10 "Next target" env nty
-                                  andThen (visit defs tyn args) $ \track' =>
-                                    do (dets, u) <- lookupTCon defs fc tyn
-                                       -- Check determining arguments before scanning hints.
-                                       when checkdets $ checkConcreteDetsWith defs fc defaults env top tyn dets args
-                                       groups <- getSearchData defs defaults tyn u
-                                       if defaults && checkdets
-                                          then tryGroups track' Nothing nty groups
-                                          else tryUnifyUnambig
-                                                 (searchLocalVars fc rigc defaults trying' track' def top env nty)
-                                                 (tryGroups track' Nothing nty groups)
+                          then andThen (visit defs tyn args) $ \track' =>
+                                 do (dets, u) <- lookupTCon defs fc tyn
+                                    -- Check determining arguments before scanning hints.
+                                    when checkdets $ checkConcreteDetsWith defs fc defaults env top tyn dets args
+                                    groups <- getSearchData defs defaults tyn u
+                                    if defaults && checkdets
+                                       then tryGroups track' Nothing nty groups
+                                       else tryUnifyUnambig
+                                              (searchLocalVars fc rigc defaults trying' track' def top env nty)
+                                              (tryGroups track' Nothing nty groups)
                           else cantSolve fc top
-                   _ => do logNF "auto" 10 "Next target: " env nty
-                           searchLocalVars fc rigc defaults trying' track def top env nty
+                   _ => searchLocalVars fc rigc defaults trying' track def top env nty
   where
     visit : Defs -> Name -> List (FC, Closure vars) -> Core (Searched Track)
     visit defs tyn args
@@ -782,14 +765,9 @@ searchType {vars} fc rigc defaults trying track def checkdets top env target
     tryGroups track' Nothing nty [] = cantSolve fc top
     tryGroups track' earliest nty ((policy, g) :: gs)
         = tryUnifyUnambig'
-             (do logC "auto" 5
-                        (do gn <- traverse getFullName g
-                            pure ("Search: Trying " ++ show (length gn) ++
-                                           " names " ++ show gn))
-                 logNF "auto" 5 "For target" env nty
-                 tryUnifyUnambig {preferLeftError=True}
-                   (searchNames fc rigc False (target :: trying) track' def top env policy g nty)
-                   (searchNames fc rigc True (target :: trying) track' def top env policy g nty))
+             (tryUnifyUnambig {preferLeftError=True}
+                (searchNames fc rigc False (target :: trying) track' def top env policy g nty)
+                (searchNames fc rigc True (target :: trying) track' def top env policy g nty))
              (\failure => tryGroups track' (Just $ fromMaybe failure earliest) nty gs)
 
 -- Declared in Core.Unify as:
@@ -797,8 +775,5 @@ searchType {vars} fc rigc defaults trying track def checkdets top env target
 --          (defining : Name) -> (goal : ClosedTerm) -> Core (Searched ClosedTerm)
 Core.Unify.search fc rigc defaults def goal
     = do countWork { searches $= S }
-         logTermNF "auto" 3 "Initial target: " Env.empty goal
-         log "auto" 3 $ "Running search with defaults " ++ show defaults
          andThen (searchType fc rigc defaults [] (MkTrack 0 AtTop []) def True goal Env.empty goal) $ \tm =>
-           do logTermNF "auto" 3 "Result" Env.empty tm
-              pure (Found tm)
+           do pure (Found tm)

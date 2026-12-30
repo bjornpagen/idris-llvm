@@ -1,3 +1,7 @@
+-- case: 0	0\n	2\n
+-- case: 1	1\n	4\n
+-- case: 10	10\n	2048\n
+-- case: 61	61\n	4611686018427387904\n
 module Main
 import Prelude
 import Array

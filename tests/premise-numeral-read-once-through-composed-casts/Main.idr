@@ -1,3 +1,5 @@
+-- case: 1	1\n	1\n
+-- case: 1000000	1000000\n	1000000\n
 module Main
 
 -- A natural made a `Fin` of a bound the function leaves open, on a premise

@@ -1,3 +1,5 @@
+-- stdin: 5\n
+-- expect-stdout: 1\n99\n
 module Main
 
 -- An array a callee captures in the closure it returns, then updated by

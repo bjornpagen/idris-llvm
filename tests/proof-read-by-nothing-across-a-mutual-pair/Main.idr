@@ -1,3 +1,5 @@
+-- stdin:
+-- expect-stdout: 5\n
 module Main
 
 -- Two functions given, erased, the proof that one tag is in a list of

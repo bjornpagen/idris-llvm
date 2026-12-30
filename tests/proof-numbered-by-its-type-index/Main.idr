@@ -1,3 +1,5 @@
+-- stdin:
+-- expect-stdout: 9223372036854775805\n
 module Main
 
 -- A walk over at most 2^63 places, as the frontend's own walk is

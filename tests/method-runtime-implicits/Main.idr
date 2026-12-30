@@ -1,3 +1,4 @@
+-- expect-stdout: [100050000031, 111000000040, 1003007, 120020090001, 6004, 13]\n
 module Main
 
 -- A method whose leading arguments are runtime implicits, an auto-implicit

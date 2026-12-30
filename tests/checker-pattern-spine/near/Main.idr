@@ -1,3 +1,4 @@
+-- expect-stdout: 3\n
 module Main
 
 pick : {0 f : Nat -> Nat -> Nat} -> ((x, y, z : Nat) -> f x z = x) ->

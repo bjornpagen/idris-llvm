@@ -85,7 +85,7 @@ inline void value(idris_rt_big word, mpz_ptr out) {
     mpz_set_si(out, static_cast<long>(idris_rt_small_value(word)));
     return;
   }
-  const auto *cell = reinterpret_cast<const idris_rt_bignum *>(static_cast<uintptr_t>(word));
+  const auto *cell = idris_rt_big_ptr(word);
   int64_t s = cell->size;
   bool neg = s < 0;
   size_t count = static_cast<size_t>(neg ? 0 - static_cast<uint64_t>(s) : static_cast<uint64_t>(s));
@@ -97,7 +97,7 @@ inline void value(idris_rt_big word, mpz_ptr out) {
 inline bool canonical(idris_rt_big word) {
   if (idris_rt_word_is_small(word))
     return true;
-  auto addr = static_cast<uintptr_t>(word);
+  auto addr = reinterpret_cast<uintptr_t>(idris_rt_big_ptr(word));
   if (addr == 0 || addr % alignof(idris_rt_bignum) != 0) {
     prop::explain("large big word %#llx is null or misaligned", static_cast<unsigned long long>(addr));
     return false;
@@ -191,7 +191,7 @@ private:
     if (mpz_fits_slong_p(v)) {
       long sv = mpz_get_si(v);
       if (sv >= IDRIS_RT_SMALL_MIN && sv <= IDRIS_RT_SMALL_MAX) {
-        word_ = static_cast<idris_rt_big>((static_cast<uint64_t>(sv) << 1) | 1u);
+        word_ = static_cast<idris_rt_big>(static_cast<uint64_t>(sv) << 1);
         return;
       }
     }
@@ -202,13 +202,13 @@ private:
     if (count <= maxLimbs) {
       inline_.cell = hdr;
       mpz_export(inline_.limbs, &exported, -1, sizeof(uint64_t), 0, 0, v);
-      word_ = static_cast<idris_rt_big>(reinterpret_cast<uintptr_t>(&inline_.cell));
+      word_ = idris_rt_big_word(&inline_.cell);
     } else {
       static_assert(sizeof(idris_rt_bignum) == 2 * sizeof(uint64_t));
       dynamic_.resize(2 + count);
       memcpy(dynamic_.data(), &hdr, sizeof hdr);
       mpz_export(dynamic_.data() + 2, &exported, -1, sizeof(uint64_t), 0, 0, v);
-      word_ = static_cast<idris_rt_big>(reinterpret_cast<uintptr_t>(dynamic_.data()));
+      word_ = idris_rt_big_word(reinterpret_cast<const idris_rt_bignum *>(dynamic_.data()));
     }
   }
 
@@ -218,7 +218,7 @@ private:
     uint64_t limbs[maxLimbs];
   } inline_{};
   std::vector<uint64_t> dynamic_;
-  idris_rt_big word_ = 1;
+  idris_rt_big word_ = 0;
 };
 
 class Result {

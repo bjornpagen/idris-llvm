@@ -1,3 +1,5 @@
+-- stdin:
+-- expect-stdout: str:abc\nraw:9\nint:5\n[text:x,text:y]\n
 module Main
 
 -- Constructor return-type matching must reject primitive vs TyCon mismatches

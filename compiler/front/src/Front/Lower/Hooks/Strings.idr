@@ -3,7 +3,6 @@
 ||| String bulk operations (fastConcat, fastPack, fastUnpack) and Nat arithmetic hooks.
 module Front.Lower.Hooks.Strings
 
-import Algebra
 import Core.Case.CaseTree
 import Core.Context
 import Core.Env
@@ -14,124 +13,134 @@ import Core.Primitives.Names
 import Core.TT.Binder
 import Core.TT.Primitive
 import Core.TT.Term
-import Core.TT.Term.Subst
-import Core.TT.Var
-import Data.DPair
 import Data.List
 import Data.Maybe
-import Data.Vect
+import Decidable.Equality
 import Front.Builder
 import Front.Diag
 import Front.Lower.Env
 import Front.Lower.FnSig
-import Front.Lower.Hooks.Util
 import Front.Lower.RelParam
 import Front.Lower.State
 import Front.Lower.SumType
 import Front.Lower.Types
 import Front.Prims.Hooks
 import Front.Prims.Types
-import Libraries.Data.IntMap
-import Libraries.Data.StringMap
 import System.File
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
+import UOp.Literal
 import UOp.Op
-import UOp.Typed
 import UOp.Types
 
 %default covering
 
--- Smaller, single-source synth helper registration backed by `Front.Builder.buildVerifiedRecipe`.
-export
-ensureRecipeFn : {0 world : CheckedWorld} -> {0 n : Nat} -> String -> String -> Vect n (Ty, OwnershipMode) -> Ty ->
-                 SynthRecipe -> LowerM {world} FnInfo
-ensureRecipeFn key stem params retTy recipe =
-  withMemoFn key ("idr___" ++ stem) (toList params) retTy $ \info =>
-    case buildVerifiedRecipe info recipe of
+withSynthFn : {0 world : CheckedWorld} -> String -> String -> List (Ty, OwnershipMode) -> Ty ->
+              (FnInfo -> List UOpId -> FnBuilder -> Either FrontErr RegionEnd) -> LowerM {world} FnInfo
+withSynthFn key stem params retTy build =
+  withMemoFn key ("idr___" ++ stem) params retTy $ \info =>
+    let (pIds, b0) = initFnBuilder info in
+    case build info pIds b0 >>= finishRootE of
       Left err => failE err
-      Right body => do
-        st' <- get LSt
-        st'.installSupport body
-        ok ()
+      Right body => case decEqFnInfo (bodyInfo body) info of
+        No _  => failE (ErrInternal info.mangledName Misfit)
+        Yes _ => do st' <- get LSt; st'.installSupport body; ok ()
+
+withSynth1 : {0 world : CheckedWorld} -> String -> String -> (Ty, OwnershipMode) -> Ty ->
+             (FnInfo -> UOpId -> FnBuilder -> Either FrontErr RegionEnd) -> LowerM {world} FnInfo
+withSynth1 key stem p0 retTy f = withSynthFn key stem [p0] retTy $ \info, ps, b => case ps of
+  [a] => f info a b; _ => Left (ErrInternal info.mangledName Misfit)
+
+withSynth2 : {0 world : CheckedWorld} -> String -> String -> (Ty, OwnershipMode) -> (Ty, OwnershipMode) -> Ty ->
+             (FnInfo -> UOpId -> UOpId -> FnBuilder -> Either FrontErr RegionEnd) -> LowerM {world} FnInfo
+withSynth2 key stem p0 p1 retTy f = withSynthFn key stem [p0, p1] retTy $ \info, ps, b => case ps of
+  [a, c] => f info a c b; _ => Left (ErrInternal info.mangledName Misfit)
+
+withSynth3 : {0 world : CheckedWorld} -> String -> String -> (Ty, OwnershipMode) -> (Ty, OwnershipMode) -> (Ty, OwnershipMode) -> Ty ->
+             (FnInfo -> UOpId -> UOpId -> UOpId -> FnBuilder -> Either FrontErr RegionEnd) -> LowerM {world} FnInfo
+withSynth3 key stem p0 p1 p2 retTy f = withSynthFn key stem [p0, p1, p2] retTy $ \info, ps, b => case ps of
+  [a, c, d] => f info a c d b; _ => Left (ErrInternal info.mangledName Misfit)
 
 needNamedCtor : Loc -> Nat -> String -> Nat -> LowerM CtorInfo
 needNamedCtor loc sid expectedLeaf cid =
   get LSt >>= \st => pure (requireNamedCtorReg loc st.sumReg sid expectedLeaf cid)
 
-ensureListToStrFn : Loc -> Nat -> Ty -> LowerM FnInfo
-ensureListToStrFn loc listSid elemTy =
-  bindL (needNamedCtor loc listSid "Nil" 0) $ \cNil =>
-  bindL (needNamedCtor loc listSid "::" 1) $ \cCons =>
-    ensureRecipeFn ("__idr_list_to_str[" ++ show listSid ++ "," ++ show elemTy ++ "]") "list_to_str"
-      [(TSum listSid, Owned), (TBuilder, Owned)] TStr (RListToStr loc cNil cCons)
+listSwitch : Loc -> CtorInfo -> UOpId -> FnBuilder ->
+             (FnBuilder -> Either FrontErr RegionEnd) ->
+             (UOpId -> UOpId -> FnBuilder -> Either FrontErr RegionEnd) ->
+             Either FrontErr RegionEnd
+listSwitch loc cCons curL b0 onNil onCons = do
+  (tagU, b1) <- emitTag loc curL b0
+  (nilA, b2) <- switchArmE b1 onNil
+  (consA, b3) <- switchArmE b2 $ \bb => do
+    (hd, bb1) <- emitField loc cCons 0 curL bb
+    (tl, bb2) <- emitField loc cCons 1 curL bb1
+    onCons hd tl bb2
+  (defA, b4) <- switchArmE b3 (\bc => Right (CrashAt CrashNoClauseMatched loc, bc))
+  Right (BranchOn tagU [(0, nilA), (1, consA)] defA, b4)
 
-||| Single-pass O(N) `Data.String.{unlines,fastUnlines}` lowered to a `TBuilder` tail loop.
-ensureListUnlinesFn : Loc -> Nat -> LowerM FnInfo
-ensureListUnlinesFn loc listSid =
-  bindL (needNamedCtor loc listSid "Nil" 0) $ \cNil =>
-  bindL (needNamedCtor loc listSid "::" 1) $ \cCons =>
-    ensureRecipeFn ("__idr_list_unlines[" ++ show listSid ++ "]") "list_unlines"
-      [(TSum listSid, Owned), (TBuilder, Owned)] TStr (RListUnlines loc cNil cCons)
+data ListBuilderMode = LBMConcat Ty | LBMUnlines | LBMJoinBy
 
-||| Single-pass O(N) `Data.String.joinBy` lowered to a `TBuilder` tail loop (no `intersperse` list).
-ensureListJoinByLoopFn : Loc -> Nat -> LowerM FnInfo
-ensureListJoinByLoopFn loc listSid =
-  bindL (needNamedCtor loc listSid "Nil" 0) $ \cNil =>
+||| Parameterized single-pass O(N) `TBuilder` tail loop shared by
+||| `fastConcat`, `fastPack`, `unlines`/`fastUnlines`, and `joinBy`.
+ensureListBuilderLoop : Loc -> Nat -> ListBuilderMode -> LowerM FnInfo
+ensureListBuilderLoop loc listSid mode =
+  bindL (needNamedCtor loc listSid "Nil" 0) $ \_ =>
   bindL (needNamedCtor loc listSid "::" 1) $ \cCons =>
-    ensureRecipeFn ("__idr_list_join_by_go[" ++ show listSid ++ "]") "list_join_by_go"
-      [(TStr, Borrow), (TSum listSid, Owned), (TBuilder, Owned)] TStr (RListJoinByLoop loc cNil cCons)
+    let (key, stem, params) = case mode of
+          LBMConcat el => ("__idr_list_to_str[" ++ show listSid ++ "," ++ show el ++ "]", "list_to_str", [(TSum listSid, Owned), (TBuilder, Owned)])
+          LBMUnlines   => ("__idr_list_unlines[" ++ show listSid ++ "]", "list_unlines", [(TSum listSid, Owned), (TBuilder, Owned)])
+          LBMJoinBy    => ("__idr_list_join_by_go[" ++ show listSid ++ "]", "list_join_by_go", [(TStr, Borrow), (TSum listSid, Owned), (TBuilder, Owned)])
+    in withSynthFn key stem params TStr $ \info, pIds, b0 => do
+         (mSep, curL, curB) <- case (mode, pIds) of
+           (LBMJoinBy, [sepP, l, b]) => Right (Just sepP, l, b)
+           (_,         [l, b])       => Right (Nothing, l, b)
+           _                         => Left (ErrInternal info.mangledName Misfit)
+         listSwitch loc cCons curL b0 (yieldB . emitBuiltin loc SymStrFreeze [curB]) $ \hd, tl, bb => do
+           (cb1, bb1) <- case mSep of
+             Just sepP => emitBuiltin loc SymStrPutS [curB, sepP] bb >>= \(cb0, bb0) => emitBuiltin loc SymStrPutS [cb0, hd] bb0
+             Nothing   => emitStrPutPart loc curB hd bb
+           (cb2, bb2) <- case mode of
+             LBMUnlines => let (nl, bb1a) = emitConst (CChar '\n') bb1 in emitBuiltin loc SymStrPutC [cb1, nl] bb1a
+             _          => Right (cb1, bb1)
+           Right (TailTo info (maybe [tl, cb2] (\sepP => [sepP, tl, cb2]) mSep), bb2)
 
 ensureListJoinByFn : Loc -> Nat -> LowerM FnInfo
 ensureListJoinByFn loc listSid =
-  bindL (needNamedCtor loc listSid "Nil" 0) $ \cNil =>
+  bindL (needNamedCtor loc listSid "Nil" 0) $ \_ =>
   bindL (needNamedCtor loc listSid "::" 1) $ \cCons =>
-  bindL (ensureListJoinByLoopFn loc listSid) $ \loopInfo =>
-    ensureRecipeFn ("__idr_list_join_by[" ++ show listSid ++ "]") "list_join_by"
-      [(TStr, Borrow), (TSum listSid, Owned)] TStr (RListJoinBy loc cNil cCons loopInfo)
+  bindL (ensureListBuilderLoop loc listSid LBMJoinBy) $ \loopInfo =>
+    withSynth2 ("__idr_list_join_by[" ++ show listSid ++ "]") "list_join_by"
+      (TStr, Borrow) (TSum listSid, Owned) TStr $ \_, sepP, curL, b0 =>
+        listSwitch loc cCons curL b0
+          (\ba => let (eU, ba1) = emitConst (CStr "") ba in Right (YieldValue eU, ba1))
+          (\hd, tl, bb => let (bld0, bb1) = emitBuilder bb in do
+            (cb1, bb2) <- emitBuiltin loc SymStrPutS [bld0, hd] bb1
+            Right (TailTo loopInfo [sepP, tl, cb1], bb2))
 
 ||| O(N) forward UTF-8 string unpacker lowered to a zero-stack TRMC destination loop.
 ensureStrUnpackFn : Loc -> Nat -> LowerM FnInfo
 ensureStrUnpackFn loc listSid =
   bindL (needNamedCtor loc listSid "Nil" 0) $ \cNil =>
   bindL (needNamedCtor loc listSid "::" 1) $ \cCons =>
-    ensureRecipeFn ("__idr_str_unpack[" ++ show listSid ++ "]") "str_unpack"
-      [(TStr, Borrow), (ti64, Owned), (ti64, Owned)] (TSum listSid) (RStrUnpack loc cNil cCons)
-
-||| Zero-allocation O(prefix bytes) UTF-8 prefix predicate lowered to a tail loop.
-ensureStrIsPrefixLoopFn : Loc -> LowerM FnInfo
-ensureStrIsPrefixLoopFn loc =
-  ensureRecipeFn "__idr_str_is_prefix_go" "str_is_prefix_go"
-    [(TStr, Borrow), (TStr, Borrow), (ti64, Owned), (ti64, Owned)] TBool (RStrIsPrefixLoop loc)
-
-ensureStrIsPrefixFn : Loc -> LowerM FnInfo
-ensureStrIsPrefixFn loc =
-  bindL (ensureStrIsPrefixLoopFn loc) $ \loopInfo =>
-    ensureRecipeFn "__idr_str_is_prefix" "str_is_prefix"
-      [(TStr, Borrow), (TStr, Borrow)] TBool (RStrIsPrefix loc loopInfo)
-
-||| Zero-allocation ASCII / UTF-8 scalar-exact suffix predicate (`Data.String.isSuffixOf`).
-ensureStrIsSuffixLoopFn : Loc -> LowerM FnInfo
-ensureStrIsSuffixLoopFn loc =
-  ensureRecipeFn "__idr_str_is_suffix_go" "str_is_suffix_go"
-    [(TStr, Borrow), (TStr, Borrow), (ti64, Owned), (ti64, Owned), (ti64, Owned)] TBool (RStrIsSuffixLoop loc)
-
-ensureStrIsSuffixFn : Loc -> LowerM FnInfo
-ensureStrIsSuffixFn loc =
-  bindL (ensureStrIsSuffixLoopFn loc) $ \loopInfo =>
-    ensureRecipeFn "__idr_str_is_suffix" "str_is_suffix"
-      [(TStr, Borrow), (TStr, Borrow)] TBool (RStrIsSuffix loc loopInfo)
-
-||| Total bounds-checked scalar lookup lowering `Linear.String.Iterator.strCharAt`
-||| directly to `idris_rt_str_index` without intermediate substring allocation.
-ensureStrCharAtFn : Loc -> LowerM FnInfo
-ensureStrCharAtFn loc =
-  ensureRecipeFn "__idr_str_char_at" "str_char_at"
-    [(TStr, Borrow), (ti64, Owned)] TChar (RStrCharAt loc)
+    withSynth3 ("__idr_str_unpack[" ++ show listSid ++ "]") "str_unpack"
+      (TStr, Borrow) (ti64, Owned) (ti64, Owned) (TSum listSid) $ \info, sP, oP, nP, b0 => do
+        (done, b1) <- emitPrimAlu loc AluSLe TBool [nP, oP] b0
+        (doneA, b2) <- switchArmE b1 (yieldB . emitCon loc cNil [])
+        (stepA, b3) <- switchArmE b2 $ \bb => do
+          (ch, bb1) <- emitBuiltin loc SymStrScalarAt [sP, oP] bb
+          (st, bb2) <- emitBuiltin loc SymStrScalarBytes [ch] bb1
+          (no, bb3) <- emitPrimAlu loc AluAdd ti64 [oP, st] bb2
+          (tl, bb4) <- emitCall loc info [sP, no, nP] bb3
+          yieldB (emitCon loc cCons [ch, tl] bb4)
+        Right (BranchOn done [(1, doneA)] stepA, b3)
 
 ensureNamedSum : FC -> List String -> String -> List ClosedTerm -> LowerM Nat
 ensureNamedSum fc nsParts nm args = do ns <- mkNS nsParts; idn <- intern nm; ensureSum fc (NS ns (UN (Basic idn))) args
+
+ensureListSum : FC -> PrimType -> LowerM Nat
+ensureListSum fc pt = ensureNamedSum fc ["Prelude", "Basics"] "List" [PrimVal fc (PrT pt)]
 
 lowerTwo : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> Ty -> Ty -> LocalEnv vars -> List (Term vars) -> FnBuilder ->
            (UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)) -> LowerM {world} (UOpId, FnBuilder)
@@ -139,45 +148,41 @@ lowerTwo cb fc aTy bTy lenv (aTm :: bTm :: _) b0 f =
   bindL (lowerExprU cb fc lenv aTm aTy b0) $ \(aU, b1) => bindL (lowerExprU cb fc lenv bTm bTy b1) $ \(bU, b2) => pure (f aU bU b2)
 lowerTwo _ fc _ _ _ _ _ _ = failE (refuse RefPrimitive fc "binary primitive expects 2 arguments" "apply to 2 arguments")
 
+lowerListWithBuilder : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> PrimType -> ListBuilderMode ->
+                       Term vars -> LocalEnv vars -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)
+lowerListWithBuilder cb fc pt mode xsTm lenv b0 =
+  bindL (ensureListSum fc pt) $ \lsid =>
+  bindL (lowerExprU cb fc lenv xsTm (TSum lsid) b0) $ \(xsU, b1) =>
+  bindL (ensureListBuilderLoop (fcToLoc fc) lsid mode) $ \info =>
+    let (bld0, b2) = emitBuilder b1 in pure (emitCall (fcToLoc fc) info [xsU, bld0] b2)
+
 public export
 lowerListToStr : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> PrimType -> Ty -> Term vars -> LocalEnv vars -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)
-lowerListToStr cb fc pt elemTy xsTm lenv b0 =
-  bindL (ensureNamedSum fc ["Prelude", "Basics"] "List" [PrimVal fc (PrT pt)]) $ \lsid =>
-  bindL (lowerExprU cb fc lenv xsTm (TSum lsid) b0) $ \(xsU, b1) => bindL (ensureListToStrFn (fcToLoc fc) lsid elemTy) $ \info =>
-    let (bld0, b2) = emitBuilder b1 in pure (emitCall (fcToLoc fc) info [xsU, bld0] b2)
+lowerListToStr cb fc pt elemTy = lowerListWithBuilder cb fc pt (LBMConcat elemTy)
 
 public export
 lowerStrNatHook : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> StrNatHook -> List (Term vars) ->
                   LocalEnv vars -> Ty -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)
 lowerStrNatHook cb fc StrFastConcat (xsTm :: _) lenv _ b0 = lowerListToStr cb fc StringType TStr xsTm lenv b0
 lowerStrNatHook cb fc StrFastPack   (xsTm :: _) lenv _ b0 = lowerListToStr cb fc CharType TChar xsTm lenv b0
-lowerStrNatHook cb fc StrUnlines    (xsTm :: _) lenv _ b0 =
-  bindL (ensureNamedSum fc ["Prelude", "Basics"] "List" [PrimVal fc (PrT StringType)]) $ \lsid =>
-  bindL (lowerExprU cb fc lenv xsTm (TSum lsid) b0) $ \(xsU, b1) =>
-  bindL (ensureListUnlinesFn (fcToLoc fc) lsid) $ \info =>
-    let (bld0, b2) = emitBuilder b1 in pure (emitCall (fcToLoc fc) info [xsU, bld0] b2)
+lowerStrNatHook cb fc StrUnlines    (xsTm :: _) lenv _ b0 = lowerListWithBuilder cb fc StringType LBMUnlines xsTm lenv b0
 lowerStrNatHook cb fc StrJoinBy args lenv _ b0 =
-  bindL (ensureNamedSum fc ["Prelude", "Basics"] "List" [PrimVal fc (PrT StringType)]) $ \lsid =>
+  bindL (ensureListSum fc StringType) $ \lsid =>
   bindL (ensureListJoinByFn (fcToLoc fc) lsid) $ \info =>
     lowerTwo cb fc TStr (TSum lsid) lenv args b0 (\sep, xs => emitCall (fcToLoc fc) info [sep, xs])
 lowerStrNatHook cb fc StrFastUnpack (sTm :: _) lenv _ b0 =
-  bindL (ensureNamedSum fc ["Prelude", "Basics"] "List" [PrimVal fc (PrT CharType)]) $ \lsid =>
+  bindL (ensureListSum fc CharType) $ \lsid =>
   bindL (lowerExprU cb fc lenv sTm TStr b0) $ \(sU, b1) => bindL (ensureStrUnpackFn (fcToLoc fc) lsid) $ \info =>
     pure $ do
       (blen, b2) <- emitBuiltin (fcToLoc fc) SymStrBytesLength [sU] b1
       let (z0, b3) = emitConst (CBits W64 Signed 0) b2
       emitCall (fcToLoc fc) info [sU, z0, blen] b3
-lowerStrNatHook cb fc StrIsPrefixOf args lenv _ b0 = bindL (ensureStrIsPrefixFn (fcToLoc fc)) $ \info =>
-  lowerTwo cb fc TStr TStr lenv args b0 (\p, s => emitCall (fcToLoc fc) info [p, s])
-lowerStrNatHook cb fc StrIsSuffixOf args lenv _ b0 = bindL (ensureStrIsSuffixFn (fcToLoc fc)) $ \info =>
-  lowerTwo cb fc TStr TStr lenv args b0 (\p, s => emitCall (fcToLoc fc) info [p, s])
-lowerStrNatHook cb fc StrCharAt args lenv _ b0 = bindL (ensureStrCharAtFn (fcToLoc fc)) $ \info =>
-  lowerTwo cb fc TStr ti64 lenv args b0 (\s, i => emitCall (fcToLoc fc) info [s, i])
-lowerStrNatHook cb fc NatCmp   args lenv (TSum ordSid) b0 = do
+lowerStrNatHook cb fc NatCmp args lenv (TSum ordSid) b0 = do
   st <- get LSt; let loc = fcToLoc fc
-  case (requireNamedCtorReg loc st.sumReg ordSid "LT" 0, requireNamedCtorReg loc st.sumReg ordSid "EQ" 1, requireNamedCtorReg loc st.sumReg ordSid "GT" 2) of
-    (Right cLT, Right cEQ, Right cGT) => lowerTwo cb fc TBig TBig lenv args b0 (\a, b => emitHookOp loc (OpNatCmp cLT cEQ cGT) [a, b])
-    (Left e, _, _) => failE e; (_, Left e, _) => failE e; (_, _, Left e) => failE e
+  bindL (needNamedCtor loc ordSid "LT" 0) $ \cLT =>
+    bindL (needNamedCtor loc ordSid "EQ" 1) $ \cEQ =>
+      bindL (needNamedCtor loc ordSid "GT" 2) $ \cGT =>
+        lowerTwo cb fc TBig TBig lenv args b0 (\a, b => emitHookOp st.rustImports loc (OpNatCmp cLT cEQ cGT) [a, b])
 lowerStrNatHook _ fc _ _ _ _ _ =
   failE (refuse RefPrimitive fc "string/Nat primitive received unexpected arity or type" "check primitive arguments")
 
@@ -207,15 +212,18 @@ trailingParamRange _ _ = False
 freeAbove : Nat -> Term vs -> Bool
 freeAbove bound tm = any (>= bound) (freeIndicesTerm 0 tm)
 
+erasedPrefixDef : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core (Maybe (Name, GlobalDef, List ClosedTerm))
+erasedPrefixDef raw = do
+  let (Ref _ Func n, fixed) = unwindApp raw | _ => pure Nothing
+  full <- toFullNames n
+  Just gd <- lookupCtxtExact full (!(get Ctxt)).gamma | Nothing => pure Nothing
+  Just flags <- pure (binderMask (length fixed) gd.type) | Nothing => pure Nothing
+  pure (toMaybe (all id flags) (full, gd, fixed))
+
 unfoldForwardFn : {auto c : Ref Ctxt Defs} -> Nat -> (Name -> Bool) -> ClosedTerm -> Core Bool
 unfoldForwardFn fuel target raw = do
   Just fn <- pure (etaDropAll raw) | Nothing => pure False
-  let (Ref _ Func n, fixed) = unwindApp fn | _ => pure False
-  full <- toFullNames n
-  defs <- get Ctxt
-  Just gd <- lookupCtxtExact full defs.gamma | Nothing => pure False
-  Just flags <- pure (binderMask (length fixed) gd.type) | Nothing => pure False
-  True <- pure (all id flags) | False => pure False
+  Just (full, gd, fixed) <- erasedPrefixDef fn | Nothing => pure False
   False <- pure (target full) | True => pure True
   case (fuel, gd.definition) of
     (S k, PMDef _ ps body) =>
@@ -246,47 +254,38 @@ unfoldForwardFn fuel target raw = do
 unfoldEmptyStr : {auto c : Ref Ctxt Defs} -> Nat -> ClosedTerm -> Core Bool
 unfoldEmptyStr _ (PrimVal _ (Str "")) = pure True
 unfoldEmptyStr (S k) raw = do
-  let (Ref _ Func n, fixed) = unwindApp raw | _ => pure False
-  full <- toFullNames n
-  defs <- get Ctxt
-  Just gd <- lookupCtxtExact full defs.gamma | Nothing => pure False
-  Just flags <- pure (binderMask (length fixed) gd.type) | Nothing => pure False
-  True <- pure (all id flags) | False => pure False
+  Just (_, gd, fixed) <- erasedPrefixDef raw | Nothing => pure False
   PMDef _ ps body <- pure gd.definition | _ => pure False
   Just (sub, []) <- pure (substEnvFor ps fixed) | _ => pure False
   walkTree body $ \leaf, tree => case tree of
-    STerm _ rhs => do
-      rhsTm <- leafTerm leaf rhs
+    STerm _ rhs => leafTerm leaf rhs >>= \rhsTm =>
       unfoldEmptyStr k (instantiateAll sub (replace {p = Term} (Data.List.appendNilRightNeutral ps) rhsTm))
     _ => pure False
 unfoldEmptyStr _ _ = pure False
 
-isStdMonoidStr : {auto c : Ref Ctxt Defs} -> LocalEnv vars -> Term vars -> Core Bool
-isStdMonoidStr lenv dict = do
+isStdMonoid : {auto c : Ref Ctxt Defs} -> (ClosedTerm -> Core Bool) -> (Name -> Bool) -> LocalEnv vars -> Term vars -> Core Bool
+isStdMonoid checkNeut checkOp lenv dict = do
   False <- hasRuntimeArg lenv dict | True => pure False
   Just (_, obj) <- formedConstructor [] (substStaticEnv lenv dict) | Nothing => pure False
   let (Ref _ (DataCon _ _) mkMon, [_, semTm, neutTm]) = unwindApp obj | _ => pure False
   True <- isExactStdName ["Interfaces", "Prelude"] "MkMonoid" <$> toFullNames mkMon | False => pure False
-  True <- unfoldEmptyStr 3 neutTm | False => pure False
+  True <- checkNeut neutTm | False => pure False
   Just (_, semObj) <- formedConstructor [] semTm | Nothing => pure False
   let (Ref _ (DataCon _ _) mkSem, [_, opTm]) = unwindApp semObj | _ => pure False
   True <- isExactStdName ["Interfaces", "Prelude"] "MkSemigroup" <$> toFullNames mkSem | False => pure False
-  unfoldForwardFn 3 (\n => isExactStdName ["String", "Types", "Prelude"] "++" n
-                        || isExactStdName [] "prim__strAppend" n) opTm
+  unfoldForwardFn 3 checkOp opTm
+
+isStdMonoidStr : {auto c : Ref Ctxt Defs} -> LocalEnv vars -> Term vars -> Core Bool
+isStdMonoidStr = isStdMonoid (unfoldEmptyStr 3)
+  (\n => isExactStdName ["String", "Types", "Prelude"] "++" n || isExactStdName [] "prim__strAppend" n)
 
 isStdMonoidList : {auto c : Ref Ctxt Defs} -> LocalEnv vars -> Term vars -> Core Bool
-isStdMonoidList lenv dict = do
-  False <- hasRuntimeArg lenv dict | True => pure False
-  Just (_, obj) <- formedConstructor [] (substStaticEnv lenv dict) | Nothing => pure False
-  let (Ref _ (DataCon _ _) mkMon, [_, semTm, neutTm]) = unwindApp obj | _ => pure False
-  True <- isExactStdName ["Interfaces", "Prelude"] "MkMonoid" <$> toFullNames mkMon | False => pure False
-  Just (_, neutObj) <- formedConstructor [] neutTm | Nothing => pure False
-  let (Ref _ (DataCon 0 1) nilN, [_]) = unwindApp neutObj | _ => pure False
-  True <- isExactStdName ["Basics", "Prelude"] "Nil" <$> toFullNames nilN | False => pure False
-  Just (_, semObj) <- formedConstructor [] semTm | Nothing => pure False
-  let (Ref _ (DataCon _ _) mkSem, [_, opTm]) = unwindApp semObj | _ => pure False
-  True <- isExactStdName ["Interfaces", "Prelude"] "MkSemigroup" <$> toFullNames mkSem | False => pure False
-  unfoldForwardFn 3 (isExactStdName ["List", "Types", "Prelude"] "++") opTm
+isStdMonoidList = isStdMonoid
+  (\neutTm => do
+    Just (_, neutObj) <- formedConstructor [] neutTm | Nothing => pure False
+    let (Ref _ (DataCon 0 1) nilN, [_]) = unwindApp neutObj | _ => pure False
+    isExactStdName ["Basics", "Prelude"] "Nil" <$> toFullNames nilN)
+  (isExactStdName ["List", "Types", "Prelude"] "++")
 
 isStdFoldable : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                 Bool -> LocalEnv vars -> Term vars -> Core Bool
@@ -296,12 +295,7 @@ isStdFoldable isList lenv dict = do
   let (Ref _ (DataCon _ _) mkFold, [_, _, _, _, _, _, foldMapTm]) = unwindApp obj | _ => pure False
   True <- isExactStdName ["Interfaces", "Prelude"] "MkFoldable" <$> toFullNames mkFold | False => pure False
   Just fm <- pure (etaDropAll foldMapTm) | Nothing => pure False
-  let (Ref _ Func fmN, fixed) = unwindApp fm | _ => pure False
-  fmFull <- toFullNames fmN
-  defs <- get Ctxt
-  Just gd <- lookupCtxtExact fmFull defs.gamma | Nothing => pure False
-  Just flags <- pure (binderMask (length fixed) gd.type) | Nothing => pure False
-  True <- pure (all id flags) | False => pure False
+  Just (fmFull, gd, _) <- erasedPrefixDef fm | Nothing => pure False
   st <- get LSt
   False <- pure (isUserFCSet st.userModSet gd.location) | True => pure False
   pure $ case map (.text) (nameNS fmFull) of
@@ -315,23 +309,17 @@ isIdentityFn lenv tm = case tm of
   _ => if !(hasRuntimeArg lenv tm) then pure False
        else unfoldForwardFn 2 (isExactStdName ["Basics", "Prelude"] "id") (substStaticEnv lenv tm)
 
+lookupStdDef : {auto c : Ref Ctxt Defs} -> List String -> String -> (Def -> Bool) -> Core (Maybe Name)
+lookupStdDef nsParts leaf okDef = do
+  ns <- mkNS nsParts; idn <- intern leaf
+  Just gd <- lookupCtxtExact (NS ns (UN (Basic idn))) (!(get Ctxt)).gamma | Nothing => pure Nothing
+  pure (toMaybe (okDef gd.definition) gd.fullname)
+
 lookupStdPm : {auto c : Ref Ctxt Defs} -> List String -> String -> Nat -> Core (Maybe Name)
-lookupStdPm nsParts leaf arity = do
-  ns <- mkNS nsParts
-  idn <- intern leaf
-  defs <- get Ctxt
-  Just gd <- lookupCtxtExact (NS ns (UN (Basic idn))) defs.gamma | Nothing => pure Nothing
-  PMDef _ ps _ <- pure gd.definition | _ => pure Nothing
-  pure (toMaybe (length ps == arity) gd.fullname)
+lookupStdPm nsParts leaf arity = lookupStdDef nsParts leaf (\case PMDef _ ps _ => length ps == arity; _ => False)
 
 lookupStdDCon : {auto c : Ref Ctxt Defs} -> List String -> String -> Int -> Nat -> Core (Maybe Name)
-lookupStdDCon nsParts leaf tag arity = do
-  ns <- mkNS nsParts
-  idn <- intern leaf
-  defs <- get Ctxt
-  Just gd <- lookupCtxtExact (NS ns (UN (Basic idn))) defs.gamma | Nothing => pure Nothing
-  DCon t ar _ <- pure gd.definition | _ => pure Nothing
-  pure (toMaybe (t == tag && ar == arity) gd.fullname)
+lookupStdDCon nsParts leaf tag arity = lookupStdDef nsParts leaf (\case DCon t ar _ => t == tag && ar == arity; _ => False)
 
 ||| Sound dictionary-verified fast path replacing quadratic left-fold `Foldable List.foldMap`
 ||| on standard `(List, String)`, `(List, List b)`, and `(SnocList, String)` instances.
@@ -345,7 +333,7 @@ planFastFold fc fk args lenv = case extractArgs fk args of
     tCl <- normaliseHead (substStaticEnv lenv tTm)
     Ref _ (TyCon _) tn <- pure (fst (unwindApp tCl)) | _ => ok Nothing
     tFull <- toFullNames tn
-    let isListT = isExactListName tFull
+    let isListT = isExactStdName ["Basics", "Prelude"] "List" tFull
         isSnocT = isSnocListTyCon tFull
     True <- pure (isListT || isSnocT) | False => ok Nothing
     mCl <- normaliseHead (substStaticEnv lenv mTm)
@@ -372,7 +360,7 @@ planFastFold fc fk args lenv = case extractArgs fk args of
       App {} => do
         True <- pure isListT | False => ok Nothing
         let (Ref _ (TyCon _) mn, [elemCl]) = unwindApp mCl | _ => ok Nothing
-        True <- isExactListName <$> toFullNames mn | False => ok Nothing
+        True <- isExactStdName ["Basics", "Prelude"] "List" <$> toFullNames mn | False => ok Nothing
         True <- isStdMonoidList lenv monDict | False => ok Nothing
         True <- isStdFoldable True lenv foldDict | False => ok Nothing
         Just bindN <- lookupStdPm ["Prelude", "Types"] "listBindOnto" 5 | Nothing => ok Nothing
@@ -413,29 +401,45 @@ rank1AxisBound rawS = do
   let True = (classifyDataCon !(toFullNames dn), classifyDataCon !(toFullNames ln)) == (Just DCSnoc, Just DCLin) | False => pure Nothing
   Just <$> closedNatBound nTm
 
-isIndexCon : String -> Name -> Bool
-isIndexCon lf n = case splitLeaf n of
-  Just ([c, b, a], l) => a.text == "Array" && b.text == "Core" && c.text == "Index" && l.text == lf; _ => False
-
-extractIndex1 : {auto c : Ref Ctxt Defs} -> Term vars -> Core (Maybe (Term vars))
-extractIndex1 tm = do
-  let (Ref _ (DataCon _ _) dn, args) = unwindApp tm | _ => pure Nothing
-      valTm :: qTm :: _ = reverse args | _ => pure Nothing
-  pureQ <- case qTm of Local {} => pure True; Ref _ (DataCon _ _) qn => isIndexCon "Lin" <$> toFullNames qn; _ => pure False
-  pure (if pureQ && isIndexCon ":<" !(toFullNames dn) then Just valTm else Nothing)
+extractIndex1 : {auto c : Ref Ctxt Defs} -> Term vars -> Core (Maybe (Either (Term vars) (Term vars)))
+extractIndex1 tm = case unwindApp tm of
+  (Ref _ (DataCon _ _) dn, [i0, _, _]) =>
+    pure (toMaybe (isExactStdName ["Core", "Array"] "Idx1" !(toFullNames dn)) (Left i0))
+  (Ref _ Func fn, args) => do
+    full <- toFullNames fn
+    if isExactStdName ["Core", "Array"] "idx1" full
+      then pure (case reverse args of j :: _ => Just (Right j); [] => Nothing)
+      else case reverse args of
+        valTm :: qTm :: _ => do
+          pureQ <- case qTm of
+            Local {} => pure True
+            Ref _ Func qn => isExactStdName ["Index", "Core", "Array"] "Lin" <$> toFullNames qn
+            Ref _ (DataCon _ _) qn => (\f => isExactStdName ["Index", "Core", "Array"] "Lin" f || isExactStdName ["Core", "Array"] "Idx0" f) <$> toFullNames qn
+            _ => pure False
+          pure (toMaybe (pureQ && isExactStdName ["Index", "Core", "Array"] ":<" full) (Right valTm))
+        _ => pure Nothing
+  _ => pure Nothing
 
 arrayElement : Nat -> LowerM (Maybe Ty)
 arrayElement arrSid = bindL (lookupSumInfo arrSid) $ \info =>
   ok $ case map (\si => (si.isUnion, map (.fieldTys) si.ctors)) info of
-    Just (False, [[TSum e0], [TSum e1, TIOArray el]]) => if e0 == e1 then Just el else Nothing
+    Just (False, [[e0], [e1, TIOArray el]]) => toMaybe (e0 == e1) el
     _ => Nothing
 
 ensureIdx1DFn : Loc -> Nat -> Ty -> Ty -> LowerM FnInfo
 ensureIdx1DFn loc arrSid jTy elTy =
   let jMode = if jTy == TBig then Borrow else Owned in
   bindL (needNamedCtor loc arrSid "Stored" 1) $ \cSto =>
-    ensureRecipeFn ("__idr_Array_idx1d[" ++ show arrSid ++ "," ++ show jTy ++ "," ++ show elTy ++ "@" ++ show loc ++ "]") "Array_idx1d"
-      [(TSum arrSid, Borrow), (jTy, jMode)] elTy (RArrIdx1D loc cSto jTy)
+    withSynth2 ("__idr_Array_idx1d[" ++ show arrSid ++ "," ++ show jTy ++ "," ++ show elTy ++ "@" ++ show loc ++ "]") "Array_idx1d"
+      (TSum arrSid, Borrow) (jTy, jMode) elTy $ \_, arrP, jP, b0 => do
+        (tg, b1) <- emitTag loc arrP b0
+        (stoA, b2) <- switchArmE b1 $ \ba => do
+          (sl, ba1) <- emitField loc cSto 1 arrP ba
+          (off, ba2) <- if jTy == ti64 then Right (jP, ba1) else emitFinToI64 loc jP jTy ba1
+          (v, ba3) <- emitArrayAccess loc sl off ReadSlot ba2
+          Right (YieldValue v, ba3)
+        (empA, b3) <- switchArmE b2 (\bb => Right (CrashAt CrashPremiseFalse loc, bb))
+        Right (BranchOn tg [(1, stoA)] empA, b3)
 
 ensureDecEqFn : FC -> Ty -> Nat -> List Ty -> List Ty -> LowerM (Maybe FnInfo)
 ensureDecEqFn fc argTy decSid [TSum eqSid] [TClosure noCid] =
@@ -447,8 +451,19 @@ ensureDecEqFn fc argTy decSid [TSum eqSid] [TClosure noCid] =
       in bindL (needNamedCtor loc eqSid "Refl" 0) $ \cEq =>
          bindL (needNamedCtor loc decSid "Yes" 0) $ \cYes =>
          bindL (needNamedCtor loc decSid "No" 1) $ \cNo =>
-           map Just <$> ensureRecipeFn key "deceq" [(argTy, mode), (argTy, mode)] (TSum decSid)
-             (RDecEq loc argTy cEq cYes cNo noH)
+           map Just <$> withSynth2 key "deceq" (argTy, mode) (argTy, mode) (TSum decSid) (\_, aP, bP, b0 =>
+             let mkYes : FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+                 mkYes ba = emitCon loc cEq [] ba >>= \(r, ba1) => emitCon loc cYes [r] ba1
+             in case argTy of
+               TUnit => yieldB (mkYes b0)
+               _ => do
+                 (isEq, b1) <- if argTy == TBig then natCmpZeroB loc AluEq aP bP b0 else emitPrimAlu loc AluEq TBool [aP, bP] b0
+                 (yesA, b2) <- switchArmE b1 (yieldB . mkYes)
+                 (noA, b3)  <- switchArmE b2 $ \bb => do
+                   (_, bl0) <- enterLambda loc noH [] bb
+                   (nl, bb2) <- finishBody loc (CrashAt CrashPremiseFalse loc, bl0)
+                   yieldB (emitCon loc cNo [nl] bb2)
+                 Right (BranchOn isEq [(1, yesA)] noA, b3))
     ErasedBinder => ok Nothing
 ensureDecEqFn _ _ _ _ _ = ok Nothing
 
@@ -465,9 +480,11 @@ tryLowerNatDecEq : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> Dec
 tryLowerNatDecEq cb fc FastArrIdx1D _ [aTm, sTm, arrTm, idxTm] lenv expTy b0 = do
   let sCl = substStaticEnv lenv sTm; aCl = substStaticEnv lenv aTm
   traceIndex fc "axis" sCl
-  Just jTm <- extractIndex1 idxTm | Nothing => ok Nothing
+  Just idxRes <- extractIndex1 idxTm | Nothing => ok Nothing
   Just mAxisBound <- rank1AxisBound sCl | Nothing => ok Nothing
-  let jTy = maybe TBig finTyForBound mAxisBound
+  let (jTm, jTy) = case idxRes of
+        Left i0Tm   => (i0Tm, ti64)
+        Right finTm => (finTm, maybe TBig finTyForBound mAxisBound)
   bindL (lowerTypeTerm fc aCl) $ \elTy => if elTy /= expTy then ok Nothing
     else bindL (ensureNamedSum fc ["Array", "Core"] "Array" [sCl, aCl]) $ \arrSid =>
          bindM (arrayElement arrSid) $ \elTy' => if elTy' /= elTy then ok Nothing
@@ -507,8 +524,8 @@ requireLiveFin : {0 world : CheckedWorld} -> FC -> (ty : Ty) -> (n, x : UOpId) -
 requireLiveFin fc ty n x b0 =
   let loc = fcToLoc fc in
   if tyOfNode b0 n == Just TBig && tyOfNode b0 x == Just TBig && finStorage ty
-    then bindL (ensureRecipeFn ("__idr_fin_live[" ++ show ty ++ "@" ++ show loc ++ "]") "fin_live"
-                  [(TBig, Borrow), (TBig, Owned)] ty (RFinLive loc ty)) $ \fn =>
+    then bindL (withSynth2 ("__idr_fin_live[" ++ show ty ++ "@" ++ show loc ++ "]") "fin_live"
+                  (TBig, Borrow) (TBig, Owned) ty (\_, lim, val => emitLiveFin loc (RequireFin CrashPremiseFalse) lim val ty)) $ \fn =>
            pure (emitCall loc fn [n, x] b0)
     else failE (refuseAt RefType loc ("requireLiveFin expects TBig limit/value and Fin storage destination, got " ++ show ty) "use bounded Fin operands")
 
@@ -516,30 +533,29 @@ public export
 ensureFinCrashFn : {0 world : CheckedWorld} -> FC -> Ty -> LowerM {world} FnInfo
 ensureFinCrashFn fc dstTy =
   let loc = fcToLoc fc in
-  ensureRecipeFn ("__idr_premise_crash[" ++ show dstTy ++ "@" ++ show loc ++ "]") "premise_crash"
-    [] dstTy (RFinCrash loc dstTy)
+  withSynthFn ("__idr_premise_crash[" ++ show dstTy ++ "@" ++ show loc ++ "]") "premise_crash"
+    [] dstTy (\_, _, b => Right (CrashAt CrashPremiseFalse loc, b))
 
 public export
 emitFinCoerce : {0 world : CheckedWorld} -> {default CrashPremiseFalse cause : CrashCause} ->
                 FC -> (mDstBound : Maybe Integer) -> (uid : UOpId) -> (actTy, expTy : Ty) -> (b0 : FnBuilder) ->
                 LowerM {world} (Maybe (UOpId, FnBuilder))
 emitFinCoerce {cause} fc mDstBound uid actTy expTy b0 =
-  let loc = fcToLoc fc in
-  if tyOfNode b0 uid /= Just actTy then ok Nothing else
+  let loc = fcToLoc fc
+      narrow : Maybe Integer -> Ty -> Core (Either FrontErr FnInfo)
+      narrow bnd dstTy =
+        withSynth1 ("__idr_fin_narrow_big[" ++ show dstTy ++ "," ++ show bnd ++ "," ++ show cause ++ "@" ++ show loc ++ "]")
+          "fin_narrow_big" (TBig, Borrow) dstTy (\_, xP => emitNarrowFin loc cause xP bnd dstTy)
+  in if tyOfNode b0 uid /= Just actTy then ok Nothing else
     case planFinCoerce mDstBound actTy expTy of
       Nothing => ok Nothing
       Just (InlineFin plan) => pure (map Just (coerceFinDirect loc uid actTy expTy plan b0))
       Just (InvokeFin FCBigGuard) =>
-        let key = "__idr_fin_narrow_big[" ++ show TUnit ++ "," ++ show mDstBound ++ "," ++ show cause ++ "@" ++ show loc ++ "]" in
-        bindL (ensureRecipeFn key "fin_narrow_big" [(TBig, Borrow)] TUnit (RFinNarrowBig loc cause mDstBound TUnit)) $ \info =>
-          pure (map (\(_, b1) => Just (uid, b1)) (emitCall loc info [uid] b0))
+        bindL (narrow mDstBound TUnit) $ \info => pure (map (\(_, b1) => Just (uid, b1)) (emitCall loc info [uid] b0))
       Just (InvokeFin (FCBigToFin bnd)) =>
-        let key = "__idr_fin_narrow_big[" ++ show expTy ++ "," ++ show (Just bnd) ++ "," ++ show cause ++ "@" ++ show loc ++ "]" in
-        bindL (ensureRecipeFn key "fin_narrow_big" [(TBig, Borrow)] expTy (RFinNarrowBig loc cause (Just bnd) expTy)) $ \info =>
-          pure (map Just (emitCall loc info [uid] b0))
+        bindL (narrow (Just bnd) expTy) $ \info => pure (map Just (emitCall loc info [uid] b0))
       Just (InvokeFin FCImpossibleCrash) =>
-        bindL (ensureFinCrashFn fc expTy) $ \info =>
-          pure (map Just (emitCall loc info [] b0))
+        bindL (ensureFinCrashFn fc expTy) $ \info => pure (map Just (emitCall loc info [] b0))
 
 -- Two paths into the same child share its conversion. Project the
 -- child only in its own arm and transfer it once to the tail call.
@@ -548,34 +564,49 @@ ensureUnionFinFn : FC -> SumInfo -> LowerM FnInfo
 ensureUnionFinFn fc sinfo = do
   let loc = fcToLoc fc
   st <- get LSt
-  bindL (traverseArms loc st.sumReg (numbers sinfo)) $ \armSpecs =>
-    ensureRecipeFn ("__idr_union_fin[" ++ show sinfo.sumId ++ "@" ++ show loc ++ "]") "union_fin"
-      [(TSum sinfo.sumId, Owned)] TBig (RUnionFin loc armSpecs)
+  bindL (resolveArms loc st.sumReg (numbers sinfo)) $ \armSpecs =>
+    withSynth1 ("__idr_union_fin[" ++ show sinfo.sumId ++ "@" ++ show loc ++ "]") "union_fin"
+      (TSum sinfo.sumId, Owned) TBig $ \_, cell, b0 => do
+        (tag, b1) <- emitTag loc cell b0
+        (arms, b2) <- buildArms loc cell armSpecs b1
+        (defA, b3) <- switchArmE b2 (\bc => Right (CrashAt CrashPremiseFalse loc, bc))
+        Right (BranchOn tag arms defA, b3)
   where
-    traverseArms : {0 w : CheckedWorld} -> Loc -> SumRegistry w -> List CtorInfo -> Core (Either FrontErr (List (CtorInfo, UnionArmRecipe)))
-    traverseArms _ _ [] = ok []
-    traverseArms loc reg (ci :: rest) =
-      let withArm : UnionArmRecipe -> Core (Either FrontErr (List (CtorInfo, UnionArmRecipe)))
-          withArm arm = bindL (traverseArms loc reg rest) $ \more => ok ((ci, arm) :: more)
-      in case ci.fieldTys of
-        [] => withArm UArmZero
-        [TBig] => withArm UArmBig
+    resolveArms : {0 w : CheckedWorld} -> Loc -> SumRegistry w -> List CtorInfo -> Core (Either FrontErr (List (CtorInfo, Either FnInfo (Maybe Ty))))
+    resolveArms _ _ [] = ok []
+    resolveArms loc reg (ci :: rest) =
+      let push = \arm => map ((ci, arm) ::) <$> resolveArms loc reg rest in
+      case ci.fieldTys of
+        []         => push (Right Nothing)
         [TSum sid] => case lookupSumInfoReg sid reg of
-          Nothing => failE (refuseAt RefType loc ("missing child sum#" ++ show sid ++ " in union_fin") "register child sum")
-          Just child => bindL (ensureUnionFinFn fc child) (\childFn => withArm (UArmChild childFn))
-        [ty] => withArm (UArmFin ty)
-        _ => failE (ErrInternal (show ci.ctorName) Misfit)
+          Nothing    => failE (refuseAt RefType loc ("missing child sum#" ++ show sid ++ " in union_fin") "register child sum")
+          Just child => bindL (ensureUnionFinFn fc child) (push . Left)
+        [ty]       => push (Right (Just ty))
+        _          => failE (ErrInternal (show ci.ctorName) Misfit)
+
+    buildArms : Loc -> UOpId -> List (CtorInfo, Either FnInfo (Maybe Ty)) -> FnBuilder ->
+                Either FrontErr (List (Integer, RegionId), FnBuilder)
+    buildArms _ _ [] b = Right ([], b)
+    buildArms loc cell ((ci, kind) :: rest) b = do
+      (armR, b1) <- switchArmE b $ \ba => case kind of
+        Right Nothing     => let (z, ba1) = emitConst (CBig 0) ba in Right (YieldValue z, ba1)
+        Right (Just TBig) => yieldB (emitField loc ci 0 cell ba)
+        Left childFn      => (\(u, ba1) => (TailTo childFn [u], ba1)) <$> emitField loc ci 0 cell ba
+        Right (Just ty)   => do
+          (u, ba1) <- emitField loc ci 0 cell ba
+          fv <- emitFinUnwrap loc u ty ba1
+          yieldB (emitCast loc CastNumWiden TBig fv.fvRaw fv.fvBuilder)
+      (more, b2) <- buildArms loc cell rest b1
+      Right ((cast ci.ctorId, armR) :: more, b2)
 
 public export
 ensureFinStrengthenFn : FC -> Nat -> Ty -> Ty -> Maybe Integer -> LowerM FnInfo
-ensureFinStrengthenFn fc maySid srcTy dstTy (Just bnd) = let loc = fcToLoc fc in
-  let srcMode = if srcTy == TBig then Borrow else Owned in
+ensureFinStrengthenFn fc maySid srcTy dstTy mBnd = let loc = fcToLoc fc in
   bindL (needNamedCtor loc maySid "Nothing" 0) $ \cNothing =>
-  bindL (needNamedCtor loc maySid "Just" 1) $ \cJust =>
-    ensureRecipeFn ("__idr_fin_strengthen[" ++ show maySid ++ "," ++ show srcTy ++ "," ++ show dstTy ++ "," ++ show bnd ++ "]") "fin_strengthen"
-      [(srcTy, srcMode)] (TSum maySid) (RFinStrengthenBound loc cNothing cJust srcTy dstTy bnd)
-ensureFinStrengthenFn fc maySid _ dstTy Nothing = let loc = fcToLoc fc in
-  bindL (needNamedCtor loc maySid "Nothing" 0) $ \cNothing =>
-  bindL (needNamedCtor loc maySid "Just" 1) $ \cJust =>
-    ensureRecipeFn ("__idr_fin_strengthen_dyn[" ++ show maySid ++ "]") "fin_strengthen_dyn"
-      [(TBig, Borrow), (TBig, Borrow)] (TSum maySid) (RFinStrengthenDyn loc cNothing cJust dstTy)
+  bindL (needNamedCtor loc maySid "Just" 1) $ \cJust => case mBnd of
+    Just bnd =>
+      withSynth1 ("__idr_fin_strengthen[" ++ show maySid ++ "," ++ show srcTy ++ "," ++ show dstTy ++ "," ++ show bnd ++ "]") "fin_strengthen"
+        (srcTy, if srcTy == TBig then Borrow else Owned) (TSum maySid) (\_, x => emitStrengthenFin loc cNothing cJust x srcTy dstTy bnd)
+    Nothing =>
+      withSynth2 ("__idr_fin_strengthen_dyn[" ++ show maySid ++ "]") "fin_strengthen_dyn"
+        (TBig, Borrow) (TBig, Borrow) (TSum maySid) (\_, n, x => emitLiveFin loc (OptionalFin cNothing cJust) n x dstTy)

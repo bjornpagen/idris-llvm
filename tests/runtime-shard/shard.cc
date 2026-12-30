@@ -87,8 +87,10 @@ void dropStr(const idris_rt_str *s) noexcept {
 }
 
 void dropBig(idris_rt_big b) noexcept {
-  auto *h = reinterpret_cast<idris_rt_header *>(b);
-  if (!idris_rt_word_is_small(b) && idris_rt_last_cell(h)) idris_rt_free_token(h);
+  if (!idris_rt_word_is_small(b)) {
+    auto *h = &idris_rt_big_ptr(b)->header;
+    if (idris_rt_last_cell(h)) idris_rt_free_token(h);
+  }
 }
 
 idris_rt_big makeBig(uint64_t seed, size_t limbs, bool neg) noexcept {
@@ -323,14 +325,14 @@ struct OwnStats {
 
 idris_rt_big allocOwned(uint64_t seed, OwnStats &s) noexcept {
   idris_rt_big b = makeBig(seed, 6, (seed & 1u) != 0);
-  chk(s.errs, !idris_rt_word_is_small(b) && idris_rt_is_unique(reinterpret_cast<const idris_rt_header *>(b)));
+  chk(s.errs, !idris_rt_word_is_small(b) && idris_rt_is_unique(&idris_rt_big_ptr(b)->header));
   bump(s.alloc);
   return b;
 }
 
 void verifyFree(uint64_t word, uint64_t seed, OwnStats &s) noexcept {
   auto b = static_cast<idris_rt_big>(word);
-  auto *h = reinterpret_cast<idris_rt_header *>(b);
+  auto *h = &idris_rt_big_ptr(b)->header;
   chk(s.errs, !idris_rt_word_is_small(b) && idris_rt_is_unique(h));
   idris_rt_big ref = makeBig(seed, 6, (seed & 1u) != 0);
   chk(s.errs, idris_rt_big_cmp(b, ref) == 0);

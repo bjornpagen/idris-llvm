@@ -1,3 +1,4 @@
+-- expect-stdout: [5, 7, 12, 8, 9, 2, 4]\n
 module Main
 
 -- A name means its innermost binding, on both sides of a case: a local

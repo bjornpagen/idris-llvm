@@ -1,3 +1,4 @@
+-- expect-stdout: 250\n[3, 0, 64]\n64\n
 module Main
 
 import Data.Bits

@@ -1,3 +1,4 @@
+-- expect-stdout: the dependent pair type\nthe dependent pair\nthe dependent pair type\n3\n
 module Main
 
 -- `(x ** p)`, with no type written for `x`, writes either the dependent

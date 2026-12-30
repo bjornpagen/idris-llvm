@@ -1,3 +1,4 @@
+-- expect-stdout: 3\n
 module Main
 
 -- A search whose goals shrink. Base's own natToFinLT, at 3 below 10, leaves

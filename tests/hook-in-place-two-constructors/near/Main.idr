@@ -1,3 +1,4 @@
+-- expect-stdout: False\n
 module Main
 
 -- The same program, its LNat with one constructor that holds fields, as

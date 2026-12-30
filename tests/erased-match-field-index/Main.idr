@@ -1,3 +1,6 @@
+-- case: one-false	x\n\n	30\n
+-- case: one-true	x\ny\n	20\n
+-- case: zero	\n\n	10\n
 module Main
 
 import Prelude

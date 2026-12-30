@@ -1,3 +1,6 @@
+-- case: 0	0\n	0\n
+-- case: 1	1\n	101\n
+-- case: 5	5\n	125\n
 module Main
 
 -- A linear array filled by a recursion that is no tail call, which

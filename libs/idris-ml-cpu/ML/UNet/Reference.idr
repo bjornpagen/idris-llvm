@@ -5,9 +5,11 @@
 module ML.UNet.Reference
 
 import Array
+import Array.Core
 import Data.List
 import Data.Nat
 import Data.Nat.Order.Properties
+import Data.Singleton
 import Decidable.Equality
 import ML.Safetensors
 import ML.UNet
@@ -328,9 +330,9 @@ Show TensorStats where
 
 export
 vectorStats : String -> (h, w, c : Nat) -> Vector n Double -> TensorStats
-vectorStats name h w c v = case shape v of
-  [<Z] => MkTensorStats name h w c 0.0 0.0 0.0 0.0 []
-  [<S m] =>
+vectorStats name h w c v = case extLenS (shape v) of
+  Val Z => MkTensorStats name h w c 0.0 0.0 0.0 0.0 []
+  Val (S m) =>
     let v0 = index1 v FZ
         step : (Double, Double, Double, Double) -> Double -> (Double, Double, Double, Double)
         step (a, b, s, q) x = (if x < a then x else a, if x > b then x else b, s + x, q + x * x)

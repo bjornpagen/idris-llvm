@@ -1,3 +1,4 @@
+-- expect-stdout: ([0, 1, 2], 3000)\n
 module Main
 
 -- A length written as a number takes one instance of `fins`, the one every

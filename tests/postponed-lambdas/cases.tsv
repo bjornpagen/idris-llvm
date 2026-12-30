@@ -1,0 +1,6 @@
+name	stdin	stdout
+0	0	Right [2, 4]\nNothing\nLeft 0\nLeft 0\nLeft 0.0\nJust [9, 19]\nNothing\nRight [1, 2, 3]\nLeft 0\nLeft 0\nsmall\nsmall\n[0, -3]\n
+3	3	Right [2, 4]\nJust [9, 12]\nLeft (-3)\nRight [6, 8]\nRight [3.0, 6.0]\nJust [6, 16]\nNothing\nLeft 3\nLeft 3\nLeft 0\nsmall\nsmall\n[3, 0]\n
+5	5	Right [2, 4]\nJust [25, 30]\nLeft (-5)\nRight [10, 12]\nRight [3.0, 10.0]\nJust [4, 14]\nNothing\nRight [6, 7, 8]\nLeft 5\nLeft 0\nsmall\n[50, 2]\n
+9	9	Right [2, 4]\nJust [81, 90]\nLeft (-9)\nRight [18, 20]\nRight [3.0, 18.0]\nNothing\nNothing\nRight [10, 11, 12]\nLeft 9\nLeft 0\n[90, 60]\n
+minus-one	/	Right [2, 4]\nNothing\nLeft (-1)\nLeft (-1)\nLeft (-1.0)\nJust [10, 20]\nJust [1, 20]\nRight [0, 1, 2]\nLeft (-1)\nLeft 0\nsmall\nsmall\n[-1, -4]\n

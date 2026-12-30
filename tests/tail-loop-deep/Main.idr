@@ -1,3 +1,4 @@
+-- expect-stdout: 5000000050000000\n
 module Main
 
 import Prelude

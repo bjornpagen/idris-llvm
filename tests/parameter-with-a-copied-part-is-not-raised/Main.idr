@@ -1,3 +1,5 @@
+-- stdin: 3\n
+-- expect-stdout: [[1, 0, 3], [1, 0, 3], [0, 3], [3]]\n([1, 0, 3], 2)\n[[3, 7], [3, 7]]\n([3, 7], 5)\n
 module Main
 
 -- A parameter whose part is copied keeps no claim. `rounds` takes a box

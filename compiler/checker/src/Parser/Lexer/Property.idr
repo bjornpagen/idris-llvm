@@ -78,34 +78,7 @@ propertySpelling PropExecutable = "executable"
 
 public export
 Eq Property where
-  PropPackage == PropPackage = True
-  PropAuthors == PropAuthors = True
-  PropMaintainers == PropMaintainers = True
-  PropLicense == PropLicense = True
-  PropBrief == PropBrief = True
-  PropReadme == PropReadme = True
-  PropHomepage == PropHomepage = True
-  PropSourceLoc == PropSourceLoc = True
-  PropBugTracker == PropBugTracker = True
-  PropOptions == PropOptions = True
-  PropOpts == PropOpts = True
-  PropSourceDir == PropSourceDir = True
-  PropDataDir == PropDataDir = True
-  PropBuildDir == PropBuildDir = True
-  PropOutputDir == PropOutputDir = True
-  PropPrebuild == PropPrebuild = True
-  PropPostbuild == PropPostbuild = True
-  PropPreinstall == PropPreinstall = True
-  PropPostinstall == PropPostinstall = True
-  PropPreclean == PropPreclean = True
-  PropPostclean == PropPostclean = True
-  PropVersion == PropVersion = True
-  PropLangVersion == PropLangVersion = True
-  PropDepends == PropDepends = True
-  PropModules == PropModules = True
-  PropMain == PropMain = True
-  PropExecutable == PropExecutable = True
-  _ == _ = False
+  p == q = propertySpelling p == propertySpelling q
 
 ||| The property the UTF-8 byte slice `[off, off + len)` in `SourceBuf` spells (64-bit SWAR, zero allocation).
 public export

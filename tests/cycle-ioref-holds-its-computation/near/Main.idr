@@ -1,3 +1,4 @@
+-- expect-stdout: computed once\n21\n20\n
 module Main
 
 import Prelude

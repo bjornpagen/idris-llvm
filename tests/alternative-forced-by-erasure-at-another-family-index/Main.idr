@@ -1,3 +1,4 @@
+-- expect-stdout: 7\n
 module Main
 
 -- An erased selector of type families, its constructor forced by a

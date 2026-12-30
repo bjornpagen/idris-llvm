@@ -11,12 +11,12 @@ depends = base, typecomb, idris-linear, idris-array, idris-concurrency, idris-ha
 opts = "--total"
 
 modules
-  = UOp.Bits, UOp.Effects, UOp.Types, UOp.ExtSym, UOp.Module, UOp.Control
+  = UOp.Bits, UOp.Effects, UOp.Types, UOp.RustAbi, UOp.ExtSym, UOp.Module, UOp.Control
   , UOp.Op.Scalar, UOp.Op.Alu, UOp.Op.Cast, UOp.Op.Execution, UOp.Op.Memory, UOp.Op.Properties
-  , UOp.Op, UOp.Literal, UOp.Typed, UOp.Refusal
-  , UOp.Proofs.Alu, UOp.Id
+  , UOp.Op, UOp.Literal, UOp.Refusal
+  , UOp.Id
   , UOp.Id.Numbered
-  , UOp.Switch, UOp.HashName, UOp.SumIndex
+  , UOp.Switch, UOp.HashName
   , UOp.Arena.Node, UOp.Arena.Graph, UOp.Arena.Builder
   , UOp.Arena.Error, UOp.Arena.Index, UOp.Arena.Declare, UOp.Arena.Scope, UOp.Arena.Phase
   , UOp.Arena.Typing, UOp.Arena.Body, UOp.Arena.Edit, UOp.Arena, UOp.Value, UOp.Digits, UOp.Wire, UOp.Contract, UOp.Rust

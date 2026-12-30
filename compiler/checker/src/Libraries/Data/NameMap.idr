@@ -116,12 +116,8 @@ implementation Functor NameMap where
   map f (MkNM m) = MkNM (map (map (\(k, v) => (k, f v))) m)
 
 export
-foldlWithKey : (acc -> Name -> v -> acc) -> acc -> NameMap v -> acc
-foldlWithKey f z m = foldl (\st, (k, v) => f st k v) z (NameMap.toList m)
-
-export
 foldlNames : (acc -> Name -> v -> acc) -> acc -> NameMap v -> acc
-foldlNames = foldlWithKey
+foldlNames f z m = foldl (\st, (k, v) => f st k v) z (NameMap.toList m)
 
 export
 merge : Semigroup v => NameMap v -> NameMap v -> NameMap v

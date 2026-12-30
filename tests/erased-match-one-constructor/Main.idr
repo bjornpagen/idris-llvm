@@ -1,3 +1,5 @@
+-- case: empty		3\n0\n0\n
+-- case: two	ab\n	5\n2\n0\n
 module Main
 
 import Prelude

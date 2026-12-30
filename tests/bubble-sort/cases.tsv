@@ -1,0 +1,7 @@
+name	stdin	stdout
+0	0\n	(True, 0)\n(True, True)\n
+1	1\n	(True, 648)\n(True, True)\n
+1500	1500\n	(True, 371939295)\n(True, True)\n
+2	2\n	(True, 17873)\n(True, True)\n
+3	3\n	(True, 922465)\n(True, True)\n
+300	300\n	(True, 306278222)\n(True, True)\n

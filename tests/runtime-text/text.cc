@@ -79,7 +79,7 @@ bool shown(uint64_t word) {
 bool bigShown(const Operand &a) {
   char want[20 * bigmodel::maxLimbs + 2];
   mpz_get_str(want, 10, a.value());
-  bool byWord = (a.word() & 1) == 0 && prop::planted(bigShownByWord);
+  bool byWord = !idris_rt_word_is_small(a.word()) && prop::planted(bigShownByWord);
   prop::Str s(byWord ? prop_text_s(static_cast<int64_t>(low64(a.value()))) : prop_text_big(a.word()));
   return textIs("str_put_big", s.get(), want, strlen(want));
 }
@@ -223,10 +223,9 @@ void castValue(const char *s, size_t n, mpz_ptr value) {
   mpz_mul_si(value, value, last != Last::Digit ? 0 : negative ? -1 : 1);
 }
 
-const void *nothing() { return reinterpret_cast<const void *>(uintptr_t{1}); }
-const void *asPtr(idris_rt_big b) { return reinterpret_cast<const void *>(static_cast<uintptr_t>(b)); }
+const void *nothing() { return reinterpret_cast<const void *>(uintptr_t{0}); }
 
-template <typename Call> bool borrows(const char *name, const void *operand, Call call) {
+template <typename Call> bool borrowsStr(const char *name, const void *operand, Call call) {
   uint32_t before = prop::refCount(operand);
   uint64_t live = prop::held();
   const void *result = call();
@@ -237,6 +236,22 @@ template <typename Call> bool borrows(const char *name, const void *operand, Cal
   bool ok = during == before && prop::refCount(operand) == before && after == live;
   if (!ok)
     prop::explain("%s: refs %u -> %u -> %u, live %llu -> %llu", name, before, during, prop::refCount(operand),
+                  static_cast<unsigned long long>(live), static_cast<unsigned long long>(after));
+  return ok;
+}
+
+template <typename Call> bool borrowsBig(const char *name, idris_rt_big operand, bool returnsBig, Call call) {
+  uint32_t before = prop::bigRefCount(operand);
+  uint64_t live = prop::held();
+  const void *result = call();
+  uint32_t during = prop::bigRefCount(operand);
+  if (before != 0 && prop::planted(keepsString)) ++during;
+  if (returnsBig) prop_drop_big(static_cast<idris_rt_big>(reinterpret_cast<uintptr_t>(result)));
+  else prop_drop_any(result);
+  uint64_t after = prop::held();
+  bool ok = during == before && prop::bigRefCount(operand) == before && after == live;
+  if (!ok)
+    prop::explain("%s: refs %u -> %u -> %u, live %llu -> %llu", name, before, during, prop::bigRefCount(operand),
                   static_cast<unsigned long long>(live), static_cast<unsigned long long>(after));
   return ok;
 }
@@ -328,11 +343,25 @@ static int properties(int argc, char **argv) {
                    Result negated(idris_rt_big_neg(constant.word()));
                    Result big(idris_rt_big_neg(negated.word()));
                    prop::Str s(idris_rt_str_from_utf8(lit.text, lit.length));
-                   ok &= borrows("str_put_s", nothing(), [&] { return prop_text_s(static_cast<int64_t>(word)); });
-                   ok &= borrows("str_put_u", nothing(), [&] { return prop_text_u(word); });
-                   ok &= borrows("str_put_big", asPtr(big.word()), [&] { return prop_text_big(big.word()); });
-                   ok &= borrows("big_from_str", s.get(), [&] { return asPtr(idris_rt_big_from_str(s.get())); });
-                   ok &= borrows("str_to_int", s.get(), [&] { (void)idris_rt_str_to_int(s.get()); return nothing(); });
+                   ok &= borrowsStr("str_put_s", nothing(), [&] { return prop_text_s(static_cast<int64_t>(word)); });
+                   ok &= borrowsStr("str_put_u", nothing(), [&] { return prop_text_u(word); });
+                   ok &= borrowsBig("str_put_big", big.word(), false, [&] { return prop_text_big(big.word()); });
+                   {
+                     uint32_t sb = prop::refCount(s.get());
+                     uint64_t sl = prop::held();
+                     idris_rt_big parsed = idris_rt_big_from_str(s.get());
+                     uint32_t sd = prop::refCount(s.get());
+                     if (sb != 0 && prop::planted(keepsString)) ++sd;
+                     prop_drop_big(parsed);
+                     bool parsedOk = sd == sb && prop::refCount(s.get()) == sb && prop::held() == sl;
+                     if (!parsedOk)
+                       prop::explain("big_from_str: refs %u -> %u -> %u, live %llu -> %llu",
+                                     sb, sd, prop::refCount(s.get()),
+                                     static_cast<unsigned long long>(sl),
+                                     static_cast<unsigned long long>(prop::held()));
+                     ok &= parsedOk;
+                   }
+                   ok &= borrowsStr("str_to_int", s.get(), [&] { (void)idris_rt_str_to_int(s.get()); return nothing(); });
                  }
                  if (prop::held() != live) {
                    prop::explain("live cells %llu -> %llu", static_cast<unsigned long long>(live),

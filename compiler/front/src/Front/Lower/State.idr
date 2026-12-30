@@ -43,8 +43,8 @@ import Libraries.Data.NatSet
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
+import UOp.Literal
 import UOp.Op
-import UOp.Typed
 import UOp.Types
 
 %default covering
@@ -249,11 +249,6 @@ literalSize (B32 n) = cast n
 literalSize (B64 n) = cast n
 literalSize (Ch c)  = cast (ord c)
 literalSize c       = length (show c)
-
-||| The largest literal of a key.
-export
-largest : Nat -> List KeyNode -> Nat
-largest = foldl (\most => \case Literal c => max most (literalSize c); _ => most)
 
 coversLit : Maybe Nat -> KeyNode -> KeyNode -> Bool
 coversLit _ (Literal _) (Literal (PrT _)) = False
@@ -486,9 +481,9 @@ crossing (Transfer bs v src dst) args = do
 crossing UnverifiedTransfer _ = Nothing
 
 public export
-data SeqCacheEntry : (0 w : CheckedWorld) -> Type where
-  NoSeqRep  : SeqCacheEntry w
-  HasSeqRep : (h : DeclHandle w ** CertifiedSequence w h) -> SeqCacheEntry w
+data RepCacheEntry : (0 w : CheckedWorld) -> Type where
+  NoRepCert  : RepCacheEntry w
+  HasRepCert : (h : DeclHandle w ** CertifiedRep w h) -> RepCacheEntry w
 
 public export
 record LowerState (0 world : CheckedWorld) where
@@ -506,7 +501,6 @@ record LowerState (0 world : CheckedWorld) where
   actionFlows : SortedMap FnId ActionFlow
   installSupport : BuiltBody -> Core ()
   specStack   : SpecStack
-  userMods    : List ModuleIdent
   userModSet  : SortedSet ModuleIdent
   activeFn    : FnScope
   families    : NameMap Family
@@ -530,8 +524,8 @@ record LowerState (0 world : CheckedWorld) where
   inlineActions : NameMap ActionFacts
   constructors : NameMap (Maybe ConstructorDecl)
   passages : NameMap (Maybe Passage)
-  carrierShapes : NameMap (Maybe (Name, BoundaryDirection))
-  seqCache : SortedMap (DeclHandle world) (SeqCacheEntry world)
+  carrierShapes : NameMap (Maybe (Maybe Name, Maybe Name, Nat))
+  repCache : SortedMap (DeclHandle world) (RepCacheEntry world)
   castShapes : (Nat, SortedMap (Ty, List KeyNode) (Nat, ClosedTerm))
 
 export
@@ -540,34 +534,22 @@ initialLowerState : (world : CheckedWorld) -> Buffer -> List ModuleIdent -> Bool
                     (BuiltBody -> Core ()) -> LowerState world
 initialLowerState world buf mods tracing imports providers installSupport =
   MkLowerState world Refl buf emptySumRegistry (NameMap.empty, NameMap.empty) emptyClosTable emptyBound StringMap.empty NameMap.empty
-    empty empty installSupport NameMap.empty mods (SSet.fromList mods) (MkFnScope Nothing True False Nothing Nothing Nothing [] 0 [])
+    empty empty installSupport NameMap.empty (SSet.fromList mods) (MkFnScope Nothing True False Nothing Nothing Nothing [] 0 [])
     NameMap.empty NameMap.empty NameMap.empty NameMap.empty empty emptyClosureLedger tracing
     empty empty empty [] SSet.empty
     imports providers NameMap.empty NameMap.empty NameMap.empty
     NameMap.empty NameMap.empty NameMap.empty NameMap.empty NameMap.empty SortedMap.empty (0, empty)
 
 ||| Pure O(1) incremental worklist helpers for polymorphic dispatch sites.
-export total
+total
 enqueuePolyKey : ApplyKey -> (List ApplyKey, SortedSet ApplyKey) -> (List ApplyKey, SortedSet ApplyKey)
 enqueuePolyKey key st@(q, seen) =
   if SSet.contains key seen then st else (key :: q, SSet.insert key seen)
 
 export total
-enqueuePolySid : Nat -> IntMap (List ApplyKey) ->
-                 (List ApplyKey, SortedSet ApplyKey) -> (List ApplyKey, SortedSet ApplyKey)
-enqueuePolySid sid bySid st =
-  foldl (\acc, k => enqueuePolyKey k acc) st (fromMaybe [] (IntMap.lookup (cast sid) bySid))
-
-export total
 popPolyKey : (List ApplyKey, SortedSet ApplyKey) -> Maybe (ApplyKey, (List ApplyKey, SortedSet ApplyKey))
 popPolyKey ([], _)      = Nothing
 popPolyKey (k :: ks, s) = Just (k, (ks, SSet.delete k s))
-
-export total
-appendPolyMember : Nat -> PolyMember -> IntMap (Nat, SnocList PolyMember) -> (Nat, IntMap (Nat, SnocList PolyMember))
-appendPolyMember sid mem tbl =
-  let (cnt, snoc) = fromMaybe (0, Lin) (IntMap.lookup (cast sid) tbl)
-  in (cnt, IntMap.insert (cast sid) (S cnt, snoc :< mem) tbl)
 
 export total
 polyMemberList : Nat -> IntMap (Nat, SnocList PolyMember) -> (Nat, List PolyMember)
@@ -588,8 +570,10 @@ registerPolySite sid key site st =
 export total
 recordPolyMember : {0 world : CheckedWorld} -> Nat -> PolyMember -> SumRegistry world -> LowerState world -> LowerState world
 recordPolyMember sid mem reg' st =
-  let (_, mems') = appendPolyMember sid mem st.polyMems
-      (q', s')   = enqueuePolySid sid st.polySitesBySid (st.pendingPolyQueue, st.pendingPolySet)
+  let (cnt, snoc) = fromMaybe (0, Lin) (IntMap.lookup (cast sid) st.polyMems)
+      mems' = IntMap.insert (cast sid) (S cnt, snoc :< mem) st.polyMems
+      (q', s') = foldl (\acc, k => enqueuePolyKey k acc) (st.pendingPolyQueue, st.pendingPolySet)
+                       (fromMaybe [] (IntMap.lookup (cast sid) st.polySitesBySid))
   in { polyMems         := mems'
      , sumReg           := reg'
      , pendingPolyQueue := q'
@@ -786,6 +770,10 @@ export total
 finishSubE : RegionEnd -> Either FrontErr (RegionId, FnBuilder)
 finishSubE end@(_, b) = mapFst (ErrInternal (builderFnName b) . Misbuilt . show) (finishSubRegion end)
 
+export
+openCaptures : FnBuilder -> Maybe (LocalEnv vars) -> Core (Either FrontErr (LocalEnv vars))
+openCaptures b = maybe (failE (ErrInternal (builderFnName b) Misfit)) ok
+
 public export
 emitApplyHandleM : {0 world : CheckedWorld} -> FC -> ClosHandle -> UOpId -> List UOpId -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)
 emitApplyHandleM fc h clos args b =
@@ -932,14 +920,6 @@ fcModuleIdent (MkVirtualFC (PhysicalIdrSrc mi) _ _) = Just mi
 fcModuleIdent _                                     = Nothing
 
 public export total
-isUserSite : List ModuleIdent -> Bool -> FC -> Bool
-isUserSite umods inUser fc = maybe inUser (\mi => elem mi umods) (fcModuleIdent fc)
-
-public export total
-isUserFC : List ModuleIdent -> FC -> Bool
-isUserFC umods = isUserSite umods False
-
-public export total
 isUserSiteSet : SortedSet ModuleIdent -> Bool -> FC -> Bool
 isUserSiteSet umods inUser fc = maybe inUser (\mi => SSet.contains mi umods) (fcModuleIdent fc)
 
@@ -1032,3 +1012,7 @@ public export
 crashLoc : {0 world : CheckedWorld} -> LowerState world -> FC -> Loc
 crashLoc st fc =
   if not (isUserFCSet st.userModSet fc) then fcToLoc (fromMaybe fc st.activeFn.userCallFc) else fcToLoc fc
+
+export
+emitPremiseCrash : {0 world : CheckedWorld} -> FC -> FnBuilder -> LowerM {world} RegionEnd
+emitPremiseCrash fc b0 = get LSt >>= \st => ok (CrashAt CrashPremiseFalse (crashLoc st fc), b0)

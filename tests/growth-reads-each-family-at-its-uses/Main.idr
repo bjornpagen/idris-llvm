@@ -1,3 +1,5 @@
+-- stdin: 7\n
+-- expect-stdout: f0:7f1:7f2:7f0:7f1:7f2:7f0:7f1:7f2:7f0:7\nf1:7f2:7f0:7f1:7f2:7f0:7f1:7f2:7f0:7f1:7\nf2:7f0:7f1:7f2:7f0:7f1:7f2:7f0:7f1:7f2:7\n
 -- Ten families, each a Type -> Type parameter of h with an interface
 -- constraint, at three type constructors: each of main's three calls gives
 -- h one combination of them. The growth check reads h at the

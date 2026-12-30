@@ -1,3 +1,4 @@
+-- expect-stdout: /a:b/c\\d?/\nTrue\nTrue\n../c\n/c\nTrue\nTrue\nTrue\n
 module Main
 
 import System.Path

@@ -18,7 +18,7 @@ read until a barrier invalidates it.
 There are 38 instruction families. A region owns its typed arguments, its
 statements and one exit. A jump supplies every argument of its destination at
 once, and a loop is a region that is jumped to again. The gaps in the opcode
-numbers are retired families. The [saved request](compiler/front/src/Front/Request.idr)
+numbers are retired families. The [saved request](compiler/uop/emit/Front/Request.idr)
 and the [graph codec](compiler/uop/kernel/UOp/Wire.idr) share one version, and the
 compiler rejects every other version: regenerate saved requests and Rust
 packages when it changes.

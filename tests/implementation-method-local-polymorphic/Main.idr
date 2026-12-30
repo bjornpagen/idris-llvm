@@ -1,3 +1,5 @@
+-- case: three	3\n	<no>3\n
+-- case: zero	0\n	<yes>0\n
 module Main
 
 -- A method whose let-bound helper is polymorphic, its constraint the

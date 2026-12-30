@@ -62,10 +62,6 @@ record ObservableNeeds where
   needDecls    : Bool
   needWarnings : Bool
 
-public export
-noExtraObservables : ObservableNeeds
-noExtraObservables = MkObservableNeeds Nothing False False
-
 ||| Immutable in-memory overlay view over a project's source files.
 ||| Overlays take precedence over disk for every direct and transitive import;
 ||| tombstones hide deleted modules even if an old file still sits on disk.
@@ -89,7 +85,6 @@ record PlannedMod where
   modIdent    : ModuleIdent
   modSource   : SourceBuf
   modImports  : List Import
-  fromOverlay : Bool
 
 -- Session positions cannot identify a file across reloads.
 Images : Type
@@ -414,9 +409,9 @@ walkSnapshot snap roots =
                 _                 => (False, Nothing)
           source <- resolveSnapshotSource snap loc importer file ident
           case source of
-            Just (path, sb, isOv) => do
+            Just (path, sb, _) => do
               header <- headerFrom path ident sb
-              let close = Finish (MkPlannedMod path ident sb header.imports isOv)
+              let close = Finish (MkPlannedMod path ident sb header.imports)
               go (map (\i => Discover i.loc (Just ident) i.path) header.imports ++ close :: rest)
                  (SortedMap.insert ident Visiting seen) done
             Nothing =>
@@ -781,9 +776,8 @@ checkSnapshot snap policy obs primaryRoot roots = traceCore "checker.snapshot" "
                       _ => [("file", m.modFile)]
       depEntries <- traceCore "checker.dependencies" "checker" details (traverse (resolveDep snap) m.modImports)
       effNativeKey <- resolveNativeKey snap.nativeSourceKey defs0.options.session.nativeSourceKey
-      let litCls = classifyLitSource m.modFile
       bkey <- traceCore "checker.build_key" "checker" details $
-                computeBuildKey ttcVersion defs0.options.session effNativeKey m.modIdent litCls m.modSource depEntries
+                computeBuildKey ttcVersion defs0.options.session effNativeKey m.modIdent m.modSource depEntries
       ttcFile <- moduleFileName m.modIdent "ttc"
       slot <- moduleNumber defs0.files m.modIdent
       -- Settle the source's own inputs, never a key supplied by its cache.

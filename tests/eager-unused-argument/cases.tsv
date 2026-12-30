@@ -1,0 +1,4 @@
+name	stdin	stdout	stderr	ending
+unused-crashes	c	before\n	prog: fatal: Main.idr:26:10: division by zero\n	crashed division_by_zero
+unused-returns	r	before\n1\nafter\n		
+used-returns	u	before\n3\nafter\n		

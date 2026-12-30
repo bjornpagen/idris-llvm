@@ -148,9 +148,3 @@ admitAddZeroBatchMeasured cb reqs@(_ :: _) = do
       (rt, st1) <- compressFrom st.remEdges st.memoMap st.remBudget SS.empty [] u
       (more, st2) <- compressList st1 us
       Right ((u, rt) :: more, st2)
-
-export
-admitAddZeroBatch : {0 ph : Phase} -> {0 ds : Declarations} ->
-                    (cb : CheckedBody ph ds) -> (reqs : List AddZeroRequest) ->
-                    Either VerifyError FnGraph
-admitAddZeroBatch cb reqs = map (.after) (admitAddZeroBatchMeasured cb reqs)

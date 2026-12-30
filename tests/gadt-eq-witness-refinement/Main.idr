@@ -1,3 +1,5 @@
+-- stdin:
+-- expect-stdout: 10\n
 module Main
 
 -- Transitive GADT equality-witness refinement: matching `SemiOut` unifies two

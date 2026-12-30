@@ -1,3 +1,5 @@
+-- case: empty-line	\n	4\n
+-- case: three-letters	abc\n	7\n
 module Main
 
 -- A suspension as a type's index: `Held x` is indexed by the suspended

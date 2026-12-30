@@ -386,6 +386,9 @@ chosenBody leaf obj (ConCase cn _ fields tree :: rest) = do
 chosenBody leaf _ (DefaultCase (STerm _ rhs) :: _) = (\body => Just ([] ** body)) <$> leafTerm leaf rhs
 chosenBody _ _ _ = pure Nothing
 
+isCrossingDef : {auto c : Ref Ctxt Defs} -> Nat -> GlobalDef -> Core Bool
+isCrossingDef n def = isJust . carrierShapeOf n <$> toFullNames def.type
+
 -- Keep the actual receiver in scope. Dictionaries may inherit a field
 -- through another single-constructor dictionary. Project only a direct
 -- stored field, never run a method to discover what it would return.
@@ -399,7 +402,7 @@ formedConstructor seen tm = case unwindApp tm of
     False <- pure (opaqueProducer seen full) | True => pure Nothing
     Just def <- lookupCtxtExact full defs.gamma | _ => pure Nothing
     let PMDef _ ps body = def.definition | _ => pure Nothing
-    False <- pure (isJust (carrierShapeOf (length ps) !(toFullNames def.type))) | True => pure Nothing
+    False <- isCrossingDef (length ps) def | True => pure Nothing
     let (before, extra) = splitAt (length ps) xs
     Just env <- pure (bindFields ps before []) | _ => pure Nothing
     let applyExtra : Term vs -> Term vs
@@ -459,7 +462,7 @@ mutual
         rest = minus n (length params)
     if n < length params then pure PartialFn
       else if opaqueProducer seen name then pure Executes
-        else if isJust (carrierShapeOf (length params) !(toFullNames def.type)) then pure Executes
+        else if !(isCrossingDef (length params) def) then pure Executes
         else walkTree source (\leaf, tree => case tree of
           STerm _ rhs => do
             rhsTm <- leafTerm leaf rhs
@@ -534,16 +537,18 @@ mutual
   project : {auto c : Ref Ctxt Defs} -> List Name -> Name -> Nat -> Nat -> List (Term vs) -> Nat ->
             Term vs -> Core Formation
   project seen cn ar j actuals extra val = case unwindApp val of
-    -- Inspect only the result. Its strict initializer is separately
-    -- evaluated as part of the receiver, never removed by this view.
-    (Bind _ _ (Let {}) sc, []) => project seen cn ar j (map weaken actuals) extra sc
-    (Bind _ _ (PLet {}) sc, []) => project seen cn ar j (map weaken actuals) extra sc
-    _ => do
-      Just (path, fields) <- fieldsOf seen cn val | _ => pure Executes
-      Just ctor <- soleConstructor cn ar | _ => pure Executes
-      True <- pure (runtimeField j ctor) | False => pure Executes
-      f :: _ <- pure (drop j fields) | [] => pure Executes
-      formedTerm path extra (foldl (App EmptyFC) f actuals)
+    (Bind _ _ b sc, []) => case letBinder b of
+      Just _  => project seen cn ar j (map weaken actuals) extra sc
+      Nothing => matchFields
+    _ => matchFields
+    where
+      matchFields : Core Formation
+      matchFields = do
+        Just (path, fields) <- fieldsOf seen cn val | _ => pure Executes
+        Just ctor <- soleConstructor cn ar | _ => pure Executes
+        True <- pure (runtimeField j ctor) | False => pure Executes
+        f :: _ <- pure (drop j fields) | [] => pure Executes
+        formedTerm path extra (foldl (App EmptyFC) f actuals)
 
   formedTerm : {auto c : Ref Ctxt Defs} -> List Name -> Nat -> Term vs -> Core Formation
   formedTerm seen extra t = case unwindApp t of
@@ -572,8 +577,9 @@ mutual
       Z => pure PartialFn
       S k => formedTerm seen k body
     (Bind _ _ (Lam _ rig _ _) body, a :: rest) => given rig a (foldl (App EmptyFC) (subst a body) rest)
-    (Bind _ _ (Let _ rig val _) body, []) => given rig val body
-    (Bind _ _ (PLet _ rig val _) body, []) => given rig val body
+    (Bind _ _ b body, []) => case letBinder b of
+      Just (_, rig, val, _) => given rig val body
+      Nothing => do ready <- inertField 0 LNil t; pure (if extra == 0 && ready then ReadyData else Executes)
     (Local {}, []) => pure (if extra == 0 then ReadyData else Executes)
     _ => do ready <- inertField 0 LNil t
             pure (if extra == 0 && ready then ReadyData else Executes)
@@ -659,7 +665,7 @@ tryUnfoldStaticApp : {auto c : Ref Ctxt Defs} -> GlobalDef -> List RtArg ->
 tryUnfoldStaticApp _ (_ :: _) _ _ = pure Nothing
 tryUnfoldStaticApp def [] args env = do
   let PMDef _ ps body = def.definition | _ => pure Nothing
-  False <- pure (isJust (carrierShapeOf (length ps) !(toFullNames def.type))) | True => pure Nothing
+  False <- isCrossingDef (length ps) def | True => pure Nothing
   let values = map (substStaticEnv env) args
   True <- isValue <$> formation [] def values 0 | False => pure Nothing
   Just bindings <- pure (prependLocalsExact ps (map VStatic values) LNil) | Nothing => pure Nothing
@@ -845,18 +851,6 @@ prepareInputs fc env tm@(App {}) = do
         ok (Compute x a t body)
 prepareInputs _ _ tm = ok (Ready tm)
 
--- A residual application can prepay strict fields of ordinary data.
--- A computed type has no such representation. Demand the whole actual,
--- even if no use of its result survives.
-data TemplateRoute : TemplateKind -> Bool -> Type where
-  Demand : TemplateRoute TypeOnly ready
-  TrySelector : TemplateRoute StrictData ready
-  Residual : (0 allowed : Either (ready = True) (k = StrictData)) ->
-             ClosedTerm -> List (RtArg, Ty) -> TemplateRoute k ready
-
-data TemplateInput : TemplateKind -> Type where
-  Checked : (0 ready : Bool) -> TemplateRoute k ready -> TemplateInput k
-
 -- A template carries a residual term and exactly the actuals needed
 -- now. Only inert production or prepayment licenses reusing that term.
 prepareResidual : FC -> LocalEnv vs -> RigCount -> Term vs -> Bool ->
@@ -884,27 +878,19 @@ prepareResidual fc env rig arg inert = do
       let (closed, caps) = abstractRuntimeLocals fc env body
       in (closed, map (mapFst RtVal) caps ++ actuals)
 
-inScope : FC -> LocalEnv vs -> RigCount -> (k : TemplateKind) -> Term vs ->
-          LowerM (TemplateInput k)
+inScope : FC -> LocalEnv vs -> RigCount -> TemplateKind -> Term vs ->
+          LowerM (Maybe (ClosedTerm, List (RtArg, Ty)))
 inScope fc env rig k arg = do
   ready <- readyTemplate env rig arg
-  bindL (route k ready) $ \action => ok (Checked ready action)
-  where
-    route : (slot : TemplateKind) -> (ready : Bool) ->
-            Core (Either FrontErr (TemplateRoute slot ready))
-    route TypeOnly False = ok Demand
-    route TypeOnly True = bindL (prepareResidual fc env rig arg True) $ \case
-      Nothing => ok Demand
-      Just (tm, xs) => ok (Residual (Left Refl) tm xs)
-    route StrictData ready = bindL (prepareResidual fc env rig arg ready) $ \case
-      Nothing => ok TrySelector
-      Just (tm, xs) => ok (Residual (Right Refl) tm xs)
+  case (k, ready) of
+    (TypeOnly, False) => ok Nothing
+    _                 => prepareResidual fc env rig arg ready
 
 -- Inspect a literal callback at its first use, with its exact lexical
 -- environment. Crossing a binder cannot lose work or duplicate a
 -- computation here, since every supplied input is already a value.
-templateInputs : FC -> LocalEnv vs -> RigCount -> (k : TemplateKind) -> Term vs ->
-                 LowerM (TemplateInput k)
+templateInputs : FC -> LocalEnv vs -> RigCount -> TemplateKind -> Term vs ->
+                 LowerM (Maybe (ClosedTerm, List (RtArg, Ty)))
 templateInputs fc env rig k arg =
   case (k, isLinear rig, unwindApp arg) of
     (TypeOnly, False, (Local _ _ i p, [])) => case lookupLocal i env p of
@@ -930,11 +916,11 @@ templateInputs fc env rig k arg =
     applied (Bind _ _ (Lam {}) sc) (x :: xs) = applied (subst x sc) xs
     applied fn xs = foldl (App fc) fn xs
 
-    original : Core (Either FrontErr (TemplateInput k))
+    original : Core (Either FrontErr (Maybe (ClosedTerm, List (RtArg, Ty))))
     original = inScope fc env rig k arg
 
     enter : LocalEnv ns -> Term ns -> List (Term vs) ->
-            Core (Either FrontErr (TemplateInput k))
+            Core (Either FrontErr (Maybe (ClosedTerm, List (RtArg, Ty))))
     enter inner body [] = inScope fc inner rig k body
     enter inner (Bind _ _ (Lam _ m _ _) body) (Local _ _ i p :: rest) =
       if isLinear m || isErased m then original else
@@ -977,12 +963,11 @@ bindStaticArg cb fc env rig dom arg b =
   bindL (templateKind dom) $ \case
     Nothing => ok Nothing
     Just kind => bindL (templateInputs fc env rig kind arg) $ \case
-      Checked _ Demand => ok Nothing
-      Checked _ TrySelector => ok Nothing
-      Checked _ (Residual _ tm []) => case kind of
+      Nothing => ok Nothing
+      Just (tm, []) => case kind of
         TypeOnly => closedActual pure dom tm >>= \closed => ok (Just (VStatic closed, b))
         StrictData => toFullNames tm >>= \closed => ok (Just (VStaticCap closed [], b))
-      Checked _ (Residual _ tm caps) =>
+      Just (tm, caps) =>
         bindL (lowerRtArgList cb fc (map fst caps) (map snd caps) b) $ \(ids, next) => ok (Just (VStaticCap tm (zip ids (map snd caps)), next))
 
 -- A closed type may contain a saturated index function whose case tree
@@ -1152,23 +1137,24 @@ classifyArgs {callee} target fc (S k) opening (actual@(arg, _) :: restArgs) lenv
                    pastTo later (Const index) [] index
                  else pastTo later Erase [] ph
            SlotTemplate kind => do
-             Right (Checked _ (Residual _ capTm0 caps)) <- templateInputs fc lenv rig kind arg
+             Right (Just (capTm0, caps)) <- templateInputs fc lenv rig kind arg
                | Left err => failE err
-               | Right (Checked _ Demand) => do
-                   -- A constructor's index can be constant even when producing
-                   -- it executes code. Pay the original argument exactly once.
-                   let strict = [RtExpr lenv arg]
-                   Nothing <- pure (shrink (force cod) (Drop Refl)) | Just _ => more (Pass True rig dom) strict ph
-                   TType {} <- normaliseHead dom | _ => more (Unfixed dom) strict ph
-                   (Ref _ (TyCon _) _, _) <- pure (unwindApp arg) | _ => more (Unfixed dom) strict ph
-                   known <- constantIndices arg
-                   False <- hasRuntimeArg lenv known | True => more (Unfixed dom) strict ph
-                   v <- normaliseHead (substStaticEnv lenv known)
-                   more (Depend rig dom cod (Right (Just v))) strict v
-               | Right (Checked _ TrySelector) => do
-                   Just (step, caps) <- immediateSelector fc target k lenv rig cod arg restArgs
-                     | Nothing => more (Pass True rig dom) [RtExpr lenv arg] ph
-                   more step caps ph
+               | Right Nothing => case kind of
+                   TypeOnly => do
+                     -- A constructor's index can be constant even when producing
+                     -- it executes code. Pay the original argument exactly once.
+                     let strict = [RtExpr lenv arg]
+                     Nothing <- pure (shrink (force cod) (Drop Refl)) | Just _ => more (Pass True rig dom) strict ph
+                     TType {} <- normaliseHead dom | _ => more (Unfixed dom) strict ph
+                     (Ref _ (TyCon _) _, _) <- pure (unwindApp arg) | _ => more (Unfixed dom) strict ph
+                     known <- constantIndices arg
+                     False <- hasRuntimeArg lenv known | True => more (Unfixed dom) strict ph
+                     v <- normaliseHead (substStaticEnv lenv known)
+                     more (Depend rig dom cod (Right (Just v))) strict v
+                   StrictData => do
+                     Just (step, caps) <- immediateSelector fc target k lenv rig cod arg restArgs
+                       | Nothing => more (Pass True rig dom) [RtExpr lenv arg] ph
+                     more step caps ph
              if isNil caps
                then do
                  -- Canonicalize and mask static arguments once here. The callee

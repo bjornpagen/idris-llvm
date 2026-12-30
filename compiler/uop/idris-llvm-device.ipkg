@@ -12,8 +12,7 @@ depends = base, idris-linear, idris-array, idris-llvm-emit, idris-llvm-foundatio
 opts = "--total"
 
 modules
-  = UOp.Proof.TensorCore
-  , UOp.Emit.GpuCommon, UOp.Emit.GpuBatch
+  = UOp.Emit.GpuCommon, UOp.Emit.GpuBatch
   , UOp.Emit.Metal.Types, UOp.Emit.Metal.Expr, UOp.Emit.Metal.Mma
   , UOp.Emit.Metal.Reduce, UOp.Emit.Metal.Kernel, UOp.Emit.Metal
   , UOp.Emit.PTX.Types, UOp.Emit.PTX.Alu, UOp.Emit.PTX.Mma

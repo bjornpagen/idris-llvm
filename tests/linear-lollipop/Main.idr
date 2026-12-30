@@ -1,3 +1,7 @@
+-- case: 0	0\n	0\n0\n0\n
+-- case: 1	1\n	1\n1\n1\n
+-- case: 1000	1000\n	-8173354948371421780\n-8173354948371421780\n-8173354948371421780\n
+-- case: 30	30\n	3036894198396073\n3036894198396073\n3036894198396073\n
 -- A constructor typed with -@ is the one with explicit linear binders:
 -- `a -@ b` is `(1 _ : a) -> b`. The same list, written both ways, and a
 -- parameterised one, compute the same sums, for the n read: 0 is the

@@ -18,40 +18,6 @@ record TraceSpan where
   durUs   : Integer
   detail  : List (String, String)
 
-||| Where a snapshot cache hit came from.
-public export
-data ReuseHitSource = HitMemory | HitDisk
-
-export
-Show ReuseHitSource where
-  show HitMemory = "memory"
-  show HitDisk   = "disk"
-
-||| Typed reason why snapshot cache reuse was refused.
-public export
-data ReuseDenial
-  = DeniedRootGoals
-  | DeniedRootDecls
-  | DeniedWarningsNeeded ReuseHitSource
-  | DeniedNoArtifact
-  | DeniedCorruptOrVersion ReuseHitSource
-  | DeniedKeyMismatch ReuseHitSource
-
-export
-Show ReuseDenial where
-  show DeniedRootGoals              = "root_goals"
-  show DeniedRootDecls              = "root_decls"
-  show (DeniedWarningsNeeded src)   = "warnings_needed_" ++ show src
-  show DeniedNoArtifact             = "no_artifact"
-  show (DeniedCorruptOrVersion src) = "corrupt_or_version_" ++ show src
-  show (DeniedKeyMismatch src)      = "key_mismatch_" ++ show src
-
-||| Explicit cache reuse outcome carrying either the hit source or denial reason.
-public export
-data ReuseOutcome : Type -> Type where
-  Reused        : ReuseHitSource -> a -> ReuseOutcome a
-  MustElaborate : ReuseDenial -> ReuseOutcome a
-
 ||| Monotonic counts from the checker, shared across module resets.
 public export
 record WorkDone where

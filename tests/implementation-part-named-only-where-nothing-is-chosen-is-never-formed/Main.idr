@@ -1,3 +1,5 @@
+-- stdin: abc\n
+-- expect-stdout: 3\n
 module Main
 
 -- An implementation made by a definition given, erased, a listing of 2^64

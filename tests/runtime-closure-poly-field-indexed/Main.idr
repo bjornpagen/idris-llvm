@@ -1,3 +1,6 @@
+-- case: first	first\n	(Just 3, Just "3")\n
+-- case: last	last\n	(Just 1, Just "1")\n
+-- case: none	none\n	(Nothing, Nothing)\n
 module Main
 
 -- A polymorphic function held in a field whose type names the field

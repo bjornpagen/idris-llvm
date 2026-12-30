@@ -245,7 +245,6 @@ checkUpdateDelayed : {vars : _} ->
                      Core (Term vars, Glued vars)
 checkUpdateDelayed rig elabinfo nest env fc upds rec solvemode given delayed recty
     = do solveConstraints solvemode Normal
-         logGlueNF "elab.record" 5 (show delayed ++ " record type") env recty
          rcase <- recUpdate rig elabinfo fc nest env upds rec !(updatedRecord fc env rec recty)
          check rig elabinfo nest env rcase (if given then Just recty else Nothing)
 

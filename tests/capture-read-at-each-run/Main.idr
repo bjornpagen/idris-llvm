@@ -1,3 +1,6 @@
+-- case: 0	0	220\n420\n1860\n
+-- case: 3	3	370\n555\n2250\n
+-- case: 9	9	778\n879\n3138\n
 module Main
 
 -- Lists, each bound by a `let` and read only inside closures. The

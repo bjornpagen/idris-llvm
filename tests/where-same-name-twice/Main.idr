@@ -1,3 +1,4 @@
+-- expect-stdout: square 2 by 2\nrect 3 by 4\ntri 5 wide, 6 high\n
 -- Two clauses of one definition each define a `where` function of the
 -- same name: two blocks, one display name, under one parent. Each is a
 -- function of its own in the module, and both run.

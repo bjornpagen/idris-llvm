@@ -137,6 +137,112 @@ pub enum NativeScalar {
     SignExt16,
     ZeroExt32,
     SignExt32,
+    Bool,
+    Char,
+}
+
+impl NativeScalar {
+    /// Physical C transport scalar for wrapper ABI checks.
+    /// `Bool` crosses C as `u8` (`i1 zeroext` in LLVM); `Char` crosses as `u32`.
+    pub fn abi_scalar(self) -> AbiScalar {
+        match self {
+            Self::Plain(s) => s,
+            Self::ZeroExt8 | Self::Bool => AbiScalar::U8,
+            Self::SignExt8 => AbiScalar::I8,
+            Self::ZeroExt16 => AbiScalar::U16,
+            Self::SignExt16 => AbiScalar::I16,
+            Self::ZeroExt32 | Self::Char => AbiScalar::U32,
+            Self::SignExt32 => AbiScalar::I32,
+        }
+    }
+}
+
+/// Per-argument ownership convention matching `UOp.ExtSym.OwnershipMode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum OwnershipMode {
+    Borrow = 0,
+    Owned = 1,
+    Unique = 2,
+}
+
+impl OwnershipMode {
+    pub fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Borrow),
+            1 => Some(Self::Owned),
+            2 => Some(Self::Unique),
+            _ => None,
+        }
+    }
+}
+
+/// LLVM memory effect summary matching `UOp.ExtSym.MemEffect`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum MemEffect {
+    None = 0,
+    Read = 1,
+    ArgMemRead = 2,
+    Write = 3,
+}
+
+impl MemEffect {
+    pub fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::None),
+            1 => Some(Self::Read),
+            2 => Some(Self::ArgMemRead),
+            3 => Some(Self::Write),
+            _ => None,
+        }
+    }
+}
+
+/// Five-bit effect row matching `UOp.Effects.Effects`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Effects {
+    pub io: bool,
+    pub crash: bool,
+    pub diverge: bool,
+    pub exit: bool,
+    pub wait: bool,
+}
+
+impl Effects {
+    pub const PURE: Self = Self { io: false, crash: false, diverge: false, exit: false, wait: false };
+    pub const IO: Self = Self { io: true, crash: false, diverge: false, exit: false, wait: false };
+    pub const CRASH: Self = Self { io: false, crash: true, diverge: false, exit: false, wait: false };
+    pub const DIVERGE: Self = Self { io: false, crash: false, diverge: true, exit: false, wait: false };
+    pub const EXIT: Self = Self { io: false, crash: false, diverge: false, exit: true, wait: false };
+    pub const WAIT: Self = Self { io: false, crash: false, diverge: false, exit: false, wait: true };
+    pub const IO_WAIT: Self = Self { io: true, crash: false, diverge: false, exit: false, wait: true };
+    pub const ALL: Self = Self { io: true, crash: true, diverge: true, exit: true, wait: true };
+
+    pub const fn to_bits(self) -> u8 {
+        (self.io as u8)
+            | ((self.crash as u8) << 1)
+            | ((self.diverge as u8) << 2)
+            | ((self.exit as u8) << 3)
+            | ((self.wait as u8) << 4)
+    }
+
+    pub const fn from_bits(bits: u8) -> Option<Self> {
+        if bits > 0x1F {
+            return None;
+        }
+        Some(Self {
+            io: (bits & 0x01) != 0,
+            crash: (bits & 0x02) != 0,
+            diverge: (bits & 0x04) != 0,
+            exit: (bits & 0x08) != 0,
+            wait: (bits & 0x10) != 0,
+        })
+    }
+}
+
+pub fn is_wasm64_target(triple: &str) -> bool {
+    triple == "wasm64-unknown-unknown"
 }
 
 impl ExtractedArgAbi {
@@ -170,17 +276,43 @@ impl ExtractedArgAbi {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NativeOperand {
+    /// Unmanaged copy scalar (mode is always `Borrow`).
     Copy(NativeScalar),
-    /// One borrow with a mandatory extent, passed as an object and an i64 byte count.
-    BorrowedSlice,
-    /// A private result area. No pointer survives the call.
+    /// Flattened `(payload_ptr, i64 len)` slice (`TBuffer + Int64`, skips 16B header).
+    BorrowedSlice(OwnershipMode),
+    /// Private writable `(payload_ptr, i64 len)` receipt area (mode is always `Borrow`).
     Receipt,
+    /// UTF-8 Idris string cell pointer (`TStr`).
+    Str(OwnershipMode),
+    /// Sized Idris byte buffer cell pointer (`TBuffer` directly, no 16B header skip).
+    Buffer(OwnershipMode),
+    /// `0`-tagged `2x` fixnum or `(ptr | 1)` bignum word (`TBig`).
+    Big(OwnershipMode),
+    /// Opaque non-forging runtime handle (`TInt W64 Signed`).
+    PtrHandle(OwnershipMode),
+}
+
+impl NativeOperand {
+    pub const fn mode(self) -> OwnershipMode {
+        match self {
+            Self::Copy(_) | Self::Receipt => OwnershipMode::Borrow,
+            Self::BorrowedSlice(m)
+            | Self::Str(m)
+            | Self::Buffer(m)
+            | Self::Big(m)
+            | Self::PtrHandle(m) => m,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NativeResult {
     Unit,
     Scalar(NativeScalar),
+    Str,
+    Buffer,
+    Big,
+    PtrHandle,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,6 +439,12 @@ pub struct TargetProfile {
     pub runtime: Option<RuntimeProfile>,
 }
 
+impl TargetProfile {
+    pub fn is_wasm64(&self) -> bool {
+        is_wasm64_target(&self.rust_triple) || is_wasm64_target(&self.llvm_target)
+    }
+}
+
 /// A standalone stock package does not link the native runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeProfile {
@@ -406,7 +544,7 @@ pub struct FrameObservation {
     pub has_opaque_sp_adjustment: bool,
 }
 
-/// Finite native descriptor row emitted for `idris-llvm` consumption.
+/// Finite native descriptor row emitted for `idris-llvm` consumption (R2I v6).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeDescriptor {
     pub entry: crate::native::Entry,
@@ -414,6 +552,9 @@ pub struct NativeDescriptor {
     pub idris_name: String,
     pub operands: Vec<NativeOperand>,
     pub result: NativeResult,
+    pub effects: Effects,
+    pub mem_effect: MemEffect,
+    pub allocates: bool,
     pub local_frame: FrameObservation,
 }
 

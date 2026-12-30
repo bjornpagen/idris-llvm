@@ -1,0 +1,8 @@
+name	stdin	stdout	stderr	ending
+0	0	before\n0\nafter\n		
+1	1	before\n0\nafter\n		
+2	2	before\n0\nafter\n		
+3	3	before\n	prog: fatal: Main.idr:19:13: a byte range outside the buffer\n	crashed byte_range_outside_buffer
+9	9	before\n	prog: fatal: Main.idr:19:13: a byte range outside the buffer\n	crashed byte_range_outside_buffer
+below-zero	/	before\n	prog: fatal: Main.idr:19:13: a byte range outside the buffer\n	crashed byte_range_outside_buffer
+no-input		before\n	prog: fatal: Main.idr:19:13: a byte range outside the buffer\n	crashed byte_range_outside_buffer

@@ -1,3 +1,5 @@
+-- stdin: 5\n
+-- expect-stdout: 26\n
 module Main
 data IList = INil | ICons Int IList
 data Box = MkBox Int IList

@@ -1,3 +1,4 @@
+-- expect-stdout: characters: 1112064 of 1112064\nunpack: the same\n
 module Main
 
 -- The linear string iterator's step, the registry's scalarBytes, over every

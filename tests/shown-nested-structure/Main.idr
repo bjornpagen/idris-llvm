@@ -1,3 +1,5 @@
+-- case: no-input		7000002\n
+-- case: one-more	x\n	7000009\n
 module Main
 
 -- The text of a value nested a million deep: each level's is its

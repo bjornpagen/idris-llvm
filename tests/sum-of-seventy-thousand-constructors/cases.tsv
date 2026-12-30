@@ -1,0 +1,8 @@
+name	stdin	stdout
+a	a\n	C0\n
+abcdx	abcdx\n	C0\nC65535 5\nC65536 abcdx\nC69999\nanother\n
+bb	bb\n	C65535 2\nC65535 2\n
+c	c\n	C65536 c\n
+dz	dz\n	C69999\nanother\n
+empty-line	\n	
+tree	t\n	left t / C65536 tail t | middle t / C65536 tail t | right t / C65536 tail t\n

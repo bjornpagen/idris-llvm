@@ -1,0 +1,8 @@
+name	stdin	stdout
+0	\0	0\n
+10	\n	10\n
+100	d	100\n
+255	\xff	255\n
+9	\t	9\n
+99	c	99\n
+no-input		255\n

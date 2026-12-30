@@ -1,3 +1,4 @@
+-- expect-stdout: ledger.accounts.balance\n
 module Main
 
 import Columns

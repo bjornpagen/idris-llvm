@@ -1,3 +1,5 @@
+-- stdin: A\n
+-- expect-stdout: 66\n
 module Main
 data Cells = End | Cell Int Cells
 

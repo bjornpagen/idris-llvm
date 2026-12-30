@@ -1,3 +1,6 @@
+-- case: 1000	1000\n	(3, "1000 109900000000000000000000")\n
+-- case: 7	7\n	(3, "7 10600000000000000000000")\n
+-- case: no-input		(3, "0 9900000000000000000000")\n
 module Main
 
 -- A constructor of 300 fields, each holding a counted word: a string, a

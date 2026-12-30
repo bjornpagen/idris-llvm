@@ -1,0 +1,8 @@
+name	stdin	stdout
+1	1\n	(Nothing, Nothing)\n
+2	2\n	(Nothing, Nothing)\n
+3	3\n	(Just 2, Nothing)\n
+5	5\n	(Just 2, Nothing)\n
+6	6\n	(Just 2, Just 5)\n
+7	7\n	(Just 2, Just 5)\n
+9	9\n	(Just 2, Just 5)\n

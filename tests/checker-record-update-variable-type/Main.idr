@@ -1,3 +1,4 @@
+-- expect-stdout: False\nTrue\n
 module Main
 
 -- A record update of a variable whose type is known, in a let without a

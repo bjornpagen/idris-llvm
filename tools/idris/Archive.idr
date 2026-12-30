@@ -2,12 +2,15 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module Archive
 
+import Data.Bits
+import Data.Buffer
 import Data.List
 import Data.SortedSet as Set
 import Data.String
 import Platform
 import System
 import System.File
+import System.File.Buffer
 
 %default total
 
@@ -114,6 +117,142 @@ tool name args = do
   Just timeout <- getEnv "IDRIS_LLVM_TIMEOUT" | Nothing => die "missing IDRIS_LLVM_TIMEOUT"
   toolWith (Just timeout) (root ++ "/.toolchain/llvm/bin") name args
 
+-- Sealed R2I v6 descriptor verification (magic, kind, framing, and `idris_rt_*` symbols).
+data R2iFault
+  = BadMagic
+  | BadKind Bits8
+  | Truncated
+  | Overflow
+  | BadField String
+  | EmptyOps
+  | BadSymbolPrefix String
+  | TrailingBytes
+
+Show R2iFault where
+  show BadMagic = "bad R2I v6 magic"
+  show (BadKind k) = "expected SealedRuntime kind 1, got " ++ show k
+  show Truncated = "truncated R2I v6 descriptor"
+  show Overflow = "uleb128 overflow in R2I v6 descriptor"
+  show (BadField what) = "invalid R2I v6 " ++ what
+  show EmptyOps = "R2I v6 descriptor contains zero operations"
+  show (BadSymbolPrefix s) = "sealed runtime symbol lacks idris_rt_ prefix: " ++ s
+  show TrailingBytes = "trailing bytes after R2I v6 descriptor"
+
+readUlebGo : Nat -> Integer -> Integer -> List Bits8 -> Either R2iFault (Integer, List Bits8)
+readUlebGo _ _ _ [] = Left Truncated
+readUlebGo shift mult acc (b :: bs) =
+  let chunk : Integer
+      chunk = cast (b .&. 0x7F)
+  in if shift >= 64 || (shift == 63 && chunk > 1)
+       then Left Overflow
+       else let next = acc + chunk * mult
+            in if (b .&. 0x80) == 0
+                 then Right (next, bs)
+                 else readUlebGo (shift + 7) (mult * 128) next bs
+
+readUleb : List Bits8 -> Either R2iFault (Integer, List Bits8)
+readUleb = readUlebGo 0 1 0
+
+readByte : List Bits8 -> Either R2iFault (Bits8, List Bits8)
+readByte [] = Left Truncated
+readByte (b :: bs) = Right (b, bs)
+
+takeBytes : Nat -> List Bits8 -> Either R2iFault (List Bits8, List Bits8)
+takeBytes Z bs = Right ([], bs)
+takeBytes (S _) [] = Left Truncated
+takeBytes (S k) (b :: bs) = do
+  (xs, rest) <- takeBytes k bs
+  Right (b :: xs, rest)
+
+readAscii : String -> List Bits8 -> Either R2iFault (String, List Bits8)
+readAscii what bs = do
+  (n, rest) <- readUleb bs
+  if n == 0 || n > 65536
+    then Left (BadField what)
+    else do
+      (raw, tail) <- takeBytes (fromInteger n) rest
+      if all (< 128) raw
+        then Right (pack (map (chr . cast) raw), tail)
+        else Left (BadField what)
+
+isHexLower : Char -> Bool
+isHexLower c = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+
+readFrame : List Bits8 -> Either R2iFault (List Bits8)
+readFrame bs = do
+  (_, r1) <- readUleb bs
+  (flags, r2) <- readByte r1
+  if elem flags [0, 2, 4, 6] then Right r2 else Left (BadField "frame_flags")
+
+readOps : Nat -> List Bits8 -> Either R2iFault (List String, List Bits8)
+readOps Z bs = Right ([], bs)
+readOps (S k) bs = do
+  (_, r1) <- readAscii "idris_name" bs
+  (sym, r2) <- readAscii "symbol" r1
+  if not (isPrefixOf "idris_rt_" sym) then Left (BadSymbolPrefix sym) else do
+    (entry, r3) <- readByte r2
+    if entry < 1 || entry > 8 then Left (BadField "entry") else do
+      (_, r4) <- readByte r3
+      (opCount, r5) <- readUleb r4
+      if opCount > 65536 then Left (BadField "operand_count") else do
+        (_, r6) <- takeBytes (fromInteger (opCount * 2)) r5
+        (eff, r7) <- readByte r6
+        (mem, r8) <- readByte r7
+        (alloc, r9) <- readByte r8
+        if eff > 0x1F || mem > 3 || alloc > 1 then Left (BadField "op_attrs") else do
+          r10 <- readFrame r9
+          (restSyms, r11) <- readOps k r10
+          Right (sym :: restSyms, r11)
+
+skipHelpers : Nat -> List Bits8 -> Either R2iFault (List Bits8)
+skipHelpers Z bs = Right bs
+skipHelpers (S k) bs = do
+  (_, r1) <- readAscii "helper_symbol" bs
+  r2 <- readFrame r1
+  skipHelpers k r2
+
+readR2iSymbols : List Bits8 -> Either R2iFault (List String)
+readR2iSymbols (0x52 :: 0x32 :: 0x49 :: 0x06 :: rest) = do
+  (kind, r1) <- readByte rest
+  if kind /= 1 then Left (BadKind kind) else do
+    (_, r2) <- readAscii "target" r1
+    (digest, r3) <- readAscii "digest" r2
+    if length digest /= 64 || not (all isHexLower (unpack digest))
+      then Left (BadField "digest")
+      else do
+        (_, r4) <- readAscii "artifact" r3
+        (_, r5) <- readAscii "module" r4
+        (opCount, r6) <- readUleb r5
+        if opCount == 0 then Left EmptyOps
+          else if opCount > 65536 then Left (BadField "op_count")
+          else do
+            (syms, r7) <- readOps (fromInteger opCount) r6
+            (reactor, r8) <- readByte r7
+            if reactor > 1 then Left (BadField "reactor") else do
+              (hCount, r9) <- readUleb r8
+              if hCount > 65536 then Left (BadField "helper_count") else do
+                r10 <- skipHelpers (fromInteger hCount) r9
+                case r10 of
+                  [] => Right syms
+                  _ => Left TrailingBytes
+readR2iSymbols _ = Left BadMagic
+
+covering
+checkR2i : String -> String -> SortedSet String -> IO (List String)
+checkR2i label path defined = do
+  Right buf <- createBufferFromFile path
+    | Left _ => pure [label ++ ": missing or unreadable"]
+  bytes <- bufferData' buf
+  case readR2iSymbols bytes of
+    Left err => pure [label ++ ": " ++ show err]
+    Right syms =>
+      let missing = filter (\s => not (contains s defined)) syms
+      in pure (map ((label ++ ": missing symbol ") ++) missing)
+
+wasmDefinedSymbols : String -> SortedSet String
+wasmDefinedSymbols out =
+  Set.fromList . filter (\s => s /= "" && not (isSuffixOf ":" s)) . map trim . lines $ out
+
 -- What is wrong with the files in one runtime directory. Programs link the
 -- machine code of a library's members, and release programs also link the
 -- module idris_rt.thin.o in place of the member compiled from it.
@@ -127,18 +266,22 @@ faultsWith mTimeout llvmBin p dir = do
   early <- mapMaybe globals . lines <$> runTool "opt" ["-S", thin, "-o", "-"]
   (own, release) <- library runTool Release inline
   (_, checked) <- library runTool Checked []
-  let core = names visible (filter (isInfixOf ":idris_rt.o: " . (.row)) own)
-      stale = Set.toList (difference core (names visible inline))
+  let inlineDefined = names visible inline
+      core = names visible (filter (isInfixOf ":idris_rt.o: " . (.row)) own)
+      stale = Set.toList (difference core inlineDefined)
       wasm = dir ++ "/wasm64-unknown-unknown/libidris_rt.a"
+  r2iFaults <- checkR2i "idris_rt.r2i" (dir ++ "/idris_rt.r2i") (union inlineDefined (names visible own))
   wasmFaults <- if !(exists wasm)
                   then do
                     wListed <- lines <$> runTool "llvm-ar" ["t", wasm]
                     wHeaders <- lines <$> runTool "llvm-objdump" ["--section-headers", wasm]
+                    wDefined <- wasmDefinedSymbols <$> runTool "llvm-nm" ["--defined-only", "--extern-only", "-j", wasm]
+                    wR2i <- checkR2i "wasm64-unknown-unknown/idris_rt.r2i" (dir ++ "/wasm64-unknown-unknown/idris_rt.r2i") wDefined
                     let badHdr = filter (\r => isInfixOf "file format " r && not (isInfixOf "wasm" (toLower r))) wHeaders
                     pure (map ((wasm ++ ": ") ++)
-                      ((if null wListed then ["empty archive"] else []) ++ badHdr))
+                      ((if null wListed then ["empty archive"] else []) ++ badHdr) ++ wR2i)
                   else pure []
-  pure (release ++ checked ++ wasmFaults ++ map ("idris_rt.thin.o: " ++) (early ++ map ("no " ++) stale))
+  pure (release ++ checked ++ r2iFaults ++ wasmFaults ++ map ("idris_rt.thin.o: " ++) (early ++ map ("no " ++) stale))
   where
     covering
     library : (String -> List String -> IO String) -> Build -> List Symbol -> IO (List Symbol, List String)

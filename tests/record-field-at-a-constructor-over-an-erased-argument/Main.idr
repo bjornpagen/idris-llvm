@@ -1,3 +1,5 @@
+-- case: empty		0\n
+-- case: three	abc\n	6\n
 module Main
 
 -- A record whose field's type is indexed by a data value, built where that

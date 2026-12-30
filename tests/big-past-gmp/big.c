@@ -44,7 +44,7 @@ static idris_rt_big largest(void) {
   cell->header.info = IDRIS_RT_INFO_UNTAGGED;
   cell->size = -(int64_t)limbs;
   *(uint64_t *)top = 1;
-  return (idris_rt_big)(uintptr_t)cell;
+  return idris_rt_big_word(cell);
 }
 
 static const char *mode = "";

@@ -1,0 +1,5 @@
+name	stdin	stdout	stderr	ending
+0	0		prog: fatal: Main.idr:26:1: no clause matched in Main.firstOf\n	crashed no_clause_matched
+1	1	2\n		
+3	3	9\n		
+9	9	54\n		

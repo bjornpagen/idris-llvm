@@ -1,3 +1,4 @@
+-- expect-stdout: (1, 1)\n(0, 0)\nJust "read"\nJust "read"\nJust ""\nNothing\nNothing\n
 module Main
 
 -- The registry's pointer hooks: a pointer is a handle of the runtime's.

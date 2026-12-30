@@ -1,3 +1,7 @@
+-- case: 0-7	0\n7\n	15\n16\n30\n
+-- case: 1-200	1\n200\n	2\n4\n4\n
+-- case: 10-3	10\n3\n	34816\n35840\n69632\n
+-- case: 3-7	3\n7\n	120\n128\n240\n
 module Main
 
 -- pick gives a closure of its own, or the one doubled gives by a tail

@@ -1,3 +1,5 @@
+-- case: first-arm	a	3\nafter\n
+-- case: other-arm	b	7\nafter\n
 module Main
 
 -- A call whose one use is the dispatch on the closure it gives back, where

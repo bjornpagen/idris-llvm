@@ -1,0 +1,6 @@
+name	stdin	stdout
+0	\0	1\n
+1	\x01	2\n
+2	\x02	2\n
+a	a	50\n
+no-input		129\n

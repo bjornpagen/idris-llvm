@@ -12,6 +12,7 @@ module UOp.Pass.StaticPromote
 import Data.DPair
 import Data.List
 import Data.Maybe
+import Data.SortedMap as SM
 import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
@@ -32,10 +33,10 @@ hasFreshCon : FnGraph -> Bool
 hasFreshCon fg = any (\n => case n.instr of InstCon _ _ FreshCell => True; _ => False) fg.nodes
 
 private
-collectAllowedST : (Nat -> ST s Bool) -> List (Nat, List (List Ty)) -> ST s (SumTree ())
+collectAllowedST : (Nat -> ST s Bool) -> List (Nat, List (List Ty)) -> ST s (SM.SortedMap Nat ())
 collectAllowedST eligible = foldListST (\tbl, (sid, _) => do
   ok <- eligible sid
-  pure (if ok then stInsert sid () tbl else tbl)) STLeaf
+  pure (if ok then SM.insert sid () tbl else tbl)) SM.empty
 
 -- Only a fresh constructor can become static. A reference to a static
 -- literal by itself does not require a worklist.
@@ -100,13 +101,6 @@ data StaticPromoteError
   | ErrPromoLink VerifyError
 
 public export
-Eq StaticPromoteError where
-  ErrPromoSumsNotClosed == ErrPromoSumsNotClosed = True
-  ErrPromoFnRejected f1 r1 == ErrPromoFnRejected f2 r2 = f1 == f2 && r1 == r2
-  ErrPromoLink a == ErrPromoLink b = a == b
-  _ == _ = False
-
-public export
 Show StaticPromoteError where
   show ErrPromoSumsNotClosed = "static promotion eligible sum set failed closure certification"
   show (ErrPromoFnRejected fnNm reason) = "@" ++ fnNm ++ ": static promotion rejected: " ++ reason
@@ -114,7 +108,7 @@ Show StaticPromoteError where
 
 private
 data PromoRun : (0 input : UIRModule) -> Type where
-  MkPromoRun : (0 allowed : SumTree ()) ->
+  MkPromoRun : (0 allowed : SM.SortedMap Nat ()) ->
                (bodies : List FnGraph) ->
                (delta : DeltaRow input.fns bodies) ->
                (tally : Nat) ->
@@ -139,9 +133,9 @@ runStaticPromotion src job = takeInput
         allowed <- collectAllowedST eligible input.sums
         Just (Element () sumsOk) <- pure (checkClosedPromoSums input allowed)
           | Nothing => pure (Left ErrPromoSumsNotClosed)
-        case allowed of
-          STLeaf => pure (Right (MkPromoRun STLeaf input.fns (identityDelta input.fns) 0 sumsOk (allRefl input.fns)))
-          _ => do
+        if null allowed
+          then pure (Right (MkPromoRun allowed input.fns (identityDelta input.fns) 0 sumsOk (allRefl input.fns)))
+          else do
             Right (PromotedInOrder bodies delta tally fnsOk) <-
               promoteFnsST allowed input.fns (\fg =>
                 if hasFreshCon fg then promoteFnST eligible fg else pure Nothing)
@@ -159,6 +153,6 @@ runStaticPromotion src job = takeInput
                  let 0 pRev = promoteStaticRevision linked ok Refl Refl Refl Refl sumsOk fnsOk
                  in Right (Revised (StaticCells (MkUIRModule input.roots input.nextFn input.sums input.closures bodies) ok tally) pRev)
   where
-    0 allRefl : {0 allowed : SumTree ()} -> (fs : List FnGraph) -> All2 (FnPromoProof allowed) fs fs
+    0 allRefl : {0 allowed : SM.SortedMap Nat ()} -> (fs : List FnGraph) -> All2 (FnPromoProof allowed) fs fs
     allRefl [] = Nil2
     allRefl (f :: fs) = Cons2 (fnPromoRefl f) (allRefl fs)

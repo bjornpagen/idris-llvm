@@ -16,6 +16,7 @@ import Data.Fin
 import Data.List
 import Data.Maybe
 import Data.Nat
+import Data.Singleton
 import Data.SortedMap as M
 import Data.String
 import Data.Vect
@@ -164,7 +165,8 @@ checkView sources storage b = do
     _ => do
       Just (Backing _ src) <- pure (find (\x => identity x == b.backingId) sources)
         | Nothing => refuse InvalidBounds b.slotName "Supply the referenced input backing."
-      let (dt, [<n]) = layout src
+      let (dt, ex) = layout src
+          Val n = extLenS ex
       if dt == b.dtype then Right n else refuse UnsupportedArithContract b.slotName "Match input encoding to the view."
   let strideBytes = b.rowStride * dtypeBytes b.dtype
   if any (> 9223372036854775807) (the (List Nat) [b.rows, b.cols, b.offset, b.rowStride, b.colStride, strideBytes, b.backingBytes])
@@ -545,7 +547,7 @@ packValues xs put step off left = case asROFlat xs of
 
 stageInput : Buffer -> String -> Input -> IO (Either Refusal (String, Buffer, Int))
 stageInput scratch dir (Backing bid src) = do
-  let (dt, [<n]) = layout src; width = dtypeBytes dt; bytes : Int = cast (n * width)
+  let (dt, ex) = layout src; Val n = extLenS ex; width = dtypeBytes dt; bytes : Int = cast (n * width)
   Just buf <- newBuffer (max 1 bytes) | Nothing => pure (refuse InvalidBounds "input allocation" "Reduce the backing size.")
   case src of
     Packed16 _ xs => packValues xs (setBits16 buf) (cast width) 0 n

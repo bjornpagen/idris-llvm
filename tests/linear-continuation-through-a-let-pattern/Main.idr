@@ -1,3 +1,4 @@
+-- expect-stdout: the continuation ran once\nand again through a second pattern\n
 module Main
 
 -- The prelude's binds of IO, in their shape: a pattern bound by `let`

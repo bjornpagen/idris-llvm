@@ -1,3 +1,4 @@
+-- expect-stdout: 3\n6\n4\n5\n
 module Main
 
 -- A function's instances are told apart exactly where their types are. At

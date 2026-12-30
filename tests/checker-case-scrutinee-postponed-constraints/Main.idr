@@ -1,3 +1,4 @@
+-- expect-stdout: 42\n0\n0\n-7\n0\nRight 0\nRight 0\nRight 2\nRight 4\nLeft "read"\n
 module Main
 
 -- Case blocks on a bind whose type is fixed only through constraints

@@ -1,0 +1,2 @@
+name	stdout	stderr	ending
+no-input	1\n	prog: fatal: Main.idr:9:1: no clause matched in Main.f\n	crashed no_clause_matched

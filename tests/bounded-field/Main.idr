@@ -1,3 +1,6 @@
+-- case: 0	0\n	[Node [("a", 1), ("b", Node [("c", 2)])], 3]\n0\n
+-- case: 1	1\n	[Node [("a", 1), ("b", Node [("c", 2)])], 3]\nNode [("n", 0)]\n
+-- case: 2	2\n	[Node [("a", 1), ("b", Node [("c", 2)])], 3]\nNode [("n", Node [("n", 0)])]\n
 module Main
 
 import Prelude

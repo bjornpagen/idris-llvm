@@ -39,14 +39,6 @@ record SoAColumn where
   scalarTy   : Ty
   0 scalarOk : isSoAScalarTy scalarTy = True
 
-public export
-Eq SoAColumn where
-  a == b = a.colIdx == b.colIdx && a.fieldPath == b.fieldPath && a.scalarTy == b.scalarTy
-
-public export
-Show SoAColumn where
-  show c = "col#" ++ show c.colIdx ++ "@" ++ show c.fieldPath ++ ":" ++ show c.scalarTy
-
 ||| Parsed tree of a flat single-constructor scalar product (possibly nested).
 public export
 data FlatTree : Type where
@@ -226,10 +218,6 @@ record FlatProduct where
   0 colCountOk : length columns = leafCount tree
   0 atLeastTwo : LTE 2 (leafCount tree)
 
-public export
-0 soaColumnCountPreserved : (fp : FlatProduct) -> length fp.columns = leafCount fp.tree
-soaColumnCountPreserved fp = fp.colCountOk
-
 mutual
   parseFlatTree : List (Nat, List (List Ty)) -> List (Nat, List (List Ty)) -> List Nat -> Ty -> Maybe FlatTree
   parseFlatTree allSums rem vis ty with (isSoAScalarTy ty) proof eq
@@ -270,11 +258,6 @@ public export
 record SoAStats where
   constructor MkSoAStats
   arraysUnboxed, columnsEmitted, fieldLoadsRewritten, dropsRewritten, candidatesDeclined : Nat
-
-public export
-Eq SoAStats where
-  a == b = [a.arraysUnboxed, a.columnsEmitted, a.fieldLoadsRewritten, a.dropsRewritten, a.candidatesDeclined]
-        == [b.arraysUnboxed, b.columnsEmitted, b.fieldLoadsRewritten, b.dropsRewritten, b.candidatesDeclined]
 
 public export
 Show SoAStats where

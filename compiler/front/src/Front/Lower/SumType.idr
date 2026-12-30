@@ -49,28 +49,6 @@ import UOp.Wire
 
 %default covering
 
-||| Shared driver for the single world-indexed `Front.Builder` proof-closure
-||| auditor. `Idris.Snapshot.loadRoot` settles totality before freezing
-||| `CheckedWorld`, so proof closure completes synchronously in one pass.
-export
-driveProofClosure : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
-                    {auto ls : Ref LSt (LowerState world)} ->
-                    (roots : List (DeclHandle world)) ->
-                    Core (Maybe (TrustedClosure world roots))
-driveProofClosure roots = do
-  st <- get LSt
-  let startFn : ProofClosureLedger world -> (rs : List (DeclHandle world)) -> Core (ClosureStep world rs)
-      startFn = replace {p = \w => ProofClosureLedger w -> (rs : List (DeclHandle w)) -> Core (ClosureStep w rs)}
-                        st.worldEq (startProofClosure st.checkedWorld)
-  step <- startFn st.closureLedger roots
-  case step of
-    ClosureTrusted ledger' cert => do
-      update LSt { closureLedger := ledger' }
-      pure (Just cert)
-    ClosureRejected ledger' _ => do
-      update LSt { closureLedger := ledger' }
-      pure Nothing
-
 ||| Trust a complete proof only when its entire reference closure is
 ||| total, covering, strictly positive, and escape-hatch-free in `world`.
 export
@@ -80,139 +58,218 @@ isProofTermTrusted tm = do
   st <- get LSt
   Just rawRoots <- resolveProofTermRoots st.checkedWorld tm | Nothing => pure False
   let roots = withWorldEq st {p = \w => List (DeclHandle w)} rawRoots
-  isJust <$> driveProofClosure roots
+      startFn = withWorldEq st {p = \w => ProofClosureLedger w -> (rs : List (DeclHandle w)) -> Core (ClosureStep w rs)}
+                            (startProofClosure st.checkedWorld)
+  case !(startFn st.closureLedger roots) of
+    ClosureTrusted ledger' _  => True <$ update LSt { closureLedger := ledger' }
+    ClosureRejected ledger' _ => False <$ update LSt { closureLedger := ledger' }
 
-||| Discover and cache a `CertifiedSequence world (declarationHandle tdecl)`
-||| directly by resolved declaration handle (zero `Eq Name` aliasing, zero
-||| pre-scan of unrelated owner-module definitions).
-export
-discoverSequenceCertByDecl : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
-                             {auto ls : Ref LSt (LowerState world)} ->
-                             (tgd : GlobalDef) -> (tdecl : Declaration world tgd) ->
-                             Core (Either RepReject (Maybe (CertifiedSequence world (declarationHandle tdecl))))
-discoverSequenceCertByDecl tgd tdecl = do
-  let h = declarationHandle tdecl
-  st0 <- get LSt
-  case SortedMap.lookup h st0.seqCache of
-    Just NoSeqRep => pure (Right Nothing)
-    Just (HasSeqRep (h' ** cert)) => case decEq h' (declarationHandle tdecl) of
-      Yes Refl => pure (Right (Just cert))
-      No _     => pure (Left (RejNotOwnerScoped (declarationName tdecl)))
-    Nothing => do
-      f <- toFullNames (declarationName tdecl)
-      fam <- family f
-      case fam.kind of
-        Just _ => do
-          update LSt { seqCache $= SortedMap.insert h NoSeqRep }
-          pure (Right Nothing)
-        Nothing => do
-          let startFn : ProofClosureLedger world -> (gd : GlobalDef) -> (d : Declaration world gd) -> Core (SeqSealStep world (declarationHandle d))
-              startFn = replace {p = \w => ProofClosureLedger w -> (gd : GlobalDef) -> (d : Declaration w gd) -> Core (SeqSealStep w (declarationHandle d))}
-                                st0.worldEq (startSealSequenceRep st0.checkedWorld)
-          step <- startFn st0.closureLedger tgd tdecl
-          case step of
-            SeqNotApplicable ledger' => do
-              update LSt { closureLedger := ledger', seqCache $= SortedMap.insert h NoSeqRep }
-              pure (Right Nothing)
-            SeqSealed ledger' cert => do
-              update LSt { closureLedger := ledger', seqCache $= SortedMap.insert h (HasSeqRep (declarationHandle tdecl ** cert)) }
-              pure (Right (Just cert))
-            SeqRejected ledger' err => do
-              update LSt { closureLedger := ledger' }
-              pure (Left err)
-
-||| Discover and cache a `CertifiedSequence` by name via `resolveDeclW`.
-export
-discoverSequenceCert : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
-                       {auto ls : Ref LSt (LowerState world)} ->
-                       Name -> Core (Either RepReject (Maybe (h : DeclHandle world ** CertifiedSequence world h)))
-discoverSequenceCert raw = do
+||| Discover and cache a `CertifiedRep` by name via `resolveDeclW`.
+discoverRepCert : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
+                  {auto ls : Ref LSt (LowerState world)} ->
+                  Name -> Core (Either RepReject (Maybe (h : DeclHandle world ** CertifiedRep world h)))
+discoverRepCert raw = do
   f <- toFullNames raw
   Just (tgd ** tdecl) <- resolveDeclW f | Nothing => pure (Right Nothing)
-  map (map (MkDPair (declarationHandle tdecl))) <$> discoverSequenceCertByDecl tgd tdecl
+  let h = declarationHandle tdecl
+  st0 <- get LSt
+  case SortedMap.lookup h st0.repCache of
+    Just NoRepCert => pure (Right Nothing)
+    Just (HasRepCert entry) => pure (Right (Just entry))
+    Nothing => do
+      fam <- family f
+      case fam.kind of
+        Just _ => Right Nothing <$ update LSt { repCache $= SortedMap.insert h NoRepCert }
+        Nothing => do
+          let startFn = withWorldEq st0 {p = \w => ProofClosureLedger w -> (gd : GlobalDef) -> (d : Declaration w gd) -> Core (RepSealStep w (declarationHandle d))}
+                                    (startSealRep st0.checkedWorld)
+          case !(startFn st0.closureLedger tgd tdecl) of
+            RepNotApplicable ledger' =>
+              Right Nothing <$ update LSt { closureLedger := ledger', repCache $= SortedMap.insert h NoRepCert }
+            RepSealed ledger' cert =>
+              let entry = (declarationHandle tdecl ** cert) in
+              Right (Just entry) <$ update LSt { closureLedger := ledger', repCache $= SortedMap.insert h (HasRepCert entry) }
+            RepRejected ledger' err =>
+              Left err <$ update LSt { closureLedger := ledger' }
 
--- The outer sum and every nested element use the same saturation decision.
+-- Redirect only `CtorIso` families to their verified carrier `TyCon` and
+-- projected arguments. `Retraction` families keep their nominal sum layout
+-- and optimize round-trips via `CancelRoundTrip`.
 export
 carrierArg : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
              {auto ls : Ref LSt (LowerState world)} ->
-             Name -> List ClosedTerm -> Core (Either RepReject (Maybe (Name, ClosedTerm)))
-carrierArg fullN args =
-  if isExactListName fullN then pure (Right (case args of [a] => Just (seqListN, a); _ => Nothing))
-  else case !(discoverSequenceCert fullN) of
-    Left err => pure (Left err)
-    Right Nothing => pure (Right Nothing)
-    Right (Just _) => pure $ case args of
-      [a, _] => Right (Just (seqListN, a))
-      _ => Left (RejPartialFamily fullN (length args))
+             Name -> List ClosedTerm -> Core (Either RepReject (Maybe (Name, List ClosedTerm)))
+carrierArg fullN args = case !(discoverRepCert fullN) of
+  Left err => pure (Left err)
+  Right Nothing => pure (Right Nothing)
+  Right (Just (_ ** cert)) =>
+    let spec = certifiedLayout cert in
+    pure $ case spec.kind of
+      Retraction _ => Right Nothing
+      CtorIso _ =>
+        if length args /= spec.familyArity then Left (RejPartialFamily fullN (length args))
+        else case targetArgsFor spec.target args of
+          Just (target, cArgs) => Right (Just (target, cArgs))
+          Nothing => Left (RejMissingCarrier fullN)
 
-||| Canonicalize any certified sequence family `F a n` (or nested `List (F a n)`)
-||| inside a carrier element type term so `Packet (Packet Bool n) m`,
-||| `List (Packet Bool n)`, and `List (List Bool)` share one physical `List` sum.
+traverseRep : (ClosedTerm -> Core (Either RepReject ClosedTerm)) -> List ClosedTerm -> Core (Either RepReject (List ClosedTerm))
+traverseRep _ [] = pure (Right [])
+traverseRep f (x :: xs) = case !(f x) of
+  Left err => pure (Left err)
+  Right y => map (y ::) <$> traverseRep f xs
+
+||| Canonicalize any certified `CtorIso` family `F a ...` (including nested
+||| occurrences inside container arguments such as `List (Packet Bool n)` or
+||| `Packet (Packet Bool n) m`) so isomorphic representations share one carrier sum.
 export
-canonicalizeSeqType : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
+canonicalizeRepType : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
                       {auto ls : Ref LSt (LowerState world)} ->
                       (ClosedTerm -> Core ClosedTerm) -> ClosedTerm -> Core (Either RepReject ClosedTerm)
-canonicalizeSeqType normHead raw = do
+canonicalizeRepType _ tm@(Erased _ _)  = pure (Right tm)
+canonicalizeRepType _ tm@(PrimVal _ _) = pure (Right tm)
+canonicalizeRepType _ tm@(TType _ _)   = pure (Right tm)
+canonicalizeRepType _ tm@(Local {})    = pure (Right tm)
+canonicalizeRepType normHead raw = do
   ty <- normHead raw
   case unwindApp ty of
-    (Ref fc (TyCon _) tn, args) => do
+    (Ref fc (TyCon ar) tn, args) => do
       fullN <- toFullNames tn
       case !(carrierArg fullN args) of
         Left rej => pure (Left rej)
-        Right (Just (target, a)) => map (App fc (Ref fc (TyCon 1) target)) <$> canonicalizeSeqType normHead a
-        Right Nothing => pure (Right ty)
+        Right (Just (target, cArgs)) =>
+          map (foldl (App fc) (Ref fc (TyCon (length cArgs)) target)) <$>
+            traverseRep (canonicalizeRepType normHead) cArgs
+        Right Nothing =>
+          if isNil args then pure (Right ty)
+          else map (foldl (App fc) (Ref fc (TyCon ar) fullN)) <$>
+                 traverseRep (canonicalizeRepType normHead) args
     _ => pure (Right raw)
 
 export
-lookupSequenceCtor : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
-                     {auto ls : Ref LSt (LowerState world)} ->
-                     (src : Name) -> Core (Either RepReject (Maybe (CtorProjection src)))
-lookupSequenceCtor src = do
+lookupRepCtor : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
+                {auto ls : Ref LSt (LowerState world)} ->
+                (src : Name) -> Core (Either RepReject (Maybe (CtorProjection src)))
+lookupRepCtor src = do
   Just (DeclaredCtor fullD _ _ _ _ (Just f)) <- constructorDecl src | _ => pure (Right Nothing)
   Nothing <- pure (classifyDataCon fullD) | _ => pure (Right Nothing)
-  Right (Just (_ ** rep)) <- discoverSequenceCert f
+  Right (Just (_ ** rep)) <- discoverRepCert f
     | Left err => pure (Left err)
     | Right Nothing => pure (Right Nothing)
   let spec = certifiedLayout rep
-      (h, t) = slots spec.sourceCons.order
-  pure $ if fullD == spec.sourceNil then Right (Just (Project rep spec.carrier.carrierNil 0 [True]))
-         else if fullD == spec.sourceCons.ctorName then
-           Right (Just (Project rep spec.carrier.carrierCons.ctorName 1 (map (\i => i /= h && i /= t) [0..t])))
-         else Left (RejBadCtorTelescope fullD)
+  pure $ case spec.kind of
+    Retraction _ => Right Nothing
+    CtorIso _ => case (spec.target, lookupCtorMap spec fullD) of
+      (CarrierTyCon targetTy _, Just m) =>
+        Right (Just (Project rep targetTy m.dstCtor m.dstTag m.srcErased m.dstErased m.liveFieldMap))
+      (CarrierPrim _, _) => Right Nothing
+      (_, Nothing) => Left (RejBadCtorTelescope fullD)
+
+public export
+data CarrierElision : (0 w : CheckedWorld) -> (0 gd : GlobalDef) -> {0 vs : Scope} -> (0 xs : List (Term vs)) -> Type where
+  ElideIso        : {0 vs : Scope} -> {0 xs : List (Term vs)} -> Crossing w gd xs -> CarrierElision w gd xs
+  CancelRoundTrip : {0 vs : Scope} -> {0 xs : List (Term vs)} -> {0 innerGd : GlobalDef} -> {0 innerArgs : List (Term vs)} ->
+                    Crossing w gd xs -> Crossing w innerGd innerArgs ->
+                    CarrierElision w gd xs
+
+public export total
+elidedTerm : {0 vs : Scope} -> {0 xs : List (Term vs)} -> CarrierElision w gd xs -> Term vs
+elidedTerm (ElideIso c)          = selected c
+elidedTerm (CancelRoundTrip _ c) = selected c
+
+flipDir : BoundaryDirection -> BoundaryDirection
+flipDir ToCarrier   = FromCarrier
+flipDir FromCarrier = ToCarrier
+
+carrierEndpoints : {0 ws : Scope} -> Nat -> Term ws -> Maybe (Maybe Name, Maybe Name, Nat)
+carrierEndpoints ar = go 0 Nothing
+  where
+    headTy : Term us -> Maybe (Either PrimType Name)
+    headTy tm = case unwindApp (stripWrap tm) of
+      (Ref _ (TyCon _) n, _)   => Just (Right n)
+      (PrimVal _ (PrT pt), []) => Just (Left pt)
+      _                        => Nothing
+
+    go : {0 us : Scope} -> Nat -> Maybe (Nat, Either PrimType Name) -> Term us -> Maybe (Maybe Name, Maybe Name, Nat)
+    go d hit (Bind _ _ (Pi _ r _ dom) sc) =
+      if isErased r then go (S d) hit sc
+      else if isLinear r || isJust hit then Nothing
+      else headTy dom >>= \dh => go (S d) (Just (d, dh)) sc
+    go d (Just (opIdx, domH)) ret = do
+      guard (d == ar)
+      retH <- headTy ret
+      let same = case (domH, retH) of (Right a, Right b) => exactNameEq a b; (Left a, Left b) => a == b; _ => False
+          domN = either (const Nothing) Just domH
+          retN = either (const Nothing) Just retH
+      guard (not same && (isJust domN || isJust retN))
+      pure (domN, retN, opIdx)
+    go _ Nothing _ = Nothing
+
+mayBeCrossingPi : Term ws -> Bool
+mayBeCrossingPi = go False
+  where
+    go : Bool -> Term us -> Bool
+    go seen (Bind _ _ (Pi _ r _ _) sc) =
+      if isErased r then go seen sc else if isLinear r || seen then False else go True sc
+    go _ _ = True
 
 -- A non-structural traversal is real work, even with identical storage.
 -- Declining elision when the callee itself is untrusted keeps it as an ordinary function.
 export
-tryCarrierIdentityCall : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
+tryCarrierIdentityCall : {0 world : CheckedWorld} -> {0 vs : Scope} -> {auto c : Ref Ctxt Defs} ->
                          {auto ls : Ref LSt (LowerState world)} ->
-                         Maybe (Name, BoundaryDirection) -> (gd : GlobalDef) ->
-                         Declaration world gd -> (args : List (Term vs)) ->
-                         Core (Either RepReject (Maybe (Crossing world gd args)))
+                         Maybe (Maybe Name, Maybe Name, Nat) -> (gd : GlobalDef) ->
+                         Declaration world gd -> (actuals : List (Term vs)) ->
+                         Core (Either RepReject (Maybe (CarrierElision world gd actuals)))
 tryCarrierIdentityCall Nothing _ _ _ = pure (Right Nothing)
-tryCarrierIdentityCall (Just (famName, dir)) gd decl args = do
-  Right (Just (_ ** cert)) <- discoverSequenceCert famName
-    | Left rejection => pure (Left rejection)
-    | Right Nothing => pure (Right Nothing)
-  Just law <- checkCrossing gd decl args famName cert dir | Nothing => pure (Right Nothing)
-  False <- pure (NatSet.elem (operandIndex dir) gd.eraseArgs) | True => pure (Left (RejOwnershipMismatch (declarationName decl)))
-  True <- isProofTermTrusted (Ref EmptyFC Func (declarationName decl))
-    | False => pure (Right Nothing)
-  pure (Right (Just law))
+tryCarrierIdentityCall (Just (mDom, mRet, _)) gd decl actuals =
+  case !(trySide mDom ToCarrier) of
+    Right Nothing => trySide mRet FromCarrier
+    res           => pure res
+  where
+    verifiedCrossing : {0 fam : DeclHandle world} ->
+                       Name -> CertifiedRep world fam -> BoundaryDirection -> (g : GlobalDef) ->
+                       Declaration world g -> (xs : List (Term vs)) ->
+                       Core (Either RepReject (Maybe (Crossing world g xs)))
+    verifiedCrossing famName cert dir g d xs = do
+      Just law <- checkCrossing g d xs famName cert dir | Nothing => pure (Right Nothing)
+      False <- pure (NatSet.elem (operandIndex (certifiedLayout cert) dir) g.eraseArgs)
+        | True => pure (Left (RejOwnershipMismatch (declarationName d)))
+      trusted <- isProofTermTrusted (Ref EmptyFC Func (declarationName d))
+      pure (Right (toMaybe trusted law))
 
-||| Cached carrier-crossing shape per callee name (only 2- or 3-arity defs can
-||| be carrier crossings; avoids repeating `unfoldPiSpine` NbE on every call).
+    trySide : Maybe Name -> BoundaryDirection -> Core (Either RepReject (Maybe (CarrierElision world gd actuals)))
+    trySide Nothing _ = pure (Right Nothing)
+    trySide (Just famName) dir = do
+      Right (Just (_ ** cert)) <- discoverRepCert famName
+        | Left rejection => pure (Left rejection)
+        | Right Nothing => pure (Right Nothing)
+      Right (Just outer) <- verifiedCrossing famName cert dir gd decl actuals
+        | Left e => pure (Left e)
+        | Right Nothing => pure (Right Nothing)
+      case (certifiedLayout cert).kind of
+        CtorIso _ => pure (Right (Just (ElideIso outer)))
+        Retraction False => pure (Right Nothing)
+        Retraction True => case unwindApp (stripWrap (selected outer)) of
+          (Ref _ Func innerN, innerArgs) => do
+            Just (innerGd ** innerDecl) <- resolveDeclW !(toFullNames innerN) | Nothing => pure (Right Nothing)
+            map (map (CancelRoundTrip outer)) <$> verifiedCrossing famName cert (flipDir dir) innerGd innerDecl innerArgs
+          _ => pure (Right Nothing)
+
+||| Cached carrier-crossing endpoints per callee name (skips `unfoldPiSpine`
+||| when the surface Pi telescope already has >= 2 non-erased or any linear binder).
 export
 carrierShapeFor : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
                   {auto ls : Ref LSt (LowerState world)} ->
-                  Name -> Nat -> ClosedTerm -> Core (Maybe (Name, BoundaryDirection))
+                  Name -> Nat -> ClosedTerm -> Core (Maybe (Maybe Name, Maybe Name, Nat))
+carrierShapeFor _ Z _ = pure Nothing
 carrierShapeFor fullN ar rawTy =
-  if ar /= 2 && ar /= 3 then pure Nothing
+  if not (mayBeCrossingPi rawTy) then pure Nothing
   else cachedNameMap (.carrierShapes) (\f, s => { carrierShapes $= f } s) fullN $
-         map (\(f, d, _) => (f, d)) . carrierShapeOf ar <$> (unfoldPiSpine Env.empty rawTy >>= toFullNames)
+         carrierEndpoints ar <$> (unfoldPiSpine Env.empty rawTy >>= toFullNames)
 
 ||| True iff `rawN` has the signature shape of a carrier crossing over a
-||| certified sequence family in `world`. Rewriting/unfolding must never bypass
-||| `tryCarrierIdentityCall` and its `CarrierOutcome`.
+||| certified representation family in `world`. Rewriting/unfolding must never
+||| bypass `tryCarrierIdentityCall`.
 export
 isCertifiedCrossingHead : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
                           {auto ls : Ref LSt (LowerState world)} ->
@@ -223,9 +280,13 @@ isCertifiedCrossingHead rawN = do
   PMDef _ args _ <- pure call.callee.definition | _ => pure False
   case !(carrierShapeFor fullN (length args) call.callee.type) of
     Nothing => pure False
-    Just (famName, _) => do
-      Right (Just _) <- discoverSequenceCert famName | _ => pure False
-      pure True
+    Just (mDom, mRet, _) =>
+      let hasCert : Maybe Name -> Core Bool
+          hasCert Nothing = pure False
+          hasCert (Just famName) = do
+            Right (Just _) <- discoverRepCert famName | _ => pure False
+            pure True
+      in if !(hasCert mDom) then pure True else hasCert mRet
 
 ||| Union arms are unique by lowered type. Different instantiations of Pair,
 ||| for example, share both a constructor name and a tag.
@@ -241,45 +302,22 @@ data Representation = Whole Ty | Carried Ty
 
 total
 physical : Representation -> Ty
-physical (Whole t) = t
+physical (Whole t)   = t
 physical (Carried t) = t
 
--- Equal machine layouts need not grant the same ownership. A fresh sum
--- wrapper has its own storage, a collapsed family inherits only the claims
--- that every source branch makes about the same value.
-data Agreement : List Representation -> Type where
-  Separate : Agreement branches
-  Common : (rep : Representation) ->
-           (0 whole : (t : Ty) -> rep = Whole t -> All (Equal (Whole t)) branches) ->
-           Agreement branches
-
 total
-mergeRep : (x,y : Representation) -> (0 same : physical x = physical y) ->
-           (0 rest : (t : Ty) -> y = Whole t -> All (Equal (Whole t)) xs) ->
-           Agreement (x :: xs)
-mergeRep (Whole t) (Whole t) Refl rest = Common (Whole t) (\_, Refl => Refl :: rest t Refl)
-mergeRep x _ _ _ = Common (Carried (physical x)) (\_, eq => case eq of Refl impossible)
-
-total
-agreement : (x : Representation) -> (xs : List Representation) -> Agreement (x :: xs)
-agreement x [] = Common x (\_, eq => [sym eq])
-agreement x (y :: xs) = case agreement y xs of
-  Separate => Separate
-  Common rep same => case decEqTy (physical x) (physical rep) of
-    No _ => Separate
-    Yes eq => mergeRep x rep eq same
+commonRep : Representation -> List Representation -> Maybe Representation
+commonRep rep [] = Just rep
+commonRep r1 (r2 :: rs) =
+  if physical r1 /= physical r2 then Nothing
+  else commonRep (case (r1, r2) of (Whole t, Whole _) => Whole t; _ => Carried (physical r1)) rs
 
 -- Only sums expose constructor cells for reuse. A linear string or
 -- closure still transfers one owner. Captures retain their own obligations.
 total
-sourceCell : Ty -> Bool
-sourceCell (TSum _) = True
-sourceCell _ = False
-
-total
 parameter : RigCount -> Representation -> (Ty, OwnershipMode)
-parameter q (Whole t) = (t, if sourceCell t && isLinear q then Unique else Owned)
-parameter _ (Carried t) = (t, Owned)
+parameter q (Whole t@(TSum _)) = (t, if isLinear q then Unique else Owned)
+parameter _ r                  = (physical r, Owned)
 
 lookupPmDef : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
               Name -> Core (Maybe (GlobalDef, (pmArgs : Scope ** Body pmArgs)))
@@ -472,25 +510,20 @@ lookupWrapperTy : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState wor
 lookupWrapperTy = lookupWrapperTyVisited []
 
 public export
-instantiateUnitReceipt : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                         Name -> List ClosedTerm -> Core (Maybe ClosedTerm)
-instantiateUnitReceipt fullN args = case classifyTyConName fullN of
-  Just STIORes => pure (case args of [a] => Just a; _ => Nothing)
-  Just _       => pure Nothing
-  Nothing      => do
-    Just spec <- lookupWrapperTy fullN | Nothing => pure Nothing
-    True <- pure (isJust spec.wsTokIdx && length args == spec.wsNumParams) | False => pure Nothing
-    if !(condHoldsForTyArgs spec.wsTokenCond args)
-      then instantiateDConField spec.wsDCon spec.wsParams spec.wsValIdx args else pure Nothing
-
-public export
 extractUnitReceiptVal : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                         ClosedTerm -> Core (Maybe ClosedTerm)
-extractUnitReceiptVal rawTy = do
-  ty <- normaliseHead rawTy
-  case unwindApp ty of
-    (Ref _ (TyCon _) tn, args) => toFullNames tn >>= \fullN => instantiateUnitReceipt fullN args
-    _ => pure Nothing
+extractUnitReceiptVal rawTy = case unwindApp !(normaliseHead rawTy) of
+  (Ref _ (TyCon _) tn, args) => do
+    fullN <- toFullNames tn
+    case classifyTyConName fullN of
+      Just STIORes => pure (case args of [a] => Just a; _ => Nothing)
+      Just _       => pure Nothing
+      Nothing      => do
+        Just spec <- lookupWrapperTy fullN | Nothing => pure Nothing
+        True <- pure (isJust spec.wsTokIdx && length args == spec.wsNumParams) | False => pure Nothing
+        if !(condHoldsForTyArgs spec.wsTokenCond args)
+          then instantiateDConField spec.wsDCon spec.wsParams spec.wsValIdx args else pure Nothing
+  _ => pure Nothing
 
 unitActionField : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                   Name -> List ClosedTerm -> Core (Maybe ClosedTerm)
@@ -640,26 +673,25 @@ lookupIOUnwrapFnVisited visited rawF = do
         _ => pure Nothing
       case mHit of
         Nothing => pure Nothing
-        Just (Left (idx, mStParam, spec)) => do
+        Just hit => do
           gTy <- unfoldPiSpine Env.empty gdef.type >>= toFullNames
-          Just mUnitP <- checkUnwrapType 0 ar idx mStParam (Just spec) Env.empty gTy Nothing Nothing | Nothing => pure Nothing
-          pure (Just (maybe (IOUnwrap ar idx mUnitP) (\stParam => IOExec ar idx stParam mUnitP) mStParam))
-        Just (Right (target, extra, argIdxs)) => do
-          Just kind <- lookupIOUnwrapFnVisited (fullF :: visited) target | Nothing => pure Nothing
-          let (uAr, act, state, unit) = case kind of
-                IOUnwrap size a u => (size, a, Nothing, u)
-                IOExec size a s u => (size, a, Just s, u)
-          True <- pure (length argIdxs <= uAr) | False => pure Nothing
-          Just pos <- pure (mapAliasPos ar extra argIdxs act) | Nothing => pure Nothing
-          Just st <- pure (traverse (mapAliasPos ar extra argIdxs) state) | Nothing => pure Nothing
-          False <- pure (st == Just pos) | True => pure Nothing
-          Just mapped <- pure (mapAliasUnitPos ar extra argIdxs unit) | Nothing => pure Nothing
-          let size = ar + extra + minus uAr (length argIdxs)
-          gTy <- unfoldPiSpine Env.empty gdef.type >>= toFullNames
-          Just required <- checkUnwrapType 0 size pos st Nothing Env.empty gTy Nothing Nothing | Nothing => pure Nothing
-          pure $ case st of
-            Nothing => Just (IOUnwrap size pos mapped)
-            Just s => toMaybe (required == mapped) (IOExec size pos s mapped)
+          case hit of
+            Left (idx, mStParam, spec) => do
+              Just mUnitP <- checkUnwrapType 0 ar idx mStParam (Just spec) Env.empty gTy Nothing Nothing | Nothing => pure Nothing
+              pure (Just (maybe (IOUnwrap ar idx mUnitP) (\stParam => IOExec ar idx stParam mUnitP) mStParam))
+            Right (target, extra, argIdxs) => do
+              Just kind <- lookupIOUnwrapFnVisited (fullF :: visited) target | Nothing => pure Nothing
+              let (uAr, act, state, unit) = case kind of
+                    IOUnwrap size a u => (size, a, Nothing, u)
+                    IOExec size a s u => (size, a, Just s, u)
+              True <- pure (length argIdxs <= uAr) | False => pure Nothing
+              Just pos <- pure (mapAliasPos ar extra argIdxs act) | Nothing => pure Nothing
+              Just st <- pure (traverse (mapAliasPos ar extra argIdxs) state) | Nothing => pure Nothing
+              False <- pure (st == Just pos) | True => pure Nothing
+              Just mapped <- pure (mapAliasUnitPos ar extra argIdxs unit) | Nothing => pure Nothing
+              let size = ar + extra + minus uAr (length argIdxs)
+              Just required <- checkUnwrapType 0 size pos st Nothing Env.empty gTy Nothing Nothing | Nothing => pure Nothing
+              pure $ maybe (Just (IOUnwrap size pos mapped)) (\s => toMaybe (required == mapped) (IOExec size pos s mapped)) st
 
 public export
 lookupIOUnwrapFn : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
@@ -797,7 +829,7 @@ export
 transportFields : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                   FC -> ClosedTerm -> CtorInfo -> Core (Either FrontErr TransportSlot)
 transportFields fc sumTyTm ct = do
-  Right carrier <- canonicalizeSeqType normaliseHead sumTyTm
+  Right carrier <- canonicalizeRepType normaliseHead sumTyTm
     | Left rej => failE (refuseSequenceRep fc rej)
   let mismatch = \why => refuse RefType fc ("cannot recover the field layout of " ++ show ct.ctorName ++ " (" ++ why ++ ")")
                    "supply a concrete constructor instance with the declared erasure and fields"
@@ -835,12 +867,12 @@ recursiveField family used ty = fst (walk 0 [] ty)
     arrayIndex _ _ _ = False
 
     carries : Nat -> Term vs -> Bool
-    carries k t = case getFnArgs t of
-      (Local _ _ i _, []) => k == i
-      (Ref _ (TyCon _) _, args) => any (carries k) args
-      (Ref _ (DataCon _ _) n, [_, xs, _]) => classifyDataCon n == Just DCSnoc && carries k xs
-      (Ref _ (DataCon _ _) n, [xs, _]) => classifyDataCon n == Just DCSnoc && carries k xs
-      _ => False
+    carries k t = case snocTail t of
+      Just xs => carries k xs
+      Nothing => case getFnArgs t of
+        (Local _ _ i _, [])      => k == i
+        (Ref _ (TyCon _) _, args) => any (carries k) args
+        _                        => False
 
     growing : {0 vs : Scope} -> SubstEnv vs [] -> Nat -> (Nat, Maybe Nat, Term vs) -> Maybe FrontErr
     growing env d (i, Just slot, x@(App {})) = do
@@ -917,9 +949,9 @@ mutual
     Just leavesFull <- layoutLeaves snapshot.checkedWorld fc fullN args | Nothing => failUnk
     bindL (withinLayout OpenHead fc fullN (map termKey args) (lowerAll leavesFull)) $ \case
       [] => failUnk
-      x :: xs => case agreement x xs of
-        Common rep _ => ok rep
-        Separate => do
+      x :: xs => case commonRep x xs of
+        Just rep => ok rep
+        Nothing => do
           -- A shared tag may convert across bounds only when every leaf
           -- with that storage licenses it. Keep the actual tag order.
           st <- get LSt
@@ -990,15 +1022,9 @@ mutual
 
   public export
   ensureSum : FC -> Name -> List ClosedTerm -> LowerM Nat
-  ensureSum fc fullN [] = do
-    fam <- family fullN
-    case fam.nullarySum of
-      Just sid => ok sid
-      Nothing => ensureSumGo fc fullN []
-  ensureSum fc fullN rawArgs = ensureSumGo fc fullN rawArgs
-
-  ensureSumGo : FC -> Name -> List ClosedTerm -> LowerM Nat
-  ensureSumGo fc fullN rawArgs = do
+  ensureSum fc fullN rawArgs = do
+    Nothing <- (if isNil rawArgs then (.nullarySum) <$> family fullN else pure Nothing)
+      | Just sid => ok sid
     st0 <- get LSt
     Just (tdef ** tdecl) <- resolveDeclW fullN
       | Nothing => failE (refuse RefUnsupported fc ("unknown type constructor " ++ show fullN)
@@ -1010,11 +1036,13 @@ mutual
           failE (refuse RefRawPointer fc ("external opaque type " ++ show declName ++ " is not supported")
                    "replace external host pointers with algebraic data types")
         else do
-          (relPos, keyArgs) <- if isNil rawArgs then pure (NatSet.empty, the (List ClosedTerm) []) else do
+          (relPos, rawKeyArgs') <- if isNil rawArgs then pure (NatSet.empty, the (List ClosedTerm) []) else do
             rp <- extractHoInstClosed declName rawArgs >>= relevantParamPos declName
             rawKeyArgs <- maskPosList (\i => NatSet.elem i rp) (maskIndicesClosed True) 0 rawArgs
             ka <- traverse (\a => case getFn a of Ref _ Func _ => normaliseHead a; _ => pure a) rawKeyArgs
             pure (rp, ka)
+          Right keyArgs <- traverseRep (canonicalizeRepType normaliseHead) rawKeyArgs'
+            | Left rej => failE (refuseSequenceRep fc rej)
           if length keyArgs /= ar then
             failE (refuse RefPolymorphism fc ("wrong type argument count for " ++ show declName)
                      "supply all declared type arguments")
@@ -1129,21 +1157,11 @@ mutual
             Just con => case fixedDomainTy con arity args of
               Just t => ok (Whole t)
               Nothing => failE (force missing)
-            Nothing => case args of
-              [] => do
-                fam <- family fullN
-                case fam.nullarySum of
-                  Just sid => ok (Whole (TSum sid))
-                  Nothing => do
-                    Right target <- carrierArg fullN [] | Left rej => failE (refuseSequenceRep fc rej)
-                    Just (listTy, a) <- pure target | Nothing => map (Whole . TSum) <$> ensureSumGo fc fullN []
-                    Right elem <- canonicalizeSeqType normaliseHead a | Left rej => failE (refuseSequenceRep fc rej)
-                    map (Whole . TSum) <$> ensureSum fc listTy [elem]
-              _ => do
-                Right target <- carrierArg fullN args | Left rej => failE (refuseSequenceRep fc rej)
-                Just (listTy, a) <- pure target | Nothing => map (Whole . TSum) <$> ensureSum fc fullN args
-                Right elem <- canonicalizeSeqType normaliseHead a | Left rej => failE (refuseSequenceRep fc rej)
-                map (Whole . TSum) <$> ensureSum fc listTy [elem]
+            Nothing => do
+              Right target <- carrierArg fullN args | Left rej => failE (refuseSequenceRep fc rej)
+              case target of
+                Just (dstTy, cArgs) => map (Whole . TSum) <$> ensureSum fc dstTy cArgs
+                Nothing             => map (Whole . TSum) <$> ensureSum fc fullN args
         (Ref _ Func fn, args) => lowerTypeFnUnion fc fn args ty
         (Local {}, _) =>
           failE (refuse RefPolymorphism fc ("unresolved polymorphic type variable in " ++ show ty)

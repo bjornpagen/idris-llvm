@@ -1,3 +1,4 @@
+-- expect-stdout: a mutex\n
 module Main
 
 import Prelude

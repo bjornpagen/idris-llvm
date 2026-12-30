@@ -1,3 +1,5 @@
+-- case: 0	0	[1, 2, 3]\n[5, 6]\n[7]\n
+-- case: 3	3	[1, 2, 3]\n[4, 4, 4, 5, 6]\n[7, 8, 8, 8]\n
 module Main
 
 -- An index written as a sum: `n + m` on `Nat` is base's `plus`, which the

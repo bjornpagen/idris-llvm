@@ -68,24 +68,38 @@ IDRIS_RT_INLINE const char *idris_rt_str_bytes(const idris_rt_str *s) {
   return IDRIS_RT_PAST(const char *, s);
 }
 
-/* A big is one 64-bit word. An odd word holds a 63-bit integer
- * shifted left by one; an even word points to an idris_rt_bignum, which holds
- * any integer outside that range. A value is small exactly when it fits, so
- * each integer has one representation. */
+/* A big is one 64-bit word. An even word holds a 63-bit integer
+ * shifted left by one (`2v`, `0` = `0`); an odd word is `ptr | 1` pointing
+ * to an aligned idris_rt_bignum holding any integer outside that range.
+ * A value is small exactly when it fits, so each integer has one representation. */
 typedef int64_t idris_rt_big;
 
-/* The small range, the integers an odd word holds: 63 bits of two's
+/* The small range, the integers an even word holds: 63 bits of two's
  * complement, from -2^62 to 2^62 - 1. The runtime's bigs and the compiler's
  * ranges read these two, so the bound a value is narrowed by is the one the
  * runtime holds it small by. */
 #define IDRIS_RT_SMALL_MIN (-(INT64_C(1) << 62))
 #define IDRIS_RT_SMALL_MAX ((INT64_C(1) << 62) - 1)
 
-/* Whether a word is small, by its low bit, and the value a small one holds:
- * a small value's word is 2v + 1 (idris_rt_small_word, the function of
- * idr.big.small), and a large big's is even. */
-IDRIS_RT_INLINE bool idris_rt_word_is_small(idris_rt_big word) { return (word & 1) != 0; }
+/* Whether a word is small, by its low bit, the value a small one holds
+ * (`2v`, `idris_rt_small_word`), and the untagged cell pointer of a large big
+ * (`ptr | 1`). */
+IDRIS_RT_INLINE bool idris_rt_word_is_small(idris_rt_big word) { return (word & 1) == 0; }
 IDRIS_RT_INLINE int64_t idris_rt_small_value(idris_rt_big word) { return word >> 1; }
+IDRIS_RT_INLINE idris_rt_bignum *idris_rt_big_ptr(idris_rt_big word) {
+#ifdef __cplusplus
+  return reinterpret_cast<idris_rt_bignum *>(static_cast<uintptr_t>(word) & ~uintptr_t{1});
+#else
+  return (idris_rt_bignum *)((uintptr_t)word & ~(uintptr_t)1);
+#endif
+}
+IDRIS_RT_INLINE idris_rt_big idris_rt_big_word(const idris_rt_bignum *cell) {
+#ifdef __cplusplus
+  return static_cast<idris_rt_big>(reinterpret_cast<uintptr_t>(cell) | uintptr_t{1});
+#else
+  return (idris_rt_big)((uintptr_t)cell | (uintptr_t)1);
+#endif
+}
 
 /* Data.Buffer bytes start immediately past the count. A byte offset
  * need not be word-aligned. */

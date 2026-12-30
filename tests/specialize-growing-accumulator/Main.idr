@@ -1,3 +1,7 @@
+-- case: 0	0	0\n
+-- case: 1	1	3000\n
+-- case: 7	7	21000\n
+-- case: no-input		621000\n
 module Main
 
 -- `count` is called with a counter read at runtime and an accumulator that

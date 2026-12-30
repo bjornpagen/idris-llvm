@@ -4,7 +4,7 @@
 use super::{EXHAUSTED, INVALID, Phase, Str, context, idris_wasm_text, idris_wasm_word};
 use crate::memory::buffer::Buffer;
 use alloc::vec::Vec;
-use core::{alloc::{GlobalAlloc, Layout}, mem, ptr, slice};
+use core::{alloc::{GlobalAlloc, Layout}, mem, ptr};
 
 struct Region;
 
@@ -43,9 +43,7 @@ impl Slot<'_> {
         unsafe { ptr::copy_nonoverlapping(self.addr, bytes.as_mut_ptr(), self.field.width) };
         usize::from_le_bytes(bytes)
     }
-    fn write(&self, word: usize) {
-        unsafe { ptr::copy_nonoverlapping(word.to_le_bytes().as_ptr(), self.addr, self.field.width) }
-    }
+    fn write(&self, word: usize) { unsafe { ptr::copy_nonoverlapping(word.to_le_bytes().as_ptr(), self.addr, self.field.width) } }
 }
 
 fn extend(output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), u32> {
@@ -75,42 +73,33 @@ fn walk<const READ: bool>(root: &Shape, value: &mut usize, out: &mut Vec<u8>) ->
         match slot.field.kind {
             0 | 1 => {
                 let bytes = slot.field.width;
-                if READ {
-                    slot.write(idris_wasm_word(if slot.field.kind == 1 { 1 } else { 8 * bytes as u32 }) as usize);
-                } else {
-                    extend(out, &word.to_le_bytes()[..bytes])?;
-                }
+                if READ { slot.write(idris_wasm_word(if slot.field.kind == 1 { 1 } else { 8 * bytes as u32 }) as usize); }
+                else { extend(out, &word.to_le_bytes()[..bytes])?; }
             }
-            2 | 4 => {
-                if READ {
-                    slot.write(if slot.field.kind == 2 { idris_wasm_text() as usize } else { super::idris_wasm_buffer() as usize });
+            2 | 4 => if READ {
+                slot.write(if slot.field.kind == 2 { idris_wasm_text() as usize } else { super::idris_wasm_buffer() as usize });
+            } else {
+                let bytes = if slot.field.kind == 2 {
+                    unsafe { Str::as_bytes(word as *const Str) }
                 } else {
-                    let bytes = if slot.field.kind == 2 {
-                        let s = word as *const Str;
-                        unsafe { slice::from_raw_parts(Str::data(s), (*s).bytes) }
-                    } else {
-                        unsafe { Buffer::payload(word as *const Buffer) }
-                    };
-                    extend(out, &u32::try_from(bytes.len()).map_err(|_| EXHAUSTED)?.to_le_bytes())?;
-                    extend(out, bytes)?;
-                }
-            }
+                    unsafe { Buffer::payload(word as *const Buffer) }
+                };
+                extend(out, &u32::try_from(bytes.len()).map_err(|_| EXHAUSTED)?.to_le_bytes())?;
+                extend(out, bytes)?;
+            },
             _ => {
                 let shape = unsafe { &*slot.field.shape };
                 let mut remaining = None;
                 let tag = if shape.kind == 2 {
                     let n = if let Some(n) = slot.remaining { n }
-                    else if READ { idris_wasm_word(32) as u32 }
-                    else { let n = list_len(shape, word)?; extend(out, &n.to_le_bytes())?; n };
+                        else if READ { idris_wasm_word(32) as u32 }
+                        else { let n = list_len(shape, word)?; extend(out, &n.to_le_bytes())?; n };
                     remaining = n.checked_sub(1);
                     usize::from(n != 0)
                 } else {
                     let bytes = match shape.kind { 0 => 0, 1 => 1, _ => 4 };
-                    if READ { idris_wasm_word(bytes * 8) as usize } else {
-                        let tag = shape.tag(word);
-                        extend(out, &tag.to_le_bytes()[..bytes as usize])?;
-                        tag
-                    }
+                    if READ { idris_wasm_word(bytes * 8) as usize }
+                    else { let tag = shape.tag(word); extend(out, &tag.to_le_bytes()[..bytes as usize])?; tag }
                 };
                 let ctor = shape.ctor(tag)?;
                 let base = if READ {
@@ -121,16 +110,11 @@ fn walk<const READ: bool>(root: &Shape, value: &mut usize, out: &mut Vec<u8>) ->
                     };
                     slot.write(cell);
                     cell
-                } else {
-                    word
-                };
+                } else { word };
                 pending.try_reserve(ctor.count).map_err(|_| EXHAUSTED)?;
                 for i in (0..ctor.count).rev() {
                     let field = unsafe { &*ctor.fields.add(i) };
-                    pending.push(Slot {
-                        field, addr: (base + field.offset) as *mut u8,
-                        remaining: if i == 1 { remaining } else { None },
-                    });
+                    pending.push(Slot { field, addr: (base + field.offset) as *mut u8, remaining: (i == 1).then_some(remaining).flatten() });
                 }
             }
         }
@@ -141,9 +125,7 @@ fn walk<const READ: bool>(root: &Shape, value: &mut usize, out: &mut Vec<u8>) ->
 #[unsafe(no_mangle)]
 extern "C" fn idris_wasm_read_variant(shape: &Shape) -> usize {
     let mut value = 0;
-    if let Err(code) = walk::<true>(shape, &mut value, &mut Vec::new()) {
-        context(|c| c.phase = Phase::Failed(code));
-    }
+    if let Err(code) = walk::<true>(shape, &mut value, &mut Vec::new()) { context(|c| c.phase = Phase::Failed(code)); }
     value
 }
 

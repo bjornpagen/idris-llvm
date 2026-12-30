@@ -26,7 +26,6 @@ checkTerminating : {auto c : Ref Ctxt Defs} ->
                    FC -> Name -> Core Terminating
 checkTerminating loc n
     = do tot <- getTotality loc n
-         logC "totality.termination" 6 $ do pure $ "Checking termination: " ++ show !(toFullNames n)
          case isTerminating tot of
               Unchecked =>
                  do tot' <- calcTerminating loc n
@@ -84,7 +83,6 @@ checkPositive : {auto c : Ref Ctxt Defs} ->
 checkPositive loc n_in
     = do n <- toResolvedNames n_in
          tot <- getTotality loc n
-         logC "totality.positivity" 6 $ do pure $ "Checking positivity: " ++ show !(toFullNames n)
          case isTerminating tot of
               Unchecked =>
                   do (tot', cons) <- calcPositive loc n
@@ -101,7 +99,6 @@ checkTotal : {auto c : Ref Ctxt Defs} ->
 checkTotal loc n_in
     = do Just (idx, def) <- lookupCtxtExactI n_in (gamma !(get Ctxt))
               | Nothing => throw (UndefinedName loc n_in)
-         logC "totality" 5 $ do pure $ "Checking totality: " ++ show !(toFullNames n_in)
          case definition def of
               TCon {} => checkPositive loc (Resolved idx)
               _ => checkTerminating loc (Resolved idx)

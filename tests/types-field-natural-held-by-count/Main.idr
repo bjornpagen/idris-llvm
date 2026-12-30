@@ -1,3 +1,5 @@
+-- stdin:
+-- expect-stdout: 1\n
 module Main
 
 -- A constructor's field of a type indexed by 2^64, as the frontend's own

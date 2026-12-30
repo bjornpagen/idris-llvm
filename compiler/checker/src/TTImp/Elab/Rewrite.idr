@@ -76,10 +76,7 @@ elabRewrite loc env expected rulety
          -- the metavariables might have been updated
          expnf <- nf defs env expected
 
-         logNF "elab.rewrite" 5 "Rewriting" env lt
-         logNF "elab.rewrite" 5 "Rewriting in" env expnf
          rwexp_sc <- replace defs env lt (Ref loc Bound parg) expnf
-         logTerm "elab.rewrite" 5 "Rewritten to" rwexp_sc
 
          ltyTm <- quoteType defs env lty
          let pred = Bind loc parg (Lam loc top Explicit ltyTm)
@@ -118,7 +115,6 @@ checkRewriteDelayed {vars} rigc elabinfo nest env ifc rule tm delayed expected
 
          rulet <- getTerm grulet
          expTy <- getTerm expected
-         when delayed $ log "elab.rewrite" 5 "Retrying rewrite"
          lemma <- elabRewrite vfc env expTy rulet
 
          rname <- genVarName (known K_)

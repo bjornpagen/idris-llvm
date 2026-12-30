@@ -491,22 +491,12 @@ successful allowCons ((tm, elab) :: elabs)
                         else guessCount (guesses ust)
          tried <- speculate [dl, e]
                (do -- Run the elaborator
-                   logC "elab" 5 $
-                            do tm' <- maybe (pure (knownUN K__))
-                                             toFullNames tm
-                               pure ("Running " ++ show tm')
                    elab)
          case tried of
               Gave res end =>
                 do let ncons' = if allowCons
                                    then 0
                                    else guessCount (guesses end.atUnify)
-                   logC "elab" 5 $
-                            do tm' <- maybe (pure (knownUN K__))
-                                            toFullNames tm
-                               pure ("Success " ++ show tm' ++
-                                     " (" ++ show ncons' ++ " - "
-                                          ++ show ncons ++ ")")
                    elabs' <- successful allowCons elabs
                    -- Record success, and the moment it ended
                    pure (Right (minus ncons' ncons, res, end) :: elabs')
@@ -650,9 +640,6 @@ convertWithLazy withLazy fc elabinfo env x y
                        _ => inTerm in
           catch
             (do let lazy = !isLazyActive && withLazy
-                logGlueNF "elab.unify" 5 ("Unifying " ++ show withLazy ++ " "
-                             ++ show (elabMode elabinfo)) env x
-                logGlueNF "elab.unify" 5 "....with" env y
                 vs <- if isFromTerm x && isFromTerm y
                          then do xtm <- getTerm x
                                  ytm <- getTerm y
@@ -713,10 +700,8 @@ checkExp rig elabinfo env fc tm got (Just exp)
                            _ => pure got
              pure (TDelay fc (MkDelaying r' ByElaborator) !(getTerm inner) (TForce fc r tm), exp)
          case constraints vs of
-              Nothing => do logTerm "elab" 5 "Solved" tm'
-                            pure (tm', resTy)
-              Just cs => do logTerm "elab" 5 "Not solved" tm'
-                            cty <- getTerm exp
+              Nothing => do pure (tm', resTy)
+              Just cs => do cty <- getTerm exp
                             ctm <- newConstant fc rig env tm' cty cs
                             pure (ctm, resTy)
 checkExp rig elabinfo env fc tm got Nothing = pure (tm, got)

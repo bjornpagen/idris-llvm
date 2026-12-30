@@ -1,0 +1,7 @@
+name	stdin	stdout	stderr	ending
+column-zero	2 1	before\n-14\nafter\n		
+div-first	3 1	before\n	prog: fatal: Main.idr:22:38: no clause matched in Prelude.Num.case block in div\n	crashed no_clause_matched
+empty	0 0	before\n0\nafter\n		
+given	6 4	before\n	prog: fatal: Main.idr:22:71: no clause matched in Prelude.Num.case block in mod\n	crashed no_clause_matched
+no-columns	6 0	before\n0\nafter\n		
+one-row	1 4	before\n-9\nafter\n		

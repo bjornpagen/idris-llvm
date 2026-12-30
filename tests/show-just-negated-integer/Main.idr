@@ -1,3 +1,6 @@
+-- case: negative	-12\n	Just (-12)\nJust 12\n
+-- case: past-a-word	123456789012345678901234567890\n	Just 123456789012345678901234567890\nJust (-123456789012345678901234567890)\n
+-- case: positive	7\n	Just 7\nJust (-7)\n
 module Main
 
 -- A number read from stdin shown in a Just, then its negation shown in

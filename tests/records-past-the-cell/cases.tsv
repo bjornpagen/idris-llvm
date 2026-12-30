@@ -1,0 +1,6 @@
+name	stdin	stdout
+0	0	0\n\n0\n\n
+1	1	2\n1!\n2\n1?\n
+3	3	6\n3!\n6\n3?\n
+4	4	8\n4!\n8\n4?\n
+no-input		414\n\xc3\xbf!\n414\n\xc3\xbf?\n

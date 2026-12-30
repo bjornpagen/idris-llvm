@@ -1,3 +1,5 @@
+-- case: digit	0	49\n
+-- case: upper	A	66\n
 module Main
 
 -- A closure whose type fixes an index (`V []`), given to a constructor of a

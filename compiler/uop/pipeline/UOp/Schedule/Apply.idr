@@ -13,7 +13,7 @@ import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
 import UOp.Schedule.Spec
-import UOp.Typed
+import UOp.Literal
 import UOp.Types
 
 %default total
@@ -526,18 +526,6 @@ productClaim (Generated (ConstructDenseProduct {}) _ (Right (ProductClaim d)) _ 
 productClaim (Generated (ConstructDenseProduct {}) _ (Left e) _ _) = Just (Left e)
 productClaim _ = Nothing
 
-export kernelConstruction : KernelSource -> Maybe KernelConstruction
-kernelConstruction (Incoming _) = Nothing
-kernelConstruction (Generated c _ _ _ _) = Just c
-
-export
-0 generalKernelUnlicensed : (g : FnGraph) -> kernelConstruction (generalKernel g) = Nothing
-generalKernelUnlicensed _ = Refl
-
-export
-0 incomingUnclaimed : (g : FnGraph) -> constructionClaim (generalKernel g) = Nothing
-incomingUnclaimed _ = Refl
-
 export
 constructKernel : KernelConstruction -> KernelSource
 constructKernel c = Generated c (fst (buildKernel c)) (snd (buildKernel c)) Refl Refl
@@ -548,28 +536,11 @@ denseProduct name rows cols inner prec layout law seed =
   constructKernel (ConstructDenseProduct name rows cols inner prec layout law seed)
 
 export
-0 constructKernelOrigin : (c : KernelConstruction) -> kernelConstruction (constructKernel c) = Just c
-constructKernelOrigin _ = Refl
-
-export
-0 constructKernelClaimed : (c : KernelConstruction) -> isJust (constructionClaim (constructKernel c)) = True
-constructKernelClaimed _ = Refl
-
-export
 data ConstructedKernel : KernelConstruction -> Type where
   AdmittedConstruction : (c : KernelConstruction) ->
                          (claim : ConstructionClaim) ->
                          (0 claimed : constructionClaim (constructKernel c) = Just (c, Right claim)) ->
                          ConstructedKernel c
-
-export
-constructedClaim : {0 c : KernelConstruction} -> ConstructedKernel c -> ConstructionClaim
-constructedClaim (AdmittedConstruction _ claim _) = claim
-
-export
-0 constructedValid : {0 c : KernelConstruction} -> (ck : ConstructedKernel c) ->
-                     constructionClaim (constructKernel c) = Just (c, Right (constructedClaim ck))
-constructedValid (AdmittedConstruction _ _ eq) = eq
 
 export
 constructClaimed : (c : KernelConstruction) -> Either ContractionReject (ConstructedKernel c)

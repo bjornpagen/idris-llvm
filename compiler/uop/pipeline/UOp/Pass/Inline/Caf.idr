@@ -8,6 +8,7 @@ import Data.List
 import Data.List.Elem
 import Data.List.Quantifiers
 import Data.Maybe
+import Data.SortedMap as SM
 import Data.SortedSet as SS
 import Linear.ST
 import UOp.Arena
@@ -21,7 +22,6 @@ import UOp.Pass.Suspension
 import UOp.Pass.STTables
 import UOp.Props
 import UOp.TargetProofs
-import UOp.Typed
 import UOp.Types
 
 %hide Prelude.(>>)
@@ -103,10 +103,10 @@ memoizePureCafs {hw} {imports} src mod linked =
        impure <- carriersST (\fg => blocksSharing EvaluateNow fg || anyList (not . cafNodeLocalPure) fg.nodes) mod edges
        cafs <- filterListST (map not . memberVisited impure . (.fnId)) eligible
        False <- pure (isNil cafs) | True => pure (Right (Revised (Cached mod linked 0) (unchanged linked)))
-       pureRef <- newSTRef (the (SumTree ()) STLeaf)
+       pureRef <- newSTRef (the (SM.SortedMap Nat ()) SM.empty)
        Right _ <- visitOnceCheckedST end (filter (within end) (map (.fnId) cafs)) (\u => do
          False <- memberVisited impure u | True => pure []
-         modifySTRef pureRef (stInsert u.ordinal ())
+         modifySTRef pureRef (SM.insert u.ordinal ())
          map (filter (within end)) (calleesST edges u))
          | Left _ => pure (Right (Revised (Cached mod linked 0) (unchanged linked)))
        pureFns <- readSTRef pureRef

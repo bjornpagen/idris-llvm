@@ -1,3 +1,4 @@
+-- expect-stdout: the pair type\nthe pair\nthe pair\n(0, True)\n(2, False)\n1\n(False, 'c')\n
 module Main
 
 -- `(a, b)` writes either the pair type `Pair a b` or the pair `MkPair a b`,

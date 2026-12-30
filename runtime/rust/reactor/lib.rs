@@ -47,14 +47,9 @@ impl Input {
     pub fn as_slice(&self) -> &[u8] { unsafe { core::slice::from_raw_parts(self.data, self.len) } }
 }
 
-impl Drop for Input {
-    #[inline]
-    fn drop(&mut self) { unsafe { idris_rt_release(self.data) } }
-}
+impl Drop for Input { #[inline] fn drop(&mut self) { unsafe { idris_rt_release(self.data) } } }
 
-fn parent(key: *const ()) -> RawWaker {
-    RawWaker::new(key, &RawWakerVTable::new(parent, wake, wake, |_| {}))
-}
+fn parent(key: *const ()) -> RawWaker { RawWaker::new(key, &RawWakerVTable::new(parent, wake, wake, |_| {})) }
 fn wake(key: *const ()) { unsafe { idris_rt_reactor_wake(key.addr() as u64) } }
 
 unsafe extern "C" fn poll<F: Future>(data: *mut u8, key: u64) -> bool {
@@ -62,11 +57,7 @@ unsafe extern "C" fn poll<F: Future>(data: *mut u8, key: u64) -> bool {
     let future = unsafe { Pin::new_unchecked(&mut *data.cast::<F>()) };
     match future.poll(&mut Context::from_waker(&waker)) {
         Poll::Pending => false,
-        Poll::Ready(value) => unsafe {
-            data.cast::<F>().drop_in_place();
-            data.cast::<F::Output>().write(value);
-            true
-        },
+        Poll::Ready(value) => unsafe { data.cast::<F>().drop_in_place(); data.cast::<F::Output>().write(value); true },
     }
 }
 
@@ -87,36 +78,23 @@ impl<T: 'static> Operation<T> {
 
     #[inline]
     pub unsafe fn start<F: Future<Output = T> + 'static>(&'static self, future: F) -> Result<Ticket<T>, i32> {
-        let error = unsafe { idris_rt_reactor_attach() };
-        if error != 0 { return Err(error); }
+        match unsafe { idris_rt_reactor_attach() } { 0 => {} e => return Err(e) }
         let methods = const {
-            &Methods {
-                input: size_of::<F>(), size: size_of::<Payload<F>>(),
-                alignment_mask: align_of::<Payload<F>>() - 1, poll: poll::<F>, destroy: destroy::<F>,
-            }
+            &Methods { input: size_of::<F>(), size: size_of::<Payload<F>>(), alignment_mask: align_of::<Payload<F>>() - 1, poll: poll::<F>, destroy: destroy::<F> }
         };
-        let mut source = ManuallyDrop::new(future);
-        let mut key = 0;
-        let error = unsafe {
-            idris_rt_reactor_start(self.identity.as_ptr(), methods, ptr::from_ref(&*source).cast(), &mut key)
-        };
-        if error != 0 {
-            unsafe { ManuallyDrop::drop(&mut source) };
-            Err(error)
-        } else {
-            Ok(self.ticket(key))
-        }
+        let (mut source, mut key) = (ManuallyDrop::new(future), 0);
+        let err = unsafe { idris_rt_reactor_start(self.identity.as_ptr(), methods, ptr::from_ref(&*source).cast(), &mut key) };
+        if err != 0 { unsafe { ManuallyDrop::drop(&mut source) }; Err(err) } else { Ok(self.ticket(key)) }
     }
 
     #[inline]
-    pub fn ticket(&'static self, key: u64) -> Ticket<T> {
-        Ticket { op: self, key, local: PhantomData }
-    }
+    pub fn ticket(&'static self, key: u64) -> Ticket<T> { Ticket { op: self, key, local: PhantomData } }
 
     #[inline]
     pub fn request_cancel(&'static self, key: u64) -> Result<(), i32> {
-        let status = unsafe { idris_rt_reactor_collect(self.identity.as_ptr(), key, Action::Request, ptr::null_mut()) };
-        if status < 0 { Err(-status) } else { Ok(()) }
+        match unsafe { idris_rt_reactor_collect(self.identity.as_ptr(), key, Action::Request, ptr::null_mut()) } {
+            s if s < 0 => Err(-s), _ => Ok(()),
+        }
     }
 }
 
@@ -130,9 +108,7 @@ impl<T> Ticket<T> {
     #[inline]
     fn collect(&mut self, action: Action) -> Result<Poll<Option<T>>, i32> {
         let mut output = MaybeUninit::<T>::uninit();
-        let status = unsafe {
-            idris_rt_reactor_collect(self.op.identity.as_ptr(), self.key, action, output.as_mut_ptr().cast())
-        };
+        let status = unsafe { idris_rt_reactor_collect(self.op.identity.as_ptr(), self.key, action, output.as_mut_ptr().cast()) };
         if status == 0 && action == Action::Poll { return Ok(Poll::Pending); }
         self.key = 0;
         match status {
@@ -145,27 +121,17 @@ impl<T> Ticket<T> {
 
     #[inline]
     pub fn poll(&mut self) -> Result<Poll<Option<T>>, i32> { self.collect(Action::Poll) }
-
     #[inline]
     fn join(mut self, action: Action) -> Result<Option<T>, i32> {
-        match self.collect(action)? {
-            Poll::Ready(winner) => Ok(winner),
-            Poll::Pending => unsafe { idris_rt_panic() },
-        }
+        match self.collect(action)? { Poll::Ready(w) => Ok(w), Poll::Pending => unsafe { idris_rt_panic() } }
     }
-
     #[inline]
     pub fn wait(self) -> Result<Option<T>, i32> { self.join(Action::Wait) }
-
     #[inline]
     pub fn cancel(self) -> Result<Option<T>, i32> { self.join(Action::Cancel) }
 }
 
 impl<T> Drop for Ticket<T> {
     #[inline]
-    fn drop(&mut self) {
-        if self.key != 0 {
-            unsafe { idris_rt_reactor_collect(self.op.identity.as_ptr(), self.key, Action::Cancel, ptr::null_mut()) };
-        }
-    }
+    fn drop(&mut self) { if self.key != 0 { unsafe { idris_rt_reactor_collect(self.op.identity.as_ptr(), self.key, Action::Cancel, ptr::null_mut()) }; } }
 }

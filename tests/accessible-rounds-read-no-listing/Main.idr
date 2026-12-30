@@ -1,3 +1,5 @@
+-- stdin:
+-- expect-stdout: 1\n
 module Main
 
 -- Rounds that add what a listing holds and the seen list lacks, until one

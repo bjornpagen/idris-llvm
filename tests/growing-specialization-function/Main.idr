@@ -1,3 +1,7 @@
+-- case: five	\x05	32\n
+-- case: one	\x01	2\n
+-- case: twenty	\x14	1048576\n
+-- case: zero	\0	1\n
 module Main
 
 import Prelude

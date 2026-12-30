@@ -1,3 +1,4 @@
+-- expect-stdout: main\n
 module Main
 
 -- The program runs the main Idris resolves in the main file, the one

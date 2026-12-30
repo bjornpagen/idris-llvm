@@ -49,7 +49,6 @@ idris_library(
         ":idris_llvm_foundation",
         ":idris_llvm_pipeline",
         "//compiler/checker:idris_llvm_checker",
-        "//compiler/front:idris_llvm_worker",
     ],
     compiler_mode = "seed",
 )

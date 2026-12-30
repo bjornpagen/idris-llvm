@@ -46,7 +46,7 @@ inline void prop_drop_cell(const void *o) {
 
 inline void prop_drop_big(idris_rt_big b) {
   if (!idris_rt_word_is_small(b))
-    prop_drop_cell(reinterpret_cast<const void *>(static_cast<uintptr_t>(b)));
+    prop_drop_cell(idris_rt_big_ptr(b));
 }
 
 inline void prop_drop_any(const void *o) {
@@ -67,6 +67,14 @@ struct Str {
   const char *bytes() const { return idris_rt_str_bytes(s); }
   size_t length() const { return s->bytes; }
 };
+
+inline uint32_t bigRefCount(idris_rt_big b) {
+  if (idris_rt_word_is_small(b))
+    return 0;
+  idris_rt_header h;
+  memcpy(&h, idris_rt_big_ptr(b), sizeof h);
+  return h.count;
+}
 
 inline uint32_t refCount(const void *o) {
   auto w = reinterpret_cast<uintptr_t>(o);
@@ -100,7 +108,7 @@ static inline void prop_drop_cell(const void *o) {
 
 static inline void prop_drop_big(idris_rt_big b) {
   if (!idris_rt_word_is_small(b))
-    prop_drop_cell((const void *)(uintptr_t)b);
+    prop_drop_cell(idris_rt_big_ptr(b));
 }
 
 static inline void prop_drop_any(const void *o) {

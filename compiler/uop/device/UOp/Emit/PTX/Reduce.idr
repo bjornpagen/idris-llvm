@@ -17,12 +17,7 @@ import UOp.Types
 %default total
 
 public export
-data PtxReduction : {0 p : GpuProfileId} -> (0 launch : LaunchMapping p) -> (0 plan : WarpReduceMatch) -> Type where
-  RowPerWarp : {0 n : AffineBound} -> {0 w : Nat} ->
-               (row, rows : UOpId) -> (0 picked : launch = MapWarpPerRow n w row rows plan) ->
-               PtxReduction launch plan
-  SingleCta : {0 w : Nat} -> (out : Maybe UOpId) -> (0 picked : launch = MapGlobalReduce w out plan) ->
-              PtxReduction launch plan
+data PtxReduction = RowPerWarp UOpId UOpId | SingleCta (Maybe UOpId)
 
 emitCtaReduce : String -> String -> Nat -> AcOp -> PtxScalarTy -> String -> String ->
                 PtxState -> Either PtxFault PtxState
@@ -44,7 +39,7 @@ emitCtaReduce lane warp nw ac ty acc pad st0 = do
 
 export
 emitWarpButterflyReducePlan : {tier : PtxTier} -> (a : GpuArtifact (ProfPtx tier)) -> PtxParams a ->
-                              (planMatch : WarpReduceMatch) -> PtxReduction (artifactSpec a).launch planMatch ->
+                              (planMatch : WarpReduceMatch) -> PtxReduction ->
                               (List UOpId -> PtxState -> Either PtxFault PtxState) ->
                               (RegionId -> String -> AcOp -> PtxScalarTy -> PtxState -> Either PtxFault PtxState) ->
                               Either PtxFault (PtxBody (ProfPtx tier) a)
@@ -66,7 +61,7 @@ emitWarpButterflyReducePlan {tier} a params planMatch mode span step = do
          $ op3 "and.b32" lane tid "31"
          $ mov ".u32" tid "%tid.x" s5
   (first, stride, s7) <- case mode of
-    RowPerWarp row rows _ => do
+    RowPerWarp row rows => do
       root <- demandP a [rows] s6
       limit <- lookupRegP root rows
       let (cta, sa) = r32 root
@@ -115,7 +110,7 @@ emitWarpButterflyReducePlan {tier} a params planMatch mode span step = do
         bindP
   s22 <- runGpuFold foldOps mergeKind p pre >>= span planMatch.postS
   s23 <- case mode of
-    SingleCta (Just rv) _ => do
+    SingleCta (Just rv) => do
       ready <- demandP a [rv] s22
       ret <- lookupRegP ready rv
       retSc <- parsePtxScalarTy spec.body.retTy

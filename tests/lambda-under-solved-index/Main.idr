@@ -1,3 +1,4 @@
+-- expect-stdout: 13\n26\n9\n15\n163\n316\n
 module Main
 
 -- A lambda written in a case whose constructor solves the scrutinee's

@@ -17,7 +17,6 @@ import UOp.Bits
 import UOp.Op
 import UOp.Pass.STTables
 import UOp.TargetProofs
-import UOp.Typed
 import UOp.Types
 
 %default total
@@ -29,8 +28,8 @@ data KeyIndex : Type -> Type where
 export
 lookupKey : Nat -> KeyIndex a -> Maybe a
 lookupKey k (Keys rows other) = case shape rows of
-  [<n] => case checkIndex n k of
-    Just i => index1 rows i
+  Ext1 n0 eq => case checkIndex (dimNat n0) k of
+    Just i => index1 rows (replace {p = Fin} eq i)
     Nothing => SM.lookup k other
 
 indexKeys : (xs : List a) -> (a -> Nat) ->
@@ -343,96 +342,138 @@ Show SumLayoutKind where
   show Tagged = "Tagged"
 
 public export
+bigNullSentinel : Integer
+bigNullSentinel = 1
+
+public export
+enumWidth : Nat -> Width
+enumWidth n = if n <= 256 then W8 else W16
+
+public export
+enumBits : Nat -> Nat
+enumBits = widthBits . enumWidth
+
+public export
+data ScalarDesc : Type where
+  SDEnum      : (nicheCount : Nat) ->
+                {auto 0 nonTrivial : LTE 2 nicheCount} ->
+                {auto 0 fitsGuardPage : LTE nicheCount 4095} -> ScalarDesc
+  SDNiche     : (atomCtor, payloadCtor, payloadIdx : Nat) -> (payloadTy : Ty) ->
+                (payloadHi : Integer) -> ScalarDesc
+  SDEither    : (ty0 : Ty) -> (idx0 : Nat) -> (hi0 : Integer) ->
+                (ty1 : Ty) -> (idx1 : Nat) -> (totalHi : Integer) -> ScalarDesc
+  SDBitPacked : (slots : List (Nat, Ty, Nat, Nat)) -> (totalBits : Nat) -> ScalarDesc
+
+public export
+Eq ScalarDesc where
+  SDEnum c1 == SDEnum c2 = c1 == c2
+  SDNiche a1 p1 i1 t1 h1 == SDNiche a2 p2 i2 t2 h2 = a1 == a2 && p1 == p2 && i1 == i2 && t1 == t2 && h1 == h2
+  SDEither t1 i1 h1 u1 j1 th1 == SDEither t2 i2 h2 u2 j2 th2 = t1 == t2 && i1 == i2 && h1 == h2 && u1 == u2 && j1 == j2 && th1 == th2
+  SDBitPacked s1 b1 == SDBitPacked s2 b2 = s1 == s2 && b1 == b2
+  _ == _ = False
+
+public export
+data UnionTag : Type where
+  UTNone   : UnionTag
+  UTOption : (atomCtor, payloadCtor : Nat) -> UnionTag
+  UTEither : (shared : Bool) -> UnionTag
+
+public export
+Eq UnionTag where
+  UTNone == UTNone = True
+  UTOption a1 p1 == UTOption a2 p2 = a1 == a2 && p1 == p2
+  UTEither s1 == UTEither s2 = s1 == s2
+  _ == _ = False
+
+public export
+data PtrPayload : Type where
+  PPDirect : (payloadCtor, payloadIdx : Nat) -> (payloadTy : Ty) -> PtrPayload
+  PPBoxed  : (untaggedCtor : Nat) -> PtrPayload
+
+public export
+Eq PtrPayload where
+  PPDirect p1 i1 t1 == PPDirect p2 i2 t2 = p1 == p2 && i1 == i2 && t1 == t2
+  PPBoxed u1 == PPBoxed u2 = u1 == u2
+  _ == _ = False
+
+public export
 data SumRepr : Type where
-  SLZeroWord      : SumRepr
-  SLPureEnum      : (nicheCount : Nat) ->
-                    {auto 0 nonTrivial : LTE 2 nicheCount} ->
-                    {auto 0 fitsGuardPage : LTE nicheCount 4095} -> SumRepr
-  SLNullPtrOption : (atomCtor, payloadCtor, payloadIdx : Nat) -> (payloadTy : Ty) -> SumRepr
-  SLScalarNiche   : (atomCtor, payloadCtor, payloadIdx : Nat) -> (payloadTy : Ty) ->
-                    (nicheWidth : Width) -> (payloadHi : Integer) -> SumRepr
-  SLScalarEither  : (ty0 : Ty) -> (idx0 : Nat) -> (hi0 : Integer) ->
-                    (ty1 : Ty) -> (idx1 : Nat) -> (packWidth : Width) -> (totalHi : Integer) -> SumRepr
-  SLBitPacked     : (slots : List (Nat, Ty, Nat, Nat)) -> (packWidth : Width) -> (totalBits : Nat) -> SumRepr
-  SLInlineProd    : (slots : List (Nat, Ty)) -> (sizeAlign : SizeAlign) -> SumRepr
-  SLInlineOption  : (atomCtor, payloadCtor : Nat) -> (slots : List (Nat, Ty)) -> (sizeAlign : SizeAlign) -> SumRepr
-  SLInlineEither  : (ty0 : Ty) -> (idx0 : Nat) -> (ty1 : Ty) -> (idx1 : Nat) -> (sizeAlign : SizeAlign) -> SumRepr
-  SLSingle        : SumRepr
-  SLPtrNiche      : (untaggedCtor, nicheCount : Nat) ->
-                    {auto 0 hasAtom : LTE 1 nicheCount} ->
-                    {auto 0 fitsNiche : LTE nicheCount 256} -> SumRepr
-  SLTagged        : SumRepr
+  Zero        : SumRepr
+  ScalarBits  : (width : Width) -> (desc : ScalarDesc) -> SumRepr
+  InlineUnion : (tagMode : UnionTag) -> (slots : List (Nat, Ty)) -> (sizeAlign : SizeAlign) -> SumRepr
+  NullablePtr : (atomCtor : Nat) -> (limit : Nat) -> (payload : PtrPayload) -> SumRepr
+  HeapCell    : (hasTag : Bool) -> (ctors : Nat) -> SumRepr
 
 public export
 Eq SumRepr where
-  SLZeroWord == SLZeroWord = True
-  SLPureEnum c1 == SLPureEnum c2 = c1 == c2
-  SLNullPtrOption a1 p1 i1 t1 == SLNullPtrOption a2 p2 i2 t2 = a1 == a2 && p1 == p2 && i1 == i2 && t1 == t2
-  SLScalarNiche a1 p1 i1 t1 w1 h1 == SLScalarNiche a2 p2 i2 t2 w2 h2 = a1 == a2 && p1 == p2 && i1 == i2 && t1 == t2 && w1 == w2 && h1 == h2
-  SLScalarEither t1 i1 h1 u1 j1 w1 th1 == SLScalarEither t2 i2 h2 u2 j2 w2 th2 = t1 == t2 && i1 == i2 && h1 == h2 && u1 == u2 && j1 == j2 && w1 == w2 && th1 == th2
-  SLBitPacked s1 w1 b1 == SLBitPacked s2 w2 b2 = s1 == s2 && w1 == w2 && b1 == b2
-  SLInlineProd s1 sa1 == SLInlineProd s2 sa2 = s1 == s2 && sa1 == sa2
-  SLInlineOption a1 p1 s1 sa1 == SLInlineOption a2 p2 s2 sa2 = a1 == a2 && p1 == p2 && s1 == s2 && sa1 == sa2
-  SLInlineEither t1 i1 u1 j1 sa1 == SLInlineEither t2 i2 u2 j2 sa2 = t1 == t2 && i1 == i2 && u1 == u2 && j1 == j2 && sa1 == sa2
-  SLSingle == SLSingle = True
-  SLPtrNiche u1 c1 == SLPtrNiche u2 c2 = u1 == u2 && c1 == c2
-  SLTagged == SLTagged = True
+  Zero == Zero = True
+  ScalarBits w1 d1 == ScalarBits w2 d2 = w1 == w2 && d1 == d2
+  InlineUnion tm1 s1 sa1 == InlineUnion tm2 s2 sa2 = tm1 == tm2 && s1 == s2 && sa1 == sa2
+  NullablePtr a1 l1 p1 == NullablePtr a2 l2 p2 = a1 == a2 && l1 == l2 && p1 == p2
+  HeapCell h1 c1 == HeapCell h2 c2 = h1 == h2 && c1 == c2
   _ == _ = False
 
 public export
 Show SumRepr where
-  show SLZeroWord = "SLZeroWord"
-  show (SLPureEnum c) = "SLPureEnum(" ++ show c ++ ")"
-  show (SLNullPtrOption a p i t) = "SLNullPtrOption(" ++ show a ++ "," ++ show p ++ "," ++ show i ++ "," ++ showTy t ++ ")"
-  show (SLScalarNiche a p i t w h) = "SLScalarNiche(" ++ show a ++ "," ++ show p ++ "," ++ show i ++ "," ++ showTy t ++ "," ++ show w ++ "," ++ show h ++ ")"
-  show (SLScalarEither _ _ h0 _ _ w th) = "SLScalarEither(" ++ show h0 ++ "," ++ show th ++ "," ++ show w ++ ")"
-  show (SLBitPacked s w b) = "SLBitPacked(" ++ show (length s) ++ "," ++ show b ++ "," ++ show w ++ ")"
-  show (SLInlineProd s sa) = "SLInlineProd(" ++ show (length s) ++ "," ++ show sa.byteSize ++ ")"
-  show (SLInlineOption a p s sa) = "SLInlineOption(" ++ show a ++ "," ++ show p ++ "," ++ show (length s) ++ "," ++ show sa.byteSize ++ ")"
-  show (SLInlineEither _ _ _ _ sa) = "SLInlineEither(" ++ show sa.byteSize ++ ")"
-  show SLSingle = "SLSingle"
-  show (SLPtrNiche u c) = "SLPtrNiche(" ++ show u ++ "," ++ show c ++ ")"
-  show SLTagged = "SLTagged"
+  show Zero = "Zero"
+  show (ScalarBits w (SDEnum c)) = "ScalarBits(" ++ show w ++ ",enum=" ++ show c ++ ")"
+  show (ScalarBits w (SDNiche a p i t h)) = "ScalarBits(" ++ show w ++ ",niche=" ++ show a ++ "," ++ show p ++ "," ++ show i ++ "," ++ showTy t ++ "," ++ show h ++ ")"
+  show (ScalarBits w (SDEither _ _ h0 _ _ th)) = "ScalarBits(" ++ show w ++ ",either=" ++ show h0 ++ "," ++ show th ++ ")"
+  show (ScalarBits w (SDBitPacked s b)) = "ScalarBits(" ++ show w ++ ",pack=" ++ show (length s) ++ "," ++ show b ++ ")"
+  show (InlineUnion UTNone s sa) = "InlineUnion(none," ++ show (length s) ++ "," ++ show sa.byteSize ++ ")"
+  show (InlineUnion (UTOption a p) s sa) = "InlineUnion(opt=" ++ show a ++ "/" ++ show p ++ "," ++ show (length s) ++ "," ++ show sa.byteSize ++ ")"
+  show (InlineUnion (UTEither sh) _ sa) = "InlineUnion(either=" ++ show sh ++ "," ++ show sa.byteSize ++ ")"
+  show (NullablePtr a _ (PPDirect p i t)) = "NullablePtr(" ++ show a ++ "," ++ show p ++ "," ++ show i ++ "," ++ showTy t ++ ")"
+  show (NullablePtr _ l (PPBoxed u)) = "NullablePtr(boxed=" ++ show u ++ ",lim=" ++ show l ++ ")"
+  show (HeapCell False _) = "HeapCell(single)"
+  show (HeapCell True c) = "HeapCell(tagged," ++ show c ++ ")"
 
 public export
 immediateLimit : SumRepr -> Nat
-immediateLimit SLZeroWord       = 1
-immediateLimit (SLPureEnum n)   = n
-immediateLimit (SLPtrNiche u n) = atomLimit u n
-immediateLimit _                = 0
-
-public export
-enumBits : Nat -> Nat
-enumBits n = if n <= 256 then 8 else 16
+immediateLimit Zero                       = 1
+immediateLimit (ScalarBits _ (SDEnum n))  = n
+immediateLimit (NullablePtr _ lim (PPBoxed _)) = lim
+immediateLimit _                          = 0
 
 public export
 sumHasHeapCell : SumRepr -> Bool
-sumHasHeapCell SLSingle         = True
-sumHasHeapCell (SLPtrNiche _ _) = True
-sumHasHeapCell SLTagged         = True
-sumHasHeapCell _                = False
+sumHasHeapCell (HeapCell _ _)                 = True
+sumHasHeapCell (NullablePtr _ _ (PPBoxed _))  = True
+sumHasHeapCell _                              = False
 
 public export
 sumIsInlineAggregate : SumRepr -> Bool
-sumIsInlineAggregate (SLInlineProd _ _)         = True
-sumIsInlineAggregate (SLInlineOption _ _ _ _)   = True
-sumIsInlineAggregate (SLInlineEither _ _ _ _ _) = True
-sumIsInlineAggregate _                          = False
+sumIsInlineAggregate (InlineUnion _ _ _) = True
+sumIsInlineAggregate _                   = False
 
 public export
 sumLayoutKind : SumRepr -> SumLayoutKind
-sumLayoutKind SLZeroWord                 = ZeroWord
-sumLayoutKind (SLPureEnum _)             = Niched
-sumLayoutKind (SLNullPtrOption _ _ _ _)  = Niched
-sumLayoutKind (SLScalarNiche _ _ _ _ _ _) = Niched
-sumLayoutKind (SLScalarEither _ _ _ _ _ _ _) = Niched
-sumLayoutKind (SLBitPacked _ _ _)        = Single
-sumLayoutKind (SLInlineProd _ _)         = Single
-sumLayoutKind (SLInlineOption _ _ _ _)   = Niched
-sumLayoutKind (SLInlineEither _ _ _ _ _) = Tagged
-sumLayoutKind SLSingle                   = Single
-sumLayoutKind (SLPtrNiche _ _)           = Niched
-sumLayoutKind SLTagged                   = Tagged
+sumLayoutKind Zero                                   = ZeroWord
+sumLayoutKind (ScalarBits _ (SDBitPacked _ _))       = Single
+sumLayoutKind (ScalarBits _ _)                       = Niched
+sumLayoutKind (InlineUnion UTNone _ _)               = Single
+sumLayoutKind (InlineUnion (UTOption _ _) _ _)       = Niched
+sumLayoutKind (InlineUnion (UTEither _) _ _)         = Tagged
+sumLayoutKind (NullablePtr _ _ _)                    = Niched
+sumLayoutKind (HeapCell False _)                     = Single
+sumLayoutKind (HeapCell True _)                      = Tagged
+
+public export
+sumFastTailLeaves : (Ty -> Maybe Nat) -> SumRepr -> Maybe Nat
+sumFastTailLeaves go (InlineUnion UTNone [(_, t)] _)              = go t
+sumFastTailLeaves go (InlineUnion UTNone slots _)                 = sumList (map snd slots)
+  where
+    sumList : List Ty -> Maybe Nat
+    sumList []        = Just 0
+    sumList (t :: ts) = [| (+) (go t) (sumList ts) |]
+sumFastTailLeaves go (InlineUnion (UTOption _ _) slots _)         = map S (sumList (map snd slots))
+  where
+    sumList : List Ty -> Maybe Nat
+    sumList []        = Just 0
+    sumList (t :: ts) = [| (+) (go t) (sumList ts) |]
+sumFastTailLeaves go (InlineUnion (UTEither True) [(_, a), (_, b)] _)  = [| S ([| max (go a) (go b) |]) |]
+sumFastTailLeaves go (InlineUnion (UTEither False) [(_, a), (_, b)] _) = [| S ([| (+) (go a) (go b) |]) |]
+sumFastTailLeaves _  _                                            = Just 1
 
 public export
 data CtorRepr : Type where
@@ -636,21 +677,19 @@ denseArrayLimit rank = allocationLimit (denseArrayHeader rank)
 
 public export
 sumReprIsUnboxed : SumRepr -> Bool
-sumReprIsUnboxed (SLNullPtrOption _ _ _ _) = False
-sumReprIsUnboxed sr = not (sumHasHeapCell sr)
+sumReprIsUnboxed Zero                = True
+sumReprIsUnboxed (ScalarBits _ _)    = True
+sumReprIsUnboxed (InlineUnion _ _ _) = True
+sumReprIsUnboxed (NullablePtr _ _ _) = False
+sumReprIsUnboxed (HeapCell _ _)      = False
 
 public export
 sumReprSizeAlign : SumRepr -> SizeAlign
-sumReprSizeAlign SLZeroWord                  = MkSizeAlign 0 A1
-sumReprSizeAlign (SLPureEnum n)              = if enumBits n == 8 then MkSizeAlign 1 A1 else MkSizeAlign 2 A2
-sumReprSizeAlign (SLNullPtrOption _ _ _ _)   = MkSizeAlign wordBytes A8
-sumReprSizeAlign (SLScalarNiche _ _ _ _ w _) = widthSizeAlign w
-sumReprSizeAlign (SLScalarEither _ _ _ _ _ w _) = widthSizeAlign w
-sumReprSizeAlign (SLBitPacked _ w _)         = widthSizeAlign w
-sumReprSizeAlign (SLInlineProd _ sa)         = sa
-sumReprSizeAlign (SLInlineOption _ _ _ sa)   = sa
-sumReprSizeAlign (SLInlineEither _ _ _ _ sa) = sa
-sumReprSizeAlign _                           = MkSizeAlign wordBytes A8
+sumReprSizeAlign Zero                  = MkSizeAlign 0 A1
+sumReprSizeAlign (ScalarBits w _)      = widthSizeAlign w
+sumReprSizeAlign (InlineUnion _ _ sa)  = sa
+sumReprSizeAlign (NullablePtr _ _ _)   = MkSizeAlign wordBytes A8
+sumReprSizeAlign (HeapCell _ _)        = MkSizeAlign wordBytes A8
 
 public export
 tySizeAlignWithReprs : (Nat -> Maybe SumRepr) -> Ty -> SizeAlign

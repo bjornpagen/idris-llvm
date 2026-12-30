@@ -1,0 +1,8 @@
+name	stdin	stdout	stderr	ending
+0	0		prog: fatal: Main.idr:10:1: no clause matched in Main.name\n	crashed no_clause_matched
+1	1	one\n	prog: fatal: Main.idr:16:1: no clause matched in Main.names\n	crashed no_clause_matched
+12	12	one\ntwo\nnot reached\n		
+15	15	one\n	prog: fatal: Main.idr:16:1: no clause matched in Main.names\n	crashed no_clause_matched
+21	21	two\none\nnot reached\n		
+3	3		prog: fatal: Main.idr:10:1: no clause matched in Main.name\n	crashed no_clause_matched
+no-input			prog: fatal: Main.idr:10:1: no clause matched in Main.name\n	crashed no_clause_matched

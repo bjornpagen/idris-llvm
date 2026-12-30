@@ -24,6 +24,7 @@ import Data.Nat
 import Data.Singleton
 import Data.So
 import Linear.Notation
+import Linear.ST.HashMap
 import Linear.Vec
 
 %default total
@@ -322,7 +323,7 @@ swapSTArrayNat (MkSTArray len slots) i j = MkST (\st =>
 export
 freezeSTArray : STArray s n a -> ST s (Array [<n] a)
 freezeSTArray (MkSTArray len slots) = MkST (\st =>
-  let arr = unsafePerformIO (tabulateIO [<len] (\([<i]) => fromPrim (prim__arrayGet slots (cast (finToNat i)))))
+  let arr = unsafePerformIO (tabulateIO [<len] (\idx => fromPrim (prim__arrayGet slots (cast (finToNat (toFin1 idx))))))
   in MkSTRes arr st)
 
 ------------------------------------------------------------------------------
@@ -868,6 +869,97 @@ forEachBitST : STBitSet s -> (Nat -> ST s ()) -> ST s ()
 forEachBitST (MkSTBitSet _ nw words) f = forEachWordGo words 0 0 nw f
 
 ------------------------------------------------------------------------------
+-- STHashMap: Cache-Friendly Open-Addressed Flat Hash Map
+------------------------------------------------------------------------------
+
+||| Open-addressed flat hash map scoped to region `s`. Backed by
+||| `Linear.ST.HashMap` (7-bit SwissTable fingerprint bytes + parallel `Maybe`
+||| key/value arrays + Knuth backward-shift deletion with zero tombstones).
+export
+data STHashMap : (0 s : Type) -> Type -> Type -> Type where
+  MkSTHashMap : HashMap k v -> STHashMap s k v
+
+||| Allocate an open-addressed hash map with custom `hash` and `eq` functions.
+export
+newSTHashMap : (hash : k -> Bits64) -> (eq : k -> k -> Bool) -> (initCap : Nat) ->
+               ST s (STHashMap s k v)
+newSTHashMap hash eq initCap = MkST (\st =>
+  MkSTRes (MkSTHashMap (unsafePerformIO (fromPrim (newHashMapPrim hash eq initCap)))) st)
+
+||| Allocate an open-addressed hash map keyed by `String` (FNV-1a, zero `unpack`).
+export
+newSTStrHashMap : (initCap : Nat) -> ST s (STHashMap s String v)
+newSTStrHashMap initCap = newSTHashMap hashString (==) initCap
+
+||| Allocate an open-addressed hash map keyed by machine `Int` (SplitMix64).
+export
+newSTIntHashMap : (initCap : Nat) -> ST s (STHashMap s Int v)
+newSTIntHashMap initCap = newSTHashMap hashInt (==) initCap
+
+||| Current number of live entries in the map.
+export
+sizeSTHashMap : STHashMap s k v -> ST s Nat
+sizeSTHashMap (MkSTHashMap m) = MkST (\st =>
+  MkSTRes (unsafePerformIO (fromPrim (sizeHashMapPrim m))) st)
+
+||| Current power-of-2 bucket capacity.
+export
+capacitySTHashMap : STHashMap s k v -> ST s Nat
+capacitySTHashMap (MkSTHashMap m) = MkST (\st =>
+  MkSTRes (unsafePerformIO (fromPrim (capHashMapPrim m))) st)
+
+||| O(1)-expected lookup by key.
+export
+lookupSTHashMap : STHashMap s k v -> k -> ST s (Maybe v)
+lookupSTHashMap (MkSTHashMap m) k = MkST (\st =>
+  MkSTRes (unsafePerformIO (fromPrim (lookupHashMapPrim m k))) st)
+
+||| O(1)-expected membership test.
+export
+containsSTHashMap : STHashMap s k v -> k -> ST s Bool
+containsSTHashMap (MkSTHashMap m) k = MkST (\st =>
+  let present = case unsafePerformIO (fromPrim (lookupHashMapPrim m k)) of
+                  Just _  => True
+                  Nothing => False
+  in MkSTRes present st)
+
+||| O(1)-amortized insert or overwrite.
+export
+insertSTHashMap : STHashMap s k v -> k -> v -> ST s ()
+insertSTHashMap (MkSTHashMap m) k v = MkST (\st =>
+  seqUnit (unsafePerformIO (fromPrim (insertHashMapPrim m k v))) st)
+
+||| O(1)-expected backward-shift delete (zero tombstones; releases refs immediately).
+export
+deleteSTHashMap : STHashMap s k v -> k -> ST s ()
+deleteSTHashMap (MkSTHashMap m) k = MkST (\st =>
+  seqUnit (unsafePerformIO (fromPrim (deleteHashMapPrim m k))) st)
+
+||| Update, insert, or delete the entry for `k` via `f`.
+export
+modifySTHashMap : STHashMap s k v -> k -> (Maybe v -> Maybe v) -> ST s ()
+modifySTHashMap (MkSTHashMap m) k f = MkST (\st =>
+  seqUnit (unsafePerformIO (fromPrim (modifyHashMapPrim m k f))) st)
+
+||| Clear all entries, releasing references while retaining bucket capacity.
+export
+clearSTHashMap : STHashMap s k v -> ST s ()
+clearSTHashMap (MkSTHashMap m) = MkST (\st =>
+  seqUnit (unsafePerformIO (fromPrim (clearHashMapPrim m))) st)
+
+||| Left fold over all live entries in bucket order.
+export
+foldSTHashMap : (acc -> k -> v -> acc) -> acc -> STHashMap s k v -> ST s acc
+foldSTHashMap f z (MkSTHashMap m) = MkST (\st =>
+  MkSTRes (unsafePerformIO (fromPrim (foldHashMapPrim f z m))) st)
+
+||| Materialize all live `(key, value)` pairs as a `List`.
+export
+toListSTHashMap : STHashMap s k v -> ST s (List (k, v))
+toListSTHashMap (MkSTHashMap m) = MkST (\st =>
+  MkSTRes (unsafePerformIO (fromPrim (toListHashMapPrim m))) st)
+
+------------------------------------------------------------------------------
 -- Scoped Zero-Copy Read-Only Borrows
 ------------------------------------------------------------------------------
 
@@ -887,7 +979,8 @@ withBorrowArray : (1 arr : LArray [<n] a) ->
                   ((0 s : Type) -> Borrow s (LArray [<n] a) -> ST s b) ->
                   Res b (const (LArray [<n] a))
 withBorrowArray arr k =
-  let [<len] # arr1 = LArray.shape arr
+  let ex # arr1 = LArray.shape arr
+      Val len = extLenS ex
       MkSTRes res arr2 = execST (k (LArray [<len] a) (MkBorrowArray len Refl)) arr1
   in res # arr2
 

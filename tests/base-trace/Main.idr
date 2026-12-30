@@ -1,3 +1,5 @@
+-- case: a-line	abc\n	first\ntraced\nhi\nread abc\nabc\nlast\n
+-- case: no-input		first\ntraced\nhi\nempty\nnone\nlast\n
 -- Debug.Trace is a module of base, so the package makes it trusted.
 -- Its trace runs the IO where the value is demanded: after the output
 -- before it and before the line the value is written in, and never in a

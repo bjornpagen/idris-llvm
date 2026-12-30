@@ -1,3 +1,4 @@
+-- expect-stdout: ['a', 'b', 'c']\n[]\n[ab c]\nJust (-12)\nNothing\n
 module Main
 
 import Prelude

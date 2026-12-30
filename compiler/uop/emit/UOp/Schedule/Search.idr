@@ -9,12 +9,12 @@ import Data.Maybe
 import Data.SortedSet as SS
 import UOp.Arena
 import UOp.Bits
-import UOp.ExtSym
 import UOp.Op
+import UOp.RustAbi
 import UOp.Schedule.Legality
 import UOp.Schedule.Spec
 import UOp.TargetProofs
-import UOp.Typed
+import UOp.Literal
 import UOp.Types
 
 %default total
@@ -33,8 +33,11 @@ constI64At at u = case (.instr) <$> at u of
   Just (InstConst (CBits w s raw)) => Just (interpBits w s raw)
   _ => Nothing
 
+cmpConstI64 : Bool -> (Integer -> Integer -> Bool) -> (UOpId -> Maybe UOpNode) -> UOpId -> UOpId -> Bool
+cmpConstI64 def op at a b = fromMaybe def [| op (constI64At at a) (constI64At at b) |]
+
 eqExtent : (UOpId -> Maybe UOpNode) -> UOpId -> UOpId -> Bool
-eqExtent at a b = a == b || fromMaybe False [| (==) (constI64At at a) (constI64At at b) |]
+eqExtent at a b = a == b || cmpConstI64 False (==) at a b
 
 rootSlot : RegionNode -> UOpId -> Maybe Nat
 rootSlot r u = map fst (parameterAt r u)
@@ -217,12 +220,20 @@ parseBlockedRhsIndex : SearchCtx -> RegionId -> UOpId -> (UOpId -> Bool) ->
 parseBlockedRhsIndex ctx useRgn kVar isNVar chunkHint kExt ix = do
   terms <- flattenAdd4 ctx useRgn (\u => u == kVar || isNVar u) 3 ix
   case terms of
-    [t0, t1, t2] => tryTriple t0 t1 t2 <|> tryTriple t1 t0 t2 <|> tryTriple t2 t0 t1
-    [t0, t1]     => tryFactored t0 t1 <|> tryFactored t1 t0
+    [t0, t1, t2] => tryRem (matchPair t1 t2) t0 <|> tryRem (matchPair t0 t2) t1 <|> tryRem (matchPair t0 t1) t2
+    [t0, t1]     => tryRem (matchFactored t1) t0 <|> tryRem (matchFactored t0) t1
     _            => Nothing
   where
     domC : UOpId -> Maybe Integer
     domC = domConstI64 ctx useRgn
+
+    eqK : UOpId -> Bool
+    eqK = eqExtent ctx.findNode kExt
+
+    eqOptExt : Maybe UOpId -> Maybe UOpId -> Bool
+    eqOptExt (Just a) (Just b) = eqExtent ctx.findNode a b
+    eqOptExt Nothing Nothing   = True
+    eqOptExt _ _               = False
 
     unwrapMulByBn : Nat -> UOpId -> Maybe UOpId
     unwrapMulByBn bnVal termId = do
@@ -255,8 +266,8 @@ parseBlockedRhsIndex ctx useRgn kVar isNVar chunkHint kExt ix = do
     matchStrideKbn : Nat -> UOpId -> Bool
     matchStrideKbn bnVal sId =
       let bnI : Integer = cast bnVal
-          staticOk = maybe False id [| (\sV, kV => kV > 0 && sV == kV * bnI) (domC sId) (constI64At ctx.findNode kExt) |]
-      in staticOk || maybe False (eqExtent ctx.findNode kExt) (unwrapMulByBn bnVal sId)
+      in fromMaybe False [| (\sV, kV => kV > 0 && sV == kV * bnI) (domC sId) (constI64At ctx.findNode kExt) |]
+         || maybe False eqK (unwrapMulByBn bnVal sId)
 
     matchTile : Nat -> UOpId -> Maybe (Maybe UOpId)
     matchTile bnVal tileId = do
@@ -275,50 +286,38 @@ parseBlockedRhsIndex ctx useRgn kVar isNVar chunkHint kExt ix = do
       (a, b) <- domBin ctx useRgn i64Ty AluMul termId
       pairComm (\x, y => do r <- f x; guard (g y) $> r) a b
 
-    matchTileBlock : (UOpId -> Maybe a) -> (UOpId -> Bool) -> Nat -> UOpId -> Maybe a
-    matchTileBlock lhsPred kPred bnVal termId =
-      (unwrapMulByBn bnVal termId >>= matchMulPair lhsPred (\y => eqExtent ctx.findNode y kExt))
-      <|> matchMulPair lhsPred kPred termId
+    matchTileTerm : (UOpId -> Maybe a) -> Nat -> UOpId -> Maybe a
+    matchTileTerm lhsFn bnVal termId =
+      (unwrapMulByBn bnVal termId >>= matchMulPair lhsFn eqK)
+      <|> matchMulPair lhsFn (matchStrideKbn bnVal) termId
 
-    matchKAndTile : (Nat -> UOpId -> Maybe a) -> Nat -> UOpId -> UOpId -> Maybe a
-    matchKAndTile tileFn bnVal =
-      pairComm (\k, t => (unwrapMulByBn bnVal k >>= (\a => guard (a == kVar))) *> tileFn bnVal t)
+    matchPair : UOpId -> UOpId -> (Nat, Maybe UOpId) -> Maybe (Nat, Maybe UOpId)
+    matchPair uTerm vTerm (bnVal, remSh) =
+      let kMatch = \k => unwrapMulByBn bnVal k >>= (\a => guard (a == kVar))
+          norm   = pairComm (\k, t => kMatch k *> matchTileTerm (matchTile bnVal) bnVal t) uTerm vTerm
+          chunk  = do
+            guard (isNothing remSh)
+            (chVar, _, _) <- chunkHint
+            pairComm (\k, t => kMatch k *> matchTileTerm (\x => guard (x == chVar)) bnVal t) uTerm vTerm
+      in ((norm >>= guard . eqOptExt remSh) <|> chunk) $> (bnVal, remSh)
 
-    matchFactoredInner : (Nat -> UOpId -> Maybe a) -> Nat -> UOpId -> Maybe a
-    matchFactoredInner rhsFn bnVal innerId = do
-      (a, b) <- domBin ctx useRgn i64Ty AluAdd innerId
-      pairComm (\k, t => guard (k == kVar) *> rhsFn bnVal t) a b
+    matchFactored : UOpId -> (Nat, Maybe UOpId) -> Maybe (Nat, Maybe UOpId)
+    matchFactored blkTerm (bnVal, remSh) = do
+      inner <- unwrapMulByBn bnVal blkTerm
+      (a, b) <- domBin ctx useRgn i64Ty AluAdd inner
+      let normT  = \t => matchMulPair (matchTile bnVal) eqK t >>= guard . eqOptExt remSh
+          chunkT = \t => do
+            guard (isNothing remSh)
+            (chVar, _, _) <- chunkHint
+            matchMulPair (\x => guard (x == chVar)) eqK t
+      pairComm (\k, t => guard (k == kVar) *> (normT t <|> chunkT t)) a b $> (bnVal, remSh)
 
-    matchWithHint : ((Nat -> UOpId -> Maybe (Maybe UOpId)) -> Nat -> Maybe (Maybe UOpId)) ->
-                    ((Nat -> UOpId -> Maybe ()) -> UOpId -> Nat -> Maybe ()) ->
-                    UOpId -> Maybe (Nat, Maybe UOpId)
-    matchWithHint normalFn chunkFn remTerm =
-      (do (bnVal, remSh) <- matchRem remTerm
-          tSh <- normalFn (\bn => matchTileBlock (matchTile bn) (matchStrideKbn bn) bn) bnVal
-          guard (case (remSh, tSh) of
-                   (Nothing, Nothing) => True
-                   (Just a, Just b)   => eqExtent ctx.findNode a b
-                   _                  => False)
-          pure (bnVal, remSh))
-      <|> (do (chVar, cVar, bnVal) <- chunkHint
+    tryRem : ((Nat, Maybe UOpId) -> Maybe (Nat, Maybe UOpId)) -> UOpId -> Maybe (Nat, Maybe UOpId)
+    tryRem restFn remTerm =
+      (matchRem remTerm >>= restFn)
+      <|> (do (_, cVar, bnVal) <- chunkHint
               guard (remTerm == cVar)
-              chunkFn (\bn => matchTileBlock (\x => guard (x == chVar)) (matchStrideKbn bn) bn) chVar bnVal
-              pure (bnVal, Nothing))
-
-    tryTriple : UOpId -> UOpId -> UOpId -> Maybe (Nat, Maybe UOpId)
-    tryTriple remTerm uTerm vTerm =
-      matchWithHint
-        (\tileFn, bn => matchKAndTile tileFn bn uTerm vTerm)
-        (\tileFn, _, bn => matchKAndTile tileFn bn uTerm vTerm)
-        remTerm
-
-    tryFactored : UOpId -> UOpId -> Maybe (Nat, Maybe UOpId)
-    tryFactored remTerm blkTerm =
-      matchWithHint
-        (\_, bn => unwrapMulByBn bn blkTerm >>= matchFactoredInner (\b => matchMulPair (matchTile b) (\y => eqExtent ctx.findNode y kExt)) bn)
-        (\_, chVar, bn => unwrapMulByBn bn blkTerm >>= matchFactoredInner (\_, t =>
-          guard (isJust (matchMulPair (\x => guard (x == chVar)) (\y => eqExtent ctx.findNode y kExt) t))) bn)
-        remTerm
+              restFn (bnVal, Nothing))
 
 public export
 data OutputIndex = PitchedIndex (Maybe UOpId) UOpId (Maybe UOpId) | InterleavedIndex Nat
@@ -513,6 +512,124 @@ record ParsedLogit where
   softcapSlot : Nat
   maskSlot    : Maybe (Nat, ColumnRead)
 
+record Stage1Env where
+  constructor MkStage1Env
+  ctx        : SearchCtx
+  root       : RegionNode
+  bodyRgn    : RegionNode
+  pChunk     : UOpId
+  cChunkCols : UOpId
+  pC         : UOpId
+
+isExactChunkCol : Stage1Env -> UOpId -> Bool
+isExactChunkCol e u =
+  maybe False (\aff => isNothing aff.rowShift && isNothing aff.colShift
+                       && eqExtent e.ctx.findNode aff.strideId e.cChunkCols)
+        (parseAffine2D e.ctx e.bodyRgn.rgnId e.pChunk e.pC u)
+
+matchInBounds : Stage1Env -> UOpId -> Maybe (UOpId, UOpId)
+matchInBounds e condId = do
+  (lhs, rhs) <- domBin e.ctx e.bodyRgn.rgnId TBool AluSLt condId
+  guard (isExactChunkCol e lhs && isDominatingPosInt e.ctx e.bodyRgn.rgnId rhs) $> (lhs, rhs)
+
+stage1Column : Stage1Env -> UOpId -> UOpId -> UOpId -> Maybe ColumnRead
+stage1Column e colId vExt candId =
+  if candId == colId || isExactChunkCol e candId then Just WholeChunks
+  else do
+    (cId, tVal, fVal) <- domWhere e.ctx e.bodyRgn.rgnId i64Ty candId
+    (_, cV) <- matchInBounds e cId
+    guard (eqExtent e.ctx.findNode cV vExt
+           && (tVal == colId || isExactChunkCol e tVal)
+           && domConstI64 e.ctx e.bodyRgn.rgnId fVal == Just 0) $> LogicalColumns
+
+bufferSlot : RegionNode -> Maybe OwnershipMode -> Ty -> UOpId -> Maybe Nat
+bufferSlot root mode el uid = do
+  (slot, p) <- parameterAt root uid
+  guard (maybe True (== p.argMode) mode && (p.argTy == TLArray 1 el || p.argTy == TArray 1 el)) $> slot
+
+scalarParamSlot : RegionNode -> OwnershipMode -> Ty -> UOpId -> Maybe Nat
+scalarParamSlot root reqMode reqTy uid = do
+  (slot, p) <- parameterAt root uid
+  guard (argSpec p == (reqTy, reqMode)) $> slot
+
+matchMaskOk : Stage1Env -> UOpId -> UOpId -> UOpId -> Maybe ((Nat, ColumnRead), UOpId)
+matchMaskOk e colId vExt condId = do
+  nd <- domNode e.ctx e.bodyRgn.rgnId TBool condId
+  case (nd.instr, nd.src) of
+    (InstAlu AluNe, [a, b]) => pairComm checkPair a b
+    (InstAlu AluNot, [eqId]) => domBin e.ctx e.bodyRgn.rgnId TBool AluEq eqId >>= uncurry (pairComm checkPair)
+    _ => Nothing
+  where
+    unwrapMaskLoad : UOpId -> Maybe (UOpNode, Ty)
+    unwrapMaskLoad u = do
+      un <- e.ctx.findNode u
+      guard (e.ctx.isAnc un.home e.bodyRgn.rgnId)
+      case (un.ty, un.instr, un.src) of
+        (TInt W32 Signed, InstCast CastZExt, [srcId]) => do
+          ld <- e.ctx.findNode srcId
+          guard (ld.home == e.bodyRgn.rgnId && ld.instr == InstLoad && ld.ty == TInt W8 Unsigned) $> (ld, TInt W32 Signed)
+        (TInt W8 Unsigned, InstLoad, _) => guard (un.home == e.bodyRgn.rgnId) $> (un, TInt W8 Unsigned)
+        (TInt W32 Signed, InstLoad, _)  => guard (un.home == e.bodyRgn.rgnId) $> (un, TInt W32 Signed)
+        _ => Nothing
+
+    checkPair : UOpId -> UOpId -> Maybe ((Nat, ColumnRead), UOpId)
+    checkPair ldCand zeroCand = do
+      (ld, cmpTy) <- unwrapMaskLoad ldCand
+      z <- domNode e.ctx e.bodyRgn.rgnId cmpTy zeroCand
+      guard (case (cmpTy, z.instr) of
+        (TInt w s, InstConst (CBits cw cs raw)) => w == cw && s == cs && maskBits cw raw == 0
+        _ => False)
+      [bufId, ixId] <- pure ld.src | _ => Nothing
+      sl <- bufferSlot e.root (Just Borrow) ld.ty bufId
+      read <- stage1Column e colId vExt ixId
+      pure ((sl, read), ld.nodeId)
+
+parseValidConjuncts : Stage1Env -> List UOpId -> Maybe ParsedValid
+parseValidConjuncts e [c] = (\(colId, vExt) => MkParsedValid colId vExt Nothing Nothing) <$> matchInBounds e c
+parseValidConjuncts e [c1, c2] =
+  pairComm (\ibC, mkC => do
+    (colId, vExt) <- matchInBounds e ibC
+    (mSlot, mLd) <- matchMaskOk e colId vExt mkC
+    pure (MkParsedValid colId vExt (Just mSlot) (Just mLd))) c1 c2
+parseValidConjuncts _ _ = Nothing
+
+matchDiffFromMax : Bool -> SearchCtx -> RegionId -> UOpId -> UOpId -> Maybe UOpId
+matchDiffFromMax zMinusMax ctx bodyRgn rMaxId u = do
+  let pick : Bool -> (UOpId, UOpId) -> Maybe UOpId
+      pick fw (a, b) = if zMinusMax == fw then (guard (b == rMaxId) $> a) else (guard (a == rMaxId) $> b)
+  nd <- ctx.findNode u
+  guard (nd.home == bodyRgn && nd.ty == TF32)
+  case (nd.instr, nd.src) of
+    (InstAlu AluFSub, [a, b]) => pick True (a, b)
+    (InstAlu AluFNeg, [subId]) => homeBin ctx bodyRgn TF32 AluFSub subId >>= pick False
+    _ => Nothing
+
+matchExpZMinusMax : SearchCtx -> RegionId -> UOpId -> UOpId -> Maybe UOpId
+matchExpZMinusMax ctx bodyRgn rMaxId u = do
+  eNd <- ctx.findNode u
+  guard (eNd.home == bodyRgn && eNd.ty == TF32 && eNd.instr == InstAlu AluExp)
+  [argId] <- pure eNd.src | _ => Nothing
+  matchDiffFromMax True ctx bodyRgn rMaxId argId
+
+parseSoftcapCond : SearchCtx -> RegionNode -> RegionId -> UOpId -> Maybe (Nat, UOpId, Bool)
+parseSoftcapCond ctx root bodyRgn condId = do
+  cNd <- domNode ctx bodyRgn TBool condId
+  let check = \z0, capId, isGt =>
+        guard (isConstF32 ctx bodyRgn f32ZeroBits z0) *> ((\s => (s, capId, isGt)) <$> scalarParamSlot root Borrow TF32 capId)
+  case (cNd.instr, cNd.src) of
+    (InstAlu AluFLt, [z0, capId]) => check z0 capId True
+    (InstAlu AluFLe, [capId, z0]) => check z0 capId False
+    _ => Nothing
+
+isSoftcapOrSafe : SearchCtx -> RegionNode -> RegionId -> UOpId -> UOpId -> Bool
+isSoftcapOrSafe ctx root bodyRgn capId candId =
+  candId == capId || fromMaybe False (do
+    (cId, tVal, fVal) <- domWhere ctx bodyRgn TF32 candId
+    (_, cCap, isGt) <- parseSoftcapCond ctx root bodyRgn cId
+    guard (cCap == capId)
+    pure (if isGt then tVal == capId && isConstF32 ctx bodyRgn f32OneBits fVal
+          else fVal == capId && isConstF32 ctx bodyRgn f32OneBits tVal))
+
 zeroInit : SearchCtx -> RegionId -> UOpNode -> Bool
 zeroInit ctx useRgn z =
   ctx.isAnc z.home useRgn
@@ -523,13 +640,17 @@ zeroInit ctx useRgn z =
          maybe False (\c => isFloatTy z.ty && c.ty == TF64 && c.instr == InstConst (CF64 0)
                             && ctx.isAnc c.home useRgn) (ctx.findNode u)
        (InstCast CastBitcast, [u]) =>
-         maybe False (\c => ctx.isAnc c.home useRgn && case (z.ty, c.instr) of
-           (TF64,  InstConst (CBits W64 _ raw)) => maskBits W64 raw == 0
-           (TF32,  InstConst (CBits W32 _ raw)) => maskBits W32 raw == 0
-           (TF16,  InstConst (CBits W16 _ raw)) => maskBits W16 raw == 0
-           (TBF16, InstConst (CBits W16 _ raw)) => maskBits W16 raw == 0
+         maybe False (\c => ctx.isAnc c.home useRgn && case (floatWidth z.ty, c.instr) of
+           (Just w, InstConst (CBits cw _ raw)) => w == cw && maskBits cw raw == 0
            _ => False) (ctx.findNode u)
        _ => False
+  where
+    floatWidth : Ty -> Maybe Width
+    floatWidth TF64  = Just W64
+    floatWidth TF32  = Just W32
+    floatWidth TF16  = Just W16
+    floatWidth TBF16 = Just W16
+    floatWidth _     = Nothing
 
 ||| Single seeded contraction matcher consuming A4's sealed `CheckedBody`
 ||| directly (zero node/region map rebuild, zero duplicate DFS span table).
@@ -547,16 +668,6 @@ parseSeededContraction cb =
 
     req : ContractionReject -> Maybe a -> Either ContractionReject a
     req e = maybe (Left e) Right
-
-    bufferSlot : RegionNode -> Maybe OwnershipMode -> Ty -> UOpId -> Maybe Nat
-    bufferSlot root mode el uid = do
-      (slot, p) <- parameterAt root uid
-      guard (maybe True (== p.argMode) mode && (p.argTy == TLArray 1 el || p.argTy == TArray 1 el)) $> slot
-
-    scalarParamSlot : RegionNode -> OwnershipMode -> Ty -> UOpId -> Maybe Nat
-    scalarParamSlot root reqMode reqTy uid = do
-      (slot, p) <- parameterAt root uid
-      guard (argSpec p == (reqTy, reqMode)) $> slot
 
     productLoad : SearchCtx -> RegionId -> Ty -> UOpId -> Maybe (UOpNode, MmaInputRounding)
     productLoad ctx kr accTy uid = do
@@ -581,7 +692,7 @@ parseSeededContraction cb =
       guard (ld.instr == InstLoad && ld.home == kr) $> (ld, rnd)
 
     staticGe : SearchCtx -> UOpId -> UOpId -> Bool
-    staticGe ctx sId mId = fromMaybe True [| (>=) (constI64At ctx.findNode sId) (constI64At ctx.findNode mId) |]
+    staticGe ctx = cmpConstI64 True (>=) ctx.findNode
 
     extraOp : UOpNode -> ContractionReject
     extraOp nd = fromMaybe (RejectExtra nd.op nd.nodeId) $ do
@@ -648,17 +759,19 @@ parseSeededContraction cb =
       Right (MkVerifiedProdBody redId seedBits rk kExt step.accTy ld1.ty rnd1
              (foldArithmetic step.permission) lhsSlot lhsAff rhsSlot rhsStor rhsNShift rhsRead)
 
-    dedupCheck : Ord a => List a -> (Bool, List a)
-    dedupCheck = go SS.empty False []
-      where
-        go : SS.SortedSet a -> Bool -> List a -> List a -> (Bool, List a)
-        go _ dup acc [] = (dup, reverse acc)
-        go seen dup acc (x :: xs) =
-          if SS.contains x seen then go seen True acc xs
-          else go (SS.insert x seen) dup (x :: acc) xs
-
     hasDup : Ord a => List a -> Bool
-    hasDup = fst . dedupCheck
+    hasDup = go SS.empty
+      where
+        go : SS.SortedSet a -> List a -> Bool
+        go _ [] = False
+        go seen (x :: xs) = SS.contains x seen || go (SS.insert x seen) xs
+
+    dedupKeep : Ord a => List a -> List a
+    dedupKeep = go SS.empty
+      where
+        go : SS.SortedSet a -> List a -> List a
+        go _ [] = []
+        go seen (x :: xs) = if SS.contains x seen then go seen xs else x :: go (SS.insert x seen) xs
 
     checkRegionAndNodeClosure : RegionNode -> RegionNode -> RegionNode -> List RegionNode -> Either ContractionReject ()
     checkRegionAndNodeClosure root rm rn rks =
@@ -741,141 +854,39 @@ parseSeededContraction cb =
           else ([], u)
         Nothing => ([], u)
 
-    isExactChunkCol : SearchCtx -> RegionId -> UOpId -> UOpId -> UOpId -> UOpId -> Bool
-    isExactChunkCol ctx useRgn pChunk cChunkCols pC u =
-      maybe False (\aff => isNothing aff.rowShift && isNothing aff.colShift && eqExtent ctx.findNode aff.strideId cChunkCols)
-            (parseAffine2D ctx useRgn pChunk pC u)
-
-    matchInBounds : SearchCtx -> RegionId -> UOpId -> UOpId -> UOpId -> UOpId -> Maybe (UOpId, UOpId)
-    matchInBounds ctx useRgn pChunk cChunkCols pC condId = do
-      (lhs, rhs) <- domBin ctx useRgn TBool AluSLt condId
-      guard (isExactChunkCol ctx useRgn pChunk cChunkCols pC lhs && isDominatingPosInt ctx useRgn rhs) $> (lhs, rhs)
-
-    stage1Column : SearchCtx -> RegionId -> UOpId -> UOpId -> UOpId -> UOpId -> UOpId -> UOpId -> Maybe ColumnRead
-    stage1Column ctx useRgn pChunk cChunkCols pC colId vExt candId =
-      if candId == colId || isExactChunkCol ctx useRgn pChunk cChunkCols pC candId then Just WholeChunks
-      else do
-        (cId, tVal, fVal) <- domWhere ctx useRgn i64Ty candId
-        (_, cV) <- matchInBounds ctx useRgn pChunk cChunkCols pC cId
-        guard (eqExtent ctx.findNode cV vExt
-               && (tVal == colId || isExactChunkCol ctx useRgn pChunk cChunkCols pC tVal)
-               && domConstI64 ctx useRgn fVal == Just 0) $> LogicalColumns
-
-    matchMaskOk : SearchCtx -> RegionNode -> RegionId -> UOpId -> UOpId -> UOpId -> UOpId -> UOpId -> UOpId -> Maybe ((Nat, ColumnRead), UOpId)
-    matchMaskOk ctx root bodyRgn pChunk cChunkCols pC colId vExt condId = do
-      nd <- domNode ctx bodyRgn TBool condId
-      case (nd.instr, nd.src) of
-        (InstAlu AluNe, [a, b]) => pairComm checkPair a b
-        (InstAlu AluNot, [eqId]) => domBin ctx bodyRgn TBool AluEq eqId >>= uncurry (pairComm checkPair)
-        _ => Nothing
-      where
-        unwrapMaskLoad : UOpId -> Maybe (UOpNode, Ty)
-        unwrapMaskLoad u = do
-          un <- ctx.findNode u
-          guard (ctx.isAnc un.home bodyRgn)
-          case (un.ty, un.instr, un.src) of
-            (TInt W32 Signed, InstCast CastZExt, [srcId]) => do
-              ld <- ctx.findNode srcId
-              guard (ld.home == bodyRgn && ld.instr == InstLoad && ld.ty == TInt W8 Unsigned) $> (ld, TInt W32 Signed)
-            (TInt W8 Unsigned, InstLoad, _) => guard (un.home == bodyRgn) $> (un, TInt W8 Unsigned)
-            (TInt W32 Signed, InstLoad, _)  => guard (un.home == bodyRgn) $> (un, TInt W32 Signed)
-            _ => Nothing
-
-        checkPair : UOpId -> UOpId -> Maybe ((Nat, ColumnRead), UOpId)
-        checkPair ldCand zeroCand = do
-          (ld, cmpTy) <- unwrapMaskLoad ldCand
-          z <- domNode ctx bodyRgn cmpTy zeroCand
-          guard (case (cmpTy, z.instr) of
-            (TInt w s, InstConst (CBits cw cs raw)) => w == cw && s == cs && maskBits cw raw == 0
-            _ => False)
-          [bufId, ixId] <- pure ld.src | _ => Nothing
-          sl <- bufferSlot root (Just Borrow) ld.ty bufId
-          read <- stage1Column ctx bodyRgn pChunk cChunkCols pC colId vExt ixId
-          pure ((sl, read), ld.nodeId)
-
-    parseValidConjuncts : SearchCtx -> RegionNode -> RegionId -> UOpId -> UOpId -> UOpId -> List UOpId -> Maybe ParsedValid
-    parseValidConjuncts ctx _ bodyRgn pChunk cChunkCols pC [c] =
-      (\(colId, vExt) => MkParsedValid colId vExt Nothing Nothing) <$> matchInBounds ctx bodyRgn pChunk cChunkCols pC c
-    parseValidConjuncts ctx root bodyRgn pChunk cChunkCols pC [c1, c2] =
-      pairComm (\ibC, mkC => do
-        (colId, vExt) <- matchInBounds ctx bodyRgn pChunk cChunkCols pC ibC
-        (mSlot, mLd) <- matchMaskOk ctx root bodyRgn pChunk cChunkCols pC colId vExt mkC
-        pure (MkParsedValid colId vExt (Just mSlot) (Just mLd))) c1 c2
-    parseValidConjuncts _ _ _ _ _ _ _ = Nothing
-
     unwrapFlatConds : SearchCtx -> RegionId -> (UOpId -> Bool) -> UOpId -> (List UOpId, UOpId)
     unwrapFlatConds ctx useRgn isFb u =
       let (conds, core) = unwrapWhereChain ctx useRgn isFb fg.nodes SS.empty u
-      in (snd (dedupCheck (concatMap (flattenBoolAnd ctx useRgn fg.nodes SS.empty) conds)), core)
+      in (dedupKeep (concatMap (flattenBoolAnd ctx useRgn fg.nodes SS.empty) conds), core)
 
-    unwrapOptValid : SearchCtx -> RegionNode -> RegionId -> UOpId -> UOpId -> UOpId ->
-                     (UOpId -> Bool) -> ParsedValid -> UOpId -> Maybe UOpId
-    unwrapOptValid ctx root bodyRgn pChunk cChunkCols pC isFb pv u =
-      case unwrapFlatConds ctx bodyRgn isFb u of
+    unwrapOptValid : Stage1Env -> (UOpId -> Bool) -> ParsedValid -> UOpId -> Maybe UOpId
+    unwrapOptValid e isFb pv u =
+      case unwrapFlatConds e.ctx e.bodyRgn.rgnId isFb u of
         ([], _) => Just u
         (flat, core) => do
-          pv2 <- parseValidConjuncts ctx root bodyRgn pChunk cChunkCols pC flat
-          guard (eqExtent ctx.findNode pv2.vExt pv.vExt && pv2.maskSlot == pv.maskSlot && pv2.maskLdId == pv.maskLdId) $> core
+          pv2 <- parseValidConjuncts e flat
+          guard (eqExtent e.ctx.findNode pv2.vExt pv.vExt && pv2.maskSlot == pv.maskSlot && pv2.maskLdId == pv.maskLdId) $> core
 
-    matchDiffFromMax : Bool -> SearchCtx -> RegionId -> UOpId -> UOpId -> Maybe UOpId
-    matchDiffFromMax zMinusMax ctx bodyRgn rMaxId u = do
-      let pick : Bool -> (UOpId, UOpId) -> Maybe UOpId
-          pick fw (a, b) = if zMinusMax == fw then (guard (b == rMaxId) $> a) else (guard (a == rMaxId) $> b)
-      nd <- ctx.findNode u
-      guard (nd.home == bodyRgn && nd.ty == TF32)
-      case (nd.instr, nd.src) of
-        (InstAlu AluFSub, [a, b]) => pick True (a, b)
-        (InstAlu AluFNeg, [subId]) => homeBin ctx bodyRgn TF32 AluFSub subId >>= pick False
-        _ => Nothing
-
-    matchExpZMinusMax : SearchCtx -> RegionId -> UOpId -> UOpId -> Maybe UOpId
-    matchExpZMinusMax ctx bodyRgn rMaxId u = do
-      eNd <- ctx.findNode u
-      guard (eNd.home == bodyRgn && eNd.ty == TF32 && eNd.instr == InstAlu AluExp)
-      [argId] <- pure eNd.src | _ => Nothing
-      matchDiffFromMax True ctx bodyRgn rMaxId argId
-
-    parseSoftcapCond : SearchCtx -> RegionNode -> RegionId -> UOpId -> Maybe (Nat, UOpId, Bool)
-    parseSoftcapCond ctx root bodyRgn condId = do
-      cNd <- domNode ctx bodyRgn TBool condId
-      let check = \z0, capId, isGt => do
-            guard (isConstF32 ctx bodyRgn f32ZeroBits z0)
-            scSlot <- scalarParamSlot root Borrow TF32 capId
-            pure (scSlot, capId, isGt)
-      case (cNd.instr, cNd.src) of
-        (InstAlu AluFLt, [z0, capId]) => check z0 capId True
-        (InstAlu AluFLe, [capId, z0]) => check z0 capId False
-        _ => Nothing
-
-    isSoftcapOrSafe : SearchCtx -> RegionNode -> RegionId -> UOpId -> UOpId -> Bool
-    isSoftcapOrSafe ctx root bodyRgn capId candId =
-      candId == capId || fromMaybe False (do
-        (cId, tVal, fVal) <- domWhere ctx bodyRgn TF32 candId
-        (_, cCap, isGt) <- parseSoftcapCond ctx root bodyRgn cId
-        guard (cCap == capId)
-        pure (if isGt then tVal == capId && isConstF32 ctx bodyRgn f32OneBits fVal
-              else fVal == capId && isConstF32 ctx bodyRgn f32OneBits tVal))
-
-    parseLogitExpr : SearchCtx -> RegionNode -> RegionNode -> UOpId -> UOpId -> UOpId -> UOpId ->
-                     ParsedValid -> UOpId -> Either ContractionReject ParsedLogit
-    parseLogitExpr ctx root bodyRgn mp pChunk cChunkCols pC pv zLogitId = do
-      zNd <- req (RejectSoftcap zLogitId) (ctx.findNode zLogitId)
+    parseLogitExpr : Stage1Env -> UOpId -> ParsedValid -> UOpId -> Either ContractionReject ParsedLogit
+    parseLogitExpr e mp pv zLogitId = do
+      let br = e.bodyRgn.rgnId
+      zNd <- req (RejectSoftcap zLogitId) (e.ctx.findNode zLogitId)
       let (InstWhere, [condCap, armT, armF]) = (zNd.instr, zNd.src) | _ => Left (RejectSoftcap zLogitId)
-      when (zNd.home /= bodyRgn.rgnId || zNd.ty /= TF32) (Left (RejectSoftcap zLogitId))
-      (scSlot, capId, isGt) <- req (RejectSoftcap condCap) (parseSoftcapCond ctx root bodyRgn.rgnId condCap)
+      when (zNd.home /= br || zNd.ty /= TF32) (Left (RejectSoftcap zLogitId))
+      (scSlot, capId, isGt) <- req (RejectSoftcap condCap) (parseSoftcapCond e.ctx e.root br condCap)
       let (cappedId, zScaledId) = if isGt then (armT, armF) else (armF, armT)
-      (cmA, cmB) <- req (RejectSoftcap cappedId) (homeBin ctx bodyRgn.rgnId TF32 AluFMul cappedId)
+      (cmA, cmB) <- req (RejectSoftcap cappedId) (homeBin e.ctx br TF32 AluFMul cappedId)
       thId <- req (RejectSoftcap cappedId) $
-        pairComm (\c, t => guard (isSoftcapOrSafe ctx root bodyRgn.rgnId capId c) $> t) cmA cmB
-      tanhArgId <- req (RejectTanh thId) (matchOverflowSafeTanh ctx bodyRgn.rgnId thId)
-      (divNum, divDen) <- req (RejectTanh tanhArgId) (homeBin ctx bodyRgn.rgnId TF32 AluFDiv tanhArgId)
-      when (divNum /= zScaledId || not (isSoftcapOrSafe ctx root bodyRgn.rgnId capId divDen)) (Left (RejectTanh tanhArgId))
-      (smA, smB) <- req (RejectTemperature zScaledId) (homeBin ctx bodyRgn.rgnId TF32 AluFMul zScaledId)
+        pairComm (\c, t => guard (isSoftcapOrSafe e.ctx e.root br capId c) $> t) cmA cmB
+      tanhArgId <- req (RejectTanh thId) (matchOverflowSafeTanh e.ctx br thId)
+      (divNum, divDen) <- req (RejectTanh tanhArgId) (homeBin e.ctx br TF32 AluFDiv tanhArgId)
+      when (divNum /= zScaledId || not (isSoftcapOrSafe e.ctx e.root br capId divDen)) (Left (RejectTanh tanhArgId))
+      (smA, smB) <- req (RejectTemperature zScaledId) (homeBin e.ctx br TF32 AluFMul zScaledId)
       (invTSlot, dotId) <- req (RejectTemperature zScaledId) $
-        pairComm (\s, d => (, d) <$> scalarParamSlot root Borrow TF32 s) smA smB
-      let colPred = \r, u => stage1Column ctx r pChunk cChunkCols pC pv.colId pv.vExt u
-          chunkHint = do ccVal <- constI64At ctx.findNode cChunkCols; (bnVal, _) <- blockedShiftFor ccVal; pure (pChunk, pC, bnVal)
-      prod <- verifyProdBody ctx root bodyRgn mp colPred chunkHint dotId
+        pairComm (\s, d => (, d) <$> scalarParamSlot e.root Borrow TF32 s) smA smB
+      let colPred = \r, u => stage1Column (MkStage1Env e.ctx e.root (fromMaybe e.bodyRgn (e.ctx.findRgn r)) e.pChunk e.cChunkCols e.pC) pv.colId pv.vExt u
+          chunkHint = do ccVal <- constI64At e.ctx.findNode e.cChunkCols; (bnVal, _) <- blockedShiftFor ccVal; pure (e.pChunk, e.pC, bnVal)
+      prod <- verifyProdBody e.ctx e.root e.bodyRgn mp colPred chunkHint dotId
       when (prod.seedBits /= 0) (Left (RejectSeed dotId))
       when (prod.accTy /= TF32 || isJust prod.lhsAff.rowShift || isJust prod.rhsNShift) (Left (RejectDot dotId))
       when (map Builtin.snd (listNth prod.lhsSlot fg.params) /= Just Borrow) (Left (RejectBorrow prod.lhsSlot))
@@ -898,21 +909,19 @@ parseSeededContraction cb =
       retValId <- req RejectNoContractionNest (returnedValue ctx.findNode bodyRgn)
       Right (MkChunkReduceHdr redNd bodyRgn colP chunkExt retValId chunkFpc)
 
-    verifyChunkBody : SearchCtx -> RegionNode -> UOpId -> UOpId -> ChunkReduceHdr ->
-                      (UOpId -> Bool) ->
+    verifyChunkBody : Stage1Env -> UOpId -> ChunkReduceHdr -> (UOpId -> Bool) ->
                       (List UOpId -> UOpId -> Either ContractionReject (ParsedValid, UOpId)) ->
                       Either ContractionReject ParsedLogit
-    verifyChunkBody ctx root mp pChunk hdr isFb extract = do
-      (flat, core) <- case unwrapFlatConds ctx hdr.bodyRgn.rgnId isFb hdr.retValId of
+    verifyChunkBody e mp hdr isFb extract = do
+      (flat, core) <- case unwrapFlatConds e.ctx hdr.bodyRgn.rgnId isFb hdr.retValId of
         ([], _) => Left (RejectMask hdr.retValId)
         res     => Right res
       (pv, zId) <- extract flat core
-      pl <- parseLogitExpr ctx root hdr.bodyRgn mp pChunk hdr.chunkExt hdr.colP pv zId
-      checkStatements ctx hdr.bodyRgn pl.prod.redId pv.maskLdId $> pl
+      pl <- parseLogitExpr e mp pv zId
+      checkStatements e.ctx hdr.bodyRgn pl.prod.redId pv.maskLdId $> pl
 
-    validOf : SearchCtx -> RegionNode -> UOpId -> ChunkReduceHdr -> List UOpId -> Either ContractionReject ParsedValid
-    validOf ctx root pChunk hdr conds =
-      req (RejectMask hdr.retValId) (parseValidConjuncts ctx root hdr.bodyRgn.rgnId pChunk hdr.chunkExt hdr.colP conds)
+    validOf : Stage1Env -> ChunkReduceHdr -> List UOpId -> Either ContractionReject ParsedValid
+    validOf e hdr conds = req (RejectMask hdr.retValId) (parseValidConjuncts e conds)
 
     rhsStrideCheck : SearchCtx -> VerifiedProdBody -> UOpId -> Bool
     rhsStrideCheck ctx prod nExt = case prod.rhsStorage of
@@ -959,37 +968,39 @@ parseSeededContraction cb =
       let cChunkCols = hdrMax.chunkExt
       when (not (eqExtent ctx.findNode cChunkCols hdrAddA.chunkExt && eqExtent ctx.findNode cChunkCols hdrAddB.chunkExt && eqExtent ctx.findNode cChunkCols hdrArg.chunkExt))
            (Left RejectChunks)
-      let optNeg = \hdr, pv, u => unwrapOptValid ctx root hdr.bodyRgn.rgnId pChunk hdr.chunkExt hdr.colP (isNegInf hdr.bodyRgn.rgnId) pv u
-          checkMax = verifyChunkBody ctx root mp pChunk hdrMax (isNegInf hdrMax.bodyRgn.rgnId) $ \flat, zId =>
-            (, zId) <$> validOf ctx root pChunk hdrMax flat
-          checkSum = \hdr => verifyChunkBody ctx root mp pChunk hdr (isZeroF hdr.bodyRgn.rgnId) $ \flat, expId => do
-            pv <- validOf ctx root pChunk hdr flat
+      let envOf : ChunkReduceHdr -> Stage1Env
+          envOf hdr = MkStage1Env ctx root hdr.bodyRgn pChunk hdr.chunkExt hdr.colP
+          optNeg = \hdr, pv, u => unwrapOptValid (envOf hdr) (isNegInf hdr.bodyRgn.rgnId) pv u
+          checkMax = verifyChunkBody (envOf hdrMax) mp hdrMax (isNegInf hdrMax.bodyRgn.rgnId) $ \flat, zId =>
+            (, zId) <$> validOf (envOf hdrMax) hdrMax flat
+          checkSum = \hdr => verifyChunkBody (envOf hdr) mp hdr (isZeroF hdr.bodyRgn.rgnId) $ \flat, expId => do
+            pv <- validOf (envOf hdr) hdr flat
             zCand <- req (RejectStatistic expId) (matchExpZMinusMax ctx hdr.bodyRgn.rgnId rMaxNd.nodeId expId)
             (pv,) <$> req (RejectMask hdr.retValId) (optNeg hdr pv zCand)
-          checkW = \hdr => verifyChunkBody ctx root mp pChunk hdr (isZeroF hdr.bodyRgn.rgnId) $ \flat, mulId => do
-            pv <- validOf ctx root pChunk hdr flat
+          checkW = \hdr => verifyChunkBody (envOf hdr) mp hdr (isZeroF hdr.bodyRgn.rgnId) $ \flat, mulId => do
+            pv <- validOf (envOf hdr) hdr flat
             (mA, mB) <- req (RejectStatistic mulId) (homeBin ctx hdr.bodyRgn.rgnId TF32 AluFMul mulId)
             let tryOrd = \eSide, dSide => do
-                  eCore <- unwrapOptValid ctx root hdr.bodyRgn.rgnId pChunk hdr.chunkExt hdr.colP (isZeroF hdr.bodyRgn.rgnId) pv eSide
+                  eCore <- unwrapOptValid (envOf hdr) (isZeroF hdr.bodyRgn.rgnId) pv eSide
                   z1 <- matchExpZMinusMax ctx hdr.bodyRgn.rgnId rMaxNd.nodeId eCore >>= optNeg hdr pv
                   z2 <- matchDiffFromMax False ctx hdr.bodyRgn.rgnId rMaxNd.nodeId dSide >>= optNeg hdr pv
                   guard (z1 == z2) $> z1
             (pv,) <$> req (RejectStatistic mulId) (pairComm tryOrd mA mB)
       pMax <- checkMax
       ((rSumPos, hdrSum, pSum), (rWPos, hdrW, pW)) <-
-        case (checkSum hdrAddA, checkW hdrAddB) of
-          (Right ps, Right pw) => Right ((addAPos, hdrAddA, ps), (addBPos, hdrAddB, pw))
-          _ => case (checkSum hdrAddB, checkW hdrAddA) of
-                 (Right ps, Right pw) => Right ((addBPos, hdrAddB, ps), (addAPos, hdrAddA, pw))
-                 (Left err, _)        => Left err
-                 (_, Left err)        => Left err
-      pArg <- verifyChunkBody ctx root mp pChunk hdrArg (isMaxI32 hdrArg.bodyRgn.rgnId) $ \flat, truncId => do
+        let tryPair : (Nat, ChunkReduceHdr, Nat, ChunkReduceHdr) ->
+                      Either ContractionReject ((Nat, ChunkReduceHdr, ParsedLogit), (Nat, ChunkReduceHdr, ParsedLogit))
+            tryPair (p1, h1, p2, h2) = [| (,) ((p1, h1,) <$> checkSum h1) ((p2, h2,) <$> checkW h2) |]
+        in case tryPair (addAPos, hdrAddA, addBPos, hdrAddB) of
+             Right res => Right res
+             Left _    => tryPair (addBPos, hdrAddB, addAPos, hdrAddA)
+      pArg <- verifyChunkBody (envOf hdrArg) mp hdrArg (isMaxI32 hdrArg.bodyRgn.rgnId) $ \flat, truncId => do
         (zCand, remConds) <- req (RejectMask hdrArg.retValId) (extractEqMax rMaxNd.nodeId hdrArg.bodyRgn.rgnId [] flat)
-        pv <- validOf ctx root pChunk hdrArg remConds
+        pv <- validOf (envOf hdrArg) hdrArg remConds
         tNd <- req (RejectStatistic truncId) (ctx.findNode truncId)
         let (InstCast CastTrunc, [colArg]) = (tNd.instr, tNd.src) | _ => Left (RejectStatistic truncId)
         when (tNd.ty /= TInt W32 Signed || not (ctx.isAnc tNd.home hdrArg.bodyRgn.rgnId)
-              || isNothing (stage1Column ctx hdrArg.bodyRgn.rgnId pChunk hdrArg.chunkExt hdrArg.colP pv.colId pv.vExt colArg))
+              || isNothing (stage1Column (envOf hdrArg) pv.colId pv.vExt colArg))
              (Left (RejectStatistic truncId))
         (pv,) <$> req (RejectMask zCand) (optNeg hdrArg pv zCand)
       when (not (rMaxPos < rSumPos && rMaxPos < rWPos && rMaxPos < rArgPos)) (Left RejectChunkOrder)
@@ -1120,9 +1131,9 @@ parseSeededContraction cb =
         _ => maybe (Left RejectNoContractionNest) (Left . extraOp)
                (find (\sid => maybe False (\nd => nd.op == OpLoad || nd.op == OpArrayIndex) (ctx.findNode sid)) rN.stmts >>= ctx.findNode)
 
-export
-rowPitch : (UOpId -> Maybe UOpNode) -> UOpId -> UOpId -> UOpId -> Maybe UOpId
-rowPitch at row col ix = do
+public export
+denseIndex : (UOpId -> Maybe UOpNode) -> UOpId -> UOpId -> UOpId -> UOpId -> Bool
+denseIndex at row width col ix = maybe False (eqExtent at width) $ do
   add <- at ix
   [a, b] <- pure add.src | _ => Nothing
   guard (add.instr == InstAlu AluAdd && add.ty == i64Ty && (a == col || b == col))
@@ -1130,10 +1141,6 @@ rowPitch at row col ix = do
   [x, y] <- pure mul.src | _ => Nothing
   guard (mul.instr == InstAlu AluMul && mul.ty == add.ty && (x == row || y == row))
   pure (if x == row then y else x)
-
-public export
-denseIndex : (UOpId -> Maybe UOpNode) -> UOpId -> UOpId -> UOpId -> UOpId -> Bool
-denseIndex at row width col ix = maybe False (eqExtent at width) (rowPitch at row col ix)
 
 public export
 cpuLanes : CpuProfileId -> Ty -> Nat

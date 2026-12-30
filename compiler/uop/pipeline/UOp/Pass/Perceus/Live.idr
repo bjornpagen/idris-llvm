@@ -24,21 +24,6 @@ public export
 anyInBitSetST : STSet (Id space) s -> List (Id space) -> ST s Bool
 anyInBitSetST bs = anyListST (testBitST bs)
 
-public export
-clearDirtyBitsST : STSet (Id space) s -> STVec s (Id space) -> ST s ()
-clearDirtyBitsST bs dirty = do
-  n <- lenSTVec dirty
-  forRangeST 0 n (\i => do mu <- readSTVec dirty i; whenJustST mu (clearBitST bs))
-  clearSTVec dirty
-
-export
-discoverST : STSet (Id space) s -> STVec s (Id space) -> STVec s (Id space) -> Id space -> ST s ()
-discoverST seen dirty pending u = do
-  False <- testBitST seen u | True => pure ()
-  setBitST seen u
-  ignore (pushSTVec dirty u)
-  ignore (pushSTVec pending u)
-
 -- Flat O(1) per-function index (shared directly with Perceus RC & Reuse)
 
 public export
@@ -229,7 +214,7 @@ anyAncestorST idx seen dirty visit start = do
   hitRef <- newSTRef False
   whileFuelST (S idx.rgnCap.size) $ do
     r <- readSTRef curRef
-    ifST (r.ordinal >= idx.rgnCap.size) (pure False) $ do
+    ifST (r.raw >= idx.rgnCap.limit) (pure False) $ do
       vis <- testBitST seen r
       ifST vis (pure False) $ do
         setBitST seen r
@@ -428,21 +413,16 @@ promoteFieldsInScopeST idx scopeRgns candidates scopeSet callMoves beyond promSe
   termSrcBS <- newSTBitSet idx.nodeCap; termSrcDirty <- newSTVec 8
   usedAfterLocal <- newSTTable idx.nodeCap
   walkSeen <- newSTBitSet idx.rgnCap; walkDirty <- newSTVec 8
-  let markBit : STSet RegionId s -> STVec s RegionId -> RegionId -> ST s ()
-      markBit bs dirty d = do
-        False <- testBitST bs d | True => pure ()
-        setBitST bs d
-        ignore (pushSTVec dirty d)
   forEachST candidates (\rn => do
         let r = rn.rgnId
-        _ <- anyAncestorST idx walkSeen walkDirty (\a => markBit ancOfR ancDirty a >> pure False) r
+        _ <- anyAncestorST idx walkSeen walkDirty (\a => ignore (markBitDirtyST ancOfR ancDirty a) >> pure False) r
         -- Collect strict descendants using caller-reused dirty-cleared scratch.
         clearSTVec descWork
         descAcc <- newSTVec 8
         whenST (within idx.rgnCap r) (discoverST descSeen descDirty descWork r)
         _ <- whileFuelST (S idx.rgnCap.size) $ do
           Just cur <- popSTVec descWork | Nothing => pure False
-          whenST (cur /= r) (ignore (pushSTVec descAcc cur) >> markBit fwdSet fwdDirty cur)
+          whenST (cur /= r) (ignore (pushSTVec descAcc cur) >> ignore (markBitDirtyST fwdSet fwdDirty cur))
           cs <- lookupNatMapOr idx.scopeChildren cur []
           forEachST (reverse cs) (\c => whenST (within idx.rgnCap c) (discoverST descSeen descDirty descWork c))
           pure True
@@ -456,8 +436,8 @@ promoteFieldsInScopeST idx scopeRgns candidates scopeSet callMoves beyond promSe
                 whenJustST mTrn (\trn => do
                   isAnc <- testBitST ancOfR t
                   ifST (trn.kind == RgnLoop && isAnc)
-                    (markBit loopSet loopVec t)
-                    (markBit fwdSet fwdDirty t >> ignore (pushSTVec fwdWork t))))
+                    (ignore (markBitDirtyST loopSet loopVec t))
+                    (ignore (markBitDirtyST fwdSet fwdDirty t) >> ignore (pushSTVec fwdWork t))))
         clearSTVec fwdWork
         forEachST (r :: descRgns) (\d => whenJustST !(lookupST rgnOutTgts d) enqueueFwd)
         _ <- whileFuelST (S idx.rgnCap.size) $ do
@@ -618,7 +598,7 @@ computeLiveInFixpointST : FnIndexST s -> PerceusScopeST s -> STMap RegionId s (L
 computeLiveInFixpointST idx sc preds edgeCount = do
   wl <- newSTWorklist idx.rgnCap
   forEachST sc.scopeRgns (\r => do
-    bs <- newSTBitSet idx.nodeCap; insertST sc.liveInTbl r bs; ignore (pushWorklist wl r))
+    bs <- newSTBitSet idx.nodeCap; insertST sc.liveInTbl r bs; pushWorklist wl r)
   curLive <- newSTBitSet idx.nodeCap; markStk <- newSTVec 32
   -- Monotone backward bitset fixpoint over finite `|R| * |V|` state space:
   -- each wake-up after the initial pass requires at least one new live bit.
@@ -633,7 +613,7 @@ computeLiveInFixpointST idx sc preds edgeCount = do
       whenJustST mLiveR (\liveR => do
         changed <- unionInPlaceChangedST liveR curLive
         whenST changed $
-          whenJustST !(lookupST preds r) (\ps => forEachST ps (ignore . pushWorklist wl))))
+          whenJustST !(lookupST preds r) (\ps => forEachST ps (pushWorklist wl))))
     pure True
 
 ||| Full scope analysis in `Linear.ST`: scope discovery, `OpLoad` + cross-region

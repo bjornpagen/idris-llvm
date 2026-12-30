@@ -1,3 +1,6 @@
+-- case: 1	1	(21, 21)\n
+-- case: 4	4	(15, 21)\n
+-- case: 9	9	(0, 21)\n
 module Main
 
 import Prelude

@@ -5,6 +5,7 @@ module UOp.Arena.Declare
 
 import Data.List
 import Data.Maybe
+import Data.SortedMap as SM
 import Data.SortedSet as SS
 import UOp.Arena.Error
 import UOp.Arena.Graph
@@ -47,53 +48,75 @@ SumFields : Type
 SumFields = ById Nat (Ranked (Ranked Ty))
 
 public export
-sumTreeOk : SumTree Bool -> Nat -> Bool
-sumTreeOk tbl sid = fromMaybe False (stLookup sid tbl)
+sumMapOk : SumMap Bool -> SumId -> Bool
+sumMapOk tbl sid = fromMaybe False (SM.lookup sid tbl)
 
 public export
-sumTreeVisit : SumTree Bool -> Nat -> () -> Maybe ()
-sumTreeVisit tbl sid _ = if sumTreeOk tbl sid then Just () else Nothing
+sumMapVisit : SumMap Bool -> SumId -> () -> Maybe ()
+sumMapVisit tbl sid _ = if sumMapOk tbl sid then Just () else Nothing
 
 public export
-immutableResultTyIn : SumTree Bool -> Ty -> Bool
-immutableResultTyIn tbl t = isJust (inspectTy ImmutableResult (sumTreeVisit tbl) t ())
+immutableResultTyIn : SumMap Bool -> Ty -> Bool
+immutableResultTyIn tbl t = isJust (inspectTy ImmutableResult (sumMapVisit tbl) t ())
+
+enqueueBad : SumMap Bool -> List SumId -> List SumId -> (SumMap Bool, List SumId)
+enqueueBad good q [] = (good, q)
+enqueueBad good q (p :: ps) = case SM.lookup p good of
+  Just True => enqueueBad (SM.insert p False good) (p :: q) ps
+  _         => enqueueBad good q ps
+
+drainBad : Nat -> SumMap Bool -> List SumId -> SumMap (List SumId) -> SumMap Bool
+drainBad _ good [] _ = good
+drainBad Z good _ _ = good
+drainBad (S k) good (u :: q) rev =
+  let (good', q') = enqueueBad good q (fromMaybe [] (SM.lookup u rev))
+  in drainBad k good' q' rev
+
+finishImmutableBase : SumMap (List (List Ty)) -> SumRows -> SumMap Bool
+finishImmutableBase base rows =
+  let step : (SumMap Bool, List SumId, SumMap (List SumId)) -> (SumId, List (List Ty)) ->
+             (SumMap Bool, List SumId, SumMap (List SumId))
+      step (good, q, rev) (sid, cs) =
+        case inspectCtors ImmutableResult (\d, ds => Just (d :: ds)) cs (the (List SumId) []) of
+          Nothing =>
+            let (g', q') = enqueueBad good q [sid] in (g', q', rev)
+          Just deps =>
+            if all (\d => isJust (SM.lookup d base)) deps
+              then (good, q, foldl (\m, d => SM.insert d (sid :: fromMaybe [] (SM.lookup d m)) m) rev deps)
+              else let (g', q') = enqueueBad good q [sid] in (g', q', rev)
+  in case foldl step (map (const True) base, [], map (const []) base) rows of
+       (good0, q0, rev0) => drainBad (length rows) good0 q0 rev0
 
 ||| Sealed per-sum `ImmutableResult` table admitted strictly by
 ||| `admitImmutableSums`. Constructor stays private so no caller can mint
-||| an unproved table; retains the single checked `base` `SumTree` so downstream
+||| an unproved table; retains the single checked `base` map so downstream
 ||| admission (`UOp.Contract`) reuses it without rebuilding.
 export
 data ImmutableSumTable : (0 ss : SumRows) -> Type where
   MkImmutableSumTable : {0 ss : SumRows} ->
-                        (base      : SumTree (List (List Ty))) ->
-                        (table     : SumTree Bool) ->
-                        (0 baseBuilt : stBuildUnique ss = Right base) ->
-                        (0 tableEq   : table = finishImmutableBase base ss) ->
+                        (base      : SumMap (List (List Ty))) ->
+                        (table     : SumMap Bool) ->
+                        (0 baseBuilt : buildUniqueSums ss = Right base) ->
                         ImmutableSumTable ss
 
 export
 admitImmutableSums : (ss : SumRows) -> Either VerifyError (ImmutableSumTable ss)
-admitImmutableSums ss with (stBuildUnique ss) proof h
-  _ | Left d     = Left (ErrDuplicateSum (firstDupKey d ss))
-  _ | Right base = Right (MkImmutableSumTable base (finishImmutableBase base ss) h Refl)
+admitImmutableSums ss with (buildUniqueSums ss) proof h
+  _ | Left d     = Left (ErrDuplicateSum d)
+  _ | Right base = Right (MkImmutableSumTable base (finishImmutableBase base ss) h)
 
 export
-sumBaseTree : {0 ss : SumRows} -> ImmutableSumTable ss -> SumTree (List (List Ty))
-sumBaseTree (MkImmutableSumTable base _ _ _) = base
+sumBaseTree : {0 ss : SumRows} -> ImmutableSumTable ss -> SumMap (List (List Ty))
+sumBaseTree (MkImmutableSumTable base _ _) = base
 
 export
 0 sumBaseTreeBuilt : {0 ss : SumRows} -> (t : ImmutableSumTable ss) ->
-                     stBuildUnique ss = Right (sumBaseTree t)
-sumBaseTreeBuilt (MkImmutableSumTable _ _ built _) = built
+                     buildUniqueSums ss = Right (sumBaseTree t)
+sumBaseTreeBuilt (MkImmutableSumTable _ _ built) = built
 
 export
-immutableTree : {0 ss : SumRows} -> ImmutableSumTable ss -> SumTree Bool
-immutableTree (MkImmutableSumTable _ tbl _ _) = tbl
-
-export
-0 immutableTableEq : {0 ss : SumRows} -> (t : ImmutableSumTable ss) ->
-                     immutableTree t = finishImmutableBase (sumBaseTree t) ss
-immutableTableEq (MkImmutableSumTable _ _ _ eq) = eq
+immutableTree : {0 ss : SumRows} -> ImmutableSumTable ss -> SumMap Bool
+immutableTree (MkImmutableSumTable _ tbl _) = tbl
 
 ||| What a module declares around its functions. A body is checked against
 ||| this alone, so no change to another function can undo the answer.
@@ -115,12 +138,12 @@ sumImmutableTable : (ds : Declarations) -> ImmutableSumTable (declaredSums ds)
 sumImmutableTable = (.sumImmutable)
 
 export
-declaredSumTree : Declarations -> SumTree (List (List Ty))
+declaredSumTree : Declarations -> SumMap (List (List Ty))
 declaredSumTree ds = sumBaseTree (sumImmutableTable ds)
 
 export
 0 declaredSumTreeBuilt : (ds : Declarations) ->
-                         stBuildUnique (declaredSums ds) = Right (declaredSumTree ds)
+                         buildUniqueSums (declaredSums ds) = Right (declaredSumTree ds)
 declaredSumTreeBuilt ds = sumBaseTreeBuilt ds.sumImmutable
 
 -- Close every declaration against the complete tables. An edge needs
@@ -153,12 +176,6 @@ finishDeclare ds sums closures with (checkDeclaredDecls ds sums closures)
   _ | Left err = Left err
   _ | Right () = Right ds
 
-0 finishDeclareSame : (ds : Declarations) -> (sums : SumRows) -> (closures : ClosEnv) ->
-                      (ds' : Declarations) -> finishDeclare ds sums closures = Right ds' -> ds' = ds
-finishDeclareSame ds sums closures ds' eq with (checkDeclaredDecls ds sums closures)
-  _ | Left _   = case eq of {}
-  _ | Right () = case eq of Refl => Refl
-
 sumRows : SumRows -> List (Nat, Ranked (Ranked Ty))
 sumRows = map (\(sid, cs) => (sid, ranked (map ranked cs)))
 
@@ -175,20 +192,6 @@ buildDeclaration admitted imports sums closures with (admitted)
 public export
 declare : Phase -> RustRegistry -> SumRows -> ClosEnv -> Either VerifyError Declarations
 declare ph imports sums closures = buildDeclaration (allowedInPhase ph OpLambda || isNil closures) imports sums closures
-
-export
-0 declaredSumsEq : (0 ph : Phase) -> (0 imports : RustRegistry) -> (0 sums : SumRows) ->
-                   (0 closures : ClosEnv) -> (0 ds : Declarations) ->
-                   declare ph imports sums closures = Right ds -> declaredSums ds = sums
-declaredSumsEq ph imports sums closures ds eq
-  with (allowedInPhase ph OpLambda || isNil closures)
-  _ | False = case eq of {}
-  _ | True with (admitImmutableSums sums)
-    _ | Left _ = case eq of {}
-    _ | Right imm =
-      cong declaredSums (finishDeclareSame
-        (MkDeclarations (byIdFromPairs (sumRows sums)) sums imm (ranked closures) imports)
-        sums closures ds eq)
 
 export
 checkRoots : (FnId -> Bool) -> List1 FnId -> Either VerifyError ()
@@ -223,11 +226,6 @@ checkSignature uid sig tys ret kind =
 export
 immutableResultTy : Declarations -> Ty -> Bool
 immutableResultTy ix t = immutableResultTyIn (immutableTree ix.sumImmutable) t
-
-export
-0 immutableResultTyDef : (ds : Declarations) -> (t : Ty) ->
-                         immutableResultTy ds t = immutableResultTyIn (immutableTree (sumImmutableTable ds)) t
-immutableResultTyDef _ _ = Refl
 
 0 bindRightUnit : {0 a : Type} -> {0 x : Either VerifyError ()} ->
                   {0 k : () -> Either VerifyError a} -> {0 v : a} ->

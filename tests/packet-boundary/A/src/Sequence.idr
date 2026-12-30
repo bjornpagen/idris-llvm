@@ -35,3 +35,34 @@ public export
 remember : (xs : List a) -> Packet a (length xs)
 remember [] = Empty
 remember (x :: xs) = Cons x (remember xs)
+
+0 forgetLen : (xs : Packet a n) -> length (forget xs) = n
+forgetLen Empty = Refl
+forgetLen (Cons _ xs) = cong S (forgetLen xs)
+
+0 consReplace : (0 p : m = n) -> (x : a) -> (xs : Packet a m) ->
+                replace {p = Packet a} (cong S p) (Cons x xs) = Cons x (replace {p = Packet a} p xs)
+consReplace Refl _ _ = Refl
+
+0 rememberForget : (xs : Packet a n) ->
+                   replace {p = Packet a} (forgetLen xs) (remember (forget xs)) = xs
+rememberForget Empty = Refl
+rememberForget (Cons x xs) =
+  trans (consReplace (forgetLen xs) x (remember (forget xs)))
+        (cong (Cons x) (rememberForget xs))
+
+0 forgetRemember : (ys : List a) -> forget (remember ys) = ys
+forgetRemember [] = Refl
+forgetRemember (x :: xs) = cong (x ::) (forgetRemember xs)
+
+public export
+record PacketRep (a : Type) (n : Nat) where
+  constructor MkPacketRep
+  toRep    : Packet a n -> List a
+  fromRep  : (xs : List a) -> Packet a (length xs)
+  0 fromTo : (xs : Packet a n) -> length (toRep xs) = n
+  0 toFrom : (ys : List a) -> toRep (fromRep ys) = ys
+
+export
+packetRep : (0 a : Type) -> (0 n : Nat) -> PacketRep a n
+packetRep _ _ = MkPacketRep forget remember forgetLen forgetRemember

@@ -1,3 +1,4 @@
+-- expect-stdout: (65, 17)\n
 module Main
 
 record Position (limit : Bits32) where

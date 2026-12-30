@@ -3,16 +3,17 @@
 import { createHash } from "node:crypto"
 import { readFileSync, realpathSync } from "node:fs"
 import { delimiter, join, resolve } from "node:path"
-import { isRecord, scalars, Unsupported, type Contract, type Field, type Shape, type Span } from "./contract.js"
+import { isRecord, scalarTypes, Unsupported, type Contract, type Shape, type Span } from "./contract.js"
 
 export type Encoding = "utf-8" | "utf-16"
 type Name = { readonly name: string; readonly span?: Span }
 type Segment = [number, number, number, number, 0 | 1]
-const primitive = new Map(scalars.filter((x): x is readonly [string, string] => x !== undefined))
 const identifier = /^[$_\p{ID_Start}][$\p{ID_Continue}]*$/u
 const reserved = new Set(("arguments await break case catch class const continue debugger default delete do else enum " +
   "eval export extends false finally for function if implements import in instanceof interface let new null " +
   "package private protected public return static super switch this throw true try typeof var void while with yield").split(" "))
+
+export const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex")
 
 export function toolchain(root: string | undefined, source: string, packages: readonly string[] = []) {
   const base = resolve(root ?? process.env["IDRIS_LLVM_ROOT"] ?? resolve(import.meta.dirname, "../../.."))
@@ -84,24 +85,21 @@ export function project(c: Contract, release: Uint8Array, pos: ReturnType<typeof
   }
   function type(s: Shape, at: Name): string {
     if (typeof s === "string") {
-      const name = primitive.get(s) ?? names.get(s)
+      const name = scalarTypes.get(s) ?? names.get(s)
       if (!name) throw new Unsupported(`${at.name} has no codec for ${s}. Use a closed data type.`, at)
       return name
     }
     if ("list" in s) return s.list === "Bits8" ? "Uint8Array" : `ReadonlyArray<${type(s.list, at)}>`
     return `{ readonly _tag: "Nothing" } | { readonly _tag: "Just"; readonly value: ${type(s.maybe, at)} }`
   }
-  const fields = (items: readonly Field[]) => { for (const item of items) { key(item); put(type(item.type, item) + "; ") } }
 
-  put('import type { Effect, Scope } from "effect"\n')
-  put(`export type ContractHash = "${createHash("sha256").update(release).digest("hex")}"\n`)
-  put('import type { ModuleLoadError } from "@idris-llvm/idris2ts"\nexport type { ModuleLoadError }\n')
+  put(`import type { Effect, Scope } from "effect"\nexport type ContractHash = "${sha256(release)}"\nimport type { ModuleLoadError } from "@idris-llvm/idris2ts"\nexport type { ModuleLoadError }\n`)
   for (const d of c.types) {
     put("export type "); put(names.get(d.name)!, d.span); put(" = ")
     for (const [i, ctor] of d.constructors.entries()) {
       put(i === 0 ? "{ " : " | { ")
       if (!isRecord(d)) { put("readonly _tag: "); put(JSON.stringify(ctor.name), ctor.span); put("; ") }
-      fields(ctor.fields)
+      for (const item of ctor.fields) { key(item); put(type(item.type, item) + "; ") }
       put("}")
     }
     put("\n")
@@ -118,4 +116,28 @@ export function project(c: Contract, release: Uint8Array, pos: ReturnType<typeof
   }
   put("}\ndeclare const idris: { readonly open: Effect.Effect<Service, ModuleLoadError, Scope.Scope> }\nexport default idris\n")
   return { extension: ".ts", text, mappings }
+}
+
+// Framing counts bytes even when the mapper negotiates UTF-16 positions.
+export async function* messages(stream: AsyncIterable<Buffer>) {
+  let buf: Buffer = Buffer.alloc(0)
+  for await (const chunk of stream) {
+    buf = Buffer.concat([buf, chunk])
+    for (;;) {
+      const end = buf.indexOf("\r\n\r\n")
+      if (end < 0) break
+      const size = Number(/^Content-Length:\s*(\d+)\s*$/im.exec(buf.toString("ascii", 0, end))?.[1])
+      if (!Number.isSafeInteger(size)) throw new Error("Missing JSON-RPC message length")
+      const next = end + 4 + size
+      if (buf.length < next) break
+      yield JSON.parse(buf.toString("utf8", end + 4, next)) as { id?: number | string }
+      buf = buf.subarray(next)
+    }
+  }
+  if (buf.length) throw new Error("Incomplete JSON-RPC frame")
+}
+
+export function frame(payload: unknown) {
+  const body = JSON.stringify(payload)
+  return `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`
 }

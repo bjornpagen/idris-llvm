@@ -72,8 +72,7 @@ checkDelayDelayed : {vars : _} ->
 checkDelayDelayed rig elabinfo nest env fc tm expected
     = case !(getNF expected) of
            NDelayed _ r expnf => checkDelayAt rig elabinfo nest env fc (MkDelaying r InSource) tm expnf
-           ty => do logNF "elab.delay" 5 "Expected delay type" env ty
-                    throw (GenericMsg fc ("Can't infer delay type"))
+           ty => do throw (GenericMsg fc ("Can't infer delay type"))
 
 export
 checkDelay : {vars : _} ->

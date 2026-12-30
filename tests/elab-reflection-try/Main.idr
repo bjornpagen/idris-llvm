@@ -1,3 +1,5 @@
+-- stdin:
+-- expect-stdout: first-ok\nrecovered-fail\nrecovered-type-err\nrecovered-search\n2\nid\npending:id\ninner-fallback+outer-fallback\nyes/none\nfrom-alt\n
 module Main
 
 -- Contract test for `Language.Reflection.Try` (`try`, `catch`, `(<|>)`):

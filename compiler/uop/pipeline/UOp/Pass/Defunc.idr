@@ -11,11 +11,11 @@ import Data.List
 import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
+import UOp.Module
 import UOp.Op
 import public UOp.Pass.Defunc.Collect
 import UOp.Pass.Defunc.Lift
 import UOp.Pass.STTables
-import UOp.Typed
 import UOp.Types
 
 %hide Prelude.(>>)

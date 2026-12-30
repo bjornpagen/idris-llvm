@@ -1,3 +1,5 @@
+-- case: ab	ab\n	[Just "ab-3", Just "ab-4"]\n(4, 4)\n(5, 8)\n(9, 12)\n["ab-1", "ab-2", "ab-5", "ab-6", "ab-7"]\n
+-- case: no-input		[Just "-3", Just "-4"]\n(4, 4)\n(5, 8)\n(9, 12)\n["-1", "-2", "-5", "-6", "-7"]\n
 module Main
 
 -- vec-pop-then-push with the size and the capacity kept: the pair dims

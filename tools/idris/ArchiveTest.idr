@@ -3,11 +3,13 @@
 module ArchiveTest
 
 import Archive
+import Data.Buffer
 import Data.List
 import Data.String
 import Platform
 import System
 import System.File
+import System.File.Buffer
 
 %default total
 
@@ -86,12 +88,51 @@ attempt dir p triple trial = do
   unless good (putStrLn (triple ++ ": expected " ++ show trial.expected ++ ", got " ++ show found))
   pure good
 
+encodeText : String -> List Bits8
+encodeText s =
+  let bs = map (cast . ord) (unpack s)
+  in cast (length bs) :: bs
+
+-- Minimal valid R2I v6 SealedRuntime descriptor naming one symbol.
+sampleR2i : String -> String -> List Bits8
+sampleR2i triple sym =
+  [0x52, 0x32, 0x49, 0x06, 1]
+  ++ encodeText triple
+  ++ encodeText (pack (replicate 64 '0'))
+  ++ encodeText "idris_rt.thin.o"
+  ++ encodeText "Idris.Runtime"
+  ++ [1] -- op_count = 1
+  ++ encodeText "launch"
+  ++ encodeText sym
+  ++ [1, 0, 0, 0, 0, 0, 0, 0] -- entry=Direct, ret=Unit, ops=0, eff=0, mem=0, alloc=0, frame=(0,0)
+  ++ [0, 0] -- reactor=0, helpers=0
+
+covering
+writeBytes : String -> List Bits8 -> IO ()
+writeBytes path bs = do
+  let n = cast {to = Int} (length bs)
+  Just buf <- newBuffer n | Nothing => die ("cannot allocate buffer for " ++ path)
+  for_ (zip [0 .. n - 1] bs) $ \(i, b) => setBits8 buf i b
+  Right () <- writeBufferToFile path buf n | Left _ => die ("cannot write " ++ path)
+  pure ()
+
 covering
 suite : String -> Platform -> String -> IO (List Bool)
 suite dir p triple = do
   for_ (union (members Release) (members Checked)) $ \m => compile triple [] (dir ++ "/" ++ m) (source m)
   for_ [Release, Checked] $ \b => archive dir b (members b)
-  for trials (attempt dir p triple)
+  writeBytes (dir ++ "/idris_rt.r2i") (sampleR2i triple "idris_rt_launch")
+  base <- for trials (attempt dir p triple)
+  writeBytes (dir ++ "/idris_rt.r2i") [0x52, 0x32, 0x49, 0x05]
+  badMagic <- faults p dir
+  writeBytes (dir ++ "/idris_rt.r2i") (sampleR2i triple "idris_rt_ghost")
+  missingSym <- faults p dir
+  writeBytes (dir ++ "/idris_rt.r2i") (sampleR2i triple "idris_rt_launch")
+  let okMagic = any (isInfixOf "bad R2I v6 magic") badMagic
+      okSym = any (isInfixOf "missing symbol idris_rt_ghost") missingSym
+  unless okMagic (putStrLn (triple ++ ": expected bad R2I v6 magic, got " ++ show badMagic))
+  unless okSym (putStrLn (triple ++ ": expected missing symbol idris_rt_ghost, got " ++ show missingSym))
+  pure (base ++ [okMagic, okSym])
 
 export
 covering

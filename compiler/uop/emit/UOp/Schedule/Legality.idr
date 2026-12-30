@@ -402,3 +402,65 @@ checkCpuSchedule cpu desc tm tn = do
       IsTrue pm = decideBool (1 <= tm) | IsFalse _ => Left (ErrBadTileFactor 0)
       IsTrue pn = decideBool (1 <= tn) | IsFalse _ => Left (ErrBadTileFactor 0)
   Right (MkValidCpuSchedule tm tn (lteBoolSound _ _ pm) (lteBoolSound _ _ pn) (lteBoolSound _ _ rf))
+
+-- 4. Enumerated Legal Tile-Config Grid Search (zero magic guessing heuristics)
+
+-- Minimize memory traffic per FMA (scaled by 4096), preferring deeper legal
+-- pipelines, wider coalesced `tileN`, and larger legal `tileK` on ties.
+gpuTileCost : ContractionSchedule -> (Nat, Nat, Nat, Nat)
+gpuTileCost s =
+  let area = max 1 (s.tileM * s.tileN)
+      trafficPerFma = natDiv ((s.tileM + s.tileN) * 4096) area
+  in (trafficPerFma, minus 4 s.pipelineStages, minus 256 s.tileN, minus 256 s.tileK)
+
+bestBy : Ord k => (a -> k) -> List a -> Maybe a
+bestBy _ [] = Nothing
+bestBy cost (x :: xs) = Just (go x (cost x) xs)
+  where
+    go : a -> k -> List a -> a
+    go best _ [] = best
+    go best bc (y :: ys) = let yc = cost y in if yc < bc then go y yc ys else go best bc ys
+
+||| Enumerate the finite GPU tile grid, filter strictly by `checkContractionSchedule`,
+||| and return the exact `argmin` over `(trafficPerFma, 4 - stages, -tileN, -tileK)`.
+export
+selectBestGpuSchedule : (p : GpuProfileId) -> (desc : ContractionDesc) -> (seed : Bits32) ->
+                        (tileKind : ContractionTileKind) -> Maybe (ValidContractionSchedule p desc)
+selectBestGpuSchedule p desc seed kind =
+  let lim = gpuLimits p
+      wg  = lim.group.subgroupWidth
+      candidates : List ContractionSchedule
+      candidates = do
+        tm <- the (List Nat) [8, 16, 32, 64, 128]
+        tn <- the (List Nat) [8, 16, 32, 64, 128]
+        tk <- the (List Nat) [8, 16, 32, 64]
+        sm <- the (List Nat) [1, 2, 4]
+        sn <- the (List Nat) [1, 2, 4, 8]
+        st <- the (List Nat) [1, 2, 3, 4]
+        let (tx, ty, sl, sr, swz) : (Nat, Nat, Bool, Bool, Bool) = case kind of
+              TileScalarExact        => (tn, tm, False, False, False)
+              TileAmpereMma          => (sm * sn * wg, 1, True, True, True)
+              TileBlackwellTcgen05   => (sm * sn * wg, 1, True, True, False)
+              _                      => (sm * sn * wg, 1, False, False, False)
+            tmc = if kind == TileBlackwellTcgen05 then tn else 0
+            raw = MkContractionSchedule tm tn tk sm sn tx ty sl sr 0 st swz False tmc 1 1 kind 0
+        pure (withExactSharedBytes p desc raw)
+      admitted = mapMaybe (\s => either (const Nothing) Just (checkContractionSchedule p desc seed s)) candidates
+  in bestBy (gpuTileCost . (.sched)) admitted
+
+||| Enumerate the finite CPU register-tile grid, filter strictly by `checkCpuSchedule`,
+||| and return the exact `argmin` over `(trafficPerFma, unusedRegs)`.
+export
+selectBestCpuSchedule : (cpu : CpuProfileId) -> (desc : ContractionDesc) ->
+                        Maybe (ValidCpuSchedule cpu desc)
+selectBestCpuSchedule cpu desc =
+  let cap = cpuMaxRegs cpu
+      candidates : List (Nat, Nat)
+      candidates = [ (tm, tn) | tm <- [1, 2, 4, 6, 8, 12, 16], tn <- [1, 2, 4, 8, 16] ]
+      admitted = mapMaybe (\(m, n) => either (const Nothing) Just (checkCpuSchedule cpu desc m n)) candidates
+      cost : ValidCpuSchedule cpu desc -> (Nat, Nat)
+      cost s =
+        let area = max 1 (s.tileM * s.tileN)
+            used = s.tileM * s.tileN + s.tileM + s.tileN
+        in (natDiv ((s.tileM + s.tileN) * 4096) area, minus cap used)
+  in bestBy cost admitted

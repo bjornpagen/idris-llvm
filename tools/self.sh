@@ -160,7 +160,7 @@ stage() {
   cd "$run/src/$compiler"
   # The manifest supplies only -p and package names. The units decide the
   # bytes, so their count is fixed here and never follows the host.
-  compile "$compiler" "$compiler_main" --cgu=8 $compiler_packages
+  compile "$compiler" "$compiler_main" --cgu=16 $compiler_packages
   interfaces idris-llvm-front "$out/$compiler.idris-build/ttc"
   IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_TIMEOUT="$timeout_cmd" \
     "${IDRIS_LLVM_TOOL:-$root/dev}" parity-check --classify-native "$out/$compiler"

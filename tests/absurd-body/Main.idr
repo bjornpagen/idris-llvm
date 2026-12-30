@@ -1,3 +1,6 @@
+-- case: byte-0	\0	5\n0\n
+-- case: byte-128	\x80	5\n128\n
+-- case: no-input		5\n255\n
 module Main
 
 import Prelude

@@ -1,3 +1,4 @@
+-- expect-stdout: []\n[]\n
 module Main
 
 import Data.Fin

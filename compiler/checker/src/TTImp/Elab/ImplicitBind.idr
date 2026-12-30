@@ -51,7 +51,6 @@ mkOuterHole loc rig n topenv Nothing
          nm <- genName !(intern ("type_of_" ++ nameRoot n))
          u <- uniVar
          ty <- metaVar loc erased env nm (TType loc u)
-         log "elab.implicits" 10 $ "Made metavariable for type of " ++ show n ++ ": " ++ show nm
          put EST (addBindIfUnsolved nm loc rig Explicit topenv (thin ty sub) (TType loc u) est)
          tm <- implBindVar loc rig env n ty
          pure (thin tm sub, thin ty sub, Nothing)
@@ -112,7 +111,6 @@ bindUnsolved {vars} fc elabmode impmode
     = do est <- get EST
          defs <- get Ctxt
          let bifs = bindIfUnsolved est
-         log "elab.implicits" 5 $ "Bindable unsolved implicits: " ++ show (map fst bifs)
          traverse_ (mkImplicit defs (outerEnv est) (subEnv est)) bifs
   where
     makeBoundVar : {outer, vs : _} ->
@@ -144,7 +142,6 @@ bindUnsolved {vars} fc elabmode impmode
              bindtm <- makeBoundVar n loc rig p outerEnv
                                     env sub subEnv
                                     !(normaliseHoles defs env exp)
-             logTerm "elab.implicits" 5 ("Added unbound implicit") bindtm
              ignore $ unify (case elabmode of
                          InLHS _ => inLHS
                          _ => inTerm)
@@ -225,8 +222,6 @@ getToBind {vars} fc elabmode impmode env excepts
          res <- normImps defs [] tob
          -- Return then in dependency order
          let res' = depSort res
-         log "elab.implicits" 10 $ "Bound names: " ++ show (map fst res)
-         log "elab.implicits" 10 $ "Sorted: " ++ show (map fst res')
          pure res'
   where
     normBindingTy : Defs -> ImplBinding vars -> Core (ImplBinding vars)
@@ -245,11 +240,9 @@ getToBind {vars} fc elabmode impmode env excepts
     -- source wrote is: it stays its author's to give, for no caller to choose.
     unsolvedAs : Defs -> (Name, ImplBinding vars) -> Core (Maybe Name)
     unsolvedAs defs (n@(PV {}), bty)
-        = do logTermNF "elab.implicits" 10 ("Implicit pattern var " ++ show n) env (bindingType bty)
-             pure (Just n)
+        = do pure (Just n)
     unsolvedAs defs (n, bty)
         = do tmnf <- normaliseHoles defs env (bindingTerm bty)
-             logTerm "elab.implicits" 10 ("Normalising implicit " ++ show n) tmnf
              let Meta _ n' i _ = getFn tmnf | _ => pure Nothing
              Just _ <- elaborationHole defs (Resolved i) | Nothing => pure Nothing
              pure (Just n')
@@ -319,7 +312,6 @@ checkBindVar {vars} rig elabinfo nest env fc nm topexp
                    case implicitMode elabinfo of
                         PI _ => setInvertible fc n
                         _ => pure ()
-                   log "elab.implicits" 5 $ "Added Bound implicit " ++ show (n, (rig, tm, exp, bty))
                    update EST { boundNames $= ((n, NameBinding fc rig Explicit tm exp) ::),
                                 toBind $= ((n, NameBinding fc rig Explicit tm bty) :: ) }
 
@@ -493,8 +485,6 @@ checkBindHere rig elabinfo nest env fc bindmode tm exp
                              -- thing before binding names
          update EST { unified := (dotted, unified) }
 
-         logTerm "elab.implicits" 5 "Binding names" tmv
-         logTermNF "elab.implicits" 5 "Normalised" env tmv
          argImps <- getToBind fc (elabMode elabinfo)
                               bindmode env dontbind
          clearToBind dontbind

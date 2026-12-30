@@ -1,3 +1,5 @@
+-- case: 0	a	4\n
+-- case: 1	b	1\n
 module Main
 
 -- Subset's predicate chooses nothing at run time, yet a computation may

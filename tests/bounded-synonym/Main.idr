@@ -1,3 +1,4 @@
+-- expect-stdout: 1:0="a";2:0="c";\n6\n
 module Main
 
 import Prelude

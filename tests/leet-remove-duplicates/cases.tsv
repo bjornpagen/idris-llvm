@@ -1,0 +1,7 @@
+name	stdin	stdout
+0	0	\n0\nTrue\nTrue\n
+1	1	\n1\nTrue\nTrue\n
+100000	100000	1 2 3 4 5 6 7 8 \n100000\nTrue\nFalse\n
+12500	12500	1 \n12500\nTrue\nFalse\n
+2	2	\n2\nTrue\nFalse\n
+37500	37500	1 2 3 \n37500\nTrue\nFalse\n

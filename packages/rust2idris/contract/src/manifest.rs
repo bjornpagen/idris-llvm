@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Bjorn Pagen
 
 use crate::MANIFEST_SCHEMA_VERSION;
+use crate::ir::{AbiScalar, Effects, MemEffect, NativeOperand, NativeResult, NativeScalar, OwnershipMode};
 use crate::refusal::{Refusal, RefusalReason};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -14,8 +15,39 @@ struct RawManifest {
     module: String,
     #[serde(default)]
     package: Option<String>,
+    /// Optional direct bitcode/object/archive artifact for direct file/crate imports.
+    #[serde(default)]
+    artifact: Option<String>,
     #[serde(default, rename = "import")]
     imports: Vec<RawImportSpec>,
+    #[serde(default, rename = "direct")]
+    direct: Vec<RawDirectImport>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDirectImport {
+    symbol: String,
+    #[serde(rename = "as")]
+    as_name: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default = "default_unit")]
+    ret: String,
+    #[serde(default)]
+    effects: Vec<String>,
+    #[serde(default = "default_mem")]
+    mem: String,
+    #[serde(default)]
+    allocates: bool,
+}
+
+fn default_unit() -> String {
+    "unit".to_owned()
+}
+
+fn default_mem() -> String {
+    "write".to_owned()
 }
 
 #[derive(Debug, Deserialize)]
@@ -125,13 +157,27 @@ pub struct ImportSpec {
     pub handle: Option<String>,
 }
 
+/// Validated direct file/crate import binding targeting a `.bc`, `.o`, or `lib*.a` symbol.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectImportSpec {
+    pub symbol: String,
+    pub as_name: String,
+    pub operands: Vec<NativeOperand>,
+    pub result: NativeResult,
+    pub effects: Effects,
+    pub mem_effect: MemEffect,
+    pub allocates: bool,
+}
+
 /// Validated `RustImports.toml` manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
     pub version: u32,
     pub module: String,
     pub package_name: String,
+    pub artifact: Option<String>,
     pub imports: Vec<ImportSpec>,
+    pub direct: Vec<DirectImportSpec>,
 }
 
 impl Manifest {
@@ -141,7 +187,7 @@ impl Manifest {
                 format!("invalid RustImports.toml syntax or unknown key: {e}"),
                 source_label,
                 RefusalReason::InvalidManifest,
-                "check version, module, and [[import]] fields (path, as, args, self, result, handle, driver)",
+                "check version, module, optional artifact, [[import]], and [[direct]] fields",
             )
         })?;
 
@@ -160,11 +206,18 @@ impl Manifest {
                 "use a dot-separated CamelCase Idris module path such as `Rust.Search`",
             );
         }
-        if raw.imports.is_empty() {
+        if raw.imports.is_empty() && raw.direct.is_empty() {
             return RefusalReason::InvalidManifest.err(
-                "manifest declares zero [[import]] entries",
+                "manifest declares zero [[import]] or [[direct]] entries",
                 source_label,
-                "add at least one [[import]] selection with path and as",
+                "add at least one [[import]] or [[direct]] selection",
+            );
+        }
+        if !raw.direct.is_empty() && !raw.imports.is_empty() {
+            return RefusalReason::InvalidManifest.err(
+                "manifest cannot mix Cargo [[import]] and direct file/crate [[direct]] entries",
+                source_label,
+                "split Cargo-probed imports and direct bitcode/archive imports into separate manifests",
             );
         }
 
@@ -249,12 +302,182 @@ impl Manifest {
             });
         }
 
+        let mut direct = Vec::with_capacity(raw.direct.len());
+        for item in raw.direct {
+            let loc = format!("{source_label}, direct {}", item.as_name);
+            if !ident(&item.as_name, u8::is_ascii_lowercase, is_ident_tail) {
+                return RefusalReason::InvalidIdentifier.err(
+                    format!("invalid Idris value identifier `{}`", item.as_name),
+                    loc,
+                    "use a lowercase ASCII identifier such as `fastHash`",
+                );
+            }
+            if !seen_names.insert(item.as_name.clone()) {
+                return RefusalReason::DuplicateImportName.err(
+                    format!("duplicate Idris import name `{}`", item.as_name),
+                    loc,
+                    "give every [[direct]] entry a distinct `as` identifier",
+                );
+            }
+            if item.symbol.is_empty()
+                || item.symbol.starts_with("idris_rt_")
+                || !item.symbol.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.$".contains(&b))
+            {
+                return RefusalReason::InvalidIdentifier.err(
+                    format!("invalid direct import symbol `{}`", item.symbol),
+                    format!("{loc}, symbol"),
+                    "provide a valid C/LLVM symbol not starting with reserved `idris_rt_`",
+                );
+            }
+            let operands = item
+                .args
+                .iter()
+                .map(|a| parse_direct_operand(a, &loc))
+                .collect::<Result<Vec<_>, _>>()?;
+            let result = parse_direct_result(&item.ret, &loc)?;
+            let effects = parse_direct_effects(&item.effects, &loc)?;
+            let mem_effect = parse_direct_mem(&item.mem, &loc)?;
+            direct.push(DirectImportSpec {
+                symbol: item.symbol,
+                as_name: item.as_name,
+                operands,
+                result,
+                effects,
+                mem_effect,
+                allocates: item.allocates,
+            });
+        }
+
         Ok(Self {
             version: raw.version,
             module: raw.module,
             package_name,
+            artifact: raw.artifact,
             imports,
+            direct,
         })
+    }
+}
+
+fn parse_direct_scalar(name: &str) -> Option<NativeScalar> {
+    use AbiScalar::*;
+    match name {
+        "bool" => Some(NativeScalar::Bool),
+        "char" => Some(NativeScalar::Char),
+        "u8" => Some(NativeScalar::Plain(U8)),
+        "i8" => Some(NativeScalar::Plain(I8)),
+        "u16" => Some(NativeScalar::Plain(U16)),
+        "i16" => Some(NativeScalar::Plain(I16)),
+        "u32" => Some(NativeScalar::Plain(U32)),
+        "i32" => Some(NativeScalar::Plain(I32)),
+        "u64" => Some(NativeScalar::Plain(U64)),
+        "i64" => Some(NativeScalar::Plain(I64)),
+        "f64" => Some(NativeScalar::Plain(F64)),
+        "zext8" => Some(NativeScalar::ZeroExt8),
+        "sext8" => Some(NativeScalar::SignExt8),
+        "zext16" => Some(NativeScalar::ZeroExt16),
+        "sext16" => Some(NativeScalar::SignExt16),
+        "zext32" => Some(NativeScalar::ZeroExt32),
+        "sext32" => Some(NativeScalar::SignExt32),
+        _ => None,
+    }
+}
+
+fn parse_direct_mode(s: &str, where_: &str) -> Result<OwnershipMode, Refusal> {
+    match s {
+        "borrow" => Ok(OwnershipMode::Borrow),
+        "own" | "owned" => Ok(OwnershipMode::Owned),
+        "unique" | "uniq" => Ok(OwnershipMode::Unique),
+        other => RefusalReason::InvalidManifest.err(
+            format!("unknown ownership mode `{other}`"),
+            where_,
+            "use `borrow`, `own`, or `unique`",
+        ),
+    }
+}
+
+fn parse_direct_operand(spec: &str, where_: &str) -> Result<NativeOperand, Refusal> {
+    let (ty, mode) = match spec.split_once(':') {
+        Some((t, m)) => (t, Some(parse_direct_mode(m, where_)?)),
+        None => (spec, None),
+    };
+    if let Some(s) = parse_direct_scalar(ty) {
+        if mode.is_some_and(|m| m != OwnershipMode::Borrow) {
+            return RefusalReason::InvalidManifest.err(
+                format!("scalar operand `{spec}` cannot carry owned/unique mode"),
+                where_,
+                "omit ownership mode or use `:borrow` for scalar values",
+            );
+        }
+        return Ok(NativeOperand::Copy(s));
+    }
+    let m = mode.unwrap_or(OwnershipMode::Borrow);
+    match ty {
+        "slice" => Ok(NativeOperand::BorrowedSlice(m)),
+        "str" => Ok(NativeOperand::Str(m)),
+        "buffer" => Ok(NativeOperand::Buffer(m)),
+        "big" => Ok(NativeOperand::Big(m)),
+        "handle" => Ok(NativeOperand::PtrHandle(m)),
+        other => RefusalReason::UnsupportedParamType.err(
+            format!("unsupported direct operand type `{other}`"),
+            where_,
+            "use bool, char, u8..u64, i8..i64, f64, slice, str, buffer, big, or handle (with optional :borrow/:own/:unique)",
+        ),
+    }
+}
+
+fn parse_direct_result(spec: &str, where_: &str) -> Result<NativeResult, Refusal> {
+    if spec == "unit" {
+        return Ok(NativeResult::Unit);
+    }
+    if let Some(s) = parse_direct_scalar(spec) {
+        return Ok(NativeResult::Scalar(s));
+    }
+    match spec {
+        "str" => Ok(NativeResult::Str),
+        "buffer" => Ok(NativeResult::Buffer),
+        "big" => Ok(NativeResult::Big),
+        "handle" => Ok(NativeResult::PtrHandle),
+        other => RefusalReason::UnsupportedReturnType.err(
+            format!("unsupported direct return type `{other}`"),
+            where_,
+            "use unit, bool, char, u8..u64, i8..i64, f64, str, buffer, big, or handle",
+        ),
+    }
+}
+
+fn parse_direct_effects(list: &[String], where_: &str) -> Result<Effects, Refusal> {
+    let mut eff = Effects::PURE;
+    for item in list {
+        match item.as_str() {
+            "io" => eff.io = true,
+            "crash" => eff.crash = true,
+            "diverge" => eff.diverge = true,
+            "exit" => eff.exit = true,
+            "wait" => eff.wait = true,
+            other => {
+                return RefusalReason::InvalidManifest.err(
+                    format!("unknown effect `{other}`"),
+                    where_,
+                    "use any subset of `io`, `crash`, `diverge`, `exit`, `wait`",
+                );
+            }
+        }
+    }
+    Ok(eff)
+}
+
+fn parse_direct_mem(spec: &str, where_: &str) -> Result<MemEffect, Refusal> {
+    match spec {
+        "none" => Ok(MemEffect::None),
+        "read" => Ok(MemEffect::Read),
+        "argmem" => Ok(MemEffect::ArgMemRead),
+        "write" => Ok(MemEffect::Write),
+        other => RefusalReason::InvalidManifest.err(
+            format!("unknown mem effect `{other}`"),
+            where_,
+            "use `none`, `read`, `argmem`, or `write`",
+        ),
     }
 }
 

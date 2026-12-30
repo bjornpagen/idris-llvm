@@ -1,3 +1,4 @@
+-- expect-stdout: 2\n7\n
 module Main
 
 -- A family index a constructor holds as a field, and which an erased

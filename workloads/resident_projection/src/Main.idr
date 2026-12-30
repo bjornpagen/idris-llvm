@@ -61,27 +61,27 @@ operation "parallel-sum" m k _ = Right (RowSum ReassocOnly 1.5 RawRows (signal m
 operation "scaled" m k _ = Right (RowSum StrictOrder 1.5 (ScaledRows 0.5) (signal m k))
 operation "fanout" m k _ = Right (RowSum StrictOrder 1.5 (BothRows 0.5) (signal m k))
 operation "windows" m (S k) _ = do
-  let samples = tabulate [<m + k] (\[<i] => sample (finToNat i))
+  let samples = tabulate [<m + k] (\idx => sample (finToNat (toFin1 idx)))
   view <- stridedView 1 [<m,S k] 0 1 1 RowMajor F32 CallerInput KeepStrided samples
   Right (RowSum StrictOrder 0.0 (ScaledRows (1.0 / cast (S k))) view)
 operation "segments" m k Z =
   Right (WeightedRows 1.5 (Array.fromList []) (replicate m []))
 operation "segments" m k (S n) =
-  let samples = tabulate [<S n] (\[<i] => sample (finToNat i))
+  let samples = tabulate [<S n] (\idx => sample (finToNat (toFin1 idx)))
       row : Nat -> List (Fin (S n), Double)
       row = \i => let len = mod i (S k) in
         map (\j => (restrict n (cast (i + div j 2)), sample j)) (take len [0..len])
   in Right (WeightedRows 1.5 samples (map row (take m [0..m])))
 operation "scatter" m Z n = Right (weightedScatter m 1.5
-  (tabulate [<n] (\[<i] => sample (finToNat i))) (Array.fromList []))
+  (tabulate [<n] (\idx => sample (finToNat (toFin1 idx)))) (Array.fromList []))
 operation "scatter" (S m) count (S n) =
-  let samples = tabulate [<S n] (\[<i] => sample (finToNat i))
-      updates = tabulate [<count] (\[<j] => let i = finToNat j in
+  let samples = tabulate [<S n] (\idx => sample (finToNat (toFin1 idx)))
+      updates = tabulate [<count] (\idx => let i = finToNat (toFin1 idx) in
         (restrict m (cast (3 * i)), restrict n (cast (div i 2)), sample (i + 1)))
   in Right (weightedScatter (S m) 1.5 samples updates)
 operation "scale" m k _ = do
   let width = 2 * k + 1
-      samples = tabulate [<m * width] (\[<i] => sample (finToNat i))
+      samples = tabulate [<m * width] (\idx => sample (finToNat (toFin1 idx)))
   view <- stridedView 1 [<m,k] 1 width 2 RowMajor F32 CallerInput KeepStrided samples
   Right (ScaleBy 0.5 view)
 operation other _ _ _ = refuse other

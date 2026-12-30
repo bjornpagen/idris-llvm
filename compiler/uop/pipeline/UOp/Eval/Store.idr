@@ -12,7 +12,7 @@ import UOp.Bits
 import UOp.Effects
 import UOp.ExtSym
 import UOp.Op
-import UOp.Typed
+import UOp.Literal
 import UOp.Types
 import public UOp.Value
 
@@ -50,13 +50,6 @@ Show OpaqueOp where
   show (OpqExt e)     = "ext(" ++ externalName e ++ ")"
   show (OpqSync s)    = "sync(" ++ show s ++ ")"
   show (OpqShuffle s) = "shuffle(" ++ show s ++ ")"
-
-public export
-opaqueEffects : OpaqueOp -> Effects
-opaqueEffects (OpqExt (BuiltinCall s)) = (builtinExtSym s).effects
-opaqueEffects (OpqExt (RustCall _))    = allEffects
-opaqueEffects (OpqSync _)              = (opSpec OpSync).intrinsicEff
-opaqueEffects (OpqShuffle _)           = (opSpec OpShuffle).intrinsicEff
 
 ||| Authoritative checked opaque action in `imports`.
 ||| Delegates external signatures directly to `UOp.ExtSym.parseExternalCall`
@@ -148,13 +141,6 @@ public export
 data Site = Node UOpId | Entering RegionId | Leaving RegionId
 
 public export
-Eq Site where
-  Node a     == Node b     = a == b
-  Entering a == Entering b = a == b
-  Leaving a  == Leaving b  = a == b
-  _          == _          = False
-
-public export
 Show Site where
   show (Node u)     = "v" ++ show u
   show (Entering r) = "the arguments of r" ++ show r
@@ -198,45 +184,6 @@ data MachineFault : Type where
   FaultReleaseCycle       : MachineFault
   FaultDemandCycle        : UOpId -> MachineFault
   FaultOutOfFuel          : MachineFault
-
-public export
-Eq MachineFault where
-  FaultMissing a            == FaultMissing b            = a.number == b.number
-  FaultUseAfterFree a       == FaultUseAfterFree b       = a.number == b.number
-  FaultDoubleFree a         == FaultDoubleFree b         = a.number == b.number
-  FaultBadFreeCount a n1    == FaultBadFreeCount b n2    = a.number == b.number && n1 == n2
-  FaultUnshareOnUnique a    == FaultUnshareOnUnique b    = a.number == b.number
-  FaultDropStatic a         == FaultDropStatic b         = a.number == b.number
-  FaultPrematureHoleRead a  == FaultPrematureHoleRead b  = a == b
-  FaultDoubleHoleFill a     == FaultDoubleHoleFill b     = a == b
-  FaultVacatedSlotRead a i1 == FaultVacatedSlotRead b i2 = a.number == b.number && i1 == i2
-  FaultFrameUnderflow       == FaultFrameUnderflow       = True
-  FaultFrameOutOfBounds a   == FaultFrameOutOfBounds b   = a == b
-  FaultOutOfBounds a i1     == FaultOutOfBounds b i2     = a.number == b.number && i1 == i2
-  FaultFieldOutOfBounds i   == FaultFieldOutOfBounds j   = i == j
-  FaultMemoryLeak a         == FaultMemoryLeak b         = a == b
-  FaultMissingNode a        == FaultMissingNode b        = a == b
-  FaultMissingRegion a      == FaultMissingRegion b      = a == b
-  FaultMissingFn a          == FaultMissingFn b          = a == b
-  FaultUninitializedFrame a == FaultUninitializedFrame b = a == b
-  FaultUnimplementedExt a   == FaultUnimplementedExt b   = a == b
-  FaultDropNullToken        == FaultDropNullToken        = True
-  FaultTokenDropKind a      == FaultTokenDropKind b      = a == b
-  FaultLinearDup            == FaultLinearDup            = True
-  FaultNegativeAlloc a      == FaultNegativeAlloc b      = a == b
-  FaultIllTyped a           == FaultIllTyped b           = a == b
-  FaultScalar a             == FaultScalar b             = a == b
-  FaultUnestablished a      == FaultUnestablished b      = a == b
-  FaultMisplaced a          == FaultMisplaced b          = a == b
-  FaultNoTeam               == FaultNoTeam               = True
-  FaultOccupiedSlot a       == FaultOccupiedSlot b       = a == b
-  FaultMissingToken         == FaultMissingToken         = True
-  FaultWrongCell a          == FaultWrongCell b          = a == b
-  FaultSettledField a       == FaultSettledField b       = a == b
-  FaultReleaseCycle         == FaultReleaseCycle         = True
-  FaultDemandCycle a        == FaultDemandCycle b        = a == b
-  FaultOutOfFuel            == FaultOutOfFuel            = True
-  _                         == _                         = False
 
 public export
 Show MachineFault where
@@ -374,21 +321,3 @@ contents a h = case stateAt a h of
   Right (Static c)     => Right (c, \new => put a (Static new) h)
   Right (Token _ _)    => Left (FaultUseAfterFree a)
   Right Dead           => Left (FaultUseAfterFree a)
-
-public export
-allKeysBelow : Nat -> List (Nat, a) -> Bool
-allKeysBelow _ [] = True
-allKeysBelow bound ((k, _) :: rest) = k < bound && allKeysBelow bound rest
-
-public export
-noDupNats : List Nat -> Bool
-noDupNats [] = True
-noDupNats (x :: xs) = not (elem x xs) && noDupNats xs
-
-public export
-distinctKeysBelow : Nat -> List (Nat, a) -> Bool
-distinctKeysBelow bound rows = allKeysBelow bound rows && noDupNats (map fst rows)
-
-public export
-disjointNats : List Nat -> List Nat -> Bool
-disjointNats xs ys = all (\x => not (elem x ys)) xs

@@ -126,16 +126,6 @@ public export
 GenWeakenWeakens : GenWeaken tm => Weaken tm
 GenWeakenWeakens = MkWeaken (genWeakenNs zero (suc zero)) (genWeakenNs zero)
 
-FunctorWeaken : Functor f => Weaken tm => Weaken (f . tm)
-FunctorWeaken = MkWeaken (go (suc zero)) go where
-
-  go : Weakenable (f . tm)
-  go s = map (weakenNs s)
-
-export
-MaybeWeaken : Weaken tm => Weaken (Maybe . tm)
-MaybeWeaken = FunctorWeaken
-
 public export
 interface Weaken tm => IsScoped (0 tm : Scoped) where
   -- methods

@@ -1,3 +1,5 @@
+-- case: 5	5	not taken\n42\n118\n111\n0\n
+-- case: no-input		not taken\n42\n118\n111\n0\n
 module Main
 
 -- Closed calls of partial functions that may never end: `spin 0` loops

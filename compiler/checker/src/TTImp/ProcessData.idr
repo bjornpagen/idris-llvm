@@ -76,8 +76,6 @@ checkCon {vars} opts nest env vis tn_in tn ty_raw
          let fc = ty_raw.fc
          cn <- inCurrentNS cn_in.val
          ty_raw <- updateNS tn_in tn ty_raw.val
-         log "declare.data.constructor" 5 $ "Checking constructor type " ++ show cn
-         log "declare.data.constructor" 10 $ "Updated " ++ show (tn_in, tn)
 
          idx <- undefinedEntry fc cn
          u <- uniVar
@@ -90,11 +88,9 @@ checkCon {vars} opts nest env vis tn_in tn ty_raw
          -- Check 'ty' returns something in the right family
          checkFamily fc cn tn env !(nf !(get Ctxt) env ty)
          let fullty = abstractFullEnvType fc env ty
-         logTermNF "declare.data.constructor" 5 ("Constructor " ++ show cn) Env.empty fullty
 
          traverse_ addToSave (keys (getMetas ty))
          addToSave cn
-         log "declare.data.constructor" 10 $ "Saving from " ++ show cn ++ ": " ++ show (keys (getMetas ty))
 
          pure (MkWithFCNameArity fc (NoFC cn) !(getArity !(get Ctxt) Env.empty fullty) fullty)
 
@@ -169,7 +165,6 @@ processDataLater {vars} eopts nest env fc def_vis mbtot dfc n_in ty_raw
                               (IBindHere fc (PI erased) ty_raw)
                               (Just (gType dfc u))
          let fullty = abstractFullEnvType dfc env ty
-         logTermNF "declare.data" 5 ("data " ++ show n) Env.empty fullty
 
          checkIsType fc n env !(nf !(get Ctxt) env ty)
          arity <- getArity !(get Ctxt) Env.empty fullty
@@ -183,10 +178,8 @@ processDataLater {vars} eopts nest env fc def_vis mbtot dfc n_in ty_raw
 
          traverse_ addToSave (keys (getMetas ty))
          addToSave n
-         log "declare.data" 10 $ "Saving from " ++ show n ++ ": " ++ show (keys (getMetas ty))
 
          whenJust mbtot $ \ tot => do
-             log "declare.data" 5 $ "setting totality flag for data declaration with name \{show n}"
              setFlag fc n (SetTotal tot)
          pure fullty
 
@@ -207,7 +200,6 @@ processDataDef : {vars : _} ->
 processDataDef {vars} eopts nest env fc def_vis mbtot dfc n_in mty_raw opts cons_raw
     = do n <- inCurrentNS n_in
 
-         log "declare.data" 1 $ "Processing " ++ show n
 
          mmetasfullty <- flip traverseOpt mty_raw $ \ ty_raw => do
            ty_raw <- bindTypeNames fc [] (toList vars) ty_raw
@@ -265,12 +257,9 @@ processDataDef {vars} eopts nest env fc def_vis mbtot dfc n_in mty_raw opts cons
                           Just fullty =>
                               do ok <- convert !(get Ctxt) Env.empty fullty nty
                                  if ok then pure (mw, vis, tot, fullty)
-                                       else do logTermNF "declare.data" 1 "Previous" Env.empty nty
-                                               logTermNF "declare.data" 1 "Now" Env.empty fullty
-                                               throw (CantConvert fc (gamma !(get Ctxt)) Env.empty nty fullty)
+                                       else do throw (CantConvert fc (gamma !(get Ctxt)) Env.empty nty fullty)
                       _ => throw (AlreadyDefined fc n)
 
-         logTermNF "declare.data" 5 ("data " ++ show n) Env.empty fullty
 
          arity <- getArity !(get Ctxt) Env.empty fullty
 
@@ -291,7 +280,6 @@ processDataDef {vars} eopts nest env fc def_vis mbtot dfc n_in mty_raw opts cons
          -- point it was declared, and every data type undefined right now
          defs <- get Ctxt
          let mutWith = nub (mw ++ mutData defs)
-         log "declare.data" 3 $ show n ++ " defined in a mutual block with " ++ show mw
          setMutWith fc (Resolved tidx) mw
 
          traverse_ (processDataOpt fc (Resolved tidx)) opts
@@ -299,8 +287,6 @@ processDataDef {vars} eopts nest env fc def_vis mbtot dfc n_in mty_raw opts cons
 
          traverse_ addToSave metas
          addToSave n
-         log "declare.data" 10 $
-           "Saving from " ++ show n ++ ": " ++ show metas
 
          let connames = map (.name.val) cons
          unless (NoHints `elem` opts) $
@@ -310,7 +296,6 @@ processDataDef {vars} eopts nest env fc def_vis mbtot dfc n_in mty_raw opts cons
          traverse_ updateErasable (Resolved tidx :: connames)
 
          whenJust tot $ \ tot => do
-             log "declare.data" 5 $ "setting totality flag for \{show n} and its constructors"
              for_ (n :: map (.name.val) cons) $ \ n => setFlag fc n (SetTotal tot)
          pure checked
 

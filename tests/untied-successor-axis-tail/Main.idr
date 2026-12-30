@@ -1,3 +1,6 @@
+-- case: negative	-3\n	[]\n[]\n
+-- case: two	2\n	[2, 2, 2, 2, 2, 2]\n[2, 2, 2, 2, 2, 2]\n
+-- case: zero	0\n	[]\n[]\n
 module Main
 
 -- A tail call whose result has two dynamic axes: the first is the

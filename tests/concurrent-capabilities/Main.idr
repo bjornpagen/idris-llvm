@@ -1,3 +1,4 @@
+-- expect-stdout: [37, 1, 35, 37, 35, 0, 101214, 171921, 1, 1, 1]\n
 -- SPDX-License-Identifier: 0BSD
 module Main
 

@@ -1,3 +1,6 @@
+-- case: empty	\n	failed: [Just (Just (Just (Just (Just "empty"))))]\nfailed: [Just (Just (Just (Just (Just "empty"))))]\n
+-- case: one	7\n	failed: [Just (Just (Just (Just (Just "empty"))))]\n1\n[7]\n
+-- case: three	1 2 3\n	failed: [Just (Just (Just (Just (Just "empty"))))]\n3\n[1, 2, 3]\n
 module Main
 
 import Prelude

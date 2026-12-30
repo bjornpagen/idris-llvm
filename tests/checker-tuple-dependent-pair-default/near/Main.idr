@@ -1,3 +1,4 @@
+-- expect-stdout: the dependent pair type\n
 module Main
 
 -- The refused program with `j` in scope, a Nat. Both readings of `(j **

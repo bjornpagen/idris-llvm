@@ -12,8 +12,9 @@ import Data.String
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
+import UOp.Module
 import UOp.Op
-import UOp.Typed
+import UOp.Literal
 import UOp.Types
 
 %default total

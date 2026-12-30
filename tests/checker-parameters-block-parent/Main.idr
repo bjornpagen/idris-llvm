@@ -1,3 +1,4 @@
+-- expect-stdout: a number\na truth value\n
 module Main
 
 -- A parameters block whose second parameter's type is an `if` on the

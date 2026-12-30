@@ -1,3 +1,6 @@
+-- case: equal	7\n7\n	[False, True, False, True, True]\n[False, True, False, True, True]\nEQ\n
+-- case: less	3\n4\n	[True, True, False, False, False]\n[True, True, False, False, False]\nLT\n
+-- case: text-and-number-disagree	10\n9\n	[False, False, True, True, False]\n[True, True, False, False, False]\nGT\n
 module Main
 
 import Prelude

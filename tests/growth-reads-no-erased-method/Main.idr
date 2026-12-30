@@ -1,3 +1,5 @@
+-- stdin:
+-- expect-stdout: 1\n
 module Main
 
 -- An implementation whose erased `complete` has a type naming a list of

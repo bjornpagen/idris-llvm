@@ -1,3 +1,6 @@
+-- case: 0	0\n	0\n
+-- case: 1000000	1000000\n	-500000500000\n
+-- case: 5	5\n	-15\n
 module Main
 
 -- A recursion a million levels deep that subtracts after its call

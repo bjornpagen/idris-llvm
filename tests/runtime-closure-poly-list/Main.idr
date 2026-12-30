@@ -1,3 +1,4 @@
+-- expect-stdout: ['c']\n[3]\n['c', 'c']\n[3, 3]\n
 module Main
 
 -- Polymorphic functions held in a record's field, two lambdas kept in a

@@ -166,49 +166,91 @@ isPinnedFn rootSet g = SS.contains g.fnId rootSet || any (\nd => nd.instr == Ins
 export
 shardPlanValid : (m : UIRModule) -> (lays : LayoutTable) -> List (CguShard m lays) -> Bool
 shardPlanValid _ _ [] = False
-shardPlanValid m lays units =
-  isJust (claimUniqueBy (.fnId) (const True) SS.empty SS.empty m.fns) &&
-  let rootSet = SS.fromList (forget m.roots)
-      modMap  = SM.fromList (map (\fg => (fg.fnId, fg)) m.fns)
-  in go rootSet modMap (length units) 0 SS.empty SS.empty units
-  where
-    multiAllowed : Bool
-    multiAllowed = case lays.image of
-      ProgramImage   => True
-      LibraryImage _ => False
-
-    roleOk : Nat -> Nat -> ShardRole -> Bool
-    roleOk _ 1 ShardSingle                = True
-    roleOk Z (S (S _)) ShardMultiRoot     = multiAllowed
-    roleOk (S _) (S (S _)) ShardMultiLeaf = multiAllowed
-    roleOk _ _ _                          = False
-
-    claimRel : SortedSet Nat -> List (ReleaseGroup lays) -> Maybe (SortedSet Nat)
-    claimRel seen [] = Just seen
-    claimRel seen (g :: gs) =
-      if not (releaseGroupShapeOk lays g) then Nothing
-      else claimUniqueBy finToNat (const True) seen SS.empty (forget g.members)
-             >>= \(seen', _) => claimRel seen' gs
-
-    go : SortedSet FnId -> SortedMap FnId FnGraph -> Nat -> Nat -> SortedSet FnId -> SortedSet Nat -> List (CguShard m lays) -> Bool
-    go _ _ _ _ seen relSeen [] =
-      all (\fg => SS.contains fg.fnId seen) m.fns
-        && all (\si => not si.releasesFields || maybe False (\fi => SS.contains (finToNat fi) relSeen) (slotOfSum lays si.sumId)) lays.sums
-    go rootSet modMap totalCount idx seen relSeen (sh :: rest) =
-      case (claimUniqueBy id (\fid => isJust (SM.lookup fid modMap)) seen SS.empty sh.fnIds,
-            claimRel relSeen sh.releases) of
-        (Just (seen', locals), Just relSeen') =>
-          let fns      = mapMaybe (\fid => SM.lookup fid modMap) sh.fnIds
-              needSet  = SS.fromList (filter (\c => not (SS.contains c locals)) (concatMap fnDirectCallees fns))
-              needList = Prelude.toList needSet
-          in sh.shardIdx == idx && roleOk idx totalCount sh.role
-               && (idx /= 0 || all (\r => SS.contains r locals) (forget m.roots))
-               && not (sh.role == ShardMultiLeaf && ((isNil sh.fnIds && isNil sh.releases) || any (isPinnedFn rootSet) fns))
-               && all (\c => isJust (SM.lookup c modMap)) needList
-               && maybe False (\(_, declared) => all (\c => SS.contains c declared) needList)
-                    (claimUniqueBy id (\c => SS.contains c needSet) locals SS.empty sh.externCallees)
-               && go rootSet modMap totalCount (S idx) seen' relSeen' rest
-        _ => False
+shardPlanValid m lays units = runST (\s => do
+  let totalCount = length units
+      multiAllowed = case lays.image of
+        ProgramImage   => True
+        LibraryImage _ => False
+      roleOk : Nat -> ShardRole -> Bool
+      roleOk _ ShardSingle                = totalCount == 1
+      roleOk Z ShardMultiRoot             = totalCount >= 2 && multiAllowed
+      roleOk (S _) ShardMultiLeaf         = totalCount >= 2 && multiAllowed
+      roleOk _ _                          = False
+  fnTbl <- newSTTable {s} m.nextFn
+  okRef <- newSTRef True
+  let fail : ST s ()
+      fail = writeSTRef okRef False
+  forEachST m.fns (\fg =>
+    ifST (isJust !(lookupST fnTbl fg.fnId)) fail (insertST fnTbl fg.fnId fg))
+  ifST (not !(readSTRef okRef)) (pure False) $ do
+    rootBits <- newSTBitSet {s} m.nextFn
+    forEachST (forget m.roots) (setBitST rootBits)
+    claimed <- newSTBitSet {s} m.nextFn
+    locals <- newSTBitSet {s} m.nextFn
+    needBits <- newSTBitSet {s} m.nextFn
+    extSeen <- newSTBitSet {s} m.nextFn
+    relClaimed <- newSTBitSet {s} (sumCount lays)
+    needVec <- newSTVec {s} 32
+    unitFns <- newSTVec {s} 32
+    needCnt <- newSTRef (the Nat 0)
+    extCnt <- newSTRef (the Nat 0)
+    let forVec : {0 a : Type} -> STVec s a -> (a -> ST s ()) -> ST s ()
+        forVec v f = lenSTVec v >>= \n => forRangeST 0 n (\i => readSTVec v i >>= \mx => whenJustST mx f)
+    let checkShard : Nat -> CguShard m lays -> ST s ()
+        checkShard idx sh = whenST !(readSTRef okRef) $ do
+          unlessST (sh.shardIdx == idx && roleOk idx sh.role) fail
+          clearSTVec unitFns
+          clearSTVec needVec
+          writeSTRef needCnt 0
+          writeSTRef extCnt 0
+          forEachST sh.fnIds (\fid => whenST !(readSTRef okRef) $ do
+            mfg <- lookupST fnTbl fid
+            wasClaimed <- testBitST claimed fid
+            case mfg of
+              Nothing => fail
+              Just fg =>
+                ifST wasClaimed fail $ do
+                  setBitST claimed fid
+                  setBitST locals fid
+                  ignore (pushSTVec unitFns fg))
+          forEachST sh.releases (\g => whenST !(readSTRef okRef) $ do
+            unlessST (releaseGroupShapeOk lays g) fail
+            forEachST (forget g.members) (\fi => do
+              let slot = finToNat fi
+              ifST !(testBitST relClaimed slot) fail (setBitST relClaimed slot)))
+          whenST (idx == 0) $
+            forEachST (forget m.roots) (\r => unlessST !(testBitST locals r) fail)
+          whenST (sh.role == ShardMultiLeaf && isNil sh.fnIds && isNil sh.releases) fail
+          whenST (sh.role == ShardMultiLeaf) $
+            forVec unitFns (\fg =>
+              whenST (!(testBitST rootBits fg.fnId) || any (\nd => nd.instr == InstAlloc AllocCaf) fg.nodes) fail)
+          forVec unitFns (\fg => whenST !(readSTRef okRef) $
+            forEachST (fnDirectCallees fg) (\c =>
+              unlessST !(testBitST locals c) $ do
+                ifST (isNothing !(lookupST fnTbl c)) fail $
+                  unlessST !(testBitST needBits c) $ do
+                    setBitST needBits c
+                    ignore (pushSTVec needVec c)
+                    modifySTRef needCnt S))
+          forEachST sh.externCallees (\c => whenST !(readSTRef okRef) $ do
+            ifST (!(testBitST locals c) || not !(testBitST needBits c) || !(testBitST extSeen c)) fail $ do
+              setBitST extSeen c
+              modifySTRef extCnt S)
+          whenST (!(readSTRef extCnt) /= !(readSTRef needCnt)) fail
+          forEachST sh.fnIds (clearBitST locals)
+          forVec needVec (clearBitST needBits)
+          forEachST sh.externCallees (clearBitST extSeen)
+    let goUnits : Nat -> List (CguShard m lays) -> ST s ()
+        goUnits _ [] = pure ()
+        goUnits i (sh :: rest) = checkShard i sh >> goUnits (S i) rest
+    goUnits 0 units
+    whenST !(readSTRef okRef) $ do
+      forEachST m.fns (\fg => unlessST !(testBitST claimed fg.fnId) fail)
+      forEachST lays.sums (\si => whenST si.releasesFields $
+        case slotOfSum lays si.sumId of
+          Nothing => fail
+          Just fi => unlessST !(testBitST relClaimed (finToNat fi)) fail)
+    readSTRef okRef)
 
 export
 data ShardPlan : (0 count : Nat) -> (0 m : UIRModule) -> (0 lays : LayoutTable) -> Type where
@@ -233,57 +275,25 @@ record FnRow where
 fnRow : SortedSet FnId -> FnGraph -> FnRow
 fnRow rootSet g = MkFnRow (S (length g.regions) + length g.nodes) (isPinnedFn rootSet g) (fnDirectCallees g)
 
-0 twice : Nat -> Nat
-twice Z     = Z
-twice (S k) = S (S (twice k))
-
-0 stkW : List (a, Bool) -> Nat
-stkW []                 = Z
-stkW ((_, False) :: xs) = S (S (stkW xs))
-stkW ((_, True)  :: xs) = S (stkW xs)
-
-0 eqMarkOne : (r, w : Nat) -> twice r + S (S w) = twice (S r) + w
-eqMarkOne r w =
-  rewrite sym (plusSuccRightSucc (twice r) (S w)) in
-  rewrite sym (plusSuccRightSucc (twice r) w) in Refl
-
-markAll : Bound Functions -> STSet FnId s -> (rem : Nat) -> (stk : List (FnId, Bool)) ->
-          List FnId -> ST s (Either ShardError (Subset (Nat, List (FnId, Bool))
-                              (\rs => twice (fst rs) + stkW (snd rs) = twice rem + stkW stk)))
-markAll _ _ rem stk [] = pure (Right (Element (rem, stk) Refl))
-markAll end seen rem stk (c :: cs) =
-  if not (within end c) then markAll end seen rem stk cs else do
-    seenC <- testBitST seen c
-    if seenC then markAll end seen rem stk cs else case rem of
-      Z => pure (Left ShardWrongUnits)
-      S r => do
-        setBitST seen c
-        Right (Element rs eq) <- markAll end seen r ((c, False) :: stk) cs | Left e => pure (Left e)
-        pure (Right (Element rs (trans eq (eqMarkOne r (stkW stk)))))
-
-drainOrder : Bound Functions -> FnFacts FnRow -> STSet FnId s -> STVec s FnId ->
-             (rem : Nat) -> (stk : List (FnId, Bool)) ->
-             (0 acc : SizeAccessible (twice rem + stkW stk)) -> ST s (Either ShardError ())
-drainOrder _ _ _ _ _ [] _ = pure (Right ())
-drainOrder end rows seen order rem ((fn, True) :: rest) (Access rec) = do
-  ignore (pushSTVec order fn)
-  drainOrder end rows seen order rem rest
-    (rec (twice rem + stkW rest) (rewrite plusSuccRightSucc (twice rem) (stkW rest) in reflexive))
-drainOrder end rows seen order rem ((fn, False) :: rest) (Access rec) = do
-  Right (Element (r', s') eq) <- markAll end seen rem ((fn, True) :: rest) (factAt rows fn).callees
-    | Left e => pure (Left e)
-  drainOrder end rows seen order r' s'
-    (rec (twice r' + stkW s')
-         (rewrite eq in rewrite plusSuccRightSucc (twice rem) (S (stkW rest)) in reflexive))
-
--- Callees precede callers via iterative O(V+E) post-order DFS with erased `SizeAccessible`.
+-- Callees precede callers via iterative O(V+E) post-order DFS bounded by 2*|V| steps.
 callOrder : Bound Functions -> FnFacts FnRow -> List FnId -> ST s (Either ShardError (List FnId))
 callOrder end rows roots = do
   seen <- newSTBitSet end
   order <- newSTVec end.size
-  Right (Element (r0, s0) _) <- markAll end seen end.size [] roots | Left e => pure (Left e)
-  Right () <- drainOrder end rows seen order r0 s0 (sizeAccessible (twice r0 + stkW s0))
-    | Left e => pure (Left e)
+  let mark : List (FnId, Bool) -> List FnId -> ST s (List (FnId, Bool))
+      mark stk [] = pure stk
+      mark stk (c :: cs) =
+        if not (within end c) then mark stk cs else do
+          seenC <- testBitST seen c
+          if seenC then mark stk cs else setBitST seen c >> mark ((c, False) :: stk) cs
+      drain : Nat -> List (FnId, Bool) -> ST s (Either ShardError ())
+      drain _ [] = pure (Right ())
+      drain Z (_ :: _) = pure (Left ShardWrongUnits)
+      drain (S fuel) ((fn, True) :: rest) = ignore (pushSTVec order fn) >> drain fuel rest
+      drain (S fuel) ((fn, False) :: rest) =
+        mark ((fn, True) :: rest) (factAt rows fn).callees >>= drain fuel
+  stk0 <- mark [] roots
+  Right () <- drain (end.size + end.size) stk0 | Left e => pure (Left e)
   Right <$> toListSTVec order
 
 -- Each unit takes one run of the jobs. It ends with its share of the weight, or
@@ -301,14 +311,13 @@ assign owners helpers whole unit before left (job :: js) = do
 
 -- 4. Partitioning in Flat Linear.ST
 
--- Charge the same region weight as fnWeight for each constructor arm and
--- for the two conditional blocks surrounding a managed field's last use.
+-- Charge structural arm + managed-field count without magic multipliers.
 releaseWeight : LayoutTable -> SumLayoutInfo -> Nat
 releaseWeight tbl si = foldl cost 1 si.ctors
   where
     cost : Nat -> CtorLayout -> Nat
     cost w cl = if ctorIsAtom cl then w
-                else w + 4 + 8 * length (filter (managedSlot tbl) (ctorFields cl))
+                else w + S (length (filter (managedSlot tbl) (ctorFields cl)))
 
 -- A singleton recursive sum whose constructors each have at most one direct
 -- self-link (and no indirect self-links through nested containers/products)

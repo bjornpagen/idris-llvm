@@ -16,12 +16,11 @@ import UOp.Op
 import UOp.Pass.Graph
 import UOp.Pass.Layout
 import UOp.Pass.OptNotes
-import public UOp.Pass.Rewrite.Body
+import public UOp.Pass.Rewrite.Engine
 import UOp.Pass.STTables
 import UOp.Pass.Sweep
 import UOp.Props
 import UOp.TargetProofs
-import UOp.Typed
 import UOp.Types
 
 %hide Prelude.(>>)

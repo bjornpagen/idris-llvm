@@ -1,3 +1,5 @@
+-- stdin:
+-- expect-stdout: 9\n
 module Main
 
 -- A partial application given an erased proof its definition reads by

@@ -1,3 +1,4 @@
+-- expect-stdout: [17, 8, 22, 21, 7, 8, 2]\n
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 module Main

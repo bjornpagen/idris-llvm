@@ -146,7 +146,7 @@ preOpt (BuildDir d) = setBuildDir d
 preOpt (OutputDir d) = setOutputDir (Just d)
 preOpt (Timing tm) = updateSession ({ logTimings := Just (fromMaybe 10 tm) })
 preOpt IgnoreMissingIPKG = updateSession ({ ignoreMissingPkg := True })
-preOpt (Logging n) = updateSession ({ logEnabled := True, logLevel $= insertLogLevel n })
+preOpt (Logging _) = pure ()
 preOpt WarningsAsErrors = updateSession ({ warningsAsErrors := True })
 preOpt IgnoreShadowingWarnings = updateSession ({ showShadowingWarning := False })
 preOpt Total = updateSession ({ totalReq := Total })

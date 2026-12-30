@@ -1,3 +1,5 @@
+-- case: empty		([Just v0, Nothing], \\t3/1)\n
+-- case: three	abc\n	([Just v0, Nothing], \\t3/4)\n
 module Main
 
 -- A pair of two implementations, a tuple of constraints, one of them an

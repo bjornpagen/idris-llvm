@@ -1,3 +1,5 @@
+-- stdin: 7\n
+-- expect-stdout: cells: e7.0\n
 module Main
 
 -- An array of one slot filled with a string made at run time. The

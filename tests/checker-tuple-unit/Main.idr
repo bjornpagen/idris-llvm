@@ -1,3 +1,4 @@
+-- expect-stdout: the unit type\nthe unit value\nthe unit value\n()\n()\n
 module Main
 
 -- `()` writes either the unit type `Unit` or its one value `MkUnit`,

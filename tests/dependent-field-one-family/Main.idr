@@ -1,3 +1,4 @@
+-- expect-stdout: 4: headless\n3: unsettled\n2: List at 8\n1: implementation at 7\n
 module Main
 
 import Prelude

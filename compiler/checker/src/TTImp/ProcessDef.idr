@@ -216,8 +216,6 @@ checkLHS {vars} trans mult n opts nest env fc lhs_in
                    then pure lhs_bound
                    else implicitsAs n defs vars lhs_bound
 
-         logC "declare.def.lhs" 5 $ do pure $ "Checking LHS of " ++ show !(getFullName (Resolved n))
-         logEnv "declare.def.lhs" 5 "In env" env
          let lhsMode = if trans
                           then InTransform
                           else InLHS mult
@@ -227,18 +225,13 @@ checkLHS {vars} trans mult n opts nest env fc lhs_in
              wrapErrorC opts (InLHS fc !(getFullName (Resolved n))) $
                      elabTermSubMarked n lhsMode opts nest env env Refl
                                 (IBindHere fc PATTERN lhs) Nothing
-         logTerm "declare.def.lhs" 5 "Checked LHS term" lhstm
          lhsty <- fillHoles !(get Ctxt) env !(getTerm lhstyg)
          closeDots outer
          linvars_in <- findLinear True 0 0 linear lhstm []
-         log "declare.def.lhs" 5 $ "Linearity of names in " ++ show n ++ ": " ++
-                 show (reverse linvars_in)
 
          linvars <- combineLinear fc linvars_in
          let lhstm_lin = setLinear linvars lhstm
 
-         logTerm "declare.def.lhs" 3 "LHS term" lhstm_lin
-         logTerm "declare.def.lhs" 5 "LHS type" lhsty
 
          (vars' ** (sub', env', nest', lhstm', lhsty')) <-
              extendEnv env Refl nest lhstm_lin lhsty
@@ -281,19 +274,14 @@ checkAlone n mult tm
                                 (IBindHere (getLoc tm) COVERAGE lhstm) Nothing
                defs <- get Ctxt
                if !(hasEmptyPat defs Env.empty lhstm)
-                  then do log "declare.def.impossible" 5 "Some empty pat"
-                          pure Refuted
-                  else do log "declare.def.impossible" 5 "No empty pat"
-                          Stands <$> closeEnv ctxt !(nfCleared ctxt Env.empty lhstm))
+                  then pure Refuted
+                  else Stands <$> closeEnv ctxt !(nfCleared ctxt Env.empty lhstm))
          case outcomeOf tried of
               Right answer => pure answer
               Left err =>
                 do defs <- get Ctxt
                    if !(impossibleErrOK defs err)
-                      then do logC "declare.def.impossible" 5 $
-                                do text <- errorText err
-                                   pure "impossible because \{text}"
-                              pure Refuted
+                      then do pure Refuted
                       else pure Undecided
   where
     closeEnv : Defs -> ClosedNF -> Core ClosedTerm
@@ -452,7 +440,6 @@ checkClause mult vis totreq n opts nest env (ImpossibleClause fc lhs)
                (_, lhs) <- bindNames False lhs_raw
                setUnboundImplicits autoimp
 
-               logEnv "declare.def.clause.impossible" 5 "In env" env
                (lhstm, lhstyg) <-
                            elabTerm n (InLHS mult) opts nest env
                                       (IBindHere fc COVERAGE lhs) Nothing
@@ -472,13 +459,11 @@ checkClause {vars} mult vis totreq n opts nest env (PatClause fc lhs_in rhs)
     = do (_, (vars'  ** (sub', env', nest', lhstm', lhsty', unified))) <-
              checkClauseLHS mult n opts nest env fc lhs_in
          let rhsMode = if isErased mult then InType else InExpr
-         logEnv "declare.def.clause" 5 "In env" env'
 
          rhstm <- logTime "checker.rhs" 3 ("Check RHS " ++ show fc) $
                     wrapErrorC opts (InRHS fc !(getFullName (Resolved n))) $
                        checkTermSub n rhsMode opts nest' env' env sub' rhs (gnf env' lhsty')
 
-         logTerm "declare.def.clause" 3 "RHS term" rhstm
          pure (Right (MkClause env' lhstm' rhstm unified))
 checkClause {vars} mult vis totreq n opts nest env
     (WithClause ifc lhs_in rig wval_raw mprf flags cs)
@@ -490,8 +475,6 @@ checkClause {vars} mult vis totreq n opts nest env
          (wval, gwvalTy) <- wrapErrorC opts (InRHS ifc !(getFullName (Resolved n))) $
                 elabTermSub n wmode opts nest' env' env sub' wval_raw Nothing
 
-         logTerm "declare.def.clause.with" 5 "With value (at quantity \{show rig})" wval
-         logTerm "declare.def.clause.with" 3 "Required type" reqty
          wvalTy <- getTerm gwvalTy
          defs <- get Ctxt
          wval <- normaliseHoles defs env' wval
@@ -512,8 +495,6 @@ checkClause {vars} mult vis totreq n opts nest env
          let inWith = chain bothInNeed needInWith
          let wval = thin wvalOver (chain valInBoth inWith)
          let wvalTy = thin wvalTyOver (chain tyInBoth inWith)
-         logTerm "declare.def.clause.with" 5 "With value type" wvalTy
-         log "declare.def.clause.with" 5 $ "Using vars " ++ show wevars
 
          -- Abstracting over 'wval' in the scope of bNotReq in order
          -- to get the 'magic with' behaviour
@@ -546,7 +527,6 @@ checkClause {vars} mult vis totreq n opts nest env
                  = map Just reqns ++
                    Nothing :: map Just notreqns
 
-         logTerm "declare.def.clause.with" 3 "With function type" wtype
 
          owner <- blockOwner n
          wname <- genWithName !(toFullNames owner)
@@ -569,7 +549,6 @@ checkClause {vars} mult vis totreq n opts nest env
          let rhsRaw = apply vfc (Ref vfc Func (Resolved widx))
                         (envArgs ++ reqArgs ++ (wvalOrig :: reflArg) ++ notreqArgs)
 
-         logTerm "declare.def.clause.with" 3 "Applying to with argument" rhsRaw
          rhs <- if InCase `elem` opts
                   then pure rhsRaw
                   else wrapErrorC opts (InRHS ifc !(getFullName (Resolved n))) $
@@ -662,19 +641,16 @@ checkClause {vars} mult vis totreq n opts nest env
                    RawImp -> ImpClause ->
                    Core ImpClause
     mkClauseWith drop wname wargnames lhs (PatClause ploc patlhs rhs)
-        = do log "declare.def.clause.with" 20 "PatClause"
-             newlhs <- getNewLHS ploc drop nest wname wargnames lhs patlhs
+        = do newlhs <- getNewLHS ploc drop nest wname wargnames lhs patlhs
              newrhs <- withRHS ploc drop wname wargnames rhs lhs
              pure (PatClause ploc newlhs newrhs)
     mkClauseWith drop wname wargnames lhs (WithClause ploc patlhs rig wval prf flags ws)
-        = do log "declare.def.clause.with" 20 "WithClause"
-             newlhs <- getNewLHS ploc drop nest wname wargnames lhs patlhs
+        = do newlhs <- getNewLHS ploc drop nest wname wargnames lhs patlhs
              newwval <- withRHS ploc drop wname wargnames wval lhs
              ws' <- traverse (mkClauseWith (S drop) wname wargnames lhs) ws
              pure (WithClause ploc newlhs rig newwval prf flags ws')
     mkClauseWith drop wname wargnames lhs (ImpossibleClause ploc patlhs)
-        = do log "declare.def.clause.with" 20 "ImpossibleClause"
-             newlhs <- getNewLHS ploc drop nest wname wargnames lhs patlhs
+        = do newlhs <- getNewLHS ploc drop nest wname wargnames lhs patlhs
              pure (ImpossibleClause ploc newlhs)
 
 -- Install the finished tree and its references together. Marking it before
@@ -686,7 +662,6 @@ installTree at fn def info body = do
   let refs = addRefs at empty tree
   ignore $ addDef fn ({ definition := PMDef info args body, refersToM := Just (NameMap.toList refs) } def)
   let metas = keys (CaseTree.getMetas tree)
-  log "declare.def" 10 $ "Saving from " ++ show def.fullname ++ ": " ++ show metas
   traverse_ addToSave metas
   traverse_ visit (keys refs ++ keys (getRefs at def.type))
   where
@@ -727,10 +702,6 @@ lookupOrAddAlias eopts nest env fc n [cl@(PatClause _ lhs _)]
        let Just (hd, args) = isAlias lhs
          | Nothing => pure Nothing
        --   2) check whether it could be a misspelling
-       log "declare.def" 5 $
-         "Missing type declaration for the alias "
-         ++ show n
-         ++ ". Checking first whether it is a misspelling."
        [] <- do -- get the candidates
                 kept <- getSimilarNames n
                 -- only keep the ones that haven't been defined yet
@@ -743,7 +714,6 @@ lookupOrAddAlias eopts nest env fc n [cl@(PatClause _ lhs _)]
                 pure $ showSimilarNames (currentNS defs) n $ catMaybes decls
           | (_ :: _) => throw (NoDeclaration fc n)
        --   3) declare an alias
-       log "declare.def" 5 "Not a misspelling: go ahead and declare it!"
        processType eopts nest env fc top Public []
           $ MkWithFCTyName fc (MkFCVal fc n) $ holeyType (map snd args)
        defs <- get Ctxt
@@ -791,7 +761,6 @@ processDef opts nest env fc n_in cs_in
 
        -- Dynamically rebind default totality requirement to this function's totality requirement
        -- and use this requirement when processing `with` blocks
-       log "declare.def" 5 $ "Traversing clauses of " ++ show n ++ " with mult " ++ show mult
        let treq = fromMaybe !getDefaultTotalityOption (findSetTotal (flags gdef))
        cs <- withTotality treq $
              traverse (checkClause mult (collapseDefault $ visibility gdef) treq
@@ -804,9 +773,6 @@ processDef opts nest env fc n_in cs_in
 
        traverse_ warnUnreachable unreachable
 
-       logC "declare.def" 2 $
-               do t <- toFullNames tree_ct
-                  pure ("Case tree for " ++ show n ++ ": " ++ show t)
 
        logTime "checker.size_change" 3 ("Building size change graphs " ++ show n) $
          if InCase `elem` opts
@@ -864,7 +830,6 @@ processDef opts nest env fc n_in cs_in
                     Refuted <- checkAlone n mult (lhsOf fc n alone) | _ => pure Nothing
                     pure $ Just $ MkClause Env.empty lhsp (Erased (getFC rawlhs) Impossible) noneUnified)
                 (\e => do text <- errorText e
-                          log "declare.def" 5 $ "Error in getClause " ++ text
                           recordWarning $ GenericWarn (fromMaybe (getFC rawlhs) $ getErrorLoc e) text
                           pure Nothing)
     getClause _ _ (Right c) = pure (Just c)
@@ -877,23 +842,13 @@ processDef opts nest env fc n_in cs_in
                     Core Covering
     checkCoverage n ty mult built clauses cs
         = do covcs' <- traverse (getClause n mult) cs -- Make stand in LHS for impossible clauses
-             logC "declare.def" 5 $
-               do pure $ unlines $ "Using clauses :"
-                            :: map (("  " ++) . show) !(traverse toFullNames covcs')
              let covcs = mapMaybe id covcs'
              -- A catch-all clause leaves no case missing, so the tree that
              -- finds missing cases is built only where no clause is one.
              missCase <- if any catchAll clauses
-                            then do logC "declare.def" 3 $ do pure "Catch all case in \{show !(getFullName (Resolved n))}"
-                                    pure []
+                            then do pure []
                             else do (_ ** ctree) <- maybe (coverageTree covcs) pure built
-                                    logC "declare.def" 3 $ do pure $ "Working from " ++ show !(toFullNames ctree)
                                     getMissing fc (Resolved n) ty ctree
-             logC "declare.def" 3 $
-                     do mc <- traverse toFullNames missCase
-                        pure ("Initially missing in " ++
-                                 show !(getFullName (Resolved n)) ++ ":\n" ++
-                                showSep "\n" (map show mc))
              -- Filter out the ones which are impossible
              missImp <- for missCase $ \tm => do
                           pure $ case !(checkAlone n mult tm) of

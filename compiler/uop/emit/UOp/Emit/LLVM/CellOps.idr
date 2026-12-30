@@ -95,20 +95,26 @@ emitCon ctx nd sid cid formation srcs = do
     | Nothing => failEmitVal ctx (ErrTypeMismatch nd.nodeId (TCRUnknownCtor (TSum sid) (cast cid)))
   let static = isStaticCell nd
   case si.repr of
-    SLNullPtrOption atomCid _ pIdx pty =>
+    NullablePtr atomCid _ (PPDirect _ pIdx pty) =>
       if cid == atomCid then pure (nullOptionVal pty) else field pIdx pure
-    SLScalarNiche atomCid _ pIdx _ nw hi =>
+    ScalarBits nw (SDNiche atomCid _ pIdx _ hi) =>
       if cid == atomCid then pure (mkConstInt (widthBits nw) hi) else field pIdx (widen (widthBits nw) 0)
-    SLScalarEither _ idx0 hi0 _ idx1 pw _ =>
+    ScalarBits pw (SDEither _ idx0 hi0 _ idx1 _) =>
       if cid == 0 then field idx0 (widen (widthBits pw) 0) else field idx1 (widen (widthBits pw) hi0)
-    SLBitPacked slots pw _ =>
+    ScalarBits pw (SDBitPacked slots _) =>
       given (traverse (\(i, _, off, _) => map (off,) (listNth i srcs)) slots) (buildBitPacked ctx (widthBits pw))
-    SLInlineProd slots _ => given (fields slots) struct
-    SLInlineOption atomCid _ slots _ =>
+    InlineUnion UTNone [(onlyIdx, _)] _ =>
+      field onlyIdx pure
+    InlineUnion UTNone slots _ => given (fields slots) struct
+    InlineUnion (UTOption atomCid _) slots _ =>
       if cid /= atomCid then given (fields slots) (\vs => struct (mkConstInt 8 1 :: vs))
       else withLlvmTyVal ctx (TSum sid) (pure . zeroVal)
-    SLInlineEither _ idx0 _ idx1 _ =>
+    InlineUnion (UTEither True) [(idx0, _), (idx1, _)] _ =>
       field (if cid == 0 then idx0 else idx1) (\v => struct [mkConstInt 8 (cast cid), v])
+    InlineUnion (UTEither False) [(idx0, t0), (idx1, t1)] _ =>
+      if cid == 0
+        then withLlvmTyVal ctx t1 (\lt1 => field idx0 (\v => struct [mkConstInt 8 0, v, zeroVal lt1]))
+        else withLlvmTyVal ctx t0 (\lt0 => field idx1 (\v => struct [mkConstInt 8 1, zeroVal lt0, v]))
     _ => do
       -- Ownership has already excluded immortal cells from reference counting.
       let True = not static || (length srcs == length (ctorFields cl) && all isConstVal srcs)

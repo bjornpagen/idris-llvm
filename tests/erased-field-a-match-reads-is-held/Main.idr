@@ -1,3 +1,5 @@
+-- stdin:
+-- expect-stdout: 11\n5\n
 module Main
 
 -- A record holds, erased, a box whose one constructor holds a natural,

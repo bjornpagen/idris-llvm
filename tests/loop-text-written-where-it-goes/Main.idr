@@ -1,3 +1,5 @@
+-- case: large	700000\n	4788897\n4088897\n5488895\n
+-- case: small	5\n	[1,2,3,4,5,]\n<12345>\n[1, 2, 3, 4, 5]\n
 module Main
 
 -- A string a loop carries and only extends is built once, where it goes.

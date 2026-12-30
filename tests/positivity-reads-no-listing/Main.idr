@@ -1,3 +1,4 @@
+-- expect-stdout: checked\n
 module Main
 
 -- A family whose one field is a proof into a listing of 2^40 zeros, in a

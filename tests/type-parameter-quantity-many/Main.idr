@@ -1,3 +1,5 @@
+-- case: empty		0\n0\n
+-- case: word	abc\n	3\n3\n
 module Main
 
 -- Parameters whose type is a universe, taken at quantity many: an

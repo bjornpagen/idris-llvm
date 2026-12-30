@@ -1,3 +1,4 @@
+-- expect-stdout: [0, 3, 4]\n[2, 3, 4]\n
 module Main
 
 -- A top-level lazy list is one cell, which holds the list its first force

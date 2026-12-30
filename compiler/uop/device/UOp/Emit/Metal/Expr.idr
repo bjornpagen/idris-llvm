@@ -13,7 +13,6 @@ import UOp.Bits
 import UOp.Emit.GpuCommon
 import UOp.Emit.Metal.Types
 import UOp.Op
-import UOp.Typed
 import UOp.Types
 
 %default total

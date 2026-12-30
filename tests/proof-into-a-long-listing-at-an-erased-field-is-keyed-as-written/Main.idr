@@ -1,3 +1,5 @@
+-- stdin: abc\n
+-- expect-stdout: 3\n
 module Main
 
 -- A family indexed by a subset whose proof, given at the constructor's

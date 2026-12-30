@@ -1,3 +1,7 @@
+-- case: 1-3	1\n3\n	(78, 0)\n(78, 0)\n
+-- case: 100-4	100\n4\n	(2902, 0)\n(2902, 0)\n
+-- case: 1000-1	1000\n1\n	(7006, 0)\n(7006, 0)\n
+-- case: 5-0	5\n0\n	(0, 0)\n(0, 0)\n
 module Main
 
 -- Cells freed and cells of their sizes made after them, step after step:

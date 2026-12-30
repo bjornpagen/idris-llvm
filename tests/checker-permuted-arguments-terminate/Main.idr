@@ -1,3 +1,4 @@
+-- expect-stdout: 2\n
 module Main
 
 %default total

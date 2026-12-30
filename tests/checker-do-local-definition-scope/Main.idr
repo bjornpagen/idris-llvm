@@ -1,3 +1,4 @@
+-- expect-stdout: 2\n1\n3\n11\n
 module Main
 
 -- Do blocks whose typed local definitions name, in their types, a local

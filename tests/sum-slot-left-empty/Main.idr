@@ -1,3 +1,6 @@
+-- case: empty	0\n	empty\n
+-- case: held	21\n	42\n
+-- case: other	1\n	other\n
 module Main
 
 import Prelude

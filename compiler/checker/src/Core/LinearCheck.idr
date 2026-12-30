@@ -222,8 +222,6 @@ mutual
              (matched, ty') <- scanHoleType op envΓ var gdef.type args
              when (matched && ty' /= gdef.type) $ do
                updateTy i ty'
-               logTerm "quantity.hole.update" 5 ("New type of " ++ show (fullname gdef)) ty'
-               logTerm "quantity.hole.update" 5 ("Updated from " ++ show (fullname gdef)) gdef.type
              pure matched
          _ => scanPiArgs False op envΓ var !(nfClosed defs envΓ gdef.type) args
   scanHoles op envΓ var (As _ _ a p) = do
@@ -565,7 +563,6 @@ mutual
     pure (outTerm m tm, observed need (GlueTail same shift envΓ (binderType b)), uses, noObs m)
   synthCore OpenElab need rig envΓ tm@(Ref fc nt fn) = do
     Nothing <- unlisted nt fn | Just sol => synthCore OpenElab need rig envΓ (embed sol)
-    logC "quantity" 15 $ pure "synth Ref \{show nt} \{show !(toFullNames fn)}"
     ty <- lcheckDef fc rig fn
     pure (tm, observed need (GlueClosed envΓ [] ty), [], ())
   synthCore m@(FinalAdmit visiting) need rig envΓ (Ref fc nt fn) = do
@@ -588,13 +585,6 @@ mutual
     Just gdef <- lookupCtxtExact (Resolved idx) (gamma defs) | _ => throw (UndefinedName fc n)
     solution <- metaSolution (definition gdef)
     let elsewhere = case gdef.type of { Erased {} => solution; _ => Nothing }
-    logC "quantity" 10 $ do
-      def <- case definition gdef of
-        PMDef _ _ body => walkTree body (\leaf, tree => case tree of
-          STerm _ x => show <$> (toFullNames =<< leafTerm leaf x)
-          _ => pure "")
-        _ => pure ""
-      pure (show rig ++ ": " ++ show n ++ " " ++ show fc ++ "\n" ++ show def)
     case branchZero elsewhere solution rig of
       Just fn => synthCore OpenElab need rig envΓ (expandMeta fc fn args)
       Nothing =>
@@ -791,12 +781,8 @@ mutual
     where
       getPUsage : Clause -> Core (CaseUse ty, Clause, Bool, obs)
       getPUsage (MkClause penv lhs rhs un) = do
-        logEnv "quantity" 10 "Env" penv
-        logTerm "quantity" 10 "LHS" lhs
-        logTerm "quantity" 5 "Linear check in case RHS" rhs
         (out, _, used, extra) <- synthCore m CountUses rig penv rhs
         let rhs' = fromOut m out rhs
-        log "quantity" 10 $ "Used: " ++ show used
         let held = map heldIn (getArgs lhs)
         let uses = usesOf used
         taken <- checkEnvUsage m (getLoc rhs) penv held [<] rig penv used uses rhs'
@@ -832,8 +818,6 @@ mutual
       PMDef _ _ b => NameMap.toList . CaseTree.addRefs atotal NameMap.empty <$> treeOf b
       _ => pure (NameMap.toList (CaseTree.addRefs atotal NameMap.empty tree))
     ignore $ addDef (Resolved idx) ({ definition := body, refersToM := Just freshRefs } revised)
-    logTerm "quantity" 5 ("New type of " ++ show def.fullname) ty
-    logTerm "quantity" 5 ("Updated from " ++ show def.fullname) def.type
     pure ty
     where
       rebuilt : GlobalDef -> PMDefInfo -> List Clause -> Core Def
@@ -847,10 +831,7 @@ export
 linearCheck : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
               FC -> RigCount -> Env Term vars -> Term vars -> Core (Term vars)
 linearCheck fc rig envΓ tm = do
-  logTerm "quantity" 5 "Linearity check on " tm
-  logEnv "quantity" 5 "In env" envΓ
   (tm', used) <- usedArg rig envΓ tm
-  log "quantity" 5 $ "Used: " ++ show used
   ignore $ checkEnvUsage OpenElab fc envΓ [] [<] rig envΓ used (usesOf used) tm'
   pure tm'
 

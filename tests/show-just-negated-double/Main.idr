@@ -1,3 +1,5 @@
+-- case: negative	-2.25\n	Just (-2.25)\nJust 2.25\n
+-- case: positive	1.5\n	Just 1.5\nJust (-1.5)\n
 module Main
 
 -- A number read from stdin shown in a Just, then its negation shown in

@@ -1,3 +1,5 @@
+-- case: other	4\n	False\n5\n
+-- case: same	3\n	True\n4\n
 module Main
 
 -- A fixed implementation whose parent is computed by a covering definition

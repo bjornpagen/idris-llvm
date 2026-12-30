@@ -15,9 +15,9 @@ import UOp.Arena
 import UOp.Bits
 import UOp.Effects
 import UOp.ExtSym
+import UOp.Literal
 import UOp.Module
 import UOp.Op
-import UOp.Typed
 import UOp.Types
 import UOp.Pass.Body
 import UOp.Pass.Carrier
@@ -25,6 +25,7 @@ import UOp.Pass.Layout
 import UOp.Pass.OptNotes
 import UOp.Pass.ExpandReuse
 import UOp.Pass.Graph
+import UOp.Pass.Rewrite.Rules
 import UOp.Pass.STTables
 import public UOp.Pass.Tail.Loop
 import UOp.Pass.Tail.Trmc
@@ -39,13 +40,6 @@ record TailStats where
   selfLoopsLowered  : Nat
   trmcLoopsLowered  : Nat
   accumLoopsLowered : Nat
-
-public export
-Eq TailStats where
-  a == b = a.tailCallsMarked   == b.tailCallsMarked
-        && a.selfLoopsLowered  == b.selfLoopsLowered
-        && a.trmcLoopsLowered  == b.trmcLoopsLowered
-        && a.accumLoopsLowered == b.accumLoopsLowered
 
 public export
 Show TailStats where
@@ -97,8 +91,8 @@ isBigAccum _ = True
 
 accumInstr : AccumOp -> Instruction
 accumInstr (WordAccum _ _ alu _ _) = InstAlu alu
-accumInstr AccBigAdd = InstExtCall (BuiltinCall SymBigAdd)
-accumInstr AccBigMul = InstExtCall (BuiltinCall SymBigMul)
+accumInstr AccBigAdd = InstExtCall (RustCall "idris_rt_big_add")
+accumInstr AccBigMul = InstExtCall (RustCall "idris_rt_big_mul")
 
 accumNode : (op : AccumOp) -> UOpId -> RegionId -> UOpId -> UOpId ->
             CheckedNode (if isBigAccum op then RoleStmt else RolePure)
@@ -124,8 +118,8 @@ classifyAccumComb nd retTy = if nd.ty /= retTy then Nothing else
   where
     select : Ty -> (i : Instruction) -> (xs : List UOpId) -> (0 fits : Fits i xs) -> Maybe AccumOp
     select (TInt w s) (InstAlu alu) [_,_] fits = wordAccum w s alu fits
-    select TBig (InstExtCall (BuiltinCall SymBigAdd)) [_,_] _ = Just AccBigAdd
-    select TBig (InstExtCall (BuiltinCall SymBigMul)) [_,_] _ = Just AccBigMul
+    select TBig (InstExtCall (RustCall "idris_rt_big_add")) [_,_] _ = Just AccBigAdd
+    select TBig (InstExtCall (RustCall "idris_rt_big_mul")) [_,_] _ = Just AccBigMul
     select _ _ _ _ = Nothing
 
 -- Exactly one operand is the recursive result. The other operand stays
@@ -145,42 +139,32 @@ record AccumArm where
   result : UOpId
   release : Maybe UOpNode
 
--- A word combine is a floating recipe. A big combine borrows its inputs.
--- Before counting, the loop owns its observer seed and the ordinary
--- counting pass will place releases. Afterwards a release must exist.
-data Basis = CountedResult | ObservedBase ConstVal
-
 -- A counted big combine may end in releases of both operands. Only the
 -- recursive result's release changes owner. Keep the other in its exact
 -- position if it ends the private lifetime of a pure big intermediate.
-suffixST : STFnArena s -> STIdTable UOpId s Nat -> Basis -> AccumOp -> UOpId ->
+suffixST : STFnArena s -> STIdTable UOpId s Nat -> AccumOp -> UOpId ->
            List UOpId -> ST s (Maybe (UOpNode, Maybe UOpNode))
-suffixST arena uses basis op result spine = do
+suffixST arena uses op result spine = do
   Just (last, rest) <- previous (reverse spine) | Nothing => pure Nothing
-  ifST (not (isBigAccum op)) (pure (Just (last, Nothing))) $ case basis of
-    ObservedBase _ => do
-      let True = last.nodeId == result | False => pure Nothing
-      Just (call, _) <- previous rest | Nothing => pure Nothing
-      pure (Just (call, Nothing))
-    CountedResult => do
-      (InstDrop DropFull, [x]) <- pure (last.instr, last.src) | _ => pure Nothing
-      Just (n, ns) <- previous rest | Nothing => pure Nothing
-      ifST (n.nodeId == result)
-        (do Just (call, _) <- previous ns | Nothing => pure Nothing
-            pure (if x == call.nodeId then Just (call, Just last) else Nothing)) $ do
-        (InstDrop DropFull, [y]) <- pure (n.instr, n.src) | _ => pure Nothing
-        Just (combine, more) <- previous ns | Nothing => pure Nothing
-        let True = combine.nodeId == result && x /= y &&
-                   (combine.src == [x,y] || combine.src == [y,x])
-              | False => pure Nothing
-        Just (call, _) <- previous more | Nothing => pure Nothing
-        let (peer, release) = if x == call.nodeId then (y, last) else (x, n)
-        Just value <- lookupNodeST arena peer | Nothing => pure Nothing
-        Just 2 <- readIdTable uses peer | _ => pure Nothing
-        let True = value.home == combine.home && isJust (classifyAccumComb value TBig)
-                   && release.src == [call.nodeId]
-        | False => pure Nothing
-        pure (Just (call, Just release))
+  ifST (not (isBigAccum op)) (pure (Just (last, Nothing))) $ do
+    (InstDrop DropFull, [x]) <- pure (last.instr, last.src) | _ => pure Nothing
+    Just (n, ns) <- previous rest | Nothing => pure Nothing
+    ifST (n.nodeId == result)
+      (do Just (call, _) <- previous ns | Nothing => pure Nothing
+          pure (if x == call.nodeId then Just (call, Just last) else Nothing)) $ do
+      (InstDrop DropFull, [y]) <- pure (n.instr, n.src) | _ => pure Nothing
+      Just (combine, more) <- previous ns | Nothing => pure Nothing
+      let True = combine.nodeId == result && x /= y &&
+                 (combine.src == [x,y] || combine.src == [y,x])
+            | False => pure Nothing
+      Just (call, _) <- previous more | Nothing => pure Nothing
+      let (peer, release) = if x == call.nodeId then (y, last) else (x, n)
+      Just value <- lookupNodeST arena peer | Nothing => pure Nothing
+      Just 2 <- readIdTable uses peer | _ => pure Nothing
+      let True = value.home == combine.home && isJust (classifyAccumComb value TBig)
+                 && release.src == [call.nodeId]
+      | False => pure Nothing
+      pure (Just (call, Just release))
   where
     previous : List UOpId -> ST s (Maybe (UOpNode, List UOpId))
     previous [] = pure Nothing
@@ -215,16 +199,16 @@ consumerST arena uses op top call inventory = walk empty inventory [top]
               next <- push x more
               walk (insert n.nodeId seen) fuel next
 
-armST : STFnArena s -> Basis -> STIdTable UOpId s Nat -> List UOpNode -> Nat -> RegionNode ->
+armST : STFnArena s -> STIdTable UOpId s Nat -> List UOpNode -> Nat -> RegionNode ->
         ST s (Maybe (AccumOp, AccumArm))
-armST arena basis uses inventory arity r = do
+armST arena uses inventory arity r = do
   Just t <- lookupNodeST arena r.term | Nothing => pure Nothing
   (InstReturn, [u]) <- pure (t.instr, t.src) | _ => pure Nothing
   Just top <- lookupNodeST arena u | Nothing => pure Nothing
   Just 1 <- readIdTable uses u | _ => pure Nothing
   let True = top.home == r.rgnId | False => pure Nothing
   let Just op = classifyAccumComb top arena.retTy | Nothing => pure Nothing
-  Just (call, release) <- suffixST arena uses basis op u r.stmts | Nothing => pure Nothing
+  Just (call, release) <- suffixST arena uses op u r.stmts | Nothing => pure Nothing
   let InstCall fn = call.instr | _ => pure Nothing
   count <- readIdTable uses call.nodeId
   let True = fn == arena.fnId && call.home == r.rgnId && call.ty == arena.retTy &&
@@ -233,41 +217,23 @@ armST arena basis uses inventory arity r = do
   Just (parent, edge) <- consumerST arena uses op top call.nodeId inventory | Nothing => pure Nothing
   pure (Just (op, MkAccumArm r.term call parent edge u release))
 
-selectArmsST : STFnArena s -> Basis -> STIdTable UOpId s Nat -> STSet RegionId s -> List UOpNode -> Nat ->
+selectArmsST : STFnArena s -> STIdTable UOpId s Nat -> STSet RegionId s -> List UOpNode -> Nat ->
                List RegionNode -> ST s (Maybe (AccumOp, List AccumArm))
-selectArmsST arena basis uses returns inventory arity = go Nothing
+selectArmsST arena uses returns inventory arity = go Nothing
   where
-    -- An observed exit may return the state unchanged only at its
-    -- literal base. All other returns must pass the recurrence check.
-    unchanged : RegionNode -> ST s Bool
-    unchanged r = case basis of
-      CountedResult => pure True
-      ObservedBase seed => do
-        Just t <- lookupNodeST arena r.term | Nothing => pure False
-        case t.instr of
-          InstSwitch _ _ => pure True
-          InstTailCall fn => pure (fn == arena.fnId && length t.src == arity)
-          InstReturn => do
-            [v] <- pure t.src | _ => pure False
-            Just n <- lookupNodeST arena v | Nothing => pure False
-            pure (n.instr == InstConst seed)
-          _ => pure False
-
     go : Maybe (AccumOp, List AccumArm) -> List RegionNode -> ST s (Maybe (AccumOp, List AccumArm))
     go plan [] = pure plan
     go plan (r :: rs) = do
       True <- testBitST returns r.rgnId | False => go plan rs
-      Just (op, arm) <- armST arena basis uses inventory arity r
-        | Nothing => do True <- unchanged r | False => pure Nothing
-                        go plan rs
+      Just (op, arm) <- armST arena uses inventory arity r
+        | Nothing => go plan rs
       case plan of
         Nothing => go (Just (op, [arm])) rs
         Just (prior, arms) =>
           ifST (op == prior) (go (Just (prior, arm :: arms)) rs) (pure Nothing)
 
-finishAccumST : Basis -> STFnArena s -> AccumOp -> UOpId -> RegionId -> UOpId -> Bool -> ST s UOpId
-finishAccumST (ObservedBase _) _ _ state _ _ _ = pure state
-finishAccumST CountedResult arena op state rid val fromCall = do
+finishAccumST : STFnArena s -> AccumOp -> UOpId -> RegionId -> UOpId -> Bool -> ST s UOpId
+finishAccumST arena op state rid val fromCall = do
   nid <- allotST arena.nextNode
   finalId <- appendCheckedNodeST arena (accumNode op nid rid state val)
   whenST (isBigAccum op) $ do
@@ -290,17 +256,16 @@ openAccumArenaST fg = do
   returns <- computeFnRetRgnsST arena.rgnMap fg.regions rCap
   pure (Just (arena, body, nCap, rCap, uses, returns))
 
-lowerAccumInFnST : Basis -> FnGraph -> ST s (Maybe (AccumOp, FnGraph))
-lowerAccumInFnST basis fg = do
+lowerAccumInFnST : FnGraph -> ST s (Maybe (AccumOp, FnGraph))
+lowerAccumInFnST fg = do
   let True = case fg.retTy of TInt _ _ => True; TBig => True; _ => False
       | False => pure Nothing
   let True = anyList (\n => n.instr == InstCall fg.fnId) fg.nodes | False => pure Nothing
   let False = hasLoopBlockingOps fg | True => pure Nothing
   Just (arena, body, nCap, rCap, uses, returns) <- openAccumArenaST fg | Nothing => pure Nothing
-  Just (op, arms) <- selectArmsST arena basis uses returns fg.nodes (length body.args) fg.regions
+  Just (op, arms) <- selectArmsST arena uses returns fg.nodes (length body.args) fg.regions
     | Nothing => pure Nothing
-  let initial = case basis of CountedResult => accumIdentityConst op; ObservedBase seed => seed
-  lp <- wrapFnBodyInStateLoopST arena body (IdentityValue initial
+  lp <- wrapFnBodyInStateLoopST arena body (IdentityValue (accumIdentityConst op)
           (if isBigAccum op then Owned else Borrow))
   changed <- newSTBitSet rCap
   removed <- newSTBitSet nCap
@@ -312,36 +277,10 @@ lowerAccumInFnST basis fg = do
     rewriteTermToJumpST arena arm.term arm.result arm.call.src lp.loopR
     setBitST changed arm.call.home
     setBitST removed arm.call.nodeId)
-  let crashDrops = case basis of
-        CountedResult => if isBigAccum op then [lp.loopStateId] else []
-        ObservedBase _ => []
-  rewriteStateLoopExitsST arena returns lp (testBitST changed) crashDrops (finishAccumST basis arena op lp.loopStateId)
+  let crashDrops = if isBigAccum op then [lp.loopStateId] else []
+  rewriteStateLoopExitsST arena returns lp (testBitST changed) crashDrops (finishAccumST arena op lp.loopStateId)
   result <- compactFnArenaST arena removed
   pure (Just (op, result))
-
-export
-isClosedLoop : FnGraph -> Bool
-isClosedLoop g =
-  anyList (\r => r.kind == RgnLoop) g.regions &&
-  not (anyList (\n => elem n.op [OpFrameOp, OpCall, OpTailCall, OpExtCall, OpCon, OpReuse, OpAlloc, OpHole, OpDup, OpDrop]) g.nodes)
-
-public export
-record FoldLowering (0 source : FnGraph) where
-  constructor LoweredFold
-  loop : FnGraph
-  0 preservesABI : graphSignature loop = graphSignature source
-  0 discharged : allList (\n => maybe True (\ct => ct.callee /= source.fnId) (directCall n)) loop.nodes = True
-
-export
-closeFold : AccumOp -> ConstVal -> (g : FnGraph) -> Maybe (FoldLowering g)
-closeFold wanted seed g = do
-  _ <- guard (constTy seed == g.retTy && allList (\r => elem r.kind [RgnFnBody, RgnSwitchArm]) g.regions)
-  (op, result) <- runST (\s => lowerAccumInFnST {s} (ObservedBase seed) g)
-  _ <- guard (wanted == op)
-  Yes abi <- pure (sameSignatureDec result g) | No _ => Nothing
-  IsTrue done <- pure (decideBool (allList (\n => maybe True (\ct => ct.callee /= g.fnId) (directCall n)) result.nodes))
-    | IsFalse _ => Nothing
-  pure (LoweredFold result abi done)
 
 -- Progress analysis: prove which recursive calls return and which reads can move across them.
 
@@ -353,30 +292,11 @@ immutableValuesST m = do
   pure (ranks id good)
 
 safeBuiltin : BuiltinSym -> Bool
-safeBuiltin SymBigAdd         = True
-safeBuiltin SymBigSub         = True
-safeBuiltin SymBigMul         = True
-safeBuiltin SymBigNeg         = True
-safeBuiltin SymBigAnd         = True
-safeBuiltin SymBigOr          = True
-safeBuiltin SymBigXor         = True
 safeBuiltin SymBigCmp         = True
-safeBuiltin SymBigPred        = True
-safeBuiltin SymNatFromBig     = True
-safeBuiltin SymBigFromIntS    = True
-safeBuiltin SymBigFromIntU    = True
-safeBuiltin SymBigToInt       = True
-safeBuiltin SymBigToDouble    = True
-safeBuiltin SymBigFromStr     = True
-safeBuiltin SymSmallWord      = True
 safeBuiltin SymStrLength      = True
 safeBuiltin SymStrBytesLength = True
 safeBuiltin SymStrScalarBytes = True
-safeBuiltin SymStrCmp         = True
 safeBuiltin SymStrConcat      = True
-safeBuiltin SymStrReverse     = True
-safeBuiltin SymStrToInt       = True
-safeBuiltin SymStrToDouble    = True
 safeBuiltin _                 = False
 
 data Mobility = StableRead | ReadsState | LocalCredits
@@ -408,6 +328,7 @@ localRead n = case n.instr of
       MemWrite => Nothing
       MemRead => Just (if safeBuiltin bs then StableRead else ReadsState)
       _ => Just StableRead
+  InstExtCall (RustCall nm) => if isPureReadRuntime nm then Just StableRead else Nothing
   _ => Nothing
 
 -- Track one column through an entire call component. Removing strict field steps
@@ -480,11 +401,11 @@ computeMotionST mod cg = do
         && anyList (\n => n.instr == InstCall f.fnId) f.nodes) mod.fns
   let False = null seeds | True => pure NoFolds
   bodies <- indexFnsST mod
-  Right needed <- visitOnceCheckedST mod.nextFn (filter (\fn => fn.ordinal < mod.nextFn.size) seeds) (\fn => do
+  Right needed <- visitOnceCheckedST mod.nextFn (filter (\fn => fn.raw < mod.nextFn.limit) seeds) (\fn => do
     Just f <- lookupST bodies fn | Nothing => pure []
     ns <- newSTVec 4
     forEachST f.nodes (\nd => whenJustST (directCall nd) (\ct =>
-      whenST (ct.callee.ordinal < mod.nextFn.size) (ignore (pushSTVec ns ct.callee))))
+      whenST (ct.callee.raw < mod.nextFn.limit) (ignore (pushSTVec ns ct.callee))))
     toListSTVec ns)
     | Left _ => pure NoFolds
   facts <- newSTIdTable mod.nextFn Unproven
@@ -894,7 +815,7 @@ runTailPassWithNotes cfg layouts mod1 = runST (\s => do
               emit ({ trmcLoopsLowered $= S }) g
             Nothing => do
               False <- pure inMulti | True => pure Nothing
-              Nothing <- ifST hasDirectSelf (lowerAccumInFnST CountedResult f) (pure Nothing)
+              Nothing <- ifST hasDirectSelf (lowerAccumInFnST f) (pure Nothing)
                 | Just (_, g) => emit ({ accumLoopsLowered $= S }) g
               Nothing <- ifST hasDirectSelf (lowerBoolAccumInFnST layouts motion f) (pure Nothing)
                 | Just g => emit ({ accumLoopsLowered $= S }) g

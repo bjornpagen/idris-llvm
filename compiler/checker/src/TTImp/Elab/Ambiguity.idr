@@ -36,13 +36,11 @@ expandAmbigName (InLHS _) nest env orig args (IBindVar fc n) exp
             else pure $ orig
 expandAmbigName {vars} mode nest env orig args (IVar fc x) exp
    = case lookup x (names nest) of
-          Just _ => do log "elab.ambiguous" 20 $ "Nested " ++ show x
-                       pure orig
+          Just _ => do pure orig
           Nothing => case x `elem` vars of
                   True =>
                     if isNil args || notLHS mode
-                       then do log "elab.ambiguous" 20 $ "Defined in env " ++ show x
-                               pure $ orig
+                       then do pure $ orig
                        else pure $ IMustUnify fc VarApplied orig
                   False =>
                      do defs <- get Ctxt
@@ -52,7 +50,6 @@ expandAmbigName {vars} mode nest env orig args (IVar fc x) exp
                         let primApp = isPrimName prims !(getFullName x)
                         case lookupUN (userNameRoot x) (unambiguousNames est) of
                           Just xr => do
-                            log "elab.ambiguous" 50 $ "unambiguous: " ++ show (fst xr)
                             pure $ mkAlt primApp est xr
                           Nothing => do
                             ns <- lookupCtxtName x (gamma defs)
@@ -60,12 +57,9 @@ expandAmbigName {vars} mode nest env orig args (IVar fc x) exp
                             case ns' of
                                [] => pure orig
                                [nalt] =>
-                                     do log "elab.ambiguous" 40 $ "Only one " ++ show (fst nalt)
-                                        pure $ mkAlt primApp est nalt
+                                     do pure $ mkAlt primApp est nalt
                                nalts =>
-                                     do log "elab.ambiguous" 10 $
-                                          "Ambiguous: " ++ joinBy ", " (map (show . fst) nalts)
-                                        pure $ IAlternative fc
+                                     do pure $ IAlternative fc
                                                       (uniqType x args primNs)
                                                       (map (mkAlt primApp est) nalts)
   where
@@ -306,7 +300,6 @@ withDefault fc env False readings def = exactlyOne fc env readings
 withDefault fc env True readings def
     = recover [dl, e] (exactlyOne' False fc env readings) $ \err =>
           do whenJust (refusal err) throw
-             log "elab.ambiguous" 5 "All failed, running default"
              def
 
 -- The elaborators of an ambiguous application, with a default and without,
@@ -364,8 +357,6 @@ checkAlternativeDelayed rig elabinfo nest env fc uniq alts solvemode delayed exp
                  after <- solvedCount <$> get UST
                  when (after /= before) $
                    solveConstraints solvemode Normal
-                 log "elab.ambiguous" 10 $ show (getName t) ++ " success"
-                 logTermNF "elab.ambiguous" 10 "Result" env (fst res)
                  pure res)) alts')
 
 -- The expected type, or an unknown for it where there is none.

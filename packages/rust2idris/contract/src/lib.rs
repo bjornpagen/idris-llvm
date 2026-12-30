@@ -13,8 +13,9 @@ pub mod ir;
 pub mod manifest;
 pub mod native;
 pub mod refusal;
+pub mod runtime_catalog;
 
-pub const CONTRACT_SCHEMA_VERSION: u32 = 13;
+pub const CONTRACT_SCHEMA_VERSION: u32 = 14;
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const PINNED_RUSTC_CHANNEL: &str = "nightly-2026-10-09";
 pub const PINNED_RUSTC_COMMIT: &str = include_str!("../../rustc-commit").trim_ascii();
@@ -25,10 +26,16 @@ pub use extract_wire::{
     WrapperVerifyReport,
 };
 pub use ir::{
-    AbiScalar, BorrowOrigin, ContractReceipt, ErrorShape, FrameObservation, FutureOutput,
-    HandleFamily, HostKind, NativeDescriptor, NativeOperand, NativeResult, NativeScalar,
-    ParamContract, ReturnContract, ScalarTy, SealedContract, TargetProfile, VerifiedOperation,
-    sha256_bytes, sha256_str,
+    AbiScalar, BorrowOrigin, ContractReceipt, Effects, ErrorShape, FrameObservation, FutureOutput,
+    HandleFamily, HostKind, MemEffect, NativeDescriptor, NativeOperand, NativeResult, NativeScalar,
+    OwnershipMode, ParamContract, ReturnContract, ScalarTy, SealedContract, TargetProfile,
+    VerifiedOperation, is_wasm64_target, sha256_bytes, sha256_str,
 };
-pub use manifest::{GenericArgSpec, ImportSpec, Manifest, ResultAnnotation};
+pub use manifest::{
+    DirectImportSpec, GenericArgSpec, ImportSpec, Manifest, ResultAnnotation,
+};
+pub use native::{
+    PackageKind, R2I_MAGIC, R2I_VERSION, R2iPackage, decode_imports, encode_imports,
+    is_valid_artifact_basename, target_matches,
+};
 pub use refusal::{Refusal, RefusalReason};

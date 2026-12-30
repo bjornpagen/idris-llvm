@@ -83,7 +83,6 @@ totRefs (n :: ns)
          case terminates d of
               IsTerminating => pure rest
               Unchecked => do
-                logC "totality" 20 $ do pure $ "Totality unchecked for " ++ show !(toFullNames n)
                 pure rest
               _ => case rest of
                           NotTerminating (BadCall ns)

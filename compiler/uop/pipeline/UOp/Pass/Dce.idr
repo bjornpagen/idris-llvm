@@ -11,7 +11,7 @@ import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Graph
-import UOp.Pass.Rewrite.Pure
+import UOp.Pass.Rewrite.Rules
 import UOp.Pass.STTables
 import UOp.Props
 import UOp.Types
@@ -44,12 +44,11 @@ samePermission (Snapshot a) (Snapshot b) fn = case (factAt a fn, factAt b fn) of
 
 public export isMustKeepStmt : CallPermissions q -> Instruction -> Bool
 isMustKeepStmt permit (InstCall fn) = not (canDiscard permit fn)
+isMustKeepStmt _ (InstExtCall (RustCall nm)) = not (isPureSealedRuntime nm)
 isMustKeepStmt _ ins = instrMustKeep ins
 
 public export isMustKeepNode : CallPermissions q -> UOpNode -> Bool
-isMustKeepNode permit nd = case nd.instr of
-  InstCall fn => not (canDiscard permit fn)
-  _ => nodeMustKeep nd
+isMustKeepNode permit nd = isMustKeepStmt permit nd.instr
 
 noLinArg : FnGraph -> Bool
 noLinArg fg = allList (allList (\a => classifyCapture (a.argTy, a.argMode) /= LinearCap) . (.args)) fg.regions
@@ -70,10 +69,8 @@ export callPermissions : UIRModule -> CallPermissions Discard
 callPermissions m = DiscardOnly (factsFrom False m.nextFn (map (\f => (f.fnId, canDiscardFn (acyclicTransfers f) f)) m.fns))
 
 export isPureAllocatingBuiltin : BuiltinSym -> Bool
-isPureAllocatingBuiltin b = elem b
-  [ SymBigAdd, SymBigSub, SymBigMul, SymBigNeg, SymBigAnd, SymBigOr, SymBigXor
-  , SymBigShl, SymBigShr, SymBigPred, SymNatFromBig, SymBigFromIntS, SymBigFromIntU
-  , SymBigFromDouble, SymBigFromStr, SymStrConcat, SymStrTail, SymStrReverse, SymStrSubstr, SymStrDropBytes ]
+isPureAllocatingBuiltin SymStrConcat = True
+isPureAllocatingBuiltin _            = False
 
 mutual
   shareableResult : Ty -> Bool
@@ -101,6 +98,7 @@ rewritePermissions m = runST (\s => do
           InstAlu op => pure (not (aluRequiresNonZero op))
           InstCast _ => pure (nodeDroppable nd)
           InstExtCall (BuiltinCall bs) => pure (isPureExtNode nd || isPureAllocatingBuiltin bs)
+          InstExtCall (RustCall nm) => pure (isPureSealedRuntime nm)
           InstCall c => testBitST pures c; InstTailCall c => testBitST pures c
           _ => pure False) fg.nodes
         whenST (ok && acyclicTransfers fg) (setBitST pures fn))

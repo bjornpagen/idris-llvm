@@ -13,6 +13,10 @@ unsafe extern "C" {
     fn idris_rt_reactor_timer(delay: u64, deadline: *mut u64) -> i32;
 }
 
+fn poll_status(code: i32) -> Poll<Result<(), i32>> {
+    match code { 0 => Poll::Pending, 1 => Poll::Ready(Ok(())), e => Poll::Ready(Err(-e)) }
+}
+
 pub struct Socket(i32);
 
 impl Socket {
@@ -21,15 +25,9 @@ impl Socket {
         let mut socket = Self(-1);
         let mut interest = Interest { fd: -1, way: Direction::Write, key: 0 };
         poll_fn(|_| {
-            let code = unsafe {
-                idris_rt_reactor_connect(path.as_ptr(), path.len(), &mut socket.0, &mut interest.key)
-            };
+            let code = unsafe { idris_rt_reactor_connect(path.as_ptr(), path.len(), &mut socket.0, &mut interest.key) };
             interest.fd = socket.0;
-            match code {
-                0 => Poll::Pending,
-                1 => Poll::Ready(Ok(())),
-                error => Poll::Ready(Err(-error)),
-            }
+            poll_status(code)
         }).await?;
         Ok(socket)
     }
@@ -37,17 +35,13 @@ impl Socket {
     #[inline]
     pub unsafe fn from_fd(fd: i32) -> Result<Self, i32> {
         let socket = Self(fd);
-        match unsafe { idris_rt_reactor_adopt(fd) } {
-            0 => Ok(socket),
-            error => Err(error),
-        }
+        match unsafe { idris_rt_reactor_adopt(fd) } { 0 => Ok(socket), e => Err(e) }
     }
 
     #[inline]
     pub async fn recv(&mut self, data: &mut [u8]) -> Result<usize, i32> {
         self.transfer(Direction::Read, data.as_mut_ptr(), data.len()).await
     }
-
     #[inline]
     pub async fn send(&mut self, data: &[u8]) -> Result<usize, i32> {
         self.transfer(Direction::Write, data.as_ptr().cast_mut(), data.len()).await
@@ -64,28 +58,13 @@ impl Socket {
     }
 }
 
-impl Drop for Socket {
-    #[inline]
-    fn drop(&mut self) {
-        if self.0 >= 0 { unsafe { idris_rt_reactor_close(self.0) } }
-    }
-}
+impl Drop for Socket { #[inline] fn drop(&mut self) { if self.0 >= 0 { unsafe { idris_rt_reactor_close(self.0) } } } }
 
 struct Interest { fd: i32, way: Direction, key: u64 }
-
-impl Drop for Interest {
-    #[inline]
-    fn drop(&mut self) {
-        if self.key != 0 { unsafe { idris_rt_reactor_disarm(self.fd, self.way, self.key) }; }
-    }
-}
+impl Drop for Interest { #[inline] fn drop(&mut self) { if self.key != 0 { unsafe { idris_rt_reactor_disarm(self.fd, self.way, self.key) }; } } }
 
 #[inline]
 pub fn sleep_ns(delay: u64) -> impl Future<Output = Result<(), i32>> {
     let mut deadline = 0;
-    poll_fn(move |_| match unsafe { idris_rt_reactor_timer(delay, &mut deadline) } {
-        0 => Poll::Pending,
-        1 => Poll::Ready(Ok(())),
-        error => Poll::Ready(Err(-error)),
-    })
+    poll_fn(move |_| poll_status(unsafe { idris_rt_reactor_timer(delay, &mut deadline) }))
 }

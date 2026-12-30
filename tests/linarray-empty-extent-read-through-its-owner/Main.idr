@@ -1,3 +1,5 @@
+-- stdin: 3\n
+-- expect-stdout: none\nt3\n\n
 module Main
 
 -- A record owning a linear array of no element, the array's extent read

@@ -1,0 +1,8 @@
+name	stdin	stdout
+eight	>EIGHT\nACGTTGCA\n	>EIGHT\nTGCAACGT\nccaatagtccaa\ntagtccaatagt\nccaatagtccaa\ntagtccaatagt\n
+empty-records	>A\n>B\n\n>C	>A\n>B\n>C\nccaatagtccaa\ntagtccaatagt\nccaatagtccaa\ntagtccaatagt\n
+given	>ONE first record\nGGCCGGGCGCGGTGGCTCACGCCTGTAATC\nCCAGCACTTTGG\n>TWO second record, lower case\nacgtacgtacgtacgtacgtac\ngt\n>THREE empty record\n	>ONE first record\nCCAAAGTG\nCTGGGATT\nACAGGCGT\nGAGCCACC\nGCGCCCGG\nCC\n>TWO second record, lower case\nACGTACGT\nACGTACGT\nACGTACGT\n>THREE empty record\nccaatagtccaa\ntagtccaatagt\nccaatagtccaa\ntagtccaatagt\n
+no-input		ccaatagtccaa\ntagtccaatagt\nccaatagtccaa\ntagtccaatagt\n
+no-record	ACGT\nno header here\n	ccaatagtccaa\ntagtccaatagt\nccaatagtccaa\ntagtccaatagt\n
+other-letters	>MIXED case\nnNxXuU*-\nacgtACGT\n	>MIXED case\nACGTACGT\n-*UUXXNN\nccaatagtccaa\ntagtccaatagt\nccaatagtccaa\ntagtccaatagt\n
+sixteen-and-one	>SEVENTEEN\nAAAACCCCGGGGTTTT\nN\n	>SEVENTEEN\nNAAAACCC\nCGGGGTTT\nT\nccaatagtccaa\ntagtccaatagt\nccaatagtccaa\ntagtccaatagt\n

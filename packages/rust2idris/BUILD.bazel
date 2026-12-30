@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+load("//bazel:runtime.bzl", "idris_rust2idris_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "rust-toolchain.toml",
+    "rustc-commit",
+    "Cargo.toml",
+    "Cargo.lock",
+])
+
+idris_rust2idris_binary(
+    name = "rust2idris",
+    cargo_toml = "Cargo.toml",
+    cargo_lock = "Cargo.lock",
+    srcs = glob(
+        [
+            "cargo/**/*.rs",
+            "cargo/Cargo.toml",
+            "cli/**/*.rs",
+            "cli/Cargo.toml",
+            "contract/**/*.rs",
+            "contract/Cargo.toml",
+            "hosts/**/*.rs",
+            "hosts/**/Cargo.toml",
+            "idris/**/*.rs",
+            "idris/Cargo.toml",
+            "rust/**/*.rs",
+            "rust/Cargo.toml",
+        ],
+        exclude = ["**/target/**"],
+    ),
+)

@@ -1294,12 +1294,12 @@ mutual
              (do -- run the desugarer
                  ds <- traverse (desugarDecl ps) ds
                  pure (Right (concat ds)))
-             (\err => Left <$> wrongFailure "desugar.failing" d.fc mmsg (err ::: []))
+             (\err => Left <$> wrongFailure d.fc mmsg (err ::: []))
            result <- given tried
            -- either fail or return the block that should fail during the elab phase
            case the (Either (Maybe Error) (List ImpDecl)) result of
-             Right ds => [IFail d.fc mmsg ds] <$ log "desugar.failing" 20 "Success"
-             Left Nothing => [] <$ log "desugar.failing" 20 "Correctly failed"
+             Right ds => pure [IFail d.fc mmsg ds]
+             Left Nothing => pure []
              Left (Just err) => throw err
   desugarDecl ps (MkFCVal _ $ PMutual ds)
       = do let (tys, defs) = splitMutual ds

@@ -1,3 +1,6 @@
+-- case: 0	0	True\nFalse\nTrue\nFalse\nTrue\nFalse\nFalse\nFalse\nTrue\nFalse\nTrue\nFalse\n
+-- case: 1	1	True\nFalse\nTrue\nFalse\nTrue\nFalse\nFalse\nFalse\nTrue\nFalse\nTrue\nFalse\n
+-- case: 50000	50000	True\nFalse\nTrue\nFalse\nTrue\nFalse\nFalse\nFalse\nTrue\nFalse\nTrue\nFalse\n
 -- Valid parentheses (LeetCode 20): a linear stack of the open brackets
 -- seen, read off a linear list of characters; a close bracket pops its
 -- match. Neither list's cells are shared, so pushing and popping move them.

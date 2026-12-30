@@ -1,3 +1,6 @@
+-- case: 0	0\n	[0, 1, 2, 3]\n
+-- case: 1	1\n	[1, 2, 3, 4]\n
+-- case: 10000000	10000000\n	[10000000, 10000001, 10000002, 10000003]\n
 module Main
 
 -- Two functions that call each other in tail position, one returning an

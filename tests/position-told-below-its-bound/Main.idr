@@ -1,3 +1,5 @@
+-- stdin: 42\n3\n97\n250\n
+-- expect-stdout: 45\n47\n
 module Main
 
 -- A position among 100, a `Fin 100`, is one word, and its type states that

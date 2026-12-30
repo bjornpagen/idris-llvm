@@ -1,3 +1,4 @@
+-- expect-stdout: 48\n
 module Main
 
 -- Doublings of a variable, `2 * (2 * ... n)` over 99, 100, 200 and 400

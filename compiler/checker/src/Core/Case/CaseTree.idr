@@ -342,29 +342,12 @@ elemAt _ [] = Nothing
 elemAt Z (x :: _) = Just x
 elemAt (S k) (_ :: xs) = elemAt k xs
 
-0 justEq : {0 a, b : x} -> Prelude.Just a = Prelude.Just b -> a = b
-justEq Refl = Refl
-
-0 consHead : {0 x, y : a} -> {0 xs, ys : List a} -> x :: xs = y :: ys -> x = y
-consHead Refl = Refl
-
-0 consTail : {0 x, y : a} -> {0 xs, ys : List a} -> x :: xs = y :: ys -> xs = ys
-consTail Refl = Refl
-
 public export
 data AltChild : {0 t : Scoped} -> {0 vs : Scope} -> CaseAlt' t vs -> (0 child : Scope) -> CaseTree' t child -> Type where
   ConChild     : AltChild (ConCase cn tag cargs sc) (Scope.addInner vs cargs) sc
   ConstChild   : AltChild (ConstCase c sc) vs sc
   DelayChild   : AltChild (DelayCase tyNm argNm sc) (Scope.addInner vs [tyNm, argNm]) sc
   DefaultChild : AltChild (DefaultCase sc) vs sc
-
-0 altChildEq : {0 t : Scoped} -> {0 vs, c1, c2 : Scope} -> {0 alt : CaseAlt' t vs} ->
-               {0 s1 : CaseTree' t c1} -> {0 s2 : CaseTree' t c2} ->
-               AltChild alt c1 s1 -> AltChild alt c2 s2 -> (c1 = c2, s1 = s2)
-altChildEq ConChild     ConChild     = (Refl, Refl)
-altChildEq ConstChild   ConstChild   = (Refl, Refl)
-altChildEq DelayChild   DelayChild   = (Refl, Refl)
-altChildEq DefaultChild DefaultChild = (Refl, Refl)
 
 public export
 data TreeOccurrence : (0 root, leaf : Scope) -> (0 tree : CaseTree' t root) -> (0 sub : CaseTree' t leaf) -> Type where
@@ -375,32 +358,6 @@ data TreeOccurrence : (0 root, leaf : Scope) -> (0 tree : CaseTree' t root) -> (
              (0 child : AltChild alt next sc) ->
              TreeOccurrence next leaf sc sub ->
              TreeOccurrence vs leaf (Case idx p ty alts) sub
-
-export
-treeOccPath : TreeOccurrence root leaf tree sub -> List Nat
-treeOccPath HereTree = []
-treeOccPath (InAlt i _ _ rest) = i :: treeOccPath rest
-
-public export
-data SameTreeOcc : TreeOccurrence root l1 tree s1 -> TreeOccurrence root l2 tree s2 -> Type where
-  IsSameTreeOcc : {0 leaf : Scope} -> {0 sub : CaseTree' t leaf} ->
-                  {0 o1, o2 : TreeOccurrence root leaf tree sub} ->
-                  SameTreeOcc o1 o2
-
-export
-0 treeOccDeterminesSub : (0 o1 : TreeOccurrence root l1 tree s1) ->
-                         (0 o2 : TreeOccurrence root l2 tree s2) ->
-                         (0 _ : treeOccPath o1 = treeOccPath o2) ->
-                         SameTreeOcc o1 o2
-treeOccDeterminesSub HereTree HereTree _ = IsSameTreeOcc
-treeOccDeterminesSub (InAlt i1 a1 c1 r1) (InAlt i2 a2 c2 r2) eq =
-  case consHead eq of
-    Refl => case justEq (trans (sym a1) a2) of
-      Refl => case altChildEq c1 c2 of
-        (Refl, Refl) => case treeOccDeterminesSub r1 r2 (consTail eq) of
-          IsSameTreeOcc => IsSameTreeOcc
-treeOccDeterminesSub HereTree (InAlt {}) Refl impossible
-treeOccDeterminesSub (InAlt {}) HereTree Refl impossible
 
 public export
 data TermStep
@@ -463,20 +420,6 @@ data StepChild : TermStep -> {0 vs : Scope} -> Term vs -> (0 next : Scope) -> Te
   ChildForce    : StepChild StepForce (TForce loc r tm) vs tm
   ChildAsPat    : StepChild StepAsPat (As loc side as pat) vs pat
 
-0 stepChildEq : {0 st : TermStep} -> {0 vs, n1, n2 : Scope} -> {0 tm : Term vs} ->
-                {0 c1 : Term n1} -> {0 c2 : Term n2} ->
-                StepChild st tm n1 c1 -> StepChild st tm n2 c2 -> (n1 = n2, c1 = c2)
-stepChildEq ChildAppFn    ChildAppFn    = (Refl, Refl)
-stepChildEq ChildAppArg   ChildAppArg   = (Refl, Refl)
-stepChildEq ChildBindTy   ChildBindTy   = (Refl, Refl)
-stepChildEq ChildBindVal  ChildBindVal  = (Refl, Refl)
-stepChildEq ChildBindPVal ChildBindPVal = (Refl, Refl)
-stepChildEq ChildBindSc   ChildBindSc   = (Refl, Refl)
-stepChildEq ChildDelayTy  ChildDelayTy  = (Refl, Refl)
-stepChildEq ChildDelayTm  ChildDelayTm  = (Refl, Refl)
-stepChildEq ChildForce    ChildForce    = (Refl, Refl)
-stepChildEq ChildAsPat    ChildAsPat    = (Refl, Refl)
-
 public export
 data TermOccurrence : (0 outer, inner : Scope) -> (0 root : Term outer) -> (0 sub : Term inner) -> Type where
   HereTerm : TermOccurrence vs vs tm tm
@@ -485,28 +428,3 @@ data TermOccurrence : (0 outer, inner : Scope) -> (0 root : Term outer) -> (0 su
              (0 edge : StepChild step tm next child) ->
              TermOccurrence next inner child sub ->
              TermOccurrence vs inner tm sub
-
-export
-termOccPath : TermOccurrence outer inner root sub -> List TermStep
-termOccPath HereTerm = []
-termOccPath (InStep s _ r) = s :: termOccPath r
-
-public export
-data SameTermOcc : TermOccurrence outer i1 root s1 -> TermOccurrence outer i2 root s2 -> Type where
-  IsSameTermOcc : {0 inner : Scope} -> {0 sub : Term inner} ->
-                  {0 o1, o2 : TermOccurrence outer inner root sub} ->
-                  SameTermOcc o1 o2
-
-export
-0 termOccDeterminesSub : (0 o1 : TermOccurrence outer i1 root s1) ->
-                         (0 o2 : TermOccurrence outer i2 root s2) ->
-                         (0 _ : termOccPath o1 = termOccPath o2) ->
-                         SameTermOcc o1 o2
-termOccDeterminesSub HereTerm HereTerm _ = IsSameTermOcc
-termOccDeterminesSub (InStep s1 e1 r1) (InStep s2 e2 r2) eq =
-  case consHead eq of
-    Refl => case stepChildEq e1 e2 of
-      (Refl, Refl) => case termOccDeterminesSub r1 r2 (consTail eq) of
-        IsSameTermOcc => IsSameTermOcc
-termOccDeterminesSub HereTerm (InStep {}) Refl impossible
-termOccDeterminesSub (InStep {}) HereTerm Refl impossible

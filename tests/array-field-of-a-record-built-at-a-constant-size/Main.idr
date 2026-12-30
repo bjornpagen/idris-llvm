@@ -1,3 +1,5 @@
+-- stdin: 1\n
+-- expect-stdout: p1:\nq1:10,11,12,13,14,15\n
 module Main
 
 -- A record whose array field is built by a function of its size, called at

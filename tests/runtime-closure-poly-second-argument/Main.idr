@@ -1,3 +1,5 @@
+-- case: empty	\n	([3], [""])\n([4, 4], ["", ""])\n
+-- case: word	ab\n	([3], ["ab"])\n([4, 4], ["ab", "ab"])\n
 module Main
 
 -- A closure held in a field takes a polymorphic function after its first

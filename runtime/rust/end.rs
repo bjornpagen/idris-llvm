@@ -21,8 +21,7 @@ fn write(bytes: &[u8]) {
 }
 
 fn number(d: Decimal) {
-    let mut buf = [0; 20];
-    let n = d.len;
+    let (mut buf, n) = ([0; 20], d.len);
     unsafe { d.write(buf.as_mut_ptr()); }
     write(&buf[..n]);
 }
@@ -33,13 +32,12 @@ fn owns_output() -> bool {
 }
 
 fn flush() {
-    if !owns_output() { return; }
-    unsafe { let _ = io::write_pending(); io::release_handles(); }
+    if owns_output() { unsafe { let _ = io::write_pending(); io::release_handles(); } }
 }
 
 fn fatal() { write(unsafe { NAME }); write(b": fatal: "); }
-
 fn status(code: i32) -> ! { write(b"\n"); unsafe { libc::_exit(code) } }
+fn abort() -> ! { write(b"\n"); platform::raise_signal(libc::SIGABRT) }
 
 pub(crate) fn exit(code: u8) -> ! { flush(); unsafe { libc::_exit(code as i32) } }
 
@@ -81,7 +79,7 @@ fn internal(message: &[u8]) {
     write(message);
 }
 
-fn abort() -> ! { write(b"\n"); platform::raise_signal(libc::SIGABRT) }
+fn fail_internal(prefix: &[u8], detail: &[u8]) -> ! { internal(prefix); write(detail); abort() }
 
 pub(crate) fn stack_exhausted() -> ! {
     let _ = unsafe { io::write_pending() };
@@ -91,32 +89,13 @@ pub(crate) fn stack_exhausted() -> ! {
 }
 
 #[cfg(idris_rt_checked)]
-pub(crate) fn cells_leaked(n: u64) -> ! {
-    internal(b"cells live at the end: ");
-    number(Decimal::unsigned(n));
-    abort()
-}
-
+pub(crate) fn cells_leaked(n: u64) -> ! { internal(b"cells live at the end: "); number(Decimal::unsigned(n)); abort() }
 #[cfg(idris_rt_checked)]
-pub(crate) fn count_of_dead_cell() -> ! { internal(b"a count operation on a cell that died"); abort() }
-
+pub(crate) fn count_of_dead_cell() -> ! { fail_internal(b"a count operation on a cell that died", b"") }
 #[cfg(idris_rt_checked)]
-pub(crate) fn claimed_cell_referenced() -> ! {
-    internal(b"a cell freed by a claim of exclusivity is referenced elsewhere");
-    abort()
-}
-
-pub(crate) unsafe fn allocator_failed(message: *const c_char) -> ! {
-    internal(b"the allocator failed: ");
-    write(unsafe { CStr::from_ptr(message).to_bytes() });
-    abort()
-}
-
-pub(crate) unsafe fn library_failed(message: *const c_char) -> ! {
-    internal(b"a library check failed: ");
-    write(unsafe { CStr::from_ptr(message).to_bytes() });
-    abort()
-}
+pub(crate) fn claimed_cell_referenced() -> ! { fail_internal(b"a cell freed by a claim of exclusivity is referenced elsewhere", b"") }
+pub(crate) unsafe fn allocator_failed(message: *const c_char) -> ! { fail_internal(b"the allocator failed: ", unsafe { CStr::from_ptr(message).to_bytes() }) }
+pub(crate) unsafe fn library_failed(message: *const c_char) -> ! { fail_internal(b"a library check failed: ", unsafe { CStr::from_ptr(message).to_bytes() }) }
 
 fn cause(code: i32) {
     write(match code {
@@ -135,6 +114,8 @@ fn cause(code: i32) {
         _ => unsafe { library_failed(c"invalid crash cause".as_ptr()) },
     })
 }
+
+pub(crate) fn crash_cause(code: i32) -> ! { flush(); fatal(); cause(code); status(1) }
 
 unsafe fn site(place: *const Text) {
     flush();
@@ -155,16 +136,12 @@ unsafe extern "C" fn idris_rt_crash_operand_at(code: i32, value: i64, place: *co
     cause(code);
     write(b" ");
     number(Decimal::signed(value));
-    write(b" ");
-    if code == 10 { write(b"cannot be reported"); }
+    write(if code == 10 { b" cannot be reported" } else { b" " });
     status(1)
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_crash_message_at(message: *const Str, place: *const Text) -> ! {
-    unsafe {
-        site(place);
-        write(slice::from_raw_parts(Str::data(message), (*message).bytes));
-    }
+    unsafe { site(place); write(Str::as_bytes(message)); }
     status(1)
 }

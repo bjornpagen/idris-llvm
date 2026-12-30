@@ -1,3 +1,5 @@
+-- case: abc	abc\n	7\n
+-- case: no-input		7\n
 module Main
 
 import Prelude

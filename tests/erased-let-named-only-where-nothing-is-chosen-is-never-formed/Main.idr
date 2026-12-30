@@ -1,3 +1,5 @@
+-- stdin:
+-- expect-stdout: 3\n
 module Main
 
 -- A listing of 2^64 cells (`Listed`) bound by an erased `let` whose

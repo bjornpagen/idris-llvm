@@ -81,11 +81,10 @@ owners same lays = ofTy (foldl (\seen, si => insert si.sumId (ofSum seen si) see
 
     ofSum : SortedMap Nat (List (Maybe Nat)) -> SumLayoutInfo -> List (Maybe Nat)
     ofSum seen si = case si.repr of
-      SLNullPtrOption _ _ _ ty   => ofTy seen ty
-      SLInlineProd slots _       => concatMap (ofTy seen . snd) slots
-      SLInlineOption _ _ slots _ => concatMap (ofTy seen . snd) slots
-      SLInlineEither a _ b _ _   => if same a b then ofTy seen a else ofTy seen a ++ ofTy seen b
-      repr                       => if sumHasHeapCell repr then [Just si.sumId] else []
+      NullablePtr _ _ (PPDirect _ _ ty)              => ofTy seen ty
+      InlineUnion (UTEither True) [(_, a), (_, b)] _ => if same a b then ofTy seen a else ofTy seen a ++ ofTy seen b
+      InlineUnion _ slots _                          => concatMap (ofTy seen . snd) slots
+      repr                                           => if sumHasHeapCell repr then [Just si.sumId] else []
 
 released : List (Maybe Nat) -> List Nat
 released = sort . catMaybes
@@ -94,11 +93,11 @@ forms : LayoutTable -> List (Fin 6)
 forms lays = if null lays.sums then [0] else mapMaybe (form . (.repr)) lays.sums
   where
     form : SumRepr -> Maybe (Fin 6)
-    form (SLNullPtrOption _ _ _ _)  = Just 1
-    form (SLInlineProd _ _)         = Just 2
-    form (SLInlineOption _ _ _ _)   = Just 3
-    form (SLInlineEither a _ b _ _) = Just (if a == b then 4 else 5)
-    form _                          = Nothing
+    form (NullablePtr _ _ (PPDirect _ _ _))            = Just 1
+    form (InlineUnion UTNone _ _)                      = Just 2
+    form (InlineUnion (UTOption _ _) _ _)              = Just 3
+    form (InlineUnion (UTEither _) [(_, a), (_, b)] _) = Just (if a == b then 4 else 5)
+    form _                                             = Nothing
 
 checkOwners : (Sums, Ty) -> Either String (List (Situation (Fin 6)))
 checkOwners (sums, ty) = do

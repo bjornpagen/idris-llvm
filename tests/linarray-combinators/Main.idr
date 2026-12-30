@@ -1,3 +1,7 @@
+-- case: 1	1\n	0\n0.500000\n0\n0.000000\n0\n
+-- case: 10	10\n	285\n8.535516\n4335\n28.500000\n330\n
+-- case: 1000	1000\n	332833500\n996.257265\n499333333500\n332833.500000\n333333000\n
+-- case: 2	2\n	1\n1.250000\n3\n0.500000\n2\n
 module Main
 
 -- The generating set of typed arrays and the library code over it

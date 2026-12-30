@@ -704,14 +704,6 @@ data TreeOf : Body args -> CaseTree args -> Type where
   StoredTreeOf : TreeOf (StoredBody ts clauses) (decodedTree ts)
   FrozenTreeOf : TreeOf (FrozenBody ts clauses) (decodedRoots ts)
 
-export total
-0 treeOfUnique : {0 body : Body args} -> {0 t1, t2 : CaseTree args} ->
-                 TreeOf body t1 -> TreeOf body t2 -> t1 = t2
-treeOfUnique PendingTreeOf PendingTreeOf = Refl
-treeOfUnique LiveTreeOf LiveTreeOf = Refl
-treeOfUnique StoredTreeOf StoredTreeOf = Refl
-treeOfUnique FrozenTreeOf FrozenTreeOf = Refl
-
 ||| A pattern-matching definition's case tree, with what it was read from:
 ||| every reader of a definition's case tree reads it here. Total, so that
 ||| a total program reads it directly.
@@ -1038,14 +1030,12 @@ export
 checkedNumber : CheckedFile -> ModuleNumber
 checkedNumber (MkCheckedFile _ _ num) = num
 
-||| What the head of a module's TTC file says: its build key, totality
-||| requirement, whether the module was checked with warnings, and the key of
-||| each module it imports.
+||| What the head of a module's TTC file says: its build key, whether the
+||| module was checked with warnings, and the key of each module it imports.
 public export
 record TTCHead where
   constructor MkTTCHead
   headKey : Digest
-  headTotalReq : TotalReq
   headHadWarnings : Bool
   headDepDigests : List (ModuleIdent, Digest)
 
@@ -1238,12 +1228,6 @@ internWith ids s
 export
 intern : {auto c : Ref Ctxt Defs} -> String -> Core Ident
 intern s = internWith (!(get Ctxt)).gamma.idents s
-
-||| Import the spelling of each component. Identifier ordinals and namespace
-||| hashes belong to the context that first encountered the name.
-export
-localModuleName : {auto c : Ref Ctxt Defs} -> ModuleIdent -> Core ModuleIdent
-localModuleName m = unsafeFoldModuleIdent <$> traverse (intern . (.text)) (unsafeUnfoldModuleIdent m)
 
 ||| A user name spelled as text: `_` is no name, `.x` the field `x`.
 export
@@ -2005,24 +1989,6 @@ isPrimName (p :: ps) given
   = (dropAllNS p == dropAllNS given
       && (fst (splitNS p) `isApproximationOf` fst (splitNS given)))
     || isPrimName ps given
-
-export
-addLogLevel : {auto c : Ref Ctxt Defs} ->
-              Maybe LogLevel -> Core ()
-addLogLevel Nothing  = update Ctxt { options->session->logEnabled := False, options->session->logLevel := defaultLogLevel }
-addLogLevel (Just l) = update Ctxt { options->session->logEnabled := True, options->session->logLevel $= insertLogLevel l }
-
-export
-withLogLevel : {auto c : Ref Ctxt Defs} ->
-               LogLevel -> Core a -> Core a
-withLogLevel l comp = do
-  defs <- get Ctxt
-  let logs = logLevel (session (options defs))
-  put Ctxt ({ options->session->logLevel := insertLogLevel l logs } defs)
-  r <- comp
-  defs <- get Ctxt
-  put Ctxt ({ options->session->logLevel := logs } defs)
-  pure r
 
 export
 getSession : {auto c : Ref Ctxt Defs} ->

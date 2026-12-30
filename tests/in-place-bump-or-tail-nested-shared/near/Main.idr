@@ -1,3 +1,6 @@
+-- case: 00	00	(15, 15)\n
+-- case: 10	10	(14, 15)\n
+-- case: 11	11	(25, 15)\n
 module Main
 
 import Prelude

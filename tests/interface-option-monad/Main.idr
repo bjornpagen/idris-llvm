@@ -1,3 +1,4 @@
+-- expect-stdout: 188\nnone\n376\nnone\n0\nnone\n5\nnone\nnone\n189\nnone\n
 module Main
 
 -- A Functor/Applicative/Monad hierarchy over a user option type; `do` in

@@ -1,3 +1,4 @@
+-- expect-stdout: checked\n
 module Main
 
 -- Types that apply a function on an append's left part, `firstOf : P (xs

@@ -1,3 +1,6 @@
+-- case: three	3\n	2\n1\n
+-- case: two	2\n	1\n0\n
+-- case: zero	0\n	0\n5\n
 module Main
 
 -- One monad's bind at one key, `(>>=)` at `Subset (Fin n) P` with

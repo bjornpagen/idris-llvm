@@ -1,0 +1,9 @@
+name	stdin	stdout
+byte-00	\0	10 40\n
+byte-01	\x01	20 10\n
+byte-02	\x02	40 20\n
+byte-07	\x07	40 40\n
+byte-f9	\xf9	40 40\n
+byte-fa	\xfa	30 40\n
+byte-fb	\xfb	40 30\n
+no-input		40 40\n

@@ -29,7 +29,6 @@ checkTotalityOK n
 
          -- Once that is done, we build up errors if necessary
          let tot = totality gdef
-         log "totality" 3 $ show n ++ " must be: " ++ show treq
          -- Every function's termination verdict is decided here, once, and
          -- recorded, so the TTC holds it for every module and every check
          -- that reaches the function: a verdict is a property of the

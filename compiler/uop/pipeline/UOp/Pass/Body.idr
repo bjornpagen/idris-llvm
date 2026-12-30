@@ -60,10 +60,6 @@ export
 replaceBody : (g : FnGraph) -> BodyAction
 replaceBody = Replace
 
-export
-decEqParams : (xs, ys : List (Ty, OwnershipMode)) -> Dec (xs = ys)
-decEqParams = decEqParamList
-
 public export
 sameSignatureDec : (a, b : FnGraph) -> Dec (graphSignature a = graphSignature b)
 sameSignatureDec a b = decEqFnSig (graphSignature a) (graphSignature b)
@@ -120,18 +116,6 @@ editAddZeroBatchMeasured ph m lp requestsFor = do
         pure (Right (rev, tot))
   lp' <- checkRevision ph imports m lp rev
   Right (rev ** (lp', metrics))
-
-||| Sole shared batched add-zero editor for CPU rewrites and GPU proposals.
-||| Delegates directly to `editAddZeroBatchMeasured`.
-export
-editAddZeroBatch :
-  {0 imports : RustRegistry} ->
-  (ph : Phase) -> (m : UIRModule) -> (lp : LinkedProof ph imports m) ->
-  (requestsFor : CheckedBody ph (linkedDeclarations lp) -> List AddZeroRequest) ->
-  Either VerifyError (rev : BodyRevision m.fns ** LinkedProof ph imports (revisedModule m rev))
-editAddZeroBatch ph m lp requestsFor = do
-  (rev ** (lp', _)) <- editAddZeroBatchMeasured ph m lp requestsFor
-  Right (rev ** lp')
 
 export
 0 moduleEta : (m : UIRModule) -> MkUIRModule m.roots m.nextFn m.sums m.closures m.fns = m

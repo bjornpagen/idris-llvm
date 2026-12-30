@@ -9,9 +9,9 @@ use r2i_cargo::{
 };
 use r2i_contract::{
     CONTRACT_SCHEMA_VERSION, ContractReceipt, HostKind, Manifest, Refusal, RefusalReason,
-    SealedContract, sha256_bytes,
+    SealedContract, decode_imports, sha256_bytes,
 };
-use r2i_host_native::build_native_artifacts;
+use r2i_host_native::{build_native_artifacts, seal_direct_r2i, seal_runtime_r2i};
 use r2i_host_upstream::{build_hosted_owner, build_upstream_chez};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -44,6 +44,8 @@ fn run(args: &[String]) -> Result<(), Refusal> {
         "generate" => cmd_prepare(&args[1..], false),
         "inspect" => cmd_prepare(&args[1..], true),
         "verify" => cmd_verify(&args[1..]),
+        "seal-runtime" => cmd_seal_runtime(&args[1..]),
+        "generate-direct" => cmd_generate_direct(&args[1..]),
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())
@@ -51,20 +53,155 @@ fn run(args: &[String]) -> Result<(), Refusal> {
         other => RefusalReason::InvalidManifest.err(
             format!("unknown subcommand `{other}`"),
             "rust2idris CLI",
-            "use `rust2idris generate`, `rust2idris inspect`, or `rust2idris verify`",
+            "use `generate`, `inspect`, `verify`, `seal-runtime`, or `generate-direct`",
         ),
     }
 }
 
 fn print_usage() {
     println!(
-        "rust2idris — borrow-aware Rust to Idris 2 binding generator (Stock Chez + Native idris-llvm)\n\
+        "rust2idris — borrow-aware Rust to Idris 2 binding generator (R2I v6)\n\
          \n\
          USAGE:\n\
-         \x20 rust2idris generate --manifest <RustImports.toml> --out <dir> [--host chez|native|both]\n\
-         \x20 rust2idris inspect  --manifest <RustImports.toml> [--host chez|native|both]\n\
-         \x20 rust2idris verify   --out <dir> | --native-bindings <page-bytes> <dir>..."
+         \x20 rust2idris generate        --manifest <RustImports.toml> --out <dir> [--host chez|native|both]\n\
+         \x20 rust2idris inspect         --manifest <RustImports.toml> [--host chez|native|both]\n\
+         \x20 rust2idris verify          --out <dir> | --r2i <file.r2i> | --native-bindings <page-bytes> <dir>...\n\
+         \x20 rust2idris seal-runtime    --target <triple> --thin-obj <idris_rt.thin.o> --out <idris_rt.r2i> [--extra-archive <libidris_rt.a>]... [--llvm-bin <dir>] [--module <Mod>]\n\
+         \x20 rust2idris generate-direct --manifest <Direct.toml> --target <triple> --out <file.r2i> [--artifact <path>] [--llvm-bin <dir>]"
     );
+}
+
+fn cmd_seal_runtime(args: &[String]) -> Result<(), Refusal> {
+    let mut target: Option<String> = None;
+    let mut thin_obj: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut llvm_bin: Option<PathBuf> = None;
+    let mut extra_archives: Vec<PathBuf> = Vec::new();
+    let mut module = String::from("Idris.Runtime");
+
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        let mut val = |opt: &str| {
+            it.next().ok_or_else(|| {
+                Refusal::new(
+                    format!("missing value for `{opt}`"),
+                    "rust2idris seal-runtime",
+                    RefusalReason::InvalidManifest,
+                    "pass --target, --thin-obj, and --out (optional --extra-archive, --llvm-bin, --module)",
+                )
+            })
+        };
+        match flag.as_str() {
+            "--target" => target = Some(val(flag)?.clone()),
+            "--thin-obj" => thin_obj = Some(PathBuf::from(val(flag)?)),
+            "--extra-archive" => extra_archives.push(PathBuf::from(val(flag)?)),
+            "--out" => out_path = Some(PathBuf::from(val(flag)?)),
+            "--llvm-bin" => llvm_bin = Some(PathBuf::from(val(flag)?)),
+            "--module" => module = val(flag)?.clone(),
+            other => {
+                return RefusalReason::InvalidManifest.err(
+                    format!("unexpected argument `{other}`"),
+                    "rust2idris seal-runtime",
+                    "pass --target, --thin-obj, and --out (optional --extra-archive, --llvm-bin, --module)",
+                );
+            }
+        }
+    }
+    let (Some(target), Some(thin_obj), Some(out_path)) = (target, thin_obj, out_path) else {
+        return RefusalReason::InvalidManifest.err(
+            "seal-runtime requires --target, --thin-obj, and --out",
+            "rust2idris seal-runtime",
+            "pass --target <triple> --thin-obj <idris_rt.thin.o> --out <idris_rt.r2i>",
+        );
+    };
+    seal_runtime_r2i(&target, &thin_obj, &extra_archives, &out_path, llvm_bin.as_deref(), &module)?;
+    println!("sealed runtime descriptor: {} (target {target})", out_path.display());
+    Ok(())
+}
+
+fn cmd_generate_direct(args: &[String]) -> Result<(), Refusal> {
+    let mut manifest_path: Option<PathBuf> = None;
+    let mut artifact_override: Option<PathBuf> = None;
+    let mut target: Option<String> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut llvm_bin: Option<PathBuf> = None;
+
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        let mut val = |opt: &str| {
+            it.next().ok_or_else(|| {
+                Refusal::new(
+                    format!("missing value for `{opt}`"),
+                    "rust2idris generate-direct",
+                    RefusalReason::InvalidManifest,
+                    "pass --manifest, --target, --out (optional --artifact, --llvm-bin)",
+                )
+            })
+        };
+        match flag.as_str() {
+            "--manifest" => manifest_path = Some(PathBuf::from(val(flag)?)),
+            "--artifact" => artifact_override = Some(PathBuf::from(val(flag)?)),
+            "--target" => target = Some(val(flag)?.clone()),
+            "--out" => out_path = Some(PathBuf::from(val(flag)?)),
+            "--llvm-bin" => llvm_bin = Some(PathBuf::from(val(flag)?)),
+            other => {
+                return RefusalReason::InvalidManifest.err(
+                    format!("unexpected argument `{other}`"),
+                    "rust2idris generate-direct",
+                    "pass --manifest, --target, --out (optional --artifact, --llvm-bin)",
+                );
+            }
+        }
+    }
+    let (Some(manifest_path), Some(target), Some(out_path)) = (manifest_path, target, out_path) else {
+        return RefusalReason::InvalidManifest.err(
+            "generate-direct requires --manifest, --target, and --out",
+            "rust2idris generate-direct",
+            "pass --manifest <Direct.toml> --target <triple> --out <file.r2i>",
+        );
+    };
+    let (manifest, _) = read_selection(&manifest_path)?;
+    if manifest.direct.is_empty() {
+        return RefusalReason::InvalidManifest.err(
+            "manifest contains zero [[direct]] entries",
+            manifest_path.display().to_string(),
+            "add [[direct]] entries or use `rust2idris generate` for Cargo [[import]] manifests",
+        );
+    }
+    let artifact_path = artifact_override
+        .or_else(|| {
+            manifest.artifact.as_deref().map(|rel| {
+                let p = Path::new(rel);
+                if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    manifest_path.parent().unwrap_or_else(|| Path::new(".")).join(p)
+                }
+            })
+        })
+        .ok_or_else(|| {
+            Refusal::new(
+                "missing artifact path for direct import manifest",
+                manifest_path.display().to_string(),
+                RefusalReason::InvalidManifest,
+                "set `artifact = \"<file.bc|.o|lib.a>\"` in the manifest or pass --artifact",
+            )
+        })?;
+    seal_direct_r2i(
+        &target,
+        &manifest.module,
+        &artifact_path,
+        &manifest.direct,
+        &out_path,
+        llvm_bin.as_deref(),
+    )?;
+    println!(
+        "sealed direct import descriptor: {} (module {}, target {target}, {} entries)",
+        out_path.display(),
+        manifest.module,
+        manifest.direct.len()
+    );
+    Ok(())
 }
 
 fn locate_roots() -> Result<(PathBuf, PathBuf), Refusal> {
@@ -153,6 +290,13 @@ fn cmd_prepare(args: &[String], inspect: bool) -> Result<(), Refusal> {
     };
     let (repo_root, tools_r2i_root) = locate_roots()?;
     let (manifest, manifest_sha) = read_selection(&manifest_path)?;
+    if !manifest.direct.is_empty() {
+        return RefusalReason::InvalidManifest.err(
+            "manifest contains [[direct]] file/crate imports",
+            manifest_path.display().to_string(),
+            "use `rust2idris generate-direct --manifest <Direct.toml> --target <triple> --out <file.r2i>`",
+        );
+    }
     let consumer_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
     let owner = manifest
         .imports
@@ -360,6 +504,18 @@ fn cmd_verify(args: &[String]) -> Result<(), Refusal> {
         )
     };
     match args {
+        [opt, path] if opt == "--r2i" => {
+            let bytes = std::fs::read(path).map_err(io_error)?;
+            let pkg = decode_imports(&bytes)?;
+            println!(
+                "verified r2i v6: {path} (kind {:?}, module {}, target {}, artifact {}, {} ops)",
+                pkg.kind,
+                pkg.module,
+                pkg.target,
+                pkg.artifact,
+                pkg.operations.len()
+            );
+        }
         [opt, dir] if opt == "--out" => {
             let receipt = verified(Path::new(dir))?;
             println!(
@@ -373,7 +529,8 @@ fn cmd_verify(args: &[String]) -> Result<(), Refusal> {
             let mut bindings = Vec::with_capacity(dirs.len());
             for dir in dirs {
                 let mut receipt = verified(Path::new(dir))?;
-                let actual = receipt.target.runtime.as_ref().map(|r| r.page_size_bytes);
+                let actual = receipt.target.runtime.as_ref().map(|r| r.page_size_bytes)
+                    .or_else(|| receipt.target.is_wasm64().then_some(65536));
                 receipt.artifacts.retain(|name, _| {
                     name.starts_with("native/src/")
                         || name == "native/imports.r2i"

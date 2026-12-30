@@ -1,3 +1,5 @@
+-- stdin: x\n
+-- expect-stdout: u:x\ns:1-9\n
 module Main
 
 -- An erased type parameter of a polymorphic constructor (`List.(::)`, `MkPair`)

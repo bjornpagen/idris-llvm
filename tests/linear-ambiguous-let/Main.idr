@@ -1,3 +1,7 @@
+-- case: 0	0\n	0 0\n
+-- case: 2-62	4611686018427387904\n	9223372036854775808 4611686018427387904\n
+-- case: 2-64	18446744073709551616\n	36893488147419103232 18446744073709551616\n
+-- case: 3	3\n	6 3\n
 module Main
 
 -- A linear handle's size, read through an unqualified `size` on the right

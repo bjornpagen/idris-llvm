@@ -1,3 +1,4 @@
+-- expect-stdout: hello\nn = 42\n
 module Main
 
 import Prelude

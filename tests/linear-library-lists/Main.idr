@@ -1,3 +1,7 @@
+-- case: 0	0\n	0\n0\n
+-- case: 1	1\n	1\n1\n
+-- case: 1000	1000\n	-8173354948371421780\n1000\n
+-- case: 30	30\n	3036894198396073\n30\n
 -- The linear data of libs/linear, whose constructors are typed with -@:
 -- a list of unrestricted Ints built, reversed and summed in place, and its
 -- length counted as a linear natural, n read: 0 is the empty list.

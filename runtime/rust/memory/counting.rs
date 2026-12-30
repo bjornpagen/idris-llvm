@@ -38,14 +38,10 @@ unsafe extern "C" fn idris_rt_last_cell(cell: *mut u8) -> bool {
 
 #[inline]
 #[cfg(not(target_arch = "wasm64"))]
-pub(crate) unsafe fn drop_leaf(cell: *mut u8) {
-    if unsafe { idris_rt_last_cell(cell) } { unsafe { free_cell(cell) }; }
-}
+pub(crate) unsafe fn drop_leaf(cell: *mut u8) { if unsafe { idris_rt_last_cell(cell) } { unsafe { free_cell(cell) }; } }
 
 #[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn idris_rt_last_maybe_cell(word: *mut u8) -> bool {
-    !word.is_null() && unsafe { idris_rt_last_cell(word) }
-}
+pub(super) unsafe extern "C" fn idris_rt_last_maybe_cell(word: *mut u8) -> bool { !word.is_null() && unsafe { idris_rt_last_cell(word) } }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_is_unique(cell: *mut Header) -> bool { unsafe { count(cell) == 1 } }
@@ -55,9 +51,7 @@ unsafe extern "C" fn idris_rt_unshare(cell: *mut u8) { unsafe { idris_rt_last_ce
 
 #[inline(never)]
 #[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_free_token(cell: *mut Header) {
-    unsafe { claimed(cell); free_cell(cell.cast()); }
-}
+unsafe extern "C" fn idris_rt_free_token(cell: *mut Header) { unsafe { claimed(cell); free_cell(cell.cast()); } }
 
 #[cfg_attr(idris_rt_checked, inline(never))]
 #[cfg_attr(not(idris_rt_checked), expect(unused_attributes))]
@@ -66,10 +60,8 @@ unsafe extern "C" fn idris_rt_free_token(cell: *mut Header) {
 unsafe extern "C" fn idris_rt_free_sized(cell: *mut Header, _size: i64) {
     unsafe {
         claimed(cell);
-        #[cfg(not(target_arch = "wasm64"))]
-        super::native::free_sized(cell.cast(), _size as usize);
-        #[cfg(target_arch = "wasm64")]
-        free_cell(cell.cast());
+        #[cfg(not(target_arch = "wasm64"))] super::native::free_sized(cell.cast(), _size as usize);
+        #[cfg(target_arch = "wasm64")] free_cell(cell.cast());
     }
 }
 
@@ -78,17 +70,13 @@ unsafe extern "C" fn idris_rt_free_sized(cell: *mut Header, _size: i64) {
 #[cfg_attr(not(idris_rt_checked), inline)]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_free_str(cell: *mut Header) {
-    unsafe {
-        let sz = (*cell).info as usize;
-        if sz != 0 { idris_rt_free_sized(cell, sz as i64); } else { idris_rt_free_token(cell); }
-    }
+    let sz = unsafe { (*cell).info as usize };
+    unsafe { if sz != 0 { idris_rt_free_sized(cell, sz as i64); } else { idris_rt_free_token(cell); } }
 }
 
 #[inline(never)]
 #[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_free_maybe_token(cell: *mut Header) {
-    if !cell.is_null() { unsafe { idris_rt_free_token(cell) }; }
-}
+unsafe extern "C" fn idris_rt_free_maybe_token(cell: *mut Header) { if !cell.is_null() { unsafe { idris_rt_free_token(cell) }; } }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_free_spine(mut cell: *mut u8, next_off: i64, size: i64) {

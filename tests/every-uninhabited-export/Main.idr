@@ -1,3 +1,4 @@
+-- expect-stdout: 42\nvoid kept out\nTrue\nYes No No Yes\n42\nnothing stuck\nnever refuted\n
 module Main
 
 -- Every run-time export of Prelude.Uninhabited (Void, True = False, False = True, Never, Stuck).

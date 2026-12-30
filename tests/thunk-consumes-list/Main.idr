@@ -1,3 +1,6 @@
+-- case: 0	0	500001500000\n
+-- case: 3	3	500004500009\n
+-- case: 9	9	500010500054\n
 module Main
 
 -- A suspension that consumes a list of a million cells, passed down a loop

@@ -1,3 +1,6 @@
+-- case: large	L	0\n
+-- case: no-input		0\n
+-- case: small	S	17\n
 module Main
 
 import Prelude

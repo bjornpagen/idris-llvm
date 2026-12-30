@@ -37,10 +37,6 @@ axisKindFromCode : Bits8 -> Maybe AxisKind
 axisKindFromCode = decodeCodeTable axisKindCode allAxisKinds
 
 public export
-0 axisKindFromCodeCanon : (b : Bits8) -> (a : AxisKind) -> axisKindFromCode b = Just a -> axisKindCode a = b
-axisKindFromCodeCanon = decodeCodeTableCanon axisKindCode allAxisKinds
-
-public export
 Eq AxisKind where
   a == b = axisKindCode a == axisKindCode b
 
@@ -71,10 +67,6 @@ allShuffleModes = [ShflXor, ShflDown, ShflUp, ShflIdx, ShflBroadcast]
 public export
 shuffleModeFromCode : Bits8 -> Maybe ShuffleMode
 shuffleModeFromCode = decodeCodeTable shuffleModeCode allShuffleModes
-
-public export
-0 shuffleModeFromCodeCanon : (b : Bits8) -> (m : ShuffleMode) -> shuffleModeFromCode b = Just m -> shuffleModeCode m = b
-shuffleModeFromCodeCanon = decodeCodeTableCanon shuffleModeCode allShuffleModes
 
 public export
 Eq ShuffleMode where
@@ -108,10 +100,6 @@ allCacheHints = [CacheDefault, CacheStreaming, CachePersist]
 public export
 cacheHintFromCode : Bits8 -> Maybe CacheHint
 cacheHintFromCode = decodeCodeTable cacheHintCode allCacheHints
-
-public export
-0 cacheHintFromCodeCanon : (b : Bits8) -> (c : CacheHint) -> cacheHintFromCode b = Just c -> cacheHintCode c = b
-cacheHintFromCodeCanon = decodeCodeTableCanon cacheHintCode allCacheHints
 
 public export
 Eq CacheHint where
@@ -152,10 +140,6 @@ syncFromCode : Bits8 -> Maybe Sync
 syncFromCode = decodeCodeTable syncCode allSyncs
 
 public export
-0 syncFromCodeCanon : (b : Bits8) -> (s : Sync) -> syncFromCode b = Just s -> syncCode s = b
-syncFromCodeCanon = decodeCodeTableCanon syncCode allSyncs
-
-public export
 Eq Sync where
   a == b = syncCode a == syncCode b
 
@@ -185,10 +169,6 @@ allMemScopes = [ScopeThread, ScopeWarp, ScopeCta, ScopeDevice, ScopeSystem]
 public export
 memScopeFromCode : Bits8 -> Maybe MemScope
 memScopeFromCode = decodeCodeTable memScopeCode allMemScopes
-
-public export
-0 memScopeFromCodeCanon : (b : Bits8) -> (s : MemScope) -> memScopeFromCode b = Just s -> memScopeCode s = b
-memScopeFromCodeCanon = decodeCodeTableCanon memScopeCode allMemScopes
 
 public export
 Eq MemScope where

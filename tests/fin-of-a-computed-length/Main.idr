@@ -1,3 +1,4 @@
+-- expect-stdout: ne\neq\nne\neq\n
 module Main
 
 import Prelude

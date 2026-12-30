@@ -1,3 +1,5 @@
+-- stdin:
+-- expect-stdout: 1\n0\n
 module Main
 
 -- Non-erased type-list implicits (`{ts : List Type}` under `%unbound_implicits off`),

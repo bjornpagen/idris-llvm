@@ -1,3 +1,7 @@
+-- case: 0	0	13\n42\n13\n
+-- case: 1	1	13\n42\n42\n
+-- case: minus-one	/	13\n42\n42\n
+-- case: no-input		13\n42\n42\n
 module Main
 
 -- Named implementations chosen statically in each branch, whether the

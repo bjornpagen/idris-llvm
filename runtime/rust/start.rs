@@ -32,18 +32,15 @@ unsafe extern "C" fn idris_rt_reactor_activity() -> *mut Activity {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_reactor_install(reactor: *mut c_void, finish: unsafe extern "C" fn()) {
-    unsafe {
-        let local = memory::current();
-        (*local).activity.endpoint = reactor;
-        (*local).cleanup = Some(finish);
-    }
+    let local = unsafe { memory::current() };
+    unsafe { ((*local).activity.endpoint, (*local).cleanup) = (reactor, Some(finish)); }
 }
 
 pub(crate) unsafe fn argument_count() -> i64 { unsafe { ARG_COUNT as i64 } }
 
 pub(crate) unsafe fn argument(i: i64) -> *const Str {
     unsafe {
-        if i < 0 || i >= argument_count() { return strings::alloc(0, 0); }
+        if i < 0 || i >= ARG_COUNT as i64 { return strings::alloc(0, 0); }
         let text = CStr::from_ptr(*ARGS.add(i as usize)).to_bytes();
         strings::decode_utf8(text.as_ptr(), text.len())
     }
@@ -57,12 +54,10 @@ pub(crate) fn cpu_name(bit: usize) -> Option<&'static [u8]> {
 fn tool_features() -> u64 {
     let mut bits = 0;
     for item in env!("IDRIS_RT_PROGRAM_CPU_FEATURES").split(',') {
-        let Some((&sign, name)) = item.as_bytes().split_first() else { continue };
-        for i in 0..64 {
-            if cpu_name(i) == Some(name) {
-                if sign == b'+' { bits |= 1 << i; } else { bits &= !(1 << i); }
-                break;
-            }
+        if let Some((&sign, name)) = item.as_bytes().split_first()
+            && let Some(i) = (0..64).find(|&i| cpu_name(i) == Some(name))
+        {
+            if sign == b'+' { bits |= 1 << i; } else { bits &= !(1 << i); }
         }
     }
     bits
@@ -78,9 +73,7 @@ fn check_machine(features: u64) {
 type Run = extern "C" fn(*mut c_void);
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_domain_stack() -> u64 {
-    unsafe { (*memory::current()).stack_bytes as u64 }
-}
+unsafe extern "C" fn idris_rt_domain_stack() -> u64 { unsafe { (*memory::current()).stack_bytes as u64 } }
 
 struct Task {
     run: Run, arg: *mut c_void, stack_bytes: usize,
@@ -91,9 +84,7 @@ static LOW: AtomicUsize = AtomicUsize::new(0);
 static HIGH: AtomicUsize = AtomicUsize::new(0);
 
 fn fault(address: usize) {
-    if address < HIGH.load(Ordering::Acquire) && address >= LOW.load(Ordering::Relaxed) {
-        end::stack_exhausted();
-    }
+    if address < HIGH.load(Ordering::Acquire) && address >= LOW.load(Ordering::Relaxed) { end::stack_exhausted(); }
 }
 
 extern "C" fn task_main(arg: *mut c_void) -> *mut c_void {
@@ -103,9 +94,9 @@ extern "C" fn task_main(arg: *mut c_void) -> *mut c_void {
     HIGH.store(task.high, Ordering::Release);
     if unsafe { memory::idris_rt_reactor_attach() } != 0 { end::oom() }
     unsafe {
-        let local = memory::current();
-        (*local).stack_bytes = task.stack_bytes;
-        (*local).io.claim_process();
+        let local = &mut *memory::current();
+        local.stack_bytes = task.stack_bytes;
+        local.io.claim_process();
     }
     (task.run)(task.arg);
     unsafe { memory::detach() };
@@ -117,16 +108,14 @@ fn pages(n: usize) -> Option<usize> { n.checked_next_multiple_of(PAGE) }
 
 unsafe fn run(run: Run, arg: *mut c_void, plan: &Plan, limit: usize) -> Option<()> {
     if !unsafe { memory::initialise(limit) } { return None; }
-    let outside = crate::OUTSIDE;
     let guard = pages(plan.frame.max(1))?;
-    let stack = pages(plan.stack.checked_add(outside)?.checked_add(platform::thread_stack_minimum())?)?;
-    let signal = pages(plan.signal.checked_add(outside)?.checked_add(platform::signal_stack_minimum())?)?;
+    let stack = pages(plan.stack.checked_add(crate::OUTSIDE)?.checked_add(platform::thread_stack_minimum())?)?;
+    let signal = pages(plan.signal.checked_add(crate::OUTSIDE)?.checked_add(platform::signal_stack_minimum())?)?;
     let region = guard.checked_mul(2)?.checked_add(stack)?.checked_add(signal)?;
     let base = unsafe { memory::reserve_first(region) };
     if base.is_null() { return None; }
     unsafe {
-        let stack_low = base.add(guard);
-        let signal_low = stack_low.add(stack + guard);
+        let (stack_low, signal_low) = (base.add(guard), base.add(guard + stack + guard));
         let ran = platform::commit(stack_low, stack) && platform::commit(signal_low, signal) && {
             platform::catch_faults(fault);
             let mut task = Task {
@@ -145,8 +134,7 @@ extern "C" fn body(arg: *mut c_void) {
     unsafe {
         let program = &*arg.cast::<Program>();
         (program.body)();
-        #[cfg(idris_rt_checked)]
-        (program.release_cells)();
+        #[cfg(idris_rt_checked)] (program.release_cells)();
     }
 }
 
@@ -159,33 +147,19 @@ unsafe extern "C" fn idris_rt_launch(
         let built = &*built;
         end::name(built.name, built.name_len);
         check_machine((*program).required);
-        ARG_COUNT = argc;
-        ARGS = argv;
+        (ARG_COUNT, ARGS) = (argc, argv);
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-        if run(body, program.cast_mut().cast(), &built.plan, platform::commit_limit()).is_none() {
-            end::oom();
-        }
+        if run(body, program.cast_mut().cast(), &built.plan, platform::commit_limit()).is_none() { end::oom(); }
         #[cfg(idris_rt_checked)]
-        {
-            let held = memory::cells_held();
-            if held != 0 { end::cells_leaked(held); }
-        }
+        if let held @ 1.. = memory::cells_held() { end::cells_leaked(held); }
         end::exit(0)
     }
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_run_on_stack(
-    f: Run, arg: *mut c_void, plan: *const Plan, name: *const u8, n: usize,
-) -> i32 {
-    unsafe {
-        end::name(name, n);
-        check_machine(tool_features());
-        run(f, arg, &*plan, usize::MAX).is_none() as i32
-    }
+unsafe extern "C" fn idris_rt_run_on_stack(f: Run, arg: *mut c_void, plan: *const Plan, name: *const u8, n: usize) -> i32 {
+    unsafe { end::name(name, n); check_machine(tool_features()); run(f, arg, &*plan, usize::MAX).is_none() as i32 }
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_commit_limit(root: *const c_char) -> usize {
-    unsafe { platform::cgroup_limit(root) }
-}
+unsafe extern "C" fn idris_rt_commit_limit(root: *const c_char) -> usize { unsafe { platform::cgroup_limit(root) } }

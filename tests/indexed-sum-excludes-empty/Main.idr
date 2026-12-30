@@ -1,3 +1,4 @@
+-- expect-stdout: 42\n
 module Main
 
 import Data.Fin

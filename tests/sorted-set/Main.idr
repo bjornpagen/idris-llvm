@@ -1,3 +1,4 @@
+-- expect-stdout: [1, 3, 5, 9]\nTrue False\n[1, 3, 5]\n[1, 3, 4, 5, 9]\n[9]\n[1, 3, 5]\n["apple", "banana", "fig", "pear"]\nJust "apple" Just "pear"\n[] Nothing False\n[1, 3, 5, 9] []\nTrue True 492\nFalse False\nJust (-250) Just 249\n
 module Main
 
 -- Data.SortedSet wraps a SortedMap of units, so its ordering is the map's

@@ -1,3 +1,5 @@
+-- case: empty		[0, 1]\n[""]\n
+-- case: three	abc\n	[3, 1]\n["abc"]\n
 module Main
 
 -- A family indexed by a type, one constructor's equation an indexed

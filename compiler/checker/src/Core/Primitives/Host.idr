@@ -11,30 +11,7 @@
 ||| what a proof reads of it.
 module Core.Primitives.Host
 
-import Data.Nat
-
 %default total
-
-------------------------------------------------------------------------------
--- A number held by name
-------------------------------------------------------------------------------
-
--- The type checker computes naturals in unary, so a type that held two to
--- 32 would build that number wherever the type is normalised or compared,
--- past what a type check affords. It is exported by name alone: the checker
--- unfolds it nowhere outside this module, so it is stuck in every type
--- there. A program computes it as any other number.
-
-||| 2^32: the ratio of one limb's weight to the next in a TTC's integer
-||| (`Core.Binary.Prims`).
-export
-limbBase : Nat
-limbBase = 4294967296
-
-||| The limbs' ratio is at least two, so their weights grow.
-export
-0 limbBaseAbove : LTE 2 Host.limbBase
-limbBaseAbove = LTESucc (LTESucc LTEZero)
 
 ------------------------------------------------------------------------------
 -- Partial primitives

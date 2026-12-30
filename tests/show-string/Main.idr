@@ -1,3 +1,4 @@
+-- expect-stdout: "x"\n"a\\nb\\tc\\\\d\\"e\\DEL"\n
 module Main
 
 import Prelude

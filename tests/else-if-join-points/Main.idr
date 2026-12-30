@@ -1,3 +1,4 @@
+-- expect-stdout: below\nat\nabove\n
 module Main
 
 -- An if whose else is another if: each is a join point, and the second is

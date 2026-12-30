@@ -1,3 +1,4 @@
+-- expect-stdout: 3\n5\n(0, 0)\n(0, 0)\n(1, 1)\n
 module Main
 
 -- A recursion whose argument is smaller only under six matching

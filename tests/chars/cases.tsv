@@ -1,0 +1,9 @@
+name	stdin	stdout
+byte-127	\x7f	955\n1\n0\n0\n0\n1114111\n0\n57344\n55295\n\xce\xbbA\n0\n127\n
+byte-128	\x80	955\n1\n0\n0\n0\n1114111\n0\n57344\n55295\n\xce\xbbA\n0\n128\n
+byte-255	\xff	955\n1\n0\n0\n0\n1114111\n0\n57344\n55295\n\xce\xbbA\n0\n255\n
+first-surrogate	`	955\n1\n0\n0\n0\n1114111\n0\n57344\n55295\n\xce\xbbA\n0\n96\n
+given	\xc3\xa9	955\n1\n0\n0\n0\n1114111\n0\n57344\n55295\n\xce\xbbA\n0\n195\n
+last-before-surrogates	_	955\n1\n0\n0\n0\n1114111\n0\n57344\n55295\n\xce\xbbA\n55295\n95\n
+no-input		955\n1\n0\n0\n0\n1114111\n0\n57344\n55295\n\xce\xbbA\n0\n255\n
+nul	\0	955\n1\n0\n0\n0\n1114111\n0\n57344\n55295\n\xce\xbbA\n55200\n0\n

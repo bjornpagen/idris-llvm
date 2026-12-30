@@ -1,3 +1,4 @@
+-- expect-stdout: \x20kept\n-gone\n+new\n kept\n+new\n
 module Main
 
 -- Pattern lets of case blocks whose type is found from their clauses.

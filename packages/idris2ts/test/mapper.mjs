@@ -8,9 +8,8 @@ import { pathToFileURL } from "node:url"
 import { spawn } from "node:child_process"
 import { once } from "node:events"
 import { fixture, pkg, root, run, tsc } from "./project.mjs"
-import { frame, messages } from "../dist/protocol.js"
 import { editor, parseSection } from "../dist/contract.js"
-import { toolchain } from "../dist/project.js"
+import { frame, messages, toolchain } from "../dist/project.js"
 
 const flags = ["--runExternalCode", "-p", "tsconfig.json"]
 

@@ -18,7 +18,7 @@ import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
 import UOp.TargetProofs
-import UOp.Typed
+import UOp.Literal
 import UOp.Types
 import UOp.Pass.Graph
 import UOp.Pass.Layout
@@ -350,6 +350,7 @@ data LlvmIntrinsic
   = IntrLaunderInvGroup
   | IntrMemsetZero
   | IntrMath String Nat LlvmTy
+  | IntrOvfI64 String            -- e.g. "sadd", "ssub", "smul" -> { i64, i1 }
   | IntrBitCount Bool LlvmTy     -- True = ctlz, False = cttz
   | IntrBswap LlvmTy
   | IntrFshl LlvmTy
@@ -363,6 +364,9 @@ intrinsicDecl IntrMemsetZero =
     "" False CCC
 intrinsicDecl (IntrMath op arity ty) =
   MkExternDecl ("llvm." ++ op ++ "." ++ llvmIntrSuffix ty) (plainAbi ty) (replicate arity (plainAbi ty)) "" False CCC
+intrinsicDecl (IntrOvfI64 op) =
+  MkExternDecl ("llvm." ++ op ++ ".with.overflow.i64") (plainAbi (LStruct False [lI64, lI1]))
+    [plainAbi lI64, plainAbi lI64] "" False CCC
 intrinsicDecl (IntrBitCount isLz ty) =
   MkExternDecl ("llvm." ++ (if isLz then "ctlz" else "cttz") ++ "." ++ llvmIntrSuffix ty) (plainAbi ty)
     [plainAbi ty, plainAbi lI1] "" False CCC
@@ -448,24 +452,13 @@ emitIfElseValue ctx c tag tFn eFn = emitBranchVal ctx c tag tFn (Right eFn)
 -- A provider carries the signedness checked before physical erasure.
 -- Parameter LLVM types are already validated by `MemoStr.rustArgList`.
 export
-emitProvider : (ctx : EmitCtx s) -> (0 key : String) -> (0 ts : List Ty) -> (0 out : Ty) ->
-               (leaf : RustLeaf) -> (0 selected : parseRustCall ctx.mod.opts.rustImports key ts out = Right leaf) ->
-               List (LlvmTy, LlvmVal) -> ST s LlvmVal
-emitProvider ctx _ _ _ leaf _ typedArgs = do
-  let (result, ext) = rustReturn leaf
-  rt <- if result == TUnit then pure (Just lVoid) else case llvmTyChecked ctx.mod result of
-    Right lt => pure (Just lt)
-    Left err => recordError ctx.mod err >> pure Nothing
-  Just rTy <- pure rt | Nothing => pure unitVal
-  let buildParams : List (Ty, RustExtension) -> List (LlvmTy, LlvmVal) -> Maybe (List ParamAbi)
-      buildParams [] [] = Just []
-      buildParams ((_, e) :: rest) ((lt, _) :: vs) = (MkAbiSlot lt (rustExtToAbi e) "" ::) <$> buildParams rest vs
-      buildParams _ _ = Nothing
-  Just ps <- pure (buildParams (rustParams leaf) typedArgs)
-    | Nothing => do recordHelperError ctx.mod leaf.symbol; pure unitVal
-  let fn = MkExternDecl leaf.symbol (MkAbiSlot rTy (rustExtToAbi ext) "") ps "nounwind" True CCC
-  declareExtern ctx.mod fn
-  emitRuntime ctx (Registered fn) (map Builtin.snd typedArgs)
+rtFnAttrs : MemEffect -> Bool -> Bool -> String -> String
+rtFnAttrs eff noRet cold extra =
+  let access = showMemEff eff
+  in fmtAttrs [ (True, "nounwind")
+              , (eff /= MemWrite && not noRet, "willreturn nofree nosync")
+              , (access /= "", access), (noRet, "noreturn"), (cold, "cold")
+              , (extra /= "", extra) ]
 
 -- Only runtime declarations acquire the platform's extension attributes.
 -- Small integers (`i1`, `i8`, `i16`) retain `zeroext` on declarations AND calls;
@@ -474,13 +467,10 @@ export
 declRtFull : (mod : ModCtx s) -> String -> LlvmTy -> String -> List (LlvmTy, String) ->
              MemEffect -> Bool -> Bool -> String -> ST s (RuntimeFn mod)
 declRtFull mod name rt ra ps eff noRet cold extra = do
-  let smallExt = needsSmallIntExt mod.opts.target
-      extFor : LlvmTy -> AbiExt
-      extFor (LInt bw) = if smallExt && elem bw [1, 8, 16] then ExtZExt else ExtNone
+  let extFor : LlvmTy -> AbiExt
+      extFor (LInt bw) = if elem bw [1, 8, 16] then ExtZExt else ExtNone
       extFor _         = ExtNone
-      access = showMemEff eff
-      flags  = fmtAttrs [(True, "nounwind"), (eff /= MemWrite && not noRet, "willreturn nofree nosync"),
-                         (access /= "", access), (noRet, "noreturn"), (cold, "cold"), (extra /= "", extra)]
+      flags  = rtFnAttrs eff noRet cold extra
       fn     = MkExternDecl name (MkAbiSlot rt (extFor rt) ra) (map (\(t, a) => MkAbiSlot t (extFor t) a) ps) flags True CCC
   Registered fn <$ declareExtern mod fn
 
@@ -551,9 +541,12 @@ declRtSym mod sym =
     RtFreeSized        => freeFn "idris_rt_free_sized" True [(lI64, "")]
     RtFramePush        => rt "idris_rt_frame_push" lPtr [lI64]; RtFrameTop => rt "idris_rt_frame_top" lPtr []
     RtFramePop         => rt "idris_rt_frame_pop" lVoid [lI64]; RtFreeSpine => rt "idris_rt_free_spine" lVoid [lPtr, lI64, lI64]
-    RtIncCell          => rt "idris_rt_inc_cell" lVoid [lPtr]; RtUnshare => rt "idris_rt_unshare" lVoid [lPtr]
-    RtIsUnique         => pureRt "idris_rt_is_unique" lI1 [lPtr] MemArgMemRead; RtLastCell => rt "idris_rt_last_cell" lI1 [lPtr]
-    RtLastMaybeCell    => rt "idris_rt_last_maybe_cell" lI1 [lPtr]; RtCafEnter => rt "idris_rt_caf_enter" lI1 [lPtr]
+    RtIncCell          => declRtFull mod "idris_rt_inc_cell" lVoid "" [(lPtr, "nonnull align 8 captures(none)")] MemWrite False False "willreturn nofree nosync memory(argmem: readwrite)"
+    RtUnshare          => declRtFull mod "idris_rt_unshare" lVoid "" [(lPtr, "nonnull align 8 captures(none)")] MemWrite False False "willreturn nofree nosync memory(argmem: readwrite)"
+    RtIsUnique         => declRtFull mod "idris_rt_is_unique" lI1 "" [(lPtr, "nonnull align 8 captures(none)")] MemArgMemRead False False ""
+    RtLastCell         => declRtFull mod "idris_rt_last_cell" lI1 "" [(lPtr, "nonnull align 8 captures(none)")] MemWrite False False "willreturn nofree nosync memory(argmem: readwrite)"
+    RtLastMaybeCell    => declRtFull mod "idris_rt_last_maybe_cell" lI1 "" [(lPtr, "align 8 captures(none)")] MemWrite False False "willreturn nofree nosync memory(argmem: readwrite)"
+    RtCafEnter         => rt "idris_rt_caf_enter" lI1 [lPtr]
     RtStrAlloc         => declRt mod "idris_rt_str_alloc" lPtr [lI64, lI64] MemWrite False False True
     RtStrGrow          => declRt mod "idris_rt_str_grow" lPtr [lPtr, lI64] MemWrite False True False
     RtStrFreeze        => rt "idris_rt_str_freeze" lPtr [lPtr, lI64, lI64]
@@ -574,6 +567,58 @@ declRtSym mod sym =
     RtWasmReadVariant  => rt "idris_wasm_read_variant" lI64 [lPtr]; RtWasmWriteVariant => rt "idris_wasm_write_variant" lI32 [lPtr, lI64]
     RtWasmReady        => rt "idris_wasm_ready" lI32 []; RtWasmReply => rt "idris_wasm_reply" lI32 [lI64, lI32]
     RtWasmReplyText    => rt "idris_wasm_reply_text" lI32 [lPtr]; RtWasmReplyBuffer => rt "idris_wasm_reply_buffer" lI32 [lPtr]
+
+-- Reuse the canonical `declRtSym` declaration whenever a sealed `idris_rt.r2i`
+-- leaf overlaps an internal `RtSym`, preventing `ErrDuplicateLabel` attr drift.
+rtSymByName : String -> Maybe RtSym
+rtSymByName "idris_rt_str_bytes_length" = Just RtStrBytesLen
+rtSymByName "idris_rt_str_length"       = Just RtStrLen
+rtSymByName "idris_rt_str_scalar_bytes" = Just RtStrScalarBytes
+rtSymByName "idris_rt_str_freeze"       = Just RtStrFreeze
+rtSymByName "idris_rt_str_put_str"      = Just RtStrPutStr
+rtSymByName "idris_rt_str_put_char"     = Just RtStrPutChar
+rtSymByName "idris_rt_str_put_s"        = Just RtStrPutS
+rtSymByName "idris_rt_str_put_u"        = Just RtStrPutU
+rtSymByName "idris_rt_str_put_f64"      = Just RtStrPutF64
+rtSymByName "idris_rt_str_put_big"      = Just RtStrPutBig
+rtSymByName "idris_rt_text_bytes_s"     = Just RtTextBytesS
+rtSymByName "idris_rt_text_bytes_u"     = Just RtTextBytesU
+rtSymByName "idris_rt_text_bytes_f64"   = Just RtTextBytesF64
+rtSymByName "idris_rt_text_bytes_big"   = Just RtTextBytesBig
+rtSymByName "idris_rt_big_from_int_s"   = Just (RtBigFromInt True)
+rtSymByName "idris_rt_big_from_int_u"   = Just (RtBigFromInt False)
+rtSymByName "idris_rt_big_to_int"       = Just RtBigToInt
+rtSymByName "idris_rt_to_int"           = Just RtToInt
+rtSymByName _                           = Nothing
+
+export
+emitProvider : (ctx : EmitCtx s) -> (0 key : String) -> (0 ts : List Ty) -> (0 out : Ty) ->
+               (leaf : RustLeaf) -> (0 selected : parseRustCall ctx.mod.opts.rustImports key ts out = Right leaf) ->
+               List (LlvmTy, LlvmVal) -> ST s LlvmVal
+emitProvider ctx _ _ _ leaf _ typedArgs =
+  case (leaf.pkgKind, rtSymByName leaf.symbol) of
+    (SealedRuntime, Just sym) =>
+      declRtSym ctx.mod sym >>= \fn => emitRuntime ctx fn (map Builtin.snd typedArgs)
+    _ => do
+      let (result, ext) = rustReturn leaf
+      rt <- if result == TUnit then pure (Just lVoid) else case llvmTyChecked ctx.mod result of
+        Right lt => pure (Just lt)
+        Left err => recordError ctx.mod err >> pure Nothing
+      Just rTy <- pure rt | Nothing => pure unitVal
+      let roPtr = leaf.mem == MemRead || leaf.mem == MemArgMemRead
+          buildParams : List (Ty, RustExtension) -> List (LlvmTy, LlvmVal) -> Maybe (List ParamAbi)
+          buildParams [] [] = Just []
+          buildParams ((_, e) :: rest) ((lt, _) :: vs) =
+            let da = if roPtr && lt == lPtr then "readonly captures(none)" else ""
+            in (MkAbiSlot lt (rustExtToAbi e) da ::) <$> buildParams rest vs
+          buildParams _ _ = Nothing
+      Just ps <- pure (buildParams (rustParams leaf) typedArgs)
+        | Nothing => do recordHelperError ctx.mod leaf.symbol; pure unitVal
+      let flags   = rtFnAttrs leaf.mem False False ""
+          retAttr = if leaf.allocates && rTy == lPtr then "noalias nonnull align 8" else ""
+          fn = MkExternDecl leaf.symbol (MkAbiSlot rTy (rustExtToAbi ext) retAttr) ps flags True CCC
+      declareExtern ctx.mod fn
+      emitRuntime ctx (Registered fn) (map Builtin.snd typedArgs)
 
 -- A dynamic size can fail at runtime. Only a fixed allocation in release
 -- mode licenses LLVM to eliminate the call together with its matching free.
@@ -642,7 +687,7 @@ public export
 emitBigIntConst : ModCtx s -> Integer -> ST s LlvmVal
 emitBigIntConst mod v =
   if v >= -4611686018427387904 && v <= 4611686018427387903
-    then pure (makeMaskedIntConst 64 (v * 2 + 1))
+    then pure (makeMaskedIntConst 64 (v * 2))
     else do
       uid <- freshUnique mod
       let ls = extractLimbs64 (abs v)
@@ -653,7 +698,7 @@ emitBigIntConst mod v =
           la = if n == 0 then "zeroinitializer" else "[" ++ fastJoinBy ", " (map (\l => "i64 " ++ show l) ls) ++ "]"
       addGlobal mod (llvmGlobalRef gv ++ " = private unnamed_addr constant { { i32, i32 }, i64, " ++ lt
                      ++ " } { " ++ staticHeaderConst 0 ++ ", i64 " ++ show sc ++ ", " ++ lt ++ " " ++ la ++ " }, align 8")
-      pure (mkConst lI64 ("ptrtoint (ptr " ++ llvmGlobalRef gv ++ " to i64)"))
+      pure (mkConst lI64 ("or (i64 ptrtoint (ptr " ++ llvmGlobalRef gv ++ " to i64), i64 1)"))
 
 -- Nullary cases and payloads share one constructor numbering. Only
 -- header-backed atoms need a distinct global for their address.
@@ -665,21 +710,20 @@ atomConstant ctx u si cl = do
       ctorId = cl.ctorId
       payload = failEmitVal ctx (ErrTypeMismatch u (TCRNonNullaryAtom (TSum sumId) (cast ctorId)))
   case si.repr of
-    SLZeroWord => pure unitVal
-    SLPureEnum nc => pure (mkConstInt (enumBits nc) (cast ctorId))
-    SLNullPtrOption _ _ _ pty => pure (nullOptionVal pty)
-    SLScalarNiche _ _ _ _ nw hi => pure (mkConstInt (widthBits nw) hi)
-    SLScalarEither _ _ _ _ _ _ _ => payload
-    SLBitPacked _ _ _ => payload
-    SLInlineOption _ _ _ _ => case llvmTyChecked mod (TSum sumId) of
+    Zero => pure unitVal
+    ScalarBits nw (SDEnum _) => pure (mkConstInt (widthBits nw) (cast ctorId))
+    NullablePtr _ _ (PPDirect _ _ pty) => pure (nullOptionVal pty)
+    ScalarBits nw (SDNiche _ _ _ _ hi) => pure (mkConstInt (widthBits nw) hi)
+    ScalarBits _ (SDEither _ _ _ _ _ _) => payload
+    ScalarBits _ (SDBitPacked _ _) => payload
+    InlineUnion (UTOption _ _) _ _ => case llvmTyChecked mod (TSum sumId) of
       Right lt => pure (mkConst lt "zeroinitializer")
       Left err => failEmitVal ctx err
-    SLInlineProd _ _ => payload
-    SLInlineEither _ _ _ _ _ => payload
-    SLPtrNiche _ _ => pure (if ctorId == 0 then nullPtr
-                             else mkConst lPtr ("inttoptr (i64 " ++ show ctorId ++ " to ptr)"))
-    SLSingle => payload
-    SLTagged => do
+    InlineUnion _ _ _ => payload
+    NullablePtr _ _ (PPBoxed _) => pure (if ctorId == 0 then nullPtr
+                                          else mkConst lPtr ("inttoptr (i64 " ++ show ctorId ++ " to ptr)"))
+    HeapCell False _ => payload
+    HeapCell True _ => do
       mInner <- lookupSumEntry mod.atomPool sumId
       inner <- case mInner of
                  Just t  => pure t

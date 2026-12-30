@@ -1,3 +1,4 @@
+-- expect-stdout: local text\nB7\n
 module Main
 
 %default total

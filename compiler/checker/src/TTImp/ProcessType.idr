@@ -115,8 +115,7 @@ declareType : {vars : _} ->
               RigCount -> Visibility -> List FnOpt ->
               Name -> (entry : Int) -> Env Term vars -> Term vars -> Core ()
 declareType locals fc tfc rig vis opts n idx env ty
-    = do logTermNF "declare.type" 3 ("Type of " ++ show n) Env.empty (abstractFullEnvType tfc env ty)
-
+    = do
          def <- initDef fc n env ty opts
          let fullty = abstractFullEnvType tfc env ty
 
@@ -154,7 +153,6 @@ declareType locals fc tfc rig vis opts n idx env ty
 
          traverse_ addToSave (keys (getMetas ty))
          addToSave n
-         log "declare.type" 10 $ "Saving from " ++ show n ++ ": " ++ show (keys (getMetas ty))
 
 export
 processType : {vars : _} ->
@@ -169,7 +167,6 @@ processType : {vars : _} ->
 processType {vars} eopts nest env fc rig vis opts ty_raw
     = do n <- inCurrentNS ty_raw.tyName.val
 
-         log "declare.type" 1 $ "Processing " ++ show n
          idx <- undefinedEntry fc n
 
          u <- uniVar

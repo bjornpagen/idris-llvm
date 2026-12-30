@@ -1,0 +1,4 @@
+name	stdin	stdout	stderr	ending
+0	0	0\n	prog: fatal: Main.idr:16:35: cast of a non-finite Double\n	crashed non_finite_cast
+5	5	1\n1\n		
+no-input		1\n1\n		

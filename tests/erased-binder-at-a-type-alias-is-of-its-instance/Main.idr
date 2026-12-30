@@ -1,3 +1,5 @@
+-- case: empty		(0, (1, (0, 0)))\n
+-- case: three	abc\n	(0, (4, (0, 3)))\n
 module Main
 
 -- Erased binders whose domains name a type through an alias: `TH`'s `rs`

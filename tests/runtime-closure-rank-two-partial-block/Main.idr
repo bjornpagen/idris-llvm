@@ -1,3 +1,4 @@
+-- expect-stdout: [0, 2, 3]\n[1]\n[4]\n["live 2", "live 1", "stored abc", "undefined", "missing"]\n
 module Main
 
 -- A walk of a tree whose leaves are held in one of two forms, given a

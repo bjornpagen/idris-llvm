@@ -1,3 +1,7 @@
+-- case: 0	0\n	0\n2\n102\n3\n
+-- case: 1	1\n	8\n10\n105\n3\n
+-- case: 1000	1000\n	8000\n8002\n3102\n3\n
+-- case: 4	4\n	32\n34\n114\n3\n
 module Main
 
 -- An implementation that mentions a runtime value only where Idris erases

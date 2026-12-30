@@ -1,3 +1,4 @@
+-- expect-stdout: 2.718281828459045\n0.1\n
 module Main
 
 -- A Double's function of the C library and a Double's text mean what the

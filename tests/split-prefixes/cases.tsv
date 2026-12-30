@@ -1,0 +1,8 @@
+name	stdin	stdout
+chunk-and-one	h\nABCDE	>h\n#\nABCD\nE\n
+digits-only	h\n12	>h\n#12\n
+given	seq one\n2024ACGTTGCAACGTTA	>seq one\n#2024\nACGT\nTGCA\nACGT\nTA\n
+header-line	h\n	>h\n#\n
+header-only	x	>x\n#\n
+no-input		>\n#\n
+one-chunk	h\nABCD	>h\n#\nABCD\n

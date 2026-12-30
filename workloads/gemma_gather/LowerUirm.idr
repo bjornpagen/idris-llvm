@@ -28,7 +28,6 @@ import UOp.Op
 import UOp.Schedule.Contraction
 import UOp.Schedule.Spec
 import UOp.TargetProofs
-import UOp.Typed
 import UOp.Types
 import UOp.Wire
 
@@ -240,7 +239,7 @@ plans : IncomingSources -> (p : GpuProfileId) -> (f, d, t : FnGraph) -> IO (Eith
 plans origins p f d t = do
   let ro = \key,ty,len => BufferArg key ParamReadOnly (TLArray 1 ty) (len * 4)
       rw = \key,len => BufferArg key ParamReadWrite (TLArray 1 TF32) (len * 4)
-      idx = \row => IndexArg W32 3 (Array.Core.tabulate [<2] (\[<i] => if i == 0 then 1 else row))
+      idx = \row => IndexArg W32 3 (Array.Core.tabulate [<2] (\i => if toFin1 i == 0 then 1 else row))
       arg = IntArg W64 Signed
       tail : List LaunchArg
       tail = [arg 2,arg 3,arg 2,arg 1]

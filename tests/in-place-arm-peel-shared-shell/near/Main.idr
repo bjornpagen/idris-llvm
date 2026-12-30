@@ -1,3 +1,5 @@
+-- stdin: 5\n
+-- expect-stdout: 26\n
 module Main
 data Box = MkBox Int Int | MkEmpty Int
 bumpBox : (1 _ : Box) -> Box

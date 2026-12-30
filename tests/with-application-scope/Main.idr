@@ -1,3 +1,6 @@
+-- case: 1	1\n	0\n0\n7\n(0, (0, 7))\n
+-- case: 1000	1000\n	0\n0\n7\n(0, (0, 7))\n
+-- case: no-input		0\n0\n7\n(0, (0, 7))\n
 module Main
 
 -- A with block called again, on a smaller value, from its own right-hand

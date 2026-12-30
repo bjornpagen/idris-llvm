@@ -1,3 +1,5 @@
+-- stdin: 4
+-- expect-stdout: 9\n
 module Main
 
 -- A closure a value's field holds (`MkBuilder f`), its type over the

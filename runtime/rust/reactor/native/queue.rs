@@ -21,14 +21,12 @@ impl<const L: usize> Ring<L> {
     pub(super) const EMPTY: Self = Self { head: ptr::null_mut(), len: 0 };
 
     pub(super) fn find(&self, key: u64) -> Option<*mut Slot> {
-        unsafe {
-            let mut slot = self.head;
-            for _ in 0..self.len {
-                if (*slot).key == key { return Some(slot); }
-                slot = (*slot).links[L].next;
-            }
-            None
+        let mut slot = self.head;
+        for _ in 0..self.len {
+            if unsafe { (*slot).key } == key { return Some(slot); }
+            slot = unsafe { (*slot).links[L].next };
         }
+        None
     }
 
     pub(super) fn push(&mut self, slot: *mut Slot) {
@@ -64,34 +62,31 @@ pub(super) struct Timers { data: *mut *mut Slot, len: usize, capacity: usize }
 
 impl Timers {
     pub(super) const EMPTY: Self = Self { data: ptr::null_mut(), len: 0, capacity: 0 };
-    fn at(&self, i: usize) -> *mut Slot { unsafe { *self.data.add(i) } }
-    fn place(&mut self, i: usize, slot: *mut Slot) {
-        unsafe { self.data.add(i).write(slot); (*slot).index = i; }
-    }
-    fn earlier(&self, a: *mut Slot, b: *mut Slot) -> bool {
-        unsafe { ((*a).at, (*a).key) < ((*b).at, (*b).key) }
-    }
+    fn place(&mut self, i: usize, slot: *mut Slot) { unsafe { self.data.add(i).write(slot); (*slot).index = i; } }
+    fn earlier(&self, a: *mut Slot, b: *mut Slot) -> bool { unsafe { ((*a).at, (*a).key) < ((*b).at, (*b).key) } }
     fn balance(&mut self, mut i: usize, slot: *mut Slot) {
-        while i != 0 {
-            let parent = (i - 1) / 2;
-            let old = self.at(parent);
-            if !self.earlier(slot, old) { break; }
-            self.place(i, old);
-            i = parent;
-        }
-        while 2 * i + 1 < self.len {
-            let mut child = 2 * i + 1;
-            if child + 1 < self.len && self.earlier(self.at(child + 1), self.at(child)) { child += 1; }
-            let old = self.at(child);
-            if !self.earlier(old, slot) { break; }
-            self.place(i, old);
-            i = child;
+        unsafe {
+            while i != 0 {
+                let parent = (i - 1) / 2;
+                let old = *self.data.add(parent);
+                if !self.earlier(slot, old) { break; }
+                self.place(i, old);
+                i = parent;
+            }
+            while 2 * i + 1 < self.len {
+                let mut child = 2 * i + 1;
+                if child + 1 < self.len && self.earlier(*self.data.add(child + 1), *self.data.add(child)) { child += 1; }
+                let old = *self.data.add(child);
+                if !self.earlier(old, slot) { break; }
+                self.place(i, old);
+                i = child;
+            }
         }
         self.place(i, slot);
     }
 
     pub(super) fn first(&self) -> Option<(u64, *mut Slot)> {
-        (self.len != 0).then(|| { let slot = self.at(0); (unsafe { (*slot).at }, slot) })
+        (self.len != 0).then(|| unsafe { let s = *self.data; ((*s).at, s) })
     }
 
     pub(super) fn arm(&mut self, slot: *mut Slot, at: u64) {
@@ -123,7 +118,7 @@ impl Timers {
             if i != usize::MAX {
                 (*slot).index = usize::MAX;
                 self.len -= 1;
-                if i < self.len { self.balance(i, self.at(self.len)); }
+                if i < self.len { self.balance(i, *self.data.add(self.len)); }
             }
         }
     }

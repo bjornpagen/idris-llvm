@@ -18,13 +18,13 @@ import UOp.Emit.Metal
 import UOp.Emit.PTX
 import UOp.ExtSym
 import UOp.Id.Numbered
+import UOp.Literal
 import UOp.Module
 import UOp.Op
 import UOp.Schedule.Apply
 import UOp.Schedule.Contraction
 import UOp.Schedule.Legality
 import UOp.TargetProofs
-import UOp.Typed
 import UOp.Pass.FrameCycles
 import UOp.Types
 import FuzzUOp.Model
@@ -659,6 +659,9 @@ genSoAUnboxFn = withSpan (CustomSpan "soa-unbox") $ do
 builtin : RegionId -> BuiltinSym -> Ty -> List UOpId -> Build UOpId
 builtin r sym t xs = node r t xs (InstExtCall (BuiltinCall sym))
 
+rtCall : RegionId -> String -> Ty -> List UOpId -> Build UOpId
+rtCall r sym t xs = node r t xs (InstExtCall (RustCall sym))
+
 genStrWriterFns : Gen (List FnGraph)
 genStrWriterFns = withSpan (CustomSpan "str-writer") $ do
   reps <- pickFromVect [0,1,2,3,4]
@@ -679,8 +682,8 @@ genStrWriterFns = withSpan (CustomSpan "str-writer") $ do
         a <- call r 20 TStr [n,!(lit r (CStr tok)),!(lit r (CStr first))]
         b <- call r 21 TStr [n]
         len <- int r AluAdd !(builtin r SymStrLength i64Ty [a]) !(builtin r SymStrLength i64Ty [b])
-        cmp <- convert i64Ty CastSExt !(builtin r SymStrCmp i32Ty [a,b])
-        ret r !(int r AluXor len cmp)
+        bytes <- int r AluAdd !(builtin r SymStrBytesLength i64Ty [a]) !(builtin r SymStrBytesLength i64Ty [b])
+        ret r !(int r AluXor len bytes)
   pure [rep,wrap,driver]
 
 genPureCafFns : Gen (List FnGraph)
@@ -740,8 +743,8 @@ genKernel = withSpan (CustomSpan "kernel") $ do
         _ <- call r 1 TUnit [!(filled xs),!(filled ws),y,!(lit r (CBits W32 Unsigned 1))]
         for_ [0..pred rows] $ \i => do
           left <- node r t [y,!(num r (cast i))] InstLoad
-          _ <- builtin r SymIoPutS TUnit [!(if floats then convert i64Ty CastBitcast left else pure left)]
-          builtin r SymIoPutChar TUnit [!(lit r (CChar '\n'))]
+          _ <- rtCall r "idris_rt_io_put_s" TUnit [!(if floats then convert i64Ty CastBitcast left else pure left)]
+          rtCall r "idris_rt_io_put_char" TUnit [!(lit r (CChar '\n'))]
         ret r !(lit r CUnit)
   pure (MkUIRModule 0 (spanning (.fnId) emptyBound [caller,kernel]) [] [] [caller,kernel])
 
@@ -830,8 +833,8 @@ entryGraph a b c flag len (fibN,depth) fs = fn 0 "idris_main" TUnit [] $ \[] => 
          (24,int r AluAdd !(call r 24 i64Ty []) !(call r 24 i64Ty []))]
   final <- foldlM (\v,action => do int r AluAdd v !action) acc
                   [action | (f,action) <- actions, any (\g => g.fnId == f) fs]
-  _ <- builtin r SymIoPutS TUnit [final]
-  _ <- builtin r SymIoPutChar TUnit [!(lit r (CChar '\n'))]
+  _ <- rtCall r "idris_rt_io_put_s" TUnit [final]
+  _ <- rtCall r "idris_rt_io_put_char" TUnit [!(lit r (CChar '\n'))]
   ret r !(lit r CUnit)
 
 boost : (SwarmKnob -> Bool) -> Swarm SwarmKnob -> Swarm SwarmKnob

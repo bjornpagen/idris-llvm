@@ -1,3 +1,5 @@
+-- stdin:
+-- expect-stdout: same\ndiffer\n
 module Main
 
 import Prelude

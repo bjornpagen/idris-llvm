@@ -18,10 +18,6 @@ export
 data VerifiedBytes : Int -> Type where
   Verified : Binary -> VerifiedBytes version
 
-export
-wholeImage : VerifiedBytes version -> Binary
-wholeImage (Verified payload) = { loc := 0 } payload
-
 ||| Only the decoding session owns the names in this head and body.
 export
 data CheckedTTC : (h, c : Type) -> Type where

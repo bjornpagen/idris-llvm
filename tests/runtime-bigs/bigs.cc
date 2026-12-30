@@ -5,6 +5,7 @@
 #include "checked.h"
 #include "prop.h"
 #include "runtime.h"
+#include "text.h"
 
 #include <float.h>
 #include <gmp.h>
@@ -78,6 +79,10 @@ constexpr prop::Mutant toDoubleFiniteAtThreshold{
     "rounds 2^1024 - 2^970 down to DBL_MAX instead of infinity"};
 constexpr prop::Mutant toDoubleShiftWraps{
     "wraps shift to int32 on bignums past INT_MAX + 64 bits, returning 0.0 instead of infinity"};
+constexpr prop::Mutant highLimbCarryDrop{
+    "corrupts a high-limb (>= 64L) multiplication or division result past algorithmic crossover"};
+constexpr prop::Mutant decPowerOffByOne{
+    "miscomputes exact decimal text or length at a 10^k +/- 1 boundary"};
 
 void wrapSmall(mpz_srcptr v, mpz_ptr out) {
   Z half;
@@ -547,23 +552,22 @@ private:
   idris_rt_big word_;
 };
 
-constexpr idris_rt_big nothing = 1;
-const void *asPtr(idris_rt_big b) { return reinterpret_cast<const void *>(static_cast<uintptr_t>(b)); }
+constexpr idris_rt_big nothing = 0;
 
 template <typename Call> bool borrows(const char *name, idris_rt_big a, idris_rt_big b, Call call) {
-  uint32_t ra = prop::refCount(asPtr(a)), rb = prop::refCount(asPtr(b));
+  uint32_t ra = prop::bigRefCount(a), rb = prop::bigRefCount(b);
   uint64_t live = prop::held();
   idris_rt_big r = call();
   bool shaped = bigmodel::canonical(r);
-  uint32_t ga = prop::refCount(asPtr(a)), gb = prop::refCount(asPtr(b));
-  bool kept = ga == ra + (r == a && (a & 1) == 0) && gb == rb + (r == b && (b & 1) == 0);
-  bool leaked = (r & 1) == 0 && prop::planted(leaksResult);
+  uint32_t ga = prop::bigRefCount(a), gb = prop::bigRefCount(b);
+  bool kept = ga == ra + (r == a && !idris_rt_word_is_small(a)) && gb == rb + (r == b && !idris_rt_word_is_small(b));
+  bool leaked = !idris_rt_word_is_small(r) && prop::planted(leaksResult);
   prop_drop_big(r);
   bool freed = prop::held() + leaked == live;
-  bool restored = prop::refCount(asPtr(a)) == ra && prop::refCount(asPtr(b)) == rb;
+  bool restored = prop::bigRefCount(a) == ra && prop::bigRefCount(b) == rb;
   if (!kept || !freed || !restored)
     prop::explain("%s: refs %u,%u -> %u,%u -> %u,%u; live %llu -> %llu", name, ra, rb, ga, gb,
-                  prop::refCount(asPtr(a)), prop::refCount(asPtr(b)),
+                  prop::bigRefCount(a), prop::bigRefCount(b),
                   static_cast<unsigned long long>(live), static_cast<unsigned long long>(prop::held()));
   return shaped && kept && freed && restored;
 }
@@ -849,12 +853,169 @@ bool toDoubleSparseHugeBox(uint64_t input) {
   cell->size = neg ? -static_cast<int64_t>(limbs) : static_cast<int64_t>(limbs);
   uint64_t topVal = 1;
   memcpy(top, &topVal, sizeof topVal);
-  double got = idris_rt_big_to_double(static_cast<idris_rt_big>(reinterpret_cast<uintptr_t>(cell)));
+  double got = idris_rt_big_to_double(idris_rt_big_word(cell));
   munmap(raw, bytes);
   if (prop::planted(toDoubleShiftWraps)) got = 0.0;
   bool ok = isinf(got) && (signbit(got) != 0) == neg;
   if (!ok) prop::explain("to_double of %s%zu-limb sparse bignum gave %a", neg ? "-" : "+", limbs, got);
   return ok;
+}
+
+void fillPatternLimbs(mpz_ptr out, size_t n, unsigned pattern, uint64_t seed) {
+  std::vector<uint64_t> limbs(n, 0);
+  switch (pattern) {
+  case 0:
+    for (size_t i = 0; i < n; ++i) limbs[i] = UINT64_MAX;
+    break;
+  case 1:
+    for (size_t i = 0; i < n; ++i) limbs[i] = (i & 1u) ? 0xAAAAAAAAAAAAAAAAULL : 0x5555555555555555ULL;
+    break;
+  case 2:
+    limbs[0] = (seed & 1u) ? 1ULL : UINT64_MAX;
+    limbs[n - 1] = (seed & 2u) ? (uint64_t{1} << 63) : 1ULL;
+    if (n >= 3) limbs[n / 2] = UINT64_MAX;
+    break;
+  default:
+    fillLimbs(out, n, seed);
+    return;
+  }
+  mpz_import(out, n, -1, sizeof(uint64_t), 0, 0, limbs.data());
+}
+
+struct ThresholdPair { size_t an, bn; unsigned pattern; bool negA, negB; };
+class HighLimbThresholds {
+public:
+  HighLimbThresholds() {
+    static constexpr size_t symWidths[] = {
+        32, 33, 47, 48, 49, 63, 64, 65, 95, 96, 97, 127, 128, 129, 135, 136, 137, 192, 255, 256, 257, 384, 511, 512};
+    for (size_t i = 0; i < sizeof symWidths / sizeof symWidths[0]; ++i) {
+      size_t n = symWidths[i];
+      for (unsigned pat = 0; pat < 4; ++pat)
+        pairs_.push_back({n, n, pat, (pat & 1u) != 0, (pat & 2u) != 0});
+    }
+    static constexpr size_t hiWidths[] = {64, 65, 96, 128, 136, 137, 192, 255, 256, 257, 384, 511, 512};
+    static constexpr size_t loWidths[] = {1, 2, 32, 33, 47, 48, 49, 63, 64, 65, 96, 128, 136, 255, 256, 257};
+    for (size_t hi : hiWidths) {
+      for (size_t lo : loWidths) {
+        if (lo > hi) continue;
+        pairs_.push_back({hi, lo, 3u, (hi & 1u) != 0, (lo & 1u) != 0});
+        pairs_.push_back({hi, lo, 0u, true, false});
+      }
+    }
+  }
+  uint64_t count() const { return static_cast<uint64_t>(pairs_.size()); }
+  const ThresholdPair &operator[](uint64_t i) const { return pairs_[static_cast<size_t>(i)]; }
+
+private:
+  std::vector<ThresholdPair> pairs_;
+};
+const HighLimbThresholds highLimbThresholds;
+
+bool highLimbThresholdBox(uint64_t input) {
+  const ThresholdPair &tp = highLimbThresholds[input];
+  Z av, bv;
+  fillPatternLimbs(av, tp.an, tp.pattern, 0x9E3779B97F4A7C15ULL ^ (input * 2654435761ULL));
+  fillPatternLimbs(bv, tp.bn, (tp.pattern + 1u) & 3u, 0xBF58476D1CE4E5B9ULL ^ (input * 2246822519ULL));
+  if (tp.negA) mpz_neg(av, av);
+  if (tp.negB) mpz_neg(bv, bv);
+  uint64_t live = prop::held();
+  Operand a(av), b(bv);
+
+  bool ok = true;
+  {
+    Result sum(idris_rt_big_add(a.word(), b.word()));
+    Result diff(idris_rt_big_sub(a.word(), b.word()));
+    Result prod(idris_rt_big_mul(a.word(), b.word()));
+    Z wantAdd, wantSub, wantMul, gotMul;
+    mpz_add(wantAdd, av, bv);
+    mpz_sub(wantSub, av, bv);
+    mpz_mul(wantMul, av, bv);
+    mpz_set(gotMul, prod.value());
+    if (tp.an >= 64 && tp.bn >= 64 && prop::planted(highLimbCarryDrop)) mpz_xor(gotMul, gotMul, Z(1));
+    ok &= is("wide add", sum, wantAdd);
+    ok &= is("wide sub", diff, wantSub);
+    ok &= is("wide mul", prod, gotMul, wantMul);
+  }
+  if (tp.an == tp.bn) {
+    Result sq(idris_rt_big_mul(a.word(), a.word()));
+    Z wantSq;
+    mpz_mul(wantSq, av, av);
+    ok &= is("wide sqr", sq, wantSq);
+  }
+  ok &= checkDivModExact(a, b);
+  {
+    int cmpGot = idris_rt_big_cmp(a.word(), b.word());
+    if (signOf(cmpGot) != signOf(mpz_cmp(av, bv))) {
+      prop::explain("wide cmp (%zuL vs %zuL) gives %d", tp.an, tp.bn, cmpGot);
+      ok = false;
+    }
+  }
+  return ok && prop::held() == live;
+}
+
+class DecPowers {
+public:
+  DecPowers() {
+    auto add = [&](unsigned long k) {
+      if (k == 0 || k > 10000) return;
+      for (unsigned long existing : exps_)
+        if (existing == k) return;
+      exps_.push_back(k);
+    };
+    // Dense coverage across small, 1..32 limb, and base-10^19 D&C split boundaries up to 10^10000 (~520L).
+    for (unsigned long k = 1; k <= 400; ++k) add(k);
+    for (unsigned long split = 19; split <= 10000; split *= 2)
+      for (long d = -6; d <= 6; ++d)
+        if (static_cast<long>(split) + d > 0) add(static_cast<unsigned long>(static_cast<long>(split) + d));
+    for (unsigned long k = 401; k <= 10000; k += 37) add(k);
+    for (unsigned long k = 9990; k <= 10000; ++k) add(k);
+  }
+  uint64_t count() const { return static_cast<uint64_t>(exps_.size()) * 6ULL; }
+  unsigned long expAt(uint64_t i) const { return exps_[static_cast<size_t>(i / 6ULL)]; }
+
+private:
+  std::vector<unsigned long> exps_;
+};
+const DecPowers decPowers;
+
+bool decPowerBoundaryBox(uint64_t input) {
+  static constexpr long deltas[] = {-1L, 0L, 1L};
+  unsigned long k = decPowers.expAt(input);
+  uint64_t rem = input % 6ULL;
+  long delta = deltas[rem % 3ULL];
+  bool neg = rem >= 3ULL;
+
+  Z v;
+  mpz_ui_pow_ui(v, 10UL, k);
+  if (delta < 0) mpz_sub_ui(v, v, 1UL);
+  else if (delta > 0) mpz_add_ui(v, v, 1UL);
+  if (neg) mpz_neg(v, v);
+
+  std::vector<char> want(mpz_sizeinbase(v, 10) + 2, '\0');
+  mpz_get_str(want.data(), 10, v);
+  size_t wantLen = strlen(want.data());
+
+  uint64_t live = prop::held();
+  Operand a(v);
+  int64_t gotLen = idris_rt_text_bytes_big(a.word());
+  if (k >= 19 && delta == 0 && prop::planted(decPowerOffByOne)) gotLen -= 1;
+  if (gotLen < 0 || static_cast<size_t>(gotLen) != wantLen) {
+    prop::explain("10^%lu%+ld (%s): text_bytes_big gives %lld, want %zu", k, delta, neg ? "-" : "+",
+                  static_cast<long long>(gotLen), wantLen);
+    return false;
+  }
+  {
+    prop::Str s(prop_text_big(a.word()));
+    if (s.get()->bytes != wantLen || s.get()->scalars != wantLen ||
+        memcmp(idris_rt_str_bytes(s.get()), want.data(), wantLen) != 0) {
+      prop::explain("10^%lu%+ld (%s): str_put_big mismatch (got len %llu, want %zu)", k, delta, neg ? "-" : "+",
+                    static_cast<unsigned long long>(s.get()->bytes), wantLen);
+      return false;
+    }
+    Result parsed(idris_rt_big_from_str(s.get()));
+    if (!is("10^k from_str", parsed, v)) return false;
+  }
+  return prop::held() == live;
 }
 
 template <class Fn> auto withPair(Fn fn) {
@@ -992,6 +1153,10 @@ static int properties(int argc, char **argv) {
           doubleBoundaryCount, toDoubleFiniteAtThreshold, toDoubleBoundaryBox);
   run.box("box: to_double sparse bignums past INT_MAX + 64 bits (no int shift wrap)",
           sparseDoubleCount, toDoubleShiftWraps, toDoubleSparseHugeBox);
+  run.box("box: high-limb thresholds (32L..512L) mul, sqr, add, sub, div, mod vs GMP",
+          highLimbThresholds.count(), highLimbCarryDrop, highLimbThresholdBox);
+  run.box("box: 10^k +/- 1 decimal text, length, and from_str round-trip vs GMP (k=1..10000)",
+          decPowers.count(), decPowerOffByOne, decPowerBoundaryBox);
 
   return run.finish();
 }

@@ -21,7 +21,7 @@ import Data.SortedMap
 import Libraries.Data.IntMap
 import UOp.Arena
 import UOp.ExtSym
-import UOp.Typed
+import UOp.Module
 import UOp.Types
 
 %default total

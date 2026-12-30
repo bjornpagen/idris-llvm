@@ -1,3 +1,4 @@
+-- expect-stdout: 25\n
 module Main
 
 -- A chain of twenty-five lets, each value a constructor applied twice to

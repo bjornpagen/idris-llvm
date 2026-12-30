@@ -1,3 +1,4 @@
+-- expect-stdout: 10\n10\n[(0, 0), (10, 10), (6, 6)]\n
 module Main
 
 import Prelude

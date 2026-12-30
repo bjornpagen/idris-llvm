@@ -1,3 +1,5 @@
+-- case: 0	0\n	0\n
+-- case: 5	5\n	5\n
 module Main
 
 -- A parameter that types only an erased argument chooses nothing, so its

@@ -83,71 +83,42 @@ unsafe fn pop_on(s: &mut Stack, bytes: i64) {
     }
 }
 
-#[cfg(not(target_arch = "wasm64"))]
-#[cold]
-#[inline(never)]
-unsafe fn push_slow(bytes: i64) -> *mut u8 { unsafe { push_on(&mut *active(), bytes) } }
-
-#[cfg(not(target_arch = "wasm64"))]
-#[cold]
-#[inline(never)]
-unsafe fn top_multi() -> *mut u8 { unsafe { (*active()).top } }
-
-#[cfg(not(target_arch = "wasm64"))]
-#[cold]
-#[inline(never)]
-unsafe fn pop_slow(bytes: i64) { unsafe { pop_on(&mut *active(), bytes) } }
+#[inline(always)]
+unsafe fn on_active<R>(f: impl FnOnce(&mut Stack) -> R) -> R {
+    #[cfg(not(target_arch = "wasm64"))]
+    {
+        #[cold]
+        #[inline(never)]
+        unsafe fn slow() -> *mut Stack { unsafe { active() } }
+        let s = match crate::platform::local::sole() {
+            Some(local) => unsafe { &raw mut (*local.cast::<memory::Local>()).frames },
+            None => unsafe { slow() },
+        };
+        f(unsafe { &mut *s })
+    }
+    #[cfg(target_arch = "wasm64")]
+    f(unsafe { &mut *active() })
+}
 
 #[unsafe(no_mangle)]
 #[expect(unused_attributes)]
 #[inline]
 pub unsafe extern "C" fn idris_rt_frame_push(bytes: i64) -> *mut u8 {
-    #[cfg(not(target_arch = "wasm64"))]
-    unsafe {
-        let frame = bytes as usize;
-        if let Some(local) = crate::platform::local::sole() {
-            let s = &mut (*local.cast::<memory::Local>()).frames;
-            let base = s.top;
-            if frame <= s.limit.addr() - base.addr() {
-                s.top = base.wrapping_add(frame);
-                return base;
-            }
-        }
-        push_slow(bytes)
-    }
-    #[cfg(target_arch = "wasm64")]
-    unsafe { push_on(&mut *active(), bytes) }
+    unsafe { on_active(|s| push_on(s, bytes)) }
 }
 
 #[unsafe(no_mangle)]
 #[expect(unused_attributes)]
 #[inline]
 pub unsafe extern "C" fn idris_rt_frame_top() -> *mut u8 {
-    #[cfg(not(target_arch = "wasm64"))]
-    if let Some(local) = crate::platform::local::sole() {
-        unsafe { (*local.cast::<memory::Local>()).frames.top }
-    } else {
-        unsafe { top_multi() }
-    }
-    #[cfg(target_arch = "wasm64")]
-    unsafe { (*active()).top }
+    unsafe { on_active(|s| s.top) }
 }
 
 #[unsafe(no_mangle)]
 #[expect(unused_attributes)]
 #[inline]
 pub unsafe extern "C" fn idris_rt_frame_pop(bytes: i64) {
-    #[cfg(not(target_arch = "wasm64"))]
-    unsafe {
-        if let Some(local) = crate::platform::local::sole() {
-            let s = &mut (*local.cast::<memory::Local>()).frames;
-            let next = s.top.wrapping_sub(bytes as usize);
-            if next != s.newest.wrapping_add(1).cast() { s.top = next; return; }
-        }
-        pop_slow(bytes);
-    }
-    #[cfg(target_arch = "wasm64")]
-    unsafe { pop_on(&mut *active(), bytes) }
+    unsafe { on_active(|s| pop_on(s, bytes)) }
 }
 
 pub(crate) unsafe fn release() {

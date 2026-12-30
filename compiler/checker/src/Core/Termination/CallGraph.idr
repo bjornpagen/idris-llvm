@@ -613,16 +613,8 @@ mutual
              | _ => throw (GenericMsg fc ("Missing case definition for " ++ show n))
            let Just pdefs = clausesOf body
              | Nothing => throw (GenericMsg fc ("No clauses are stored of " ++ show n))
-           log "totality" 20 $
-             unwords ["Looking at the", show (length pdefs), "cases of", show  n]
            let actuals = map (shown lets) args
            let pdefs' = map (matchArgs actuals) pdefs
-           logC "totality" 20 $ do
-              old <- for pdefs $ \ (_ ** (_, lhs, rhs)) =>
-                       pure $ "    " ++ show !(toFullNames lhs) ++ " => " ++ show !(toFullNames rhs)
-              new <- for pdefs' $ \ (_ ** (_, lhs, rhs)) =>
-                       pure $ "    " ++ show !(traverse toFullNames lhs) ++ " => " ++ show !(toFullNames rhs)
-              pure $ unlines $ "Updated" :: old ++ "  to:" :: new
            pure pdefs'
 
     where
@@ -690,7 +682,6 @@ mutual
                SnocList SCCall -> Core (SnocList SCCall)
   findSCcall defs env inner g pats fc fn_in args found
       = do fn <- getFullName fn_in
-           logC "totality.termination.sizechange" 10 $ do pure $ "Looking under " ++ show !(toFullNames fn)
            if caseFn fn
               then do afterArgs <- argCalls defs env inner g pats fn args found
                       alts <- getCasePats defs (MkLets env inner) fc fn pats args
@@ -729,13 +720,7 @@ mutual
   findInCase : {auto c : Ref Ctxt Defs} -> Defs -> Guardedness -> CaseInput ->
                SnocList SCCall -> Core (SnocList SCCall)
   findInCase defs g (_ ** (env, pats, tm)) found
-     = do logC "totality" 10 $
-                   do ps <- traverse toFullNames pats
-                      pure ("Looking in case args " ++ show ps)
-          logTermNF "totality" 10 "        =" env tm
-          -- a literal is its value, as a pattern holds it: settled before the
-          -- normal form copies it, and after for those that unfolding brings
-          rhs <- settleLiterals env !(normaliseOpts tcOnly defs env !(settleLiterals env tm))
+     = do rhs <- settleLiterals env !(normaliseOpts tcOnly defs env !(settleLiterals env tm))
           lr <- newRef LetsRead SortedSet.empty
           findSC defs env 0 g pats (delazy rhs) found
 
@@ -765,7 +750,6 @@ export
 calculateSizeChange : {auto c : Ref Ctxt Defs} ->
                       Name -> List Clause -> Core (List SCCall)
 calculateSizeChange n clauses
-    = do logC "totality.termination.sizechange" 5 $ do pure $ "Calculating Size Change: " ++ show !(toFullNames n)
-         defs <- get Ctxt
+    = do defs <- get Ctxt
          found <- foldlC (findCalls defs) [<] (map clauseSides clauses)
          pure $ distinctCalls (found <>> [])

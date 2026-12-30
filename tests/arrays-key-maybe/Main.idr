@@ -1,3 +1,6 @@
+-- case: 0	0\n	3\n
+-- case: 10	10\n	23\n
+-- case: negative	-1\n	none\n
 module Main
 
 -- A vector inside a `Maybe`: the instance of `Maybe` over a vector of

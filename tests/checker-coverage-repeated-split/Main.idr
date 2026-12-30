@@ -1,3 +1,4 @@
+-- expect-stdout: 0\n1\n0\n1\n2\n
 module Main
 
 -- Proofs that index a table by a kind, with a wildcard for the kinds the

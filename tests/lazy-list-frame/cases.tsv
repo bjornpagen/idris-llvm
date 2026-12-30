@@ -1,0 +1,7 @@
+name	stdin	stdout
+0	0\n	"edcba"\n\n\n
+1	1\n	"edcba"\na\na\n
+2	2\n	"edcba"\nba\nba\n
+26	26\n	"edcba"\nzyxwvutsrqponmlkjihgfedcba\nzyxwvutsrqponmlkjihgfedcba\n
+5	5\n	"edcba"\nedcba\nedcba\n
+no-input		"edcba"\n\n\n

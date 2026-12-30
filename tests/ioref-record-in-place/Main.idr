@@ -1,3 +1,6 @@
+-- case: 0	0\n	1\n496\n
+-- case: 1	1\n	2\n497\n
+-- case: 1000000	1000000\n	1000001\n1000496\n
 module Main
 
 -- A state record of 32 fields held in an IORef, read, rebuilt with one

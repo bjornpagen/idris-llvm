@@ -1,3 +1,7 @@
+-- case: one	x\n	Just ["#0", "#0"]\n["b", "a", "c"]\n[1, 2] N 7\nNothing\nJust 1\n
+-- case: three	xyz\n	Nothing\n[]\n[2] V\nNothing\nJust 3\n
+-- case: two	xy\n	Just ["#1", "#0"]\n["c", "a", "b"]\n[2] V\nNothing\nJust 2\n
+-- case: zero		Just ["#0"]\n["a", "b", "c"]\n[1, 2] V\nNothing\nJust 0\n
 module Main
 
 import Prelude

@@ -1,3 +1,5 @@
+-- stdin:
+-- expect-stdout: [0, 1, 2]\n
 module Main
 
 -- A recursion given, erased, the proof that one tag is in a list of 2^64

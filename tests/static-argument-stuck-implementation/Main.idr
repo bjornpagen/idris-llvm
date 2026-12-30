@@ -1,3 +1,4 @@
+-- expect-stdout: A!\n
 module Main
 
 import Prelude

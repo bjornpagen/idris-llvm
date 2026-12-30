@@ -1,3 +1,7 @@
+-- case: 0	0\n	[1, 0]\n[0, 1]\n
+-- case: 1	1\n	[2, 1]\n[1, 2]\n
+-- case: 5	5\n	[10, 5, 1]\n[1, 5, 10]\n
+-- case: minus-3	-3\n	[1, -3, -6]\n[-6, -3, 1]\n
 module Main
 
 import Prelude

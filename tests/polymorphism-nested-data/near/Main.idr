@@ -1,3 +1,6 @@
+-- case: 0	0\n	(True, 0)\n
+-- case: 1	1\n	(False, 1)\n
+-- case: 1000	1000\n	(False, 1000)\n
 module Main
 
 import Prelude

@@ -1,3 +1,6 @@
+-- case: empty		[1, 1, 1, 1, 1, 1, 0, 1]\n[]\n
+-- case: one	a\n	[3, 3, 3, 3, 3, 3, 1, 1]\n[]\n
+-- case: two	ab\n	[4, 4, 4, 4, 4, 4, 2, 1]\n[]\n
 module Main
 
 import Data.Fin

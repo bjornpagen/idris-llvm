@@ -16,10 +16,10 @@ import Decidable.Equality
 import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
+import UOp.Literal
 import UOp.Op
 import UOp.Pass.Layout.Representation
 import UOp.Pass.STTables
-import UOp.Typed
 import UOp.Types
 
 %default total
@@ -94,12 +94,10 @@ data LayoutPlan : (0 tbl : LayoutTable) -> Type where
 -- A nullable payload and the elements of an array or reference are released
 -- inline. Only an actual sum cell ends descent at a runtime helper boundary.
 inlineFieldTys : SumRepr -> List Ty
-inlineFieldTys (SLNullPtrOption _ _ _ t) = [t]
-inlineFieldTys (SLBitPacked ps _ _)      = map (\(_, t, _, _) => t) ps
-inlineFieldTys (SLInlineProd ps _)       = map snd ps
-inlineFieldTys (SLInlineOption _ _ ps _) = map snd ps
-inlineFieldTys (SLInlineEither t0 _ t1 _ _) = [t0, t1]
-inlineFieldTys _                         = []
+inlineFieldTys (NullablePtr _ _ (PPDirect _ _ t)) = [t]
+inlineFieldTys (ScalarBits _ (SDBitPacked ps _))  = map (\(_, t, _, _) => t) ps
+inlineFieldTys (InlineUnion _ ps _)               = map snd ps
+inlineFieldTys _                                  = []
 
 -- Only inline payloads propagate mutable reach. Helper adjacency needs
 -- every target once, regardless of whether an intervening cell is mutable.

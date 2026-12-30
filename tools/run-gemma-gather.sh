@@ -78,7 +78,7 @@ sdk=$("$timeout_cmd" 10 xcrun --show-sdk-path)
   -UNDEBUG -Wall -Wextra -Werror -nostdinc++ -nostdlib++ -isystem "$cxx/include/c++/v1" \
   -I"$root/runtime/Shard" "$wl/gemma_runner.mm" \
   "$IDRIS_LLVM_RUNTIME_DIR/libidris_ml_metal.a" "$IDRIS_LLVM_RUNTIME_DIR/libidris_rt.a" \
-  "$sysroot/usr/lib/libgmp.a" "$cxx/lib/libc++.a" "$cxx/lib/libc++abi.a" \
+  "$cxx/lib/libc++.a" "$cxx/lib/libc++abi.a" \
   -framework Metal -framework Foundation -lobjc -o "$work/runner"
 "$timeout_cmd" 420 "$work/runner" "$plans" "$pins"
 

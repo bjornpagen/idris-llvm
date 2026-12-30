@@ -1,0 +1,6 @@
+name	stdin	stdout
+0	0\n	True\nTrue\n
+1	1\n	False\nFalse\n
+10000000	10000000\n	True\nTrue\n
+10000001	10000001\n	False\nFalse\n
+no-input		True\nTrue\n

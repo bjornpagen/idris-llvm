@@ -1,0 +1,7 @@
+name	stdin	stdout	stderr	ending
+byte-2	\x02	1\n	prog: fatal: Prog.idr:9:11: division by zero\n	crashed division_by_zero
+byte-254	\xfe	10\n	prog: fatal: Prog.idr:9:11: division by zero\n	crashed division_by_zero
+byte-255	\xff		prog: fatal: Prog.idr:9:11: division by zero\n	crashed division_by_zero
+byte-6	\x06	3\n	prog: fatal: Prog.idr:9:11: division by zero\n	crashed division_by_zero
+no-input			prog: fatal: Prog.idr:9:11: division by zero\n	crashed division_by_zero
+nul	\0	0\n	prog: fatal: Prog.idr:9:11: division by zero\n	crashed division_by_zero

@@ -1,65 +1,34 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Grant library, service and Rust calls for declarations in one checked world.
+||| Grant library and R2I v6 Rust/runtime calls for declarations in one checked world.
 module Front.Builder.Service
 
 import Core.Context
+import Core.Core
 import Core.Name.Ident
-import Core.Normalise.Run
 import Data.DPair
 import Data.List
 import Data.List1
 import Data.Maybe
+import Data.SortedMap
 import Data.String
 import Decidable.Equality
 import Front.Diag
 import Front.Lower.Env
 import Front.Prims.Types
-import Hash.KT128
 import Idris.Snapshot
-import Data.SortedMap
 import UOp.ExtSym
-import UOp.Typed
 import UOp.Types
 import Front.Builder.Signature
-import Front.Builder.Sequence
 
 %default total
 
 public export
-isServiceSym : BuiltinSym -> Bool
-isServiceSym SymIoGrant       = True
-isServiceSym SymIoJobs        = True
-isServiceSym SymPhysicalLink  = True
-isServiceSym SymPhysicalInput = True
-isServiceSym SymPhysicalReply = True
-isServiceSym SymKt128Init     = True
-isServiceSym SymKt128Update   = True
-isServiceSym SymKt128Finalize = True
-isServiceSym SymKt128Oneshot  = True
-isServiceSym _                = False
-
-public export
-record PlainSym where
-  constructor MkPlainSym
-  rawSym : BuiltinSym
-  0 nonService : isServiceSym rawSym = False
-
-public export
-Eq PlainSym where
-  a == b = a.rawSym == b.rawSym
-
-public export
-plainSym : (bs : BuiltinSym) -> {auto 0 nonService : isServiceSym bs = False} -> PlainSym
-plainSym bs = MkPlainSym bs nonService
-
-public export
-data Provider hook = LibraryHook hook | Service BuiltinSym | ImportLeaf RustLeaf
+data Provider hook = LibraryHook hook | ImportLeaf RustLeaf
 
 public export
 Eq hook => Eq (Provider hook) where
   LibraryHook a == LibraryHook b = a == b
-  Service a     == Service b     = a == b
   ImportLeaf a  == ImportLeaf b  = a == b
   _             == _             = False
 
@@ -74,10 +43,10 @@ Eq HookPolicy where
 
 public export
 isCallableDef : Def -> Bool
-isCallableDef (PMDef {})     = True
+isCallableDef (PMDef {})      = True
 isCallableDef (ForeignDef {}) = True
-isCallableDef (ExternDef {}) = True
-isCallableDef _              = False
+isCallableDef (ExternDef {})  = True
+isCallableDef _               = False
 
 public export
 ownNamespace : Declaration w gd -> Bool
@@ -85,20 +54,26 @@ ownNamespace decl = case declarationName decl of
   NS ns _ => ns == miAsNamespace (producerModule decl)
   _       => False
 
--- Shared IO ABI checker parameterized over head opening (`Just . stripWrap`
--- for concrete TTC-stored signatures in `Builder`, `normaliseHead` in `Call`).
+||| Shared ABI type checker parameterized over head opening (`normaliseHead`
+||| from `Front.Lower.State`, shared between `sealProviders` and `Front.Lower.Call`).
 public export
 ioTyOkWith : Monad m => (ClosedTerm -> m ClosedTerm) -> PrimType -> Ty -> ClosedTerm -> m Bool
 ioTyOkWith openTm word expected raw = do
   tm <- openTm raw
   pure $ case tm of
     PrimVal _ (PrT pt) =>
-      if expected == ti64 then pt == word
+      if expected == ti64 then pt == word || (word == IntType && pt == Int64Type)
       else expected /= TUnit && primTypeToTy pt == expected
     t => case unwindApp t of
-      (Ref _ (TyCon _) n, []) =>
-        let cls = classifyTyConName n in
-        (expected == TBuffer && cls == Just STBuffer) || (expected == TUnit && cls == Just STUnit)
+      (Ref _ (TyCon _) n, args) =>
+        case classifyTyConName n of
+          Just STBuffer => expected == TBuffer && isNil args
+          Just STUnit   => expected == TUnit && isNil args
+          Just STBool   => expected == TBool && isNil args
+          Just STNat    => expected == TBig && isNil args
+          Just STHandle  => expected == ti64 && length args <= 1
+          Just STOSClock => expected == ti64 && isNil args
+          _              => False
       _ => False
 
 public export
@@ -123,28 +98,50 @@ ioAbiOkWith openTm word tys ret raw = do
   Just inner <- ioResultWith openTm word tys raw | Nothing => pure False
   ioTyOkWith openTm word ret inner
 
-ioAbiOk : PrimType -> List Ty -> Ty -> ClosedTerm -> Bool
-ioAbiOk word tys ret raw = ioAbiOkWith (Just . stripWrap) word tys ret raw == Just True
+public export
+pureAbiOkWith : Monad m => (ClosedTerm -> m ClosedTerm) -> PrimType -> List Ty -> Ty -> ClosedTerm -> m Bool
+pureAbiOkWith openTm word (t :: ts) ret raw = do
+  Bind _ _ (Pi _ rig Explicit dom) cod <- openTm raw | _ => pure False
+  let Just rest = shrink cod (Drop Refl) | _ => pure False
+  okT <- ioTyOkWith openTm word t dom
+  if rig == top && okT then pureAbiOkWith openTm word ts ret rest else pure False
+pureAbiOkWith openTm word [] ret raw = ioTyOkWith openTm word ret raw
 
 public export
-serviceDeclOk : (w : CheckedWorld) -> BuiltinSym -> Declaration w gd -> Bool
-serviceDeclOk w sym decl =
-  let abi = builtinExtSym sym in
-  case (declarationDef decl).definition of
-    ForeignDef ar cs => ar == S (length abi.params) && elem ("idris-llvm:" ++ abi.name) cs &&
-                        ioAbiOk IntType (map fst abi.params) abi.ret (declarationSpine w decl)
-    _ => False
+importIsPure : RustLeaf -> Bool
+importIsPure leaf = case leaf.signature of
+  RustDirectPure _ _ => True
+  _                  => False
 
 public export
-importDeclOk : (w : CheckedWorld) -> RustLeaf -> Declaration w gd -> Bool
-importDeclOk w leaf decl =
-  case (declarationDef decl).definition of
-    ExternDef ar => ar == S (length leaf.operands) && ioAbiOk Int64Type leaf.operands leaf.result (declarationSpine w decl)
-    _ => False
+importWordType : RustLeaf -> PrimType
+importWordType leaf = case leaf.pkgKind of
+  SealedRuntime => IntType
+  _             => Int64Type
+
+public export
+importDefOk : (w : CheckedWorld) -> RustLeaf -> Declaration w gd -> Bool
+importDefOk w leaf decl =
+  let wantAr = if importIsPure leaf then length leaf.operands else S (length leaf.operands)
+  in case (declarationDef decl).definition of
+    ExternDef ar    => ar == wantAr
+    ForeignDef ar _ => leaf.pkgKind == SealedRuntime && ar == wantAr
+    PMDef _ ps _    => leaf.pkgKind == SealedRuntime && ownNamespace decl && length ps == wantAr
+    _               => False
+
+public export
+importDeclOkWith : Monad m => (ClosedTerm -> m ClosedTerm) -> (w : CheckedWorld) -> RustLeaf -> Declaration w gd -> m Bool
+importDeclOkWith openTm w leaf decl =
+  if not (importDefOk w leaf decl) then pure False
+  else
+    let word  = importWordType leaf
+        spine = declarationSpine w decl
+    in if importIsPure leaf then pureAbiOkWith openTm word leaf.operands leaf.result spine
+                            else ioAbiOkWith openTm word leaf.operands leaf.result spine
 
 -- The approved image binds the exact checked-world declaration, non-root
--- origin, ABI check, and authorized operation. Resolving the same name in a
--- new image or supplying an unverified hook policy is unrepresentable.
+-- origin, ABI check, and authorized R2I v6 operation. Resolving the same name
+-- in a new image or supplying an unverified hook policy is unrepresentable.
 public export
 data Permitted : (0 w : CheckedWorld) -> (0 imports : RustRegistry) ->
                  (0 key : (Digest, Name)) -> Provider hook -> Type where
@@ -152,14 +149,8 @@ data Permitted : (0 w : CheckedWorld) -> (0 imports : RustRegistry) ->
                  (0 keyEq : (producerKey decl, declarationName decl) = key) ->
                  (0 notRoot : (producerModule decl /= worldRoot w) = True) ->
                  (0 resolved : (resolveImport imports leaf.symbol == Just leaf) = True) ->
-                 (0 abiOk : importDeclOk w leaf decl = True) ->
+                 (0 defOk : importDefOk w leaf decl = True) ->
                  Permitted w imports key (ImportLeaf leaf)
-  PermitService : {0 gd : GlobalDef} -> (0 decl : Declaration w gd) ->
-                  (0 keyEq : (producerKey decl, declarationName decl) = key) ->
-                  (0 notRoot : (producerModule decl /= worldRoot w) = True) ->
-                  (0 allowed : isServiceSym service = True) ->
-                  (0 abiOk : serviceDeclOk w service decl = True) ->
-                  Permitted w imports key (Service service)
   PermitRefusalHook : {0 gd : GlobalDef} -> (0 decl : Declaration w gd) ->
                       (0 keyEq : (producerKey decl, declarationName decl) = key) ->
                       Permitted w imports key (LibraryHook h)
@@ -194,45 +185,24 @@ provider sources _ decl with (SortedMap.lookup (producerKey decl, declarationNam
   _ | Nothing = Nothing
   _ | Just (MkApprovedEntry k op ok) = Just (Element op (k ** ok ** hit))
 
-public export
-record ServiceSpec where
-  constructor MkServiceSpec
-  serviceMod  : List String
-  serviceName : String
-  serviceSym  : BuiltinSym
-  0 allowed   : isServiceSym serviceSym = True
-
-export
-serviceCatalogue : List ServiceSpec
-serviceCatalogue =
-  [ MkServiceSpec ["Concurrent", "Process"]  "prim__grant"         SymIoGrant       Refl
-  , MkServiceSpec ["Concurrent", "Process"]  "prim__jobs"          SymIoJobs        Refl
-  , MkServiceSpec ["Concurrent", "Shard"] "prim__physicalLink" SymPhysicalLink Refl
-  , MkServiceSpec ["Concurrent", "Shard"] "prim__physicalInput" SymPhysicalInput Refl
-  , MkServiceSpec ["Concurrent", "Shard"] "prim__physicalReply" SymPhysicalReply Refl
-  , MkServiceSpec ["Hash", "KT128", "Internal"] "prim__kt128Init"     SymKt128Init     Refl
-  , MkServiceSpec ["Hash", "KT128", "Internal"] "prim__kt128Update"   SymKt128Update   Refl
-  , MkServiceSpec ["Hash", "KT128", "Internal"] "prim__kt128Finalize" SymKt128Finalize Refl
-  , MkServiceSpec ["Hash", "KT128", "Internal"] "prim__kt128Oneshot"  SymKt128Oneshot  Refl
-  ]
-
 -- Seal a closed, conflict-free `Providers` catalogue from checked file
 -- declarations only: rejects conflicting entries for the same declaration in
--- either insertion order, verifies full IO ABI on Services and Rust imports,
--- and refuses unregistered Rust leaves.
+-- either insertion order, verifies full pure/IO ABI on R2I v6 imports
+-- (generated crates, sealed `idris_rt.r2i`, direct imports), and refuses
+-- unregistered Rust leaves.
 export
 sealProviders : {auto c : Ref Ctxt Defs} -> Eq hook =>
+                (openTm : ClosedTerm -> Core ClosedTerm) ->
                 (sourceWorld : CheckedWorld) ->
                 (imports : RustRegistry) ->
                 (rustLeaves : List RustLeaf) ->
                 (userMods : List ModuleIdent) ->
                 (hooks : List (Name, hook, HookPolicy)) ->
                 Core (Either FrontErr (Providers hook sourceWorld imports))
-sealProviders sourceWorld imports rustLeaves userMods hooks = do
+sealProviders openTm sourceWorld imports rustLeaves userMods hooks = do
   Right m1 <- foldE addHook SortedMap.empty hooks | Left err => pure (Left err)
   Right m2 <- foldE addImport m1 rustLeaves | Left err => pure (Left err)
-  Right m3 <- foldE addService m2 serviceCatalogue | Left err => pure (Left err)
-  pure (Right (ApprovedImages m3))
+  pure (Right (ApprovedImages m2))
   where
     0 ApprovedMap : Type
     ApprovedMap = SortedMap (Digest, Name) (ApprovedEntry hook sourceWorld imports)
@@ -263,21 +233,6 @@ sealProviders sourceWorld imports rustLeaves userMods hooks = do
                  Maybe ((producerModule decl /= worldRoot sourceWorld) = True)
     notRootMod decl = checkTrue (producerModule decl /= worldRoot sourceWorld)
 
-    addService : ApprovedMap -> ServiceSpec -> Core (Either FrontErr ApprovedMap)
-    addService acc spec = do
-      (mi, nm) <- mkName spec.serviceMod spec.serviceName
-      Just (gd ** decl) <- resolveDeclaration sourceWorld nm | Nothing => pure (Right acc)
-      let False = elem (producerModule decl) userMods | True => pure (Right acc)
-      let True  = producerModule decl == mi | False => pure (Right acc)
-      Just nr <- pure (notRootMod decl) | Nothing => pure (Right acc)
-      let abi = builtinExtSym spec.serviceSym
-      let ForeignDef _ _ = gd.definition
-        | _ => pure (Left (refuse RefForeign gd.location ("invalid service definition for " ++ show nm) "expected %foreign idris-llvm service"))
-      Just abiPrf <- pure (checkTrue (serviceDeclOk sourceWorld spec.serviceSym decl))
-        | Nothing => pure (Left (refuse RefForeign gd.location ("service ABI/signature mismatch for " ++ show nm) ("expected idris-llvm:" ++ abi.name)))
-      pure (insertUnique gd.location nm (producerKey decl, declarationName decl)
-              (MkApprovedEntry _ (Service spec.serviceSym) (PermitService decl Refl nr spec.allowed abiPrf)) acc)
-
     parsePrimName : String -> Core (Maybe Name)
     parsePrimName s = do
       let parts = forget (split (== '.') s)
@@ -290,17 +245,33 @@ sealProviders sourceWorld imports rustLeaves userMods hooks = do
     addImport : ApprovedMap -> RustLeaf -> Core (Either FrontErr ApprovedMap)
     addImport acc leaf with (resolveImport imports leaf.symbol == Just leaf) proof resOk
       _ | False = pure (Left (refuse RefForeign EmptyFC ("unregistered Rust import leaf " ++ leaf.symbol) "ensure NativeBindings matches RustRegistry"))
-      _ | True  = do
-        Just nm <- parsePrimName leaf.primitive | Nothing => pure (Right acc)
-        Just (gd ** decl) <- resolveDeclaration sourceWorld nm | Nothing => pure (Right acc)
-        let False = elem (producerModule decl) userMods | True => pure (Right acc)
-        Just nr <- pure (notRootMod decl) | Nothing => pure (Right acc)
-        let ExternDef _ = gd.definition
-          | _ => pure (Left (refuse RefForeign gd.location ("invalid Rust import definition for " ++ show nm) "expected %extern declaration"))
-        Just abiPrf <- pure (checkTrue (importDeclOk sourceWorld leaf decl))
-          | Nothing => pure (Left (refuse RefForeign gd.location ("Rust import signature mismatch for " ++ show nm) "regenerate bindings matching the Rust package ABI"))
-        pure (insertUnique gd.location nm (producerKey decl, declarationName decl)
-                (MkApprovedEntry _ (ImportLeaf leaf) (PermitImport decl Refl nr resOk abiPrf)) acc)
+      _ | True  =
+        -- Compiler-internal sealed runtime symbols carry no Idris declaration to bind.
+        if leaf.pkgKind == SealedRuntime && isPrefixOf "_internal." leaf.primitive then pure (Right acc)
+        else do
+          Just nm <- parsePrimName leaf.primitive | Nothing => pure (Right acc)
+          Just (gd ** decl) <- resolveDeclaration sourceWorld nm | Nothing => pure (Right acc)
+          let False = elem (producerModule decl) userMods | True => pure (Right acc)
+          Just nr <- pure (notRootMod decl) | Nothing => pure (Right acc)
+          let allowedKind = case gd.definition of
+                ExternDef _    => True
+                ForeignDef _ _ => leaf.pkgKind == SealedRuntime
+                PMDef {}       => leaf.pkgKind == SealedRuntime && ownNamespace decl
+                _              => False
+          if not allowedKind
+            then pure (Left (refuse RefForeign gd.location ("invalid Rust import definition for " ++ show nm)
+                               (if leaf.pkgKind == SealedRuntime
+                                  then "expected %extern, %foreign, or own-namespace stdlib definition"
+                                  else "expected %extern declaration")))
+            else do
+              Just defPrf <- pure (checkTrue (importDefOk sourceWorld leaf decl))
+                | Nothing => pure (Left (refuse RefForeign gd.location ("Rust import arity mismatch for " ++ show nm)
+                                           "regenerate bindings matching the R2I v6 package ABI"))
+              True <- importDeclOkWith @{Core.Core.Monad.CORE} openTm sourceWorld leaf decl
+                | False => pure (Left (refuse RefForeign gd.location ("Rust import signature mismatch for " ++ show nm)
+                                            "regenerate bindings matching the R2I v6 package ABI"))
+              pure (insertUnique gd.location nm (producerKey decl, declarationName decl)
+                      (MkApprovedEntry _ (ImportLeaf leaf) (PermitImport decl Refl nr resOk defPrf)) acc)
 
     addHook : ApprovedMap -> (Name, hook, HookPolicy) -> Core (Either FrontErr ApprovedMap)
     addHook acc (nm, h, policy) = do

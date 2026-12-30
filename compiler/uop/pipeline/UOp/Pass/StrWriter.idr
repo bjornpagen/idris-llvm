@@ -16,10 +16,11 @@ import UOp.Op
 import UOp.Pass.Body
 import UOp.Pass.Dce
 import UOp.Pass.Graph
-import UOp.Pass.Rewrite.Body
+import UOp.Pass.Rewrite.Engine
 import UOp.Pass.Tail.Loop
 import UOp.TargetProofs
-import UOp.Typed
+import UOp.Literal
+import UOp.Module
 import UOp.Types
 
 %hide Prelude.(>>)
@@ -30,7 +31,6 @@ record StrWriterStats where
   constructor MkStrWriterStats
   tailAccLowered, selfRecLowered : Nat
 
-public export Eq StrWriterStats where a == b = a.tailAccLowered == b.tailAccLowered && a.selfRecLowered == b.selfRecLowered
 public export Show StrWriterStats where show s = "strWriter(tailAcc=" ++ show s.tailAccLowered ++ ",selfRec=" ++ show s.selfRecLowered ++ ")"
 
 filterNonEmptyST : STMap UOpId s UOpNode -> List UOpId -> ST s (List UOpId)

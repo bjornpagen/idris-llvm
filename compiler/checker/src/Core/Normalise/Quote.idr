@@ -262,12 +262,3 @@ checkedIn idx erased defs env (Bind fc x b@(Pi pfc c p dom) sc)
          pure (CheckedBind fc x pfc c p' dom (reasonOf c idx erased dom) sc')
 checkedIn idx erased defs env tm
     = checkedFromNF idx erased defs zero env !(nf defs env tm)
-
-||| Freeze a checked definition's Pi telescope with declared domains,
-||| quantities, and erased reasons derived from `def.type` and `def.eraseArgs`.
-export
-checkedTelescope : {auto c : Ref Ctxt Defs} ->
-                   Defs -> GlobalDef -> Core (CheckedTelescope Scope.empty)
-checkedTelescope defs def
-    = do chargeWork defs.gamma.sessionTrace { allocations $= S }
-         checkedIn Z def.eraseArgs defs Env.empty def.type

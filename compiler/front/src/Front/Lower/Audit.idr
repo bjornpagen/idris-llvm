@@ -267,7 +267,7 @@ transportSite fc gd args env = go gd.type args
     go (Bind _ _ (Pi _ rig _ dom@(App _ (App _ _ x) y)) sc) (a :: rest) = do
       if isErased rig && x /= y && result (weaken x) (weaken y) sc then do
         st <- get LSt
-        if not (isUserFC st.userMods fc) then pure Nothing else do
+        if not (isUserFCSet st.userModSet fc) then pure Nothing else do
           let prf = substStaticEnv env a
           Ref _ Func _ <- pure (fst (unwindApp prf)) | _ => go sc rest
           if not !(family dom) then go sc rest

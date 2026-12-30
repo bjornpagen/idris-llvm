@@ -1,3 +1,4 @@
+-- expect-stdout: tag,tag\n4\n4\n
 module Main
 
 import Prelude

@@ -1,3 +1,5 @@
+-- case: no-input		((0, Nothing), (0, Nothing))\n((0, Nothing), ((0, Nothing), (0, Nothing)))\n
+-- case: one	x\n	((1, Just 2), (1, Just 3))\n((1, Just 5), ((1, Just 6), (1, Just 5)))\n
 module Main
 
 -- An IORef and an array of mutable memory whose element is a value array

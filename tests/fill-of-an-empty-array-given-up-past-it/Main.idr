@@ -1,3 +1,5 @@
+-- stdin: 7\n
+-- expect-stdout: cells: \n
 module Main
 
 -- An array of no element filled with a string made at run time. The

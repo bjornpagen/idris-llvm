@@ -428,7 +428,6 @@ addDeps pkg = do
             maybe "no matching version is installed." (\v => "only found version \{show v} which is out of bounds.") c.found
           , "  Required by: " ++ joinBy " -> " (pkg.name :: map named (reverse chain))
           , "Searched for packages in:" ] ++ map (indent 2) (!pkgLocalDirectory :: map show dirs))))
-  log "package.depends" 10 $ "all depends: \{show allPkgs}"
   traverse_ addPackageDir allPkgs
   where
     named : PackageDir -> String
@@ -471,7 +470,6 @@ addDeps pkg = do
             then resolve deps done
             else pure (Left (MkConflict (pkg :: by) dep (pkg.version <|> Just defaultVersion)))
         Nothing => do
-          log "package.depends" 50 "adding new dependency: \{dep.pkgname} (\{show dep.pkgbounds})"
           case !(findPkgDirs dep.pkgname dep.pkgbounds) of
             -- this corresponds to what `addPkgDir` does
             [] => if (!getSession).ignoreMissingPkg then resolve deps done

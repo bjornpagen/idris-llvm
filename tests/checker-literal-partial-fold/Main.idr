@@ -1,3 +1,4 @@
+-- expect-stdout: 30\n
 module Main
 
 -- A Fin literal checked before its bound is known: the lambda is checked

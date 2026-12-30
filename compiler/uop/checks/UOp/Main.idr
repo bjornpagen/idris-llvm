@@ -44,9 +44,9 @@ sums : List (Nat, List (List Ty))
 sums = [(1, [[], [TInt W64 Signed, TSum 1]])]
 
 fnHello : FnGraph
-fnHello = MkFnGraph 0 "hello" TUnit 0
+fnHello = MkFnGraph 0 "hello" ti64 0
   [bindNode 0 TStr 0 [] (InstConst (CStr "hello\n")),
-   allocatedNode 1 TUnit 0 [0] (InstExtCall (BuiltinCall SymIoPutStr)),
+   allocatedNode 1 ti64 0 [0] (InstExtCall (BuiltinCall SymStrLength)),
    (mkTermNode 2 0 [1] InstReturn).node]
   [MkRegionNode 0 Nothing RgnFnBody [] [] [1] 2]
 
@@ -135,8 +135,9 @@ runHardwareChecks : Tested (List String)
 runHardwareChecks = do
   let mxf4BlockTy : Ty = TVec 16 (TPacked4 P4E2M1)
   r72i <- assertEq "TVec 16 (TPacked4 P4E2M1) layout == 16 bytes" (the Nat 16) (tySizeAlign mxf4BlockTy).byteSize
-  r72j <- assertEq "AluLop3 0xEA eval ((a & b) | c)" (Right (the Integer 0xC0FF))
-            (map number (evalPure 0 (TInt W32 Unsigned) (InstAlu (AluLop3 0xEA)) (map (mkVBits W32 Unsigned) [0xF0F0, 0xCCCC, 0x00FF])))
+  v72j <- assertOk "AluLop3 0xEA eval"
+            (evalPure 0 (TInt W32 Unsigned) (InstAlu (AluLop3 0xEA)) (map (mkVBits W32 Unsigned) [0xF0F0, 0xCCCC, 0x00FF]))
+  r72j <- assertEq "AluLop3 0xEA eval ((a & b) | c)" (the Integer 0xC0FF) (number v72j)
   r72k <- assertEq "shuffle and sync stay scheduled" True
             (all (\op => opRole op == RoleStmt && not (opCanHashCons op)) [OpShuffle, OpSync])
   let hwFn = MkFnGraph 0 "hardware_wire" TF32 0
@@ -210,8 +211,11 @@ checkInlineIncremental = do
       w200 = done200.inlinedWork
       s10  = done10.inlinedStats
       s200 = done200.inlinedStats
+  let statsTuple : InlineStats -> List Nat
+      statsTuple s = [s.callsInlined, s.tailCallsInlined, s.armsPeeled, s.dispatchesFused,
+                      s.specsCreated, s.memosInlined, s.cafsMemoized, s.joinsSimplified]
   r1 <- assertEq "multi-round convergence (rounds >= 2, specs >= 2, calls >= 3)"
-          True (w10.roundsRun >= 2 && s10.specsCreated >= 2 && s10.callsInlined >= 3 && s10 == s200)
+          True (w10.roundsRun >= 2 && s10.specsCreated >= 2 && s10.callsInlined >= 3 && statsTuple s10 == statsTuple s200)
   r2 <- assertEq "single final checkModuleDelta admission (links == 1) and 0 unchanged round scans"
           (the (List Nat) [1, 1, 0, 0]) [w10.linkAdmissions, w200.linkAdmissions, w10.unchangedRoundScans, w200.unchangedRoundScans]
   r3 <- assertEq "O(0) unchanged-island scaling across K=10 vs K=200 (dirtyVisits, rechecked, kept+190)"

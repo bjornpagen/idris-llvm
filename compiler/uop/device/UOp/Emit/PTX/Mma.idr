@@ -62,29 +62,22 @@ rangeN : Nat -> List Nat
 rangeN Z     = []
 rangeN (S k) = [0..k]
 
-allocAccQuad : PtxState -> ((String, String, String, String), PtxState)
-allocAccQuad s0 =
-  let (c0, s1) = rF32 s0; (c1, s2) = rF32 s1; (c2, s3) = rF32 s2; (c3, s4) = rF32 s3
-      s5 = mov ".f32" c3 "0f00000000" $ mov ".f32" c2 "0f00000000"
-         $ mov ".f32" c1 "0f00000000" $ mov ".f32" c0 "0f00000000" s4
-  in ((c0, c1, c2, c3), s5)
-
 allocTileAccs : List (Nat, Nat) -> PtxState -> (List (Nat, Nat, (String, String, String, String)), PtxState)
 allocTileAccs [] st = ([], st)
 allocTileAccs ((mi, ni) :: rest) st0 =
-  let (q, st1) = allocAccQuad st0
-      (rs, st2) = allocTileAccs rest st1
-  in ((mi, ni, q) :: rs, st2)
+  let ([c0, c1, c2, c3], s1) = allocN 4 RC_F32 st0
+      s2 = foldl (\s, c => mov ".f32" c "0f00000000" s) s1 (the (List String) [c0, c1, c2, c3])
+      (rs, s3) = allocTileAccs rest s2
+  in ((mi, ni, (c0, c1, c2, c3)) :: rs, s3)
 
 addRowChunk : String -> Nat -> PtxState -> PtxState
 addRowChunk _ Z = id
 addRowChunk r n = op3 "add.u32" r r (show n)
 
 emitWarpMma : (artifact : GpuArtifact (ProfPtx PtxSm86)) -> PtxParams artifact ->
-              (tile : CheckedContraction (ProfPtx PtxSm86)) -> (p : AmperePacking) -> (0 ldB : Nat) ->
-              (0 chosen : (artifactSpec artifact).launch = MapTiledMma tile) -> (0 packed : tile.engine = AmpereMatrix p ldB) ->
+              (tile : CheckedContraction (ProfPtx PtxSm86)) -> (p : AmperePacking) ->
               Either PtxFault (PtxBody (ProfPtx PtxSm86) artifact)
-emitWarpMma artifact params tile p _ _ _ = do
+emitWarpMma artifact params tile p = do
   let spec = artifactSpec artifact
       tr = p.rhsTransposed
       mElem = amperePtxElem p.inTy
@@ -215,7 +208,7 @@ emitWarpMma artifact params tile p _ _ _ = do
           $ op3 "setp.lt.u64" pHasN rdKb rdK
           $ op3 "add.u64" rdKb rdKb (show sc.tileK)
           $ bumpStage rStWr $ bumpStage rStCur s51
-      -- C-fragment lane offsets matching `UOp.Proof.TensorCore.ampereFragC`
+      -- Ampere m16n8k16 C-fragment lane offsets (row = group + {0,8}, col = 2*laneInGroup + {0,1})
       ([rGrp, rTg, rR0, rR1, rC0, rC1], s53) = allocN 6 RC_S32 s52
       ([dR, dC, dDst], s54) = allocN 3 RC_S64 s53
       ([pR, pC2, pOk], s55) = allocN 3 RC_Pred s54
@@ -345,10 +338,8 @@ release (Consumed st) = writeOps st
 
 emitTcGen05 : (artifact : GpuArtifact (ProfPtx (PtxBlackwell arch))) -> PtxParams artifact ->
               (m : CheckedContraction (ProfPtx (PtxBlackwell arch))) -> (plan : TcGen05Packing) ->
-              (tr : Bool) -> (ldB : Nat) ->
-              (0 chosen : (artifactSpec artifact).launch = MapTiledMma m) -> (0 packed : m.engine = TcGen05Matrix plan tr ldB) ->
-              Either PtxFault (PtxBody (ProfPtx (PtxBlackwell arch)) artifact)
-emitTcGen05 artifact params m plan tr ldB _ _ = do
+              (tr : Bool) -> (ldB : Nat) -> Either PtxFault (PtxBody (ProfPtx (PtxBlackwell arch)) artifact)
+emitTcGen05 artifact params m plan tr ldB = do
   st <- loadValidatedParamsP artifact params
   let param = operandReg (artifactSpec artifact) st
   a <- param m.desc.lhsSlot
@@ -360,8 +351,7 @@ emitTcGen05 artifact params m plan tr ldB _ _ = do
 
 export
 emitTensorMma : (a : GpuArtifact (ProfPtx tier)) -> PtxParams a ->
-                (m : CheckedContraction (ProfPtx tier)) -> (0 chosen : (artifactSpec a).launch = MapTiledMma m) ->
-                Either PtxFault (PtxBody (ProfPtx tier) a)
-emitTensorMma a params m chosen with (m.engine) proof packed
-  _ | AmpereMatrix plan ldB     = emitWarpMma a params m plan ldB chosen packed
-  _ | TcGen05Matrix plan tr ldB = emitTcGen05 a params m plan tr ldB chosen packed
+                (m : CheckedContraction (ProfPtx tier)) -> Either PtxFault (PtxBody (ProfPtx tier) a)
+emitTensorMma a params m = case m.engine of
+  AmpereMatrix plan _         => emitWarpMma a params m plan
+  TcGen05Matrix plan tr ldB   => emitTcGen05 a params m plan tr ldB

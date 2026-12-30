@@ -75,11 +75,22 @@ projectWithSeed : ArithPolicy -> PrecisionSpec -> Double -> MatrixView m k Doubl
                -> Either Refusal (MatrixView m n Double)
 projectWithSeed _ prec seed x w = do
   validateProjectionContract "Array.ML.Ops.projectWithSeed" prec x.dtype w.dtype
-  let [<r, k] = x.extents
+  let Ext2 r0 k0 er ek = x.extents
       rhs = transposeView w
-      [<c, _] = rhs.extents
-  pure (rowMajorView 0 prec.outputDType CallerOutput $
-    tabulate [<r, c] $ \[<i, j] => dot x.backing rhs.backing x.colStride rhs.colStride k (rowBase x i) (rowBase rhs j) (x.fits i) (rhs.fits j) seed)
+      Ext2 c0 _ ec _ = rhs.extents
+      x' : MatrixView (dimNat r0) (dimNat k0) Double
+      x' = replace {p = \y => MatrixView (dimNat r0) y Double} (sym ek)
+             (replace {p = \x1 => MatrixView x1 k Double} (sym er) x)
+      rhs' : MatrixView (dimNat c0) (dimNat k0) Double
+      rhs' = replace {p = \y => MatrixView (dimNat c0) y Double} (sym ek)
+               (replace {p = \x1 => MatrixView x1 k Double} (sym ec) rhs)
+  pure (replace {p = \y => MatrixView m y Double} ec
+         (replace {p = \x1 => MatrixView x1 (dimNat c0) Double} er
+           (rowMajorView 0 prec.outputDType CallerOutput $
+             tabulate [<dimNat r0, dimNat c0] $ \idx =>
+               let (i, j) = toFin2 idx in
+               dot x'.backing rhs'.backing x'.colStride rhs'.colStride (dimNat k0)
+                   (rowBase x' i) (rowBase rhs' j) (x'.fits i) (rhs'.fits j) seed)))
 
 export
 project : ArithPolicy -> PrecisionSpec -> MatrixView m k Double -> MatrixView k n Double -> Either Refusal (MatrixView m n Double)
@@ -118,12 +129,15 @@ export
 rowReduce : ArithPolicy -> RowReduceKind -> Double -> MatrixView m k Double -> Either Refusal (MatrixView m 1 Double)
 rowReduce _ kind seed x = do
   validateRowReduceContract "Array.ML.Ops.rowReduce" x.dtype
-  let [<r, k] = x.extents
-      outMat : Matrix r 1 Double
-      outMat = case k of
-        Z      => fill [<r, 1] seed
-        S cols => tabulate [<r, 1] (\[<i, _] => reduceRow kind seed x.backing x.colStride (S cols) (rowBase x i) (x.fits i))
-  pure (rowMajorView 0 x.dtype CallerOutput outMat)
+  let Ext2 r0 k0 er ek = x.extents
+      x' : MatrixView (dimNat r0) (dimNat k0) Double
+      x' = replace {p = \y => MatrixView (dimNat r0) y Double} (sym ek)
+             (replace {p = \x1 => MatrixView x1 k Double} (sym er) x)
+      outMat : Matrix (dimNat r0) 1 Double
+      outMat = case isItSucc (dimNat k0) of
+        No _  => fill [<dimNat r0, 1] seed
+        Yes _ => tabulate [<dimNat r0, 1] (\idx => let (i, _) = toFin2 idx in reduceRow kind seed x'.backing x'.colStride (dimNat k0) (rowBase x' i) (x'.fits i))
+  pure (replace {p = \x1 => MatrixView x1 1 Double} er (rowMajorView 0 x.dtype CallerOutput outMat))
 
 public export
 data BindingRole
@@ -180,7 +194,7 @@ record ExecutionPlanDesc where
 public export
 describeBinding : String -> BindingRole -> MatrixView m n a -> TensorBindingDesc
 describeBinding nm role v =
-  let [<r, c] = v.extents
+  let (r, c) = extDims2 v.extents
   in MkTensorBindingDesc nm role v.backingId r c v.offset v.rowStride v.colStride
        v.orientation v.dtype v.placement v.packing (backingLength v)
 
@@ -211,7 +225,7 @@ computeBundleAliasGroups = orderedAliases . foldl (\acc, p => foldl (insertAlias
 public export
 planProjection : String -> DeviceTarget -> ArithPolicy -> PrecisionSpec -> Double -> MatrixView m k a -> MatrixView k n a -> ExecutionPlanDesc
 planProjection name target policy prec seed x w =
-  let [<r, k] = x.extents; [<_, c] = w.extents in
+  let (r, k) = extDims2 x.extents; (_, c) = extDims2 w.extents in
   MkExecutionPlanDesc name (OpProject r k c seed) target policy prec
     [describeBinding "lhs" RoleLhsInput x, describeBinding "rhs" RoleRhsWeight w, describeOutputBinding "out" 0 r c prec.outputDType]
 
@@ -230,7 +244,7 @@ planTiedPair pfx target policy prec x p w =
 public export
 planRowReduce : String -> DeviceTarget -> ArithPolicy -> PrecisionSpec -> RowReduceKind -> Double -> RowResult Double -> MatrixView m k a -> ExecutionPlanDesc
 planRowReduce name target policy prec kind seed outputs x =
-  let [<r, k] = x.extents
+  let (r, k) = extDims2 x.extents
       res = \slot => describeOutputBinding slot 0 r 1 prec.outputDType
       bs = describeBinding "input" RoleReduceInput x :: case outputs of RawRows => [res "out"]; ScaledRows _ => [res "scaled"]; BothRows _ => [res "out", res "scaled"]
   in MkExecutionPlanDesc name (OpRowReduce kind r k seed outputs) target policy prec bs
@@ -238,7 +252,7 @@ planRowReduce name target policy prec kind seed outputs x =
 public export
 planScale : String -> DeviceTarget -> Double -> MatrixView m n a -> ExecutionPlanDesc
 planScale name target factor x =
-  let [<r, c] = x.extents in
+  let (r, c) = extDims2 x.extents in
   MkExecutionPlanDesc name (OpScale r c factor) target StrictOrder (uniformPrecision x.dtype)
     [describeBinding "input" RoleMapInput x, describeOutputBinding "out" 0 r c x.dtype]
 

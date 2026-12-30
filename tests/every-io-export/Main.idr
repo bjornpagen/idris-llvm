@@ -1,3 +1,7 @@
+-- case: given	Ada\nxyz\nrest\nq	app: hello, Ada\nx!\n1\n['x', 'x']\n3\nio: yz\n'r'\nliftIO\nliftIO1\n5\nprimIO1\nJust "held"\n
+-- case: no-final-newline	Bo\ntq	app: hello, Bo\nt!\n1\n['t', 't']\n2\nio: q\n'\\255'\nliftIO\nliftIO1\n5\nprimIO1\nJust "held"\n
+-- case: no-input		app: hello, \n\xc3\xbf!\n1\n['\\255', '\\255']\n0\nio: \n'\\255'\nliftIO\nliftIO1\n5\nprimIO1\nJust "held"\n
+-- case: two-newlines	\n\n	app: hello, \n\n!\n1\n['\\n', '\\n']\n0\nio: \n'\\255'\nliftIO\nliftIO1\n5\nprimIO1\nJust "held"\n
 module Main
 
 -- Every run-time export of Prelude.IO (IO, HasIO, primIO, prim__getString via getEnv).

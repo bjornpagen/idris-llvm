@@ -1,0 +1,3 @@
+name	stdin	stdout	stderr	ending
+no-input		zero\n		
+one	x\n		prog: fatal: Main.idr:25:11: a premise no total definition proved does not hold\n	crashed premise_false

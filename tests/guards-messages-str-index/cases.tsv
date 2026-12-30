@@ -1,0 +1,9 @@
+name	stdin	stdout	stderr	ending
+at-length	abc\n3\n		prog: fatal: Prog.idr:8:14: string index out of range\n	crashed string_index_out_of_range
+characters-not-bytes	\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\n2\n	'\\35486'\n		
+empty	\n0\n		prog: fatal: Prog.idr:8:14: string index out of range\n	crashed string_index_out_of_range
+first	abc\n0\n	'a'\n		
+last	abc\n2\n	'c'\n		
+minus-one	abc\n-1\n		prog: fatal: Prog.idr:8:14: string index out of range\n	crashed string_index_out_of_range
+past	abc\n5\n		prog: fatal: Prog.idr:8:14: string index out of range\n	crashed string_index_out_of_range
+past-characters	\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\n3\n		prog: fatal: Prog.idr:8:14: string index out of range\n	crashed string_index_out_of_range

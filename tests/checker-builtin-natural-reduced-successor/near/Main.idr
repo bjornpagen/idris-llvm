@@ -1,3 +1,4 @@
+-- expect-stdout: 0\n3\n
 module Main
 
 -- The refused program without its `%builtin`: a successor whose type is

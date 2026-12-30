@@ -1,3 +1,4 @@
+-- expect-stdout: True\n(5, 0)\n
 module Main
 
 -- A site's box fixed by the site's constructor, and a site widened to the

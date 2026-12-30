@@ -9,6 +9,7 @@ import Data.List
 import Data.List1
 import Data.Maybe
 import Data.Nat
+import Data.SortedMap
 import Data.String
 import Decidable.Equality
 import Linear.ST
@@ -18,7 +19,7 @@ import UOp.Bits
 import UOp.Contract
 import UOp.Emit.Error
 import UOp.Emit.LLVM.Shard
-import Front
+import public Front
 import UOp.ExtSym
 import UOp.Pass.FrameCycles
 import UOp.Emit.LLVM.PieceLayout
@@ -31,7 +32,7 @@ import UOp.Pass.Layout
 import UOp.Pass.Tail.Loop
 import UOp.Rust
 import UOp.TargetProofs
-import UOp.Typed
+import UOp.Literal
 import UOp.Types
 
 %hide StrIter.unpack
@@ -182,13 +183,20 @@ incomingAreaWith sumArg tp cc result args = do
     spilled v Z ((t, _) :: rest) = [| (+) (argumentBytes sumArg v t) (spilled v 0 rest) |]
 
 sumArgFor : LayoutTable -> Nat -> Either VerifyError (Bool, Nat)
-sumArgFor lays sid = case findSum sid lays of
-  Nothing => Left (ErrOpenType (TSum sid))
-  Just si => case si.repr of
-    SLInlineProd _ sa         => Right (False, max wordBytes (alignUp sa.byteSize A8))
-    SLInlineOption _ _ _ sa   => Right (False, max wordBytes (alignUp sa.byteSize A8))
-    SLInlineEither _ _ _ _ sa => Right (False, max wordBytes (alignUp sa.byteSize A8))
-    _                         => Right (True, wordBytes)
+sumArgFor lays = go (sumCount lays)
+  where
+    go : Nat -> Nat -> Either VerifyError (Bool, Nat)
+    go Z sid = Left (ErrOpenType (TSum sid))
+    go (S fuel) sid = case findSum sid lays of
+      Nothing => Left (ErrOpenType (TSum sid))
+      Just si => case si.repr of
+        InlineUnion UTNone [(_, TSum inner)] _ => go fuel inner
+        InlineUnion UTNone [(_, TProd (_ :: _))] sa => Right (False, max wordBytes (alignUp sa.byteSize A8))
+        InlineUnion UTNone [(_, TBuilder)] sa => Right (False, max wordBytes (alignUp sa.byteSize A8))
+        InlineUnion UTNone [(_, TVec _ _)] sa => Right (False, max wordBytes (alignUp sa.byteSize A8))
+        InlineUnion UTNone [_] _ => Right (True, wordBytes)
+        InlineUnion _ _ sa => Right (False, max wordBytes (alignUp sa.byteSize A8))
+        _ => Right (True, wordBytes)
 
 incomingArea : LayoutTable -> TargetProfile -> CallConv -> Ty -> List (Ty, a) -> Either VerifyError Nat
 incomingArea lays = incomingAreaWith (sumArgFor lays)
@@ -220,8 +228,9 @@ data StackPlan = Components TargetProfile (Bound Functions) RustRegistry (List S
 -- A clone needs a backend ownership record. Its spelling proves nothing.
 ownsFrame : List RustPackage -> StackPlan -> String -> Bool
 ownsFrame imports (Components _ _ registry _ _ names _) name =
-  isJust (smLookup name names) || isJust (resolveImport registry name) ||
-  any (\p => isJust (lookup name p.helpers)) imports
+  isJust (smLookup name names)
+  || maybe False (\leaf => leaf.pkgKind /= SealedRuntime) (resolveImport registry name)
+  || any (\p => p.pkgKind /= SealedRuntime && isJust (lookup name p.helpers)) imports
 
 ownership : List RustPackage -> StackPlan -> StrMap Nat -> Either CompileError ()
 ownership imports plan@(Components _ _ _ keys _ _ _) rows = do
@@ -692,14 +701,6 @@ sizesFor (Observed rows) ns = go [] ns
       Just size => go ((show size ++ " stack bytes in function '" ++ n ++ "'\n") :: acc) rest
       Nothing => Left (MissingFrameReceipt n)
 
--- ELF carries the measurements in the object itself. Require every
--- surviving text symbol to have a row, including zero-frame leaves.
-export
-elfMeasurements : String -> String -> List String -> Either CompileError String
-elfMeasurements path txt names = do
-  rows <- objectFrames path txt
-  sizesFor (Observed rows) names
-
 export
 data FrameCapture : Type where
   MkFrameCapture : StrMap Nat -> FrameCapture
@@ -913,8 +914,8 @@ physicalEntry : FnGraph -> UOpNode -> String
 physicalEntry f n = "__idris_home_" ++ show f.fnId ++ "_" ++ show n.nodeId
 
 -- The same parent walk classifies these sites during tail lowering.
-callsST : {lays : LayoutTable} -> TargetProfile -> SumOrder lays -> StackGraph s -> STMap FnId s FnGraph -> STSet FnId s -> FnGraph -> ST s ()
-callsST tp order g fns tailCC f = do
+callsST : {lays : LayoutTable} -> TargetProfile -> RustRegistry -> SumOrder lays -> StackGraph s -> STMap FnId s FnGraph -> STSet FnId s -> FnGraph -> ST s ()
+callsST tp reg order g fns tailCC f = do
   leaves <- leavesFnST f
   caller <- testBitST tailCC f.fnId
   defs <- newSTRef (the (Maybe (STMap UOpId s Definition)) Nothing)
@@ -952,18 +953,19 @@ callsST tp order g fns tailCC f = do
     case nd.instr of
       InstCall fn => call fn False
       InstTailCall fn => call fn True
-      InstExtCall (BuiltinCall SymPhysicalReply) => do
-        let [_, _, _, result, _] = nd.src | _ => pure ()
-        source <- definition result
-        let calls = case source of
-              Just (Result application) => case application.instr of
-                InstCall fn => [(fn, RetainFrame)]
+      InstExtCall (RustCall key) =>
+        whenST (maybe False (\l => l.symbol == "idris_rt_physical_reply") (resolveImport reg key)) $ do
+          let [_, _, _, result, _] = nd.src | _ => pure ()
+          source <- definition result
+          let calls = case source of
+                Just (Result application) => case application.instr of
+                  InstCall fn => [(fn, RetainFrame)]
+                  _ => []
                 _ => []
-              _ => []
-        -- An independent stack starts at the worker, then calls this kernel.
-        -- Charging both here also covers the primary's direct invocation.
-        worker <- addRow g.rows g.next [Calls (physicalEntry f nd) 0 calls]
-        connect g f.fnId worker RetainFrame
+          -- An independent stack starts at the worker, then calls this kernel.
+          -- Charging both here also covers the primary's direct invocation.
+          worker <- addRow g.rows g.next [Calls (physicalEntry f nd) 0 calls]
+          connect g f.fnId worker RetainFrame
       InstAlloc AllocCaf => whenJustST g.finalizer (\j => dropValue order g j nd.ty)
       InstDrop DropFull => forEachST nd.src release
       InstDrop DropUniqueDeep => forEachST nd.src release
@@ -1023,7 +1025,7 @@ verifyPostPassWireRoots : (rawSums : List (Nat, List (List Ty))) -> (defs : List
                           (ops : List WireOp) -> (rootFns : List FnGraph) ->
                           Either ContractError (List (WireOp, FnId), WireIndex, List (Nat, SumRole))
 verifyPostPassWireRoots rawSums defs ops rootFns =
-  case stBuildUnique rawSums of
+  case buildUniqueSums rawSums of
     Left _ => Left ErrInvalidOperationTable
     Right tree => do
       (wireIdx, reachable) <- verifyExportShapesTreeWith tree defs ops rootFns
@@ -1114,7 +1116,7 @@ planStack src opts image order plan = runST (\s => do
   g <- Graph rows next finalizer <$> newSumTable lays <*> newSTRef Nothing
   releaseGraph order (returnSlot tp) g groups
   whenJustST root (\(body,ty) => dropValue order g body ty)
-  forEachST m.fns (callsST tp order g fns tailCC)
+  forEachST m.fns (callsST tp opts.rustImports order g fns tailCC)
   Nothing <- readSTRef g.failed | Just e => pure (Left e)
   end <- readSTRef next
   map (map (\sp => (sp, boundary, callConvs))) (sealStackST m opts order src.intent.providers requiredEntries roots end fns tailCC rows))

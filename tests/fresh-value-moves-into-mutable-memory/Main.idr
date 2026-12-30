@@ -1,3 +1,5 @@
+-- stdin: pin\n
+-- expect-stdout: pin! [1, 2, 3]\npin! 6\n
 module Main
 
 -- A value made fresh, which nothing else holds, is put into an IORef and

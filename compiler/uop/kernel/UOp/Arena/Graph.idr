@@ -6,6 +6,7 @@ module UOp.Arena.Graph
 import Data.List
 import public Data.List1
 import Data.Maybe
+import Data.SortedMap as SM
 import Data.Vect
 import public UOp.Arena.Node
 import UOp.ExtSym
@@ -13,10 +14,32 @@ import UOp.Module
 import UOp.Op
 import UOp.Id.Numbered
 import public UOp.Switch
-import public UOp.SumIndex
 import UOp.Types
 
 %default total
+
+public export
+SumId : Type
+SumId = Nat
+
+public export
+SumMap : Type -> Type
+SumMap v = SM.SortedMap SumId v
+
+public export
+SumRows : Type
+SumRows = List (SumId, List (List Ty))
+
+||| Build a unique sum map, returning the first duplicate key on collision.
+public export
+buildUniqueSums : List (SumId, a) -> Either SumId (SumMap a)
+buildUniqueSums = go SM.empty
+  where
+    go : SumMap a -> List (SumId, a) -> Either SumId (SumMap a)
+    go acc [] = Right acc
+    go acc ((k, v) :: rest) = case SM.lookup k acc of
+      Just _  => Left k
+      Nothing => go (SM.insert k v acc) rest
 
 ||| Arguments are definitions, never executable instructions. The binder supplies
 ||| the region and the position supplies the ordinal.

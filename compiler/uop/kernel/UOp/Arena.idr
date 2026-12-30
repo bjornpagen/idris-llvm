@@ -88,10 +88,6 @@ export
                        map UOp.Arena.Body.checkedGraph (linkedBodies lp) = m.fns
 linkedBodiesGraphs (MkLinkedProof _ _ _ _ orderedEq _ _ _ _ _) = orderedEq
 
-export
-0 linkedDeclaredSums : (lp : LinkedProof ph imports m) -> declaredSums (linkedDeclarations lp) = m.sums
-linkedDeclaredSums (MkLinkedProof ds _ _ _ _ _ declared _ _ _) = declaredSumsEq _ _ _ _ ds declared
-
 sealLinked : {0 ph : Phase} -> {0 imports : RustRegistry} ->
              (m : UIRModule) -> (ds : Declarations) -> (callees : Callees) ->
              (cbs : List (CheckedBody ph ds)) ->
@@ -124,9 +120,7 @@ eqList1 eq (x ::: xs) (y ::: ys) = case (eq x y, eqList eq xs ys) of
   _ => Nothing
 
 eqBound : (a, b : Bound space) -> Maybe (a = b)
-eqBound a b = case decNat a.size b.size of
-  Yes eq => Just (trans (sym (boundAtSize a)) (trans (cong boundAt eq) (boundAtSize b)))
-  No _   => Nothing
+eqBound a b = maybeEq (decEqBound a b)
 
 public export
 decEqList : ((x, y : a) -> Dec (x = y)) -> (xs, ys : List a) -> Dec (xs = ys)
@@ -299,23 +293,6 @@ checkRevision : (ph : Phase) -> (0 imports : RustRegistry) -> (m : UIRModule) ->
 checkRevision ph imports m lp (Revised bodies _ delta) =
   checkSameSpaceDelta (UpgradeRefl ph) imports m lp bodies delta
 
-||| Equal root lists, function bounds, and function signatures yield the
-||| identical `Callees` table across any two `LinkedProof`s.
-export
-0 linkedSignaturesEq : {0 ph1, ph2 : Phase} -> {0 imports1, imports2 : RustRegistry} ->
-                       {0 m1, m2 : UIRModule} ->
-                       (0 rEq : m2.roots = m1.roots) ->
-                       (0 nEq : m2.nextFn = m1.nextFn) ->
-                       (0 sEq : map UOp.Arena.Graph.graphSignature m2.fns = map UOp.Arena.Graph.graphSignature m1.fns) ->
-                       (0 lp1 : LinkedProof ph1 imports1 m1) ->
-                       (0 lp2 : LinkedProof ph2 imports2 m2) ->
-                       linkedSignatures lp2 = linkedSignatures lp1
-linkedSignaturesEq {m1 = MkUIRModule r1 n1 _ _ fs1} {m2 = MkUIRModule r2 n2 _ _ fs2}
-  _ _ sEq (MkLinkedProof _ c1 _ _ _ _ _ named1 _ _) (MkLinkedProof _ c2 _ _ _ _ _ named2 _ _) =
-  calleesForSame r2 r1 n2 n1 (map graphSignature fs1)
-    (replace {p = \ss => calleesFor r2 n2 ss = Right c2} sEq named2)
-    named1
-
 ||| A module whose functions keep their checks from one round to the next.
 public export
 record Program (0 ph : Phase) (0 imports : RustRegistry) where
@@ -335,11 +312,6 @@ programModule p = MkUIRModule p.roots p.nextFn p.sums p.closures (map (.graph) p
 export
 0 programRoots : (p : Program ph imports) -> (programModule p).roots = p.roots
 programRoots _ = Refl
-
-||| The same declarations around other functions. Those kept keep their checks.
-public export
-withBodies : (p : Program ph imports) -> Bound Functions -> List (Function ph p.declared) -> Program ph imports
-withBodies p next fs = MkProgram p.roots next p.sums p.closures p.declared p.holds fs
 
 export
 openProgram : (ph : Phase) -> (imports : RustRegistry) -> UIRModule -> Either VerifyError (Program ph imports)

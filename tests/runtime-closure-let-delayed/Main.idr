@@ -1,3 +1,4 @@
+-- expect-stdout: 3\n
 module Main
 
 -- A polymorphic function applied twice (`apply2`), given a lambda whose

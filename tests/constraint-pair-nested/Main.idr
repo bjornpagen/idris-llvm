@@ -1,3 +1,4 @@
+-- expect-stdout: LT\nGT\nTrue\nFalse\n
 module Main
 
 import Prelude

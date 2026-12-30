@@ -1,3 +1,4 @@
+-- expect-stdout: brown 1\ndog 1\nend 1\nfox 1\njumps 1\nlazy 1\nover 1\nquick 1\nthe 3\nJust 3\nNothing\nbrown dog end jumps lazy over quick\n7\nsquares Just 49 Nothing\n[(1, 1), (2, 4), (3, 9), (4, 16), (6, 36), (7, 49), (8, 64), (9, 81), (10, 100)]\n385\n[0, 11, 12]\n[1, 4, 18, 16, 25, 36, 49, 64, 81, 100]\nNothing [] []\n[(1, 1), (2, 4)] []\n
 module Main
 
 -- Data.SortedMap keeps the ordering of its keys in the map's constructors

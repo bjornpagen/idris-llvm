@@ -3,19 +3,24 @@
 //! The host VM owns thread creation and joining. A foreign wait borrows
 //! only domain-owned storage, never a movable Scheme object.
 
-use super::{Hooks, Launch, Life, Request, Runtime, Shard, admission, idris_rt_shard_ready, ordered};
+use super::{Hooks, Launch, Life, Request, Runtime, Shard, admission, ordered};
 use core::ptr::null_mut;
 
-#[unsafe(no_mangle)]
-pub extern "C" fn idris_rt_shard_host_abi() -> u64 {
-    (1u64 << 32) | size_of::<super::Descriptor>() as u64
+unsafe fn hosted<'a>(raw: *mut Runtime) -> Option<&'a Runtime> {
+    unsafe { raw.as_ref() }.filter(|rt| matches!(rt.launch, Launch::Hosted))
+}
+
+unsafe fn hosted_primary<'a>(raw: *mut Runtime) -> Option<&'a Runtime> {
+    unsafe { hosted(raw) }.filter(|rt| rt.slot(0).here())
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn idris_rt_shard_host_abi() -> u64 { (1u64 << 32) | size_of::<super::Descriptor>() as u64 }
+
+#[unsafe(no_mangle)]
 pub extern "C" fn idris_rt_shard_host_open(workers: u32) -> *mut Runtime {
-    let Ok((rt, _)) = admission::start(Request { workers, ..Request::default() }, Hooks::default(), Launch::Hosted) else {
-        return null_mut();
-    };
+    let Ok((rt, _)) = admission::start(Request { workers, ..Request::default() }, Hooks::default(), Launch::Hosted)
+    else { return null_mut() };
     if unsafe { ordered::idris_rt_reactor_attach() } != 0 {
         unsafe {
             super::require(idris_rt_shard_host_stop(rt));
@@ -37,52 +42,33 @@ pub unsafe extern "C" fn idris_rt_shard_width(rt: *const Runtime) -> u32 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idris_rt_shard_host_attach(raw: *mut Runtime, id: u32) -> *mut Shard {
-    let Some(rt) = (unsafe { raw.as_ref() }) else { return null_mut() };
-    if !matches!(rt.launch, Launch::Hosted) || id == 0 || id >= rt.count {
-        return null_mut();
-    }
+    let Some(rt) = (unsafe { hosted(raw) }) else { return null_mut() };
+    if id == 0 || id >= rt.count { return null_mut(); }
     let state = rt.pool.0.lock();
     let slot = rt.slot(id);
-    if state.life != Life::Initializing || unsafe { *slot.attached.get() } {
-        return null_mut();
-    }
-    unsafe {
-        *slot.attached.get() = true;
-        *slot.thread.get() = libc::pthread_self();
-    }
+    if state.life != Life::Initializing || unsafe { *slot.attached.get() } { return null_mut(); }
+    unsafe { (*slot.attached.get(), *slot.thread.get()) = (true, libc::pthread_self()); }
     drop(state);
     #[cfg(target_os = "linux")]
     let ok = rt.lease.as_ref().is_none_or(|lease| lease.attach(slot.cpu));
     #[cfg(target_vendor = "apple")]
     let ok = true;
     let handle = slot.handle.get();
-    let attached = ok && unsafe { ordered::idris_rt_reactor_attach() } == 0;
-    if unsafe { idris_rt_shard_ready(handle, attached) } {
-        handle
-    } else {
-        if attached { unsafe { ordered::idris_rt_shard_detach() }; }
-        null_mut()
-    }
+    if unsafe { ordered::attach_ready(handle, ok) } { handle } else { null_mut() }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idris_rt_shard_host_commit(raw: *mut Runtime) -> bool {
-    let Some(rt) = (unsafe { raw.as_ref() }) else { return false };
-    if !matches!(rt.launch, Launch::Hosted) || !rt.slot(0).here() { return false; }
+    let Some(rt) = (unsafe { hosted_primary(raw) }) else { return false };
     let state = rt.pool.0.lock();
     if rt.count == 1 { state.life == Life::Running } else { rt.commit(state) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idris_rt_shard_host_stop(raw: *mut Runtime) -> bool {
-    let Some(rt) = (unsafe { raw.as_ref() }) else { return false };
-    if !matches!(rt.launch, Launch::Hosted) || !rt.slot(0).here() {
-        return false;
-    }
+    let Some(rt) = (unsafe { hosted_primary(raw) }) else { return false };
     let mut state = rt.pool.0.lock();
-    if !state.scope.closed() || state.life == Life::ShuttingDown {
-        return false;
-    }
+    if !state.scope.closed() || state.life == Life::ShuttingDown { return false; }
     state.life = Life::ShuttingDown;
     rt.shutting_down.store(true, super::SeqCst);
     rt.pool.0.changed.all();

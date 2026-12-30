@@ -1,3 +1,5 @@
+-- case: single	single\n	([7], ["ab"])\n
+-- case: twice	twice\n	([7, 7], ["ab", "ab"])\n
 module Main
 
 -- A polymorphic function held in a record's field, chosen at run time

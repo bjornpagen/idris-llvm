@@ -1,3 +1,6 @@
+-- case: 0	0\n	1\n
+-- case: 5	5\n	11\n
+-- case: negative	-4\n	-7\n
 module Main
 
 -- A read of a linear array gives the element and the array back in a

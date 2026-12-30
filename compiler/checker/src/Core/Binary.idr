@@ -205,10 +205,10 @@ writeTTCFile b (MkScratch scratch) file_in
 export
 decodeImage : Ref Interned Idents -> VerifiedBytes Core.Identity.ttcVersion -> Core (CheckedTTC TTCHead ModuleFile)
 decodeImage idents image = decodeTTC image $ \b =>
-           do treq <- fromBuf {a = TotalReq} {ids = noFileTables}
+           do ignore (fromBuf {a = TotalReq} {ids = noFileTables})
               key <- getDigest
               warned <- fromBuf {ids = noFileTables}
-              MkTTCHead key treq warned <$> readDepDigests {ids = idents}
+              MkTTCHead key warned <$> readDepDigests {ids = idents}
 
 ||| A file read whole and checked. Its body is read where it is first needed
 ||| (`moduleFile`), so a file only its key is asked of costs its head.
@@ -420,8 +420,7 @@ writeToTTCWithKey : (HasNames extra, TTC extra) =>
                     {auto u : Ref UST UState} ->
                     extra -> (ttcFileName : String) -> BuildKey -> List (ModuleIdent, Digest) -> Bool -> Core TTCSource
 writeToTTCWithKey extradata ttcFileName bkey depDigs hadWarnings
-    = do log "ttc.write" 5 $ "Writing " ++ ttcFileName
-         parts <- encodeTTCWithKey extradata bkey depDigs hadWarnings
+    = do parts <- encodeTTCWithKey extradata bkey depDigs hadWarnings
          traceCore "checker.ttc.write" "checker" [] $ do
            Right () <- coreLift $ writeSegmentsAtomic ttcFileName (toHex (buildKeyDigest bkey)) parts
                  | Left err => throw (InternalError (ttcFileName ++ ": " ++ show err))
@@ -508,9 +507,7 @@ holdProgram loc imports
 addTypeHint : {auto c : Ref Ctxt Defs} ->
               FC -> (Name, Name, Bool) -> Core ()
 addTypeHint fc (tyn, hintn, d)
-   = do logC "ttc.read" 10 $
-          do pure $ show !(getFullName hintn) ++ " for " ++ show !(getFullName tyn)
-        addHintFor fc tyn hintn d True
+   = do addHintFor fc tyn hintn d True
 
 addAutoHint : {auto c : Ref Ctxt Defs} -> (Name, Bool) -> Core ()
 addAutoHint (hintn_in, d)

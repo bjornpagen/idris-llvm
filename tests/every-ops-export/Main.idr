@@ -1,3 +1,4 @@
+-- expect-stdout: arith: 5 9 14 10 4\nfraction: 5.0 10.0\ncompare: True False True True True False\ndiv mod: 6 6 0 13\nbool: True True True True\nequivalence: True False False\nlist: [1, 2, 3, 4] True 3\nsnoc: [1, 2, 3]\nmonad: Just 19 Nothing Just 3 Just 2 Just 3 Just 7\napplicative: Just 1 Just 3 Just 'b' Just 'x' Just 'y' Just 5 Just 7\nsemigroup: "abcdef" [1, 2, 3]\ncompose: 15 10 -5 10 10 "7"\n
 module Main
 
 -- Every fixity declared in Prelude.Ops, tested unbracketed beside other precedences and itself.

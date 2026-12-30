@@ -1,3 +1,5 @@
+-- stdin: abc\n
+-- expect-stdout: abc\nnone\nabc\n
 module Main
 
 import Prelude

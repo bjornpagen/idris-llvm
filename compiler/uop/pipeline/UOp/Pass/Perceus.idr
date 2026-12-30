@@ -13,20 +13,22 @@ import Data.Fin
 import Data.List
 import Data.Maybe
 import Data.Nat
+import Decidable.Equality
 import Linear.ST
 import UOp.Arena
 import UOp.DisplayName
 import UOp.Effects
 import UOp.ExtSym
+import UOp.Literal
 import UOp.Module
 import UOp.Op
 import UOp.Types
-import UOp.Typed
 import UOp.Pass.Carrier
 import UOp.Pass.ExpandReuse
 import UOp.Pass.Inline
 import UOp.Pass.Layout
 import UOp.Pass.OptNotes
+import UOp.Pass.Rewrite.Rules
 import UOp.Pass.STTables
 import UOp.Props
 import public UOp.Pass.Borrow
@@ -39,12 +41,6 @@ public export
 record MemoryStats where
   constructor MkMemoryStats
   borrowParams, dupsInserted, dropsInserted, resetsInserted, reusesPaired : Nat
-
-public export
-Eq MemoryStats where
-  a == b = a.borrowParams == b.borrowParams && a.dupsInserted == b.dupsInserted
-        && a.dropsInserted == b.dropsInserted && a.resetsInserted == b.resetsInserted
-        && a.reusesPaired == b.reusesPaired
 
 public export
 Show MemoryStats where
@@ -346,13 +342,12 @@ data ReuseScope : Maybe UOpId -> UOpId -> Type where
   Unobserved : (0 reason : Unpublished prev u) -> ReuseScope prev u
 
 reuseScope : (prev : Maybe UOpId) -> (u : UOpId) -> Definition -> ReuseScope prev u
-reuseScope (Just p) u (Result n) with (p == u) proof same
-  _ | False = KeepConstructor
-  _ | True with (n.instr) proof fresh
-    _ | InstCon sid cid FreshCell with (n.nodeId == u) proof issued
-      _ | True = Unobserved (AtBirth n sid cid fresh (ordinalInjective (equalNatSound n.nodeId.ordinal u.ordinal issued))
-                                     (cong Just (ordinalInjective (equalNatSound p.ordinal u.ordinal same))))
-      _ | False = KeepConstructor
+reuseScope (Just p) u (Result n) with (decEq p u)
+  _ | No _ = KeepConstructor
+  _ | Yes eq with (n.instr) proof fresh
+    _ | InstCon sid cid FreshCell with (decEq n.nodeId u)
+      _ | Yes issued = Unobserved (AtBirth n sid cid fresh issued (cong Just eq))
+      _ | No _ = KeepConstructor
     _ | _ = KeepConstructor
 reuseScope _ _ _ = KeepConstructor
 
@@ -434,31 +429,40 @@ record Candidate (0 cell : DropCell) where
   0 freshTarget : construct.instr = InstCon targetSid targetCid FreshCell
   0 authorized : License cell targetSid targetCid mask
 
--- Both searches visit statements in order. Retain one licensed winner,
--- replacing it only for a strictly larger number of untouched fields.
-select : {0 cell : DropCell} -> STRef s (Maybe (Candidate cell, Bits64)) -> Candidate cell -> ST s ()
-select best item = do
-  let score = countBits64 item.mask
-  Just (_,prior) <- readSTRef best | Nothing => writeSTRef best (Just (item, score))
-  whenST (score > prior) (writeSTRef best (Just (item, score)))
+-- Exact lexicographic matching weight: `(sameCtorMatch, preservedFields, byteSize)`.
+MatchWeight : Type
+MatchWeight = (Nat, Nat, Nat)
 
-consider : FnMutEnv s -> (cell : DropCell) -> STRef s (Maybe (Candidate cell, Bits64)) -> UOpNode -> ST s ()
-consider env cell choices n with (n.instr) proof fresh
+zeroWeight : MatchWeight
+zeroWeight = (0, 0, 0)
+
+addWeight : MatchWeight -> MatchWeight -> MatchWeight
+addWeight (a1, b1, c1) (a2, b2, c2) = (a1 + a2, b1 + b2, c1 + c2)
+
+gtWeight : MatchWeight -> MatchWeight -> Bool
+gtWeight (a1, b1, c1) (a2, b2, c2) =
+  a1 > a2 || (a1 == a2 && (b1 > b2 || (b1 == b2 && c1 > c2)))
+
+matchCandidateST : FnMutEnv s -> (cell : DropCell) -> UOpNode -> ST s (Maybe (Candidate cell, MatchWeight))
+matchCandidateST env cell n with (n.instr) proof fresh
   _ | InstCon sid cid FreshCell with (cell.eligibility)
-    _ | Unobserved unused = select choices (Reusable n sid cid 0 fresh (RetireFresh unused))
+    _ | Unobserved unused =
+      pure (Just (Reusable n sid cid 0 fresh (RetireFresh unused), (0, 0, cell.bytes)))
     _ | KeepConstructor with (cell.info.sumId == sid) proof valid
-      _ | False = pure ()
+      _ | False = pure Nothing
       _ | True with (cell.sourceCid == cid) proof same
         _ | False with (cellBytes cell.info cid == Just cell.bytes) proof eqBytes
-          _ | False = pure ()
+          _ | False = pure Nothing
           _ | True  =
-            select choices (Reusable n sid cid 0 fresh
-              (RetagSameSum (equalNatSound cell.info.sumId sid valid) (sameMaybeNat _ _ eqBytes)))
+            pure (Just (Reusable n sid cid 0 fresh
+              (RetagSameSum (equalNatSound cell.info.sumId sid valid) (sameMaybeNat _ _ eqBytes)),
+              (0, 0, cell.bytes)))
         _ | True = do
           mask <- reuseUnchangedMaskST env.defs cell.dead cell.info cid n.src
-          select choices (Reusable n sid cid mask fresh
-            (UpdateCell (equalNatSound cell.info.sumId sid valid) (equalNatSound cell.sourceCid cid same)))
-  _ | _ = pure ()
+          pure (Just (Reusable n sid cid mask fresh
+            (UpdateCell (equalNatSound cell.info.sumId sid valid) (equalNatSound cell.sourceCid cid same)),
+            (1, cast (countBits64 mask), cell.bytes)))
+  _ | _ = pure Nothing
 
 rewriteConToReuseST : FnMutEnv s -> (cell : DropCell) -> Candidate cell -> ST s ()
 rewriteConToReuseST env cell (Reusable n sid cid mask _ _) = do
@@ -466,41 +470,96 @@ rewriteConToReuseST env cell (Reusable n sid cid mask _ _) = do
                               (InstReuse sid cid (TryReuse mask))).node
   modifySTRef env.counters.reusesRef S
 
--- Same-region pairing using per-byte-size-class `STTable s (STVec s (Nat, UOpId))` pools
+-- Exact brute-force max-weight bipartite matching for arms with <= 6 drops x <= 6
+-- fresh constructors per byte-size class (<= 720 perms), maximizing lexicographic
+-- `(sameCtorMatch, preservedFields, byteSize)`. Every chosen edge carries its
+-- `License` proof witness. Larger blocks fall back to best-weight unused edge.
+MatchedPair : Type
+MatchedPair = (cell : DropCell ** Candidate cell)
+
+RowEdges : Type
+RowEdges = (cell : DropCell ** List (Nat, Candidate cell, MatchWeight))
+
+exactBipartiteMatch : Bits8 -> List RowEdges -> (MatchWeight, List MatchedPair)
+exactBipartiteMatch _ [] = (zeroWeight, [])
+exactBipartiteMatch used ((cell ** edges) :: rest) =
+  let best0 = exactBipartiteMatch used rest
+  in tryEdges best0 edges
+  where
+    tryEdges : (MatchWeight, List MatchedPair) -> List (Nat, Candidate cell, MatchWeight) -> (MatchWeight, List MatchedPair)
+    tryEdges best [] = best
+    tryEdges best ((k, cand, w) :: es) =
+      let bit : Bits8
+          bit = maybe 0 (shiftL 1) (natToFin k 8)
+      in if (used .&. bit) /= 0 then tryEdges best es
+         else let (rw, rps) = exactBipartiteMatch (used .|. bit) rest
+                  tw = addWeight w rw
+              in tryEdges (if gtWeight tw (fst best) then (tw, (cell ** cand) :: rps) else best) es
+
+fallbackMatch : List Nat -> List RowEdges -> List MatchedPair
+fallbackMatch _ [] = []
+fallbackMatch used ((cell ** edges) :: rest) =
+  case foldl pick Nothing edges of
+    Nothing => fallbackMatch used rest
+    Just (k, cand, _) => (cell ** cand) :: fallbackMatch (k :: used) rest
+  where
+    pick : Maybe (Nat, Candidate cell, MatchWeight) -> (Nat, Candidate cell, MatchWeight) ->
+           Maybe (Nat, Candidate cell, MatchWeight)
+    pick best e@(k, _, w) =
+      if elem k used then best
+      else case best of
+        Nothing => Just e
+        Just (_, _, bw) => if gtWeight w bw then Just e else best
+
+-- Same-region pairing: partition drops and fresh constructors by exact byte size
+-- (different sizes never match) and solve exact max-weight bipartite matching.
 pairSameRegionST : FnMutEnv s -> LayoutTable -> RegionId -> ST s ()
 pairSameRegionST env layouts rgnId = do
-  mRn <- lookupST env.rgnTbl rgnId
-  whenJustST mRn (\rn => do
-    consBySize <- newSTTable 64; hasDropRef <- newSTRef False; hasConRef <- newSTRef False; idxRef <- newSTRef (the Nat 0)
-    forEachST rn.stmts (\s => do
-      i <- readSTRef idxRef; writeSTRef idxRef (S i)
-      mNd <- resultAtST env.defs s
-      whenJustST mNd (\nd => do
-        whenST (isJust (isFullDropNode nd)) (writeSTRef hasDropRef True)
-        whenJustST (conReuseBytes layouts nd) (\sz => do
-          writeSTRef hasConRef True
-          mPool <- lookupST consBySize sz
-          pool <- case mPool of Just p => pure p; Nothing => do p <- newSTVec 4; insertST consBySize sz p; pure p
-          ignore (pushSTVec pool (i, s)))))
-    hd <- readSTRef hasDropRef; hc <- readSTRef hasConRef
-    whenST (hd && hc) $ do
-      visitDrops env layouts rn.stmts $ \i,cell => do
-        Just pool <- lookupST consBySize cell.bytes
-          | Nothing => env.note (SubjNode cell.dead)
-                         (OptDeclined (DeclReuseNoMatchingCon cell.bytes))
-        choices <- newSTRef Nothing; pLen <- lenSTVec pool
-        forRangeST 0 pLen $ \pi => do
-          Just (j,cId) <- readSTVec pool pi | Nothing => pure ()
-          whenST (j > i) $ do
-            Just con <- resultAtST env.defs cId | Nothing => pure ()
-            consider env cell choices con
-        Just (con,_) <- readSTRef choices
-          | Nothing => env.note (SubjNode cell.dead)
-                         (OptDeclined DeclReuseCtorMismatch)
-        env.note (SubjNode cell.dead)
-          (OptApplied (AppPerceusReuseSame cell.bytes))
+  Just rn <- lookupST env.rgnTbl rgnId | Nothing => pure ()
+  consBySize <- newSTTable 64
+  dropsBySize <- newSTTable 64
+  dropSizes <- newSTVec 8
+  hasConRef <- newSTRef False
+  idxRef <- newSTRef (the Nat 0)
+  forEachST rn.stmts (\s => do
+    i <- readSTRef idxRef; writeSTRef idxRef (S i)
+    whenJustST !(resultAtST env.defs s) (\nd =>
+      whenJustST (conReuseBytes layouts nd) (\sz => do
+        writeSTRef hasConRef True
+        pool <- case !(lookupST consBySize sz) of
+                  Just p => pure p
+                  Nothing => do p <- newSTVec 4; insertST consBySize sz p; pure p
+        ignore (pushSTVec pool (i, nd)))))
+  whenST !(readSTRef hasConRef) $ do
+    visitDrops env layouts rn.stmts $ \i, cell => do
+      Just _ <- lookupST consBySize cell.bytes
+        | Nothing => env.note (SubjNode cell.dead) (OptDeclined (DeclReuseNoMatchingCon cell.bytes))
+      dPool <- case !(lookupST dropsBySize cell.bytes) of
+                 Just p => pure p
+                 Nothing => do p <- newSTVec 4; insertST dropsBySize cell.bytes p; ignore (pushSTVec dropSizes cell.bytes); pure p
+      ignore (pushSTVec dPool (i, cell))
+    forEachST !(toListSTVec dropSizes) $ \sz => do
+      Just dPool <- lookupST dropsBySize sz | Nothing => pure ()
+      Just cPool <- lookupST consBySize sz | Nothing => pure ()
+      ds <- toListSTVec dPool
+      cs <- toListSTVec cPool
+      let indexedCs = indexFrom 0 cs
+      rows <- mapListST (\(i, cell) => do
+        edges <- foldListST (\acc, (k, (j, con)) =>
+          ifST (j > i)
+            (map (\mc => maybe acc (\(cand, w) => (k, cand, w) :: acc) mc) (matchCandidateST env cell con))
+            (pure acc)) [] indexedCs
+        let revEdges = reverse edges
+        whenST (isNil revEdges) (env.note (SubjNode cell.dead) (OptDeclined DeclReuseCtorMismatch))
+        pure (cell ** revEdges)) ds
+      let liveRows = filter (\(_ ** es) => not (isNil es)) rows
+          chosen = if length liveRows <= 6 && length cs <= 6
+                     then snd (exactBipartiteMatch 0 liveRows)
+                     else fallbackMatch [] liveRows
+      forEachST chosen (\(cell ** cand) => do
+        env.note (SubjNode cell.dead) (OptApplied (AppPerceusReuseSame cell.bytes))
         turnDropToResetST env cell
-        rewriteConToReuseST env cell con)
+        rewriteConToReuseST env cell cand)
 
 switchArms : UOpNode -> List RegionId
 switchArms n = case n.instr of InstSwitch arms defR => switchTargets arms defR; _ => []
@@ -538,7 +597,7 @@ crossNextRegionsST env layouts seen dirty work bytes minDeclPos rn = do
     scan _ Z _ _ = pure Nothing
     scan j (S left) reached crashes = do
       Just r <- popSTVec work | Nothing => pure (if reached then Just (j :: crashes) else Nothing)
-      let True = r.ordinal < env.rgnCap.size | False => pure Nothing
+      let True = r.raw < env.rgnCap.limit | False => pure Nothing
       False <- testBitST seen r | True => pure Nothing
       setBitST seen r
       ignore (pushSTVec dirty r)
@@ -559,12 +618,13 @@ crossNextRegionsST env layouts seen dirty work bytes minDeclPos rn = do
 findBestConInArmST : FnMutEnv s -> LayoutTable -> (cell : DropCell) ->
                      List UOpId -> ST s (Maybe (Candidate cell))
 findBestConInArmST env layouts cell stmts = do
-  choices <- newSTRef Nothing
-  forEachST stmts (\s => do
-    mCNd <- resultAtST env.defs s
-    whenJustST mCNd (\cNd => do
-      whenST (conReuseBytes layouts cNd == Just cell.bytes) (consider env cell choices cNd)))
-  map (map fst) (readSTRef choices)
+  best <- newSTRef (the (Maybe (Candidate cell, MatchWeight)) Nothing)
+  forEachST stmts (\s => whenJustST !(resultAtST env.defs s) (\cNd =>
+    whenST (conReuseBytes layouts cNd == Just cell.bytes) $
+      whenJustST !(matchCandidateST env cell cNd) (\item@(_, w) => do
+        Just (_, prior) <- readSTRef best | Nothing => writeSTRef best (Just item)
+        whenST (gtWeight w prior) (writeSTRef best (Just item)))))
+  map (map fst) (readSTRef best)
 
 -- Each switch lists distinct children and each arm has one lexical
 -- parent. Stop a path at its first reuse. In reverse parent order,
@@ -721,10 +781,6 @@ public export
 record UniquenessRefusal where
   constructor MkUniquenessRefusal
   what, guidance : String
-
-public export
-Eq UniquenessRefusal where
-  a == b = a.what == b.what && a.guidance == b.guidance
 
 public export
 Show UniquenessRefusal where
@@ -1193,6 +1249,9 @@ uniqWalk env st0 = walk st0.pending ({ pending := SS.empty } st0)
                 (InstDrop DropFull, [v]) => if independent v then (pending, st) else settle pending v st
                 (InstExtCall (BuiltinCall b), vs) =>
                   if canEliminate (builtinExtSym b).effects && independent u && all independent vs
+                    then (pending, st) else (SS.empty, force consume)
+                (InstExtCall (RustCall nm), vs) =>
+                  if isPureSealedRuntime nm && independent u && all independent vs
                     then (pending, st) else (SS.empty, force consume)
                 _ => (SS.empty, force consume)
           next <- uniqStep env n ready

@@ -1,3 +1,5 @@
+-- case: a	a	[5, 0, 7, 2]\n
+-- case: star	*	[6, 5, 0, 7]\n
 -- A value used many times that a call's result, used once, is cast to: a
 -- remainder's guard, inlined, uses it inside a match on its divisor, and
 -- the loop's next step uses it after that match. The cast is made once,

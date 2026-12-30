@@ -1,3 +1,7 @@
+-- case: 0	0\n	0\n0\n
+-- case: 1	1\n	0\n1\n
+-- case: 10	10\n	45\n10\n
+-- case: 1000	1000\n	499500\n1000\n
 module Main
 
 -- A growable linear vector of records, written in a loop where a test

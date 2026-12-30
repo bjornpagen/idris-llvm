@@ -1,3 +1,4 @@
+-- expect-stdout: 1\n3\n8\n13\n14\n17\n[]\n[]\n
 module Main
 
 -- Functions whose first argument alternates between a pattern and a
