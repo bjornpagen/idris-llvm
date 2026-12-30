@@ -33,6 +33,11 @@ An agent is **strictly forbidden** from gaming LOC metrics, speed benchmarks, or
 5. **No unverified claims:** **Typechecked ≠ Built ≠ Run ≠ Self-Hosted.** Every claimed pass MUST cite exact command line, exit code `0`, wall-clock time, physical memory footprint (platform physical footprint / high-water mark), and git commit SHA.
 6. **Main-only discipline:** Work directly on `main`. No branches, worktrees, symlinks, or stray build/target/scratch files committed. Never commit failing code.
 
+### Licensing & Attribution Law (Mandatory for Waves 3 & 4)
+- Clean-room implementations of standard compiler, elaborator, and ML algorithms stay under their directory's existing license (`0BSD` for `compiler/front/`, `compiler/uop/`, `runtime/rust/`, `libs/`; `BSD-3-Clause` for `compiler/checker/`).
+- Any file that ports or closely translates code from `AndrasKovacs/elaboration-zoo` (`BSD-3-Clause`), `AndrasKovacs/smalltt` (`MIT`), `tinygrad/tinygrad` (`MIT`), or `kklemon/gpucc` (`MIT`) — including the verbatim `smalltt` benchmark ports in `bench/elaborator/` — **MUST** carry an accurate line-1 `SPDX-License-Identifier:` (e.g., `MIT`, `BSD-3-Clause`, or `BSD-3-Clause AND MIT`), preserve the upstream copyright holder's notice and exact license text in the relevant directory's `LICENSE` / `LICENSES/`, and update `NOTICE` (plus `LICENSES/THIRD-PARTY.md` for anything linked into shipped compiler or program binaries).
+- Never strip, overwrite, or mislabel an upstream copyright or SPDX header as `0BSD`.
+
 ---
 
 ## 1. Mandatory Global Must-Read Canon (Read Before First Edit in ANY Wave)
@@ -216,6 +221,7 @@ Eliminate the 1–2 order-of-magnitude architectural tax inherited from stock Id
 - [ ] **LOC Gate:**
   - `compiler/checker/**/*.idr` ≤ **40,000 LOC** (≥ −16,500 LOC vs Wave 1's 56,578 LOC, measured in both total LOC and SLOC).
   - `compiler/**/*.idr` ≤ **105,000 LOC** (≥ 38.6% reduction vs `c9d35811`).
+- [ ] **Licensing & Attribution Gate:** Accurate line-1 `SPDX-License-Identifier:` headers and upstream copyright notices on all ported/translated files, `bench/elaborator/LICENSE` (MIT text for `smalltt` benchmark ports), and updated `NOTICE` and `LICENSES/THIRD-PARTY.md` entries for any `elaboration-zoo` (`BSD-3-Clause`) or `smalltt` (`MIT`) derived code.
 - [ ] Committed & pushed to `origin/main` with `HEAD == origin/main`.
 
 ---
@@ -286,6 +292,7 @@ Finish the Hotz–Brady synthesis completely: collapse our bloated 63,388-LOC `c
   - End-to-end `./dev self` wall-clock time is **≥ 4.0× faster** than the Wave 1 baseline, with strictly lower peak physical footprint.
   - `./dev build`, `./dev uop-check`, `./dev check-archive`, `./dev devices`, `./dev test`, `./dev wasm-test`, `idris2ts`, `rust2idris` ALL exit `0`.
   - Supported Linux strict-host (`overcommit_memory=2`, `ulimit -v`) AND physical CUDA/PTX runner verified green with **0 skips**.
+- [ ] **Licensing & Attribution Gate:** Accurate line-1 `SPDX-License-Identifier:` headers, upstream copyright notices, and updated `NOTICE` / `LICENSES/` / `LICENSES/THIRD-PARTY.md` entries for any code ported or closely translated from `tinygrad` (`MIT`) or `gpucc` (`MIT`).
 - [ ] Committed & pushed to `origin/main` with `HEAD == origin/main`.
 
 ---
