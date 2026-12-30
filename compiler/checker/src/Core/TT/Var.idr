@@ -75,7 +75,7 @@ shiftIx cut width (MkIx i) = MkIx (if i < cut then i else i + width)
 -- Phantom-scoped unboxed `Var`
 
 public export
-record Var {0 a : Type} (0 vars : List a) where
+record Var {0 a : Type} (vars : List a) where
   constructor MkVar
   varIx : Ix
 
@@ -120,11 +120,8 @@ Show (Var ns) where
 ||| Resolve the innermost variable matching `n` in `O(idx)` with unboxed `Int` count.
 export
 isVar : (n : Name) -> (ns : List Name) -> Maybe (Var ns)
-isVar n = go 0
-  where
-    go : {0 ms : List Name} -> Int -> (cur : List Name) -> Maybe (Var ms)
-    go _ [] = Nothing
-    go i (m :: rest) = if n == m then Just (MkVar (MkIx i)) else go (i + 1) rest
+isVar _ [] = Nothing
+isVar n (m :: rest) = if n == m then Just Var.first else Var.later <$> isVar n rest
 
 ||| Recover the name at `v` in `vars` via unboxed `Int` countdown.
 export
@@ -280,16 +277,16 @@ locateLT (S h) so (Later v) = Later (locateLT h so v)
 locateGE Z _ v = rewrite minusZeroRight idx in v
 locateGE (S h) so (Later v) = locateGE h so v
 
-0 pastCutLen : HasLength k local -> HasLength w ns -> So (not (idx < k)) ->
+0 pastCutLen : {w, idx : Nat} -> HasLength k local -> HasLength w ns -> So (not (idx < k)) ->
                IsVar nm idx (local ++ outer) -> IsVar nm (w + idx) (local ++ (ns ++ outer))
 pastCutLen Z hw _ v = weakenHasLen hw v
-pastCutLen (S hk) hw so (Later {i} v) =
-  rewrite sym (plusSuccRightSucc _ i) in Later (pastCutLen hk hw so v)
+pastCutLen {w} (S hk) hw so (Later {i} v) =
+  rewrite sym (plusSuccRightSucc w i) in Later (pastCutLen hk hw so v)
 
-0 insertHasLen : HasLength k local -> HasLength w ns -> IsVar nm idx (local ++ outer) ->
+0 insertHasLen : {k, w, idx : Nat} -> HasLength k local -> HasLength w ns -> IsVar nm idx (local ++ outer) ->
                  IsVar nm (shiftNat k w idx) (local ++ (ns ++ outer))
 insertHasLen Z hw v = weakenHasLen hw v
-insertHasLen (S hk) hw v with (idx < S _) proof below
+insertHasLen {k = S n} {idx} (S hk) hw v with (idx < S n) proof below
   _ | True  = embedIsVar (locateLT (S hk) (rewrite below in Oh) v)
   _ | False = pastCutLen (S hk) hw (rewrite below in Oh) v
 

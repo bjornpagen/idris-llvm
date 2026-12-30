@@ -173,11 +173,9 @@ mapLocal (RenThin th) fc r ix = localOf fc r (thinVar (MkVar ix) th)
 mapLocal (ReplaceVars w o d env) fc r ix =
   fromMaybe (Erased fc Impossible) (findOpt @{w} (localOf fc r) o d (MkVar ix) env)
 mapLocal (FillScope {ds} {vars} w o env) fc r ix =
-  if o.sizeInt == 0
-    then fromMaybe (Erased fc Impossible) (lookupIx ix env)
-    else case locateVar {outer = ds} o (MkVar ix) of
-           Left v  => localOf fc r (embed {outer = vars} v)
-           Right v => maybe (Erased fc Impossible) (weakenNs @{w} o) (Core.TT.Subst.Var.lookup env v)
+  case locateVar {outer = ds} o (MkVar ix) of
+    Left v  => localOf fc r (embed {outer = vars} v)
+    Right v => maybe (Erased fc Impossible) (weakenNs @{w} o) (Core.TT.Subst.Var.lookup env v)
 
 mutual
   public export
@@ -224,16 +222,19 @@ mutual
   scopeTerm m (Erased fc (Dotted t)) = Erased fc (Dotted (scopeTerm m t))
   scopeTerm _ (TType fc u) = TType fc u
 
+0 hasLengthZ : Data.List.HasLength.HasLength Z xs -> xs = []
+hasLengthZ Z = Refl
+
 -- O(1) zero-copy when inserting 0 names (`HasLength Z` proves `ns = []`).
 public export
 insertNames : GenWeakenable Term
-insertNames _ (MkSizeOf _ {sizeNat = Z} Z) tm = tm
-insertNames out s@(MkSizeOf _ {sizeNat = S _} (S _)) tm = scopeTerm (RenInsert out s) tm
+insertNames _ (MkSizeOf _ {sizeNat = Z} hq) tm = rewrite hasLengthZ hq in tm
+insertNames out s@(MkSizeOf _ {sizeNat = S _} _) tm = scopeTerm (RenInsert out s) tm
 
--- O(1) zero-copy closed embedding (`[] ++ outer = outer` definitionally).
+-- Closed embedding (`[] ++ outer = outer` definitionally).
 public export %inline
 embedClosed : ClosedTerm -> Term outer
-embedClosed tm = tm
+embedClosed = embedTerm
 
 public export
 embedTerm : Term vars -> Term (vars ++ outer)
@@ -261,9 +262,9 @@ compatTerm prf tm = scopeTerm (RenCompat prf) tm
 ||| covers >99% of `inEnv`, `inEnvDropLets`, and `checkLambda` binder openings.
 export %inline
 compatSame : {m, n : Name} -> Term (m :: xs) -> Term (n :: xs)
-compatSame {m} {n} tm = case decEq m n of
-  Yes Refl => tm
-  No _     => compatTerm (Ext Pre) tm
+compatSame {m} {n} tm = case nameEq m n of
+  Just Refl => tm
+  Nothing   => compatTerm (Ext Pre) tm
 
 thinTerm : Thinnable Term
 thinTerm tm Refl = tm
@@ -291,7 +292,6 @@ inverse {xs} args =
       Nothing => write (n :< y) laterArgs slots
 
 %hide Snoc.SizeOf
-%hide Snoc.SizeOf.size
 
 ixFin : (k : Nat) -> Ix -> Maybe (Data.Fin.Fin k)
 ixFin Z _ = Nothing

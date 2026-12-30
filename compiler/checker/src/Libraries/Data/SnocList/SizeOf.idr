@@ -35,12 +35,16 @@ public export
 record SizeOf {0 a : Type} (0 sx : SnocList a) where
   constructor MkSizeOf
   sizeInt     : Int
-  {0 sizeNat  : Nat}
+  {sizeNat    : Nat}
   0 hasLength : HasLength sizeNat sx
 
 public export %inline
 size : SizeOf sx -> Nat
-size s = cast (cast {from = Int, to = Bits64} s.sizeInt)
+size s = s.sizeNat
+
+public export %inline
+(.size) : SizeOf sx -> Nat
+(.size) = size
 
 public export
 Lin : SizeOf [<]

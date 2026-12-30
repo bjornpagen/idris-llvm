@@ -11,12 +11,16 @@ public export
 record SizeOf {0 a : Type} (0 xs : List a) where
   constructor MkSizeOf
   sizeInt     : Int
-  {0 sizeNat  : Nat}
+  {sizeNat    : Nat}
   0 hasLength : HasLength sizeNat xs
 
 public export %inline
 size : SizeOf xs -> Nat
-size s = cast (cast {from = Int, to = Bits64} s.sizeInt)
+size s = s.sizeNat
+
+public export %inline
+(.size) : SizeOf xs -> Nat
+(.size) = size
 
 public export
 zero : SizeOf []
@@ -30,9 +34,13 @@ export
 sucR : SizeOf as -> SizeOf (as ++ [a])
 sucR (MkSizeOf n {sizeNat} p) = MkSizeOf (n + 1) {sizeNat = S sizeNat} (sucR p)
 
+0 tailHasLen : HasLength (S k) (x :: xs) -> HasLength k xs
+tailHasLen (S p) = p
+
 export
 tailSize : SizeOf (x :: xs) -> SizeOf xs
-tailSize (MkSizeOf n {sizeNat = S k} (S p)) = MkSizeOf (n - 1) {sizeNat = k} p
+tailSize (MkSizeOf n {sizeNat = S k} p) = MkSizeOf (n - 1) {sizeNat = k} (tailHasLen p)
+tailSize (MkSizeOf _ {sizeNat = Z} Z) impossible
 
 export
 (+) : SizeOf xs -> SizeOf ys -> SizeOf (xs ++ ys)
