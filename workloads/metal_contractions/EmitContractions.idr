@@ -23,7 +23,7 @@ import UOp.Emit.Metal
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
-import UOp.Request
+import Front.Request
 import UOp.Schedule.Apply
 import UOp.Schedule.Contraction
 import UOp.Schedule.Legality

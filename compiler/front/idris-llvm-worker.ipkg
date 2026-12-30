@@ -7,10 +7,16 @@ license = "0BSD"
 
 sourcedir = "src"
 builddir = "build/worker"
-depends = base, typecomb, idris-llvm-checker, idris-llvm-foundation, idris-linear, idris-array, idris-concurrency, idris-hash, idris-contrib
+depends = base, typecomb, idris-llvm-checker, idris-llvm-foundation, idris-llvm-pipeline, idris-linear, idris-array, idris-concurrency, idris-hash, idris-contrib
 
 modules
-  = Front.Holes
+  = Front.Diag
+  , Front.Prims.Types
+  , Front.Lower.Unify, Front.Lower.Env, Front.Lower.Premise
+  , Front.Builder.Signature, Front.Builder.Literal, Front.Builder.Sequence, Front.Builder.Service
+  , Front.Builder.Sums, Front.Builder.Transport, Front.Builder.Region
+  , Front.Builder
+  , Front.Holes
   , Front.Prims.Hooks
   , Front.Lower.State, Front.Lower.RelParam, Front.Lower.Types, Front.Lower.SumType
   , Front.Lower.FnSig
@@ -19,3 +25,4 @@ modules
   , Front.Lower.CheckedRewrite
   , Front.Lower.Call, Front.Lower.Expr, Front.Lower.Tail, Front.Lower.Case
   , Front.Contract, Front.Worker
+  , Front.Kernel.Decode, Front.Kernel.Equality, Front, Front.Request

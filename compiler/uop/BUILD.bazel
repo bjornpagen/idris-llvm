@@ -11,16 +11,15 @@ _BASE_DEPS = [
     "//libs/idris-array:idris_array",
     "//libs/idris-concurrency:idris_concurrency",
     "//libs/idris-hash:idris_hash",
-    "//compiler/checker:idris_llvm_checker",
 ]
 
 idris_library(
     name = "idris_llvm_foundation",
     package_name = "idris-llvm-foundation",
     version = "0.2.0",
-    source_dir = "src",
+    source_dir = "kernel",
     ipkg = "idris-llvm-foundation.ipkg",
-    srcs = glob(["src/**/*.idr"]),
+    srcs = glob(["kernel/**/*.idr"]),
     deps = _BASE_DEPS,
     compiler_mode = "seed",
 )
@@ -29,12 +28,11 @@ idris_library(
     name = "idris_llvm_pipeline",
     package_name = "idris-llvm-pipeline",
     version = "0.2.0",
-    source_dir = "src",
+    source_dir = "pipeline",
     ipkg = "idris-llvm-pipeline.ipkg",
-    srcs = glob(["src/**/*.idr"]),
+    srcs = glob(["pipeline/**/*.idr"]),
     deps = _BASE_DEPS + [
         ":idris_llvm_foundation",
-        "//compiler/front:idris_llvm_worker",
     ],
     compiler_mode = "seed",
 )
@@ -43,13 +41,15 @@ idris_library(
     name = "idris_llvm_emit",
     package_name = "idris-llvm-emit",
     version = "0.2.0",
-    source_dir = "src",
+    source_dir = "emit",
     ipkg = "idris-llvm-emit.ipkg",
-    srcs = glob(["src/**/*.idr"]),
+    srcs = glob(["emit/**/*.idr"]),
     deps = _BASE_DEPS + [
         "//libs/idris-contrib:idris_contrib",
         ":idris_llvm_foundation",
         ":idris_llvm_pipeline",
+        "//compiler/checker:idris_llvm_checker",
+        "//compiler/front:idris_llvm_worker",
     ],
     compiler_mode = "seed",
 )

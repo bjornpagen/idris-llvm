@@ -100,10 +100,10 @@ installed package or `--checked` for runtime memory and ownership checks.
 2. The [frontend](compiler/front/src/Front/Lower/) erases irrelevant arguments,
    specializes calls and lowers terms into **UOp**, a small intermediate
    language of typed regions, ordered statements and explicit exits.
-3. The [verifier](compiler/uop/src/UOp/Arena.idr) checks the graph. The
-   [optimizer](compiler/uop/src/UOp/Pass/Pipeline.idr) transforms it and plans
+3. The [verifier](compiler/uop/kernel/UOp/Arena.idr) checks the graph. The
+   [optimizer](compiler/uop/pipeline/UOp/Pass/Pipeline.idr) transforms it and plans
    borrows, releases, storage reuse and stack frames.
-4. The [emitters](compiler/uop/src/UOp/Emit/) produce code for the selected
+4. The [emitters](compiler/uop/emit/UOp/Emit/) produce code for the selected
    target. The [native runtime](runtime/rust/) supplies counted storage, strings,
    big integers, I/O and an [explicit reactor](runtime/rust/reactor/).
 
@@ -122,7 +122,7 @@ disappear at runtime. A discarded runtime result alone never licenses erasure.
 
 | Output | Scope |
 | --- | --- |
-| Native executable | ARM64 macOS, ARM64 Linux and x86-64 Linux. LLVM generates code for the selected [CPU and page profile](compiler/uop/src/UOp/Target.idr). |
+| Native executable | ARM64 macOS, ARM64 Linux and x86-64 Linux. LLVM generates code for the selected [CPU and page profile](compiler/uop/kernel/UOp/Target.idr). |
 | Wasm64 library | Freestanding Memory64 with SIMD, bulk memory, tail calls and zero imports. See the [host interface](packages/idris2ts/README.md). |
 | Apple Metal | Distinct M2 Max, Apple10 and Apple11 profiles. Cooperative tensors require the newer families. |
 | NVIDIA PTX | Ampere `sm_86` and Blackwell `sm_100a` and `sm_103a`. |

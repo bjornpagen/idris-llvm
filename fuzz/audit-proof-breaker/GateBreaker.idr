@@ -166,7 +166,7 @@ attack5MalformedUOp = do
 
   -- (c3) Unscheduled / floating OpBarrier omitted from region stmts.
   let fgFloatingBarrier = MkFnGraph "floating_barrier" [] TUnit 0
-        [ MkUOpNode 0 OpBarrier 0 TUnit 0 []  (ArgBarrier UOp.Op.ScopeCta)
+        [ MkUOpNode 0 OpBarrier 0 TUnit 0 []  (ArgBarrier UOp.Op.Execution.ScopeCta)
         , MkUOpNode 1 OpConst   0 TUnit 0 []  (ArgConst CUnit)
         , MkUOpNode 2 OpReturn  0 TUnit 0 [1] ArgNone
         ]

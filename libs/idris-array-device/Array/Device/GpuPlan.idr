@@ -25,7 +25,7 @@ import UOp.Emit.GpuBatch
 import UOp.Emit.Metal
 import UOp.Emit.PTX
 import UOp.ExtSym
-import UOp.Request
+import Front.Request
 import UOp.TargetProofs
 import UOp.Types
 import UOp.Wire

@@ -8,18 +8,18 @@ capacity even the smallest order must fail, *when it constructs the function*.
 The optimizer may drop the unused discount. It must still run the division
 check, in order.
 
-So the [IR](compiler/uop/src/UOp/Op.idr) keeps two kinds of instruction apart.
+So the [IR](compiler/uop/kernel/UOp/Op.idr) keeps two kinds of instruction apart.
 Constants, arithmetic, casts and selections are pure and can be shared. All
 others are statements with a place in the order, reads of a field, tag or array
 index included, because they need a live owner. The
-[statement rewriter](compiler/uop/src/UOp/Pass/Rewrite.idr) can reuse an earlier
+[statement rewriter](compiler/uop/pipeline/UOp/Pass/Rewrite.idr) can reuse an earlier
 read until a barrier invalidates it.
 
 There are 38 instruction families. A region owns its typed arguments, its
 statements and one exit. A jump supplies every argument of its destination at
 once, and a loop is a region that is jumped to again. The gaps in the opcode
-numbers are retired families. The [saved request](compiler/uop/src/UOp/Request.idr)
-and the [graph codec](compiler/uop/src/UOp/Wire.idr) share one version, and the
+numbers are retired families. The [saved request](compiler/front/src/Front/Request.idr)
+and the [graph codec](compiler/uop/kernel/UOp/Wire.idr) share one version, and the
 compiler rejects every other version: regenerate saved requests and Rust
 packages when it changes.
 
@@ -31,41 +31,41 @@ packages when it changes.
    polymorphic function to one argument is a
    [computation of its own](compiler/front/src/Front/Lower/Call.idr) and can
    fail before the next argument is evaluated, even when the argument is erased.
-2. **Admission.** The [verifier](compiler/uop/src/UOp/Arena.idr) checks types,
+2. **Admission.** The [verifier](compiler/uop/kernel/UOp/Arena.idr) checks types,
    scope, phase, dominance and linkage before the first transformation. A bare
    graph carries no permission to emit.
 3. **Demand.** Integer divisors and finite conversions are checked where a
    result is bound and where a region exits. A check covers one value only: a
    nonzero 256 narrowed to a byte is zero.
-4. **Control.** [Switch grouping](compiler/uop/src/UOp/Switch.idr) visits a
+4. **Control.** [Switch grouping](compiler/uop/kernel/UOp/Switch.idr) visits a
    destination once and accounts for every key and the default. If key 1 and
    the default enter the same region, it cannot assume the input was 1.
-   [Escaping delays](compiler/uop/src/UOp/Pass/Suspension.idr) use a shared cell
+   [Escaping delays](compiler/uop/pipeline/UOp/Pass/Suspension.idr) use a shared cell
    that is pending, running or done.
-5. **Storage.** [Borrow inference](compiler/uop/src/UOp/Pass/Borrow.idr) decides
+5. **Storage.** [Borrow inference](compiler/uop/pipeline/UOp/Pass/Borrow.idr) decides
    which arguments a callee only reads.
-   [Perceus](compiler/uop/src/UOp/Pass/Perceus.idr) places the remaining
+   [Perceus](compiler/uop/pipeline/UOp/Pass/Perceus.idr) places the remaining
    retains and releases.
-   [Reuse expansion](compiler/uop/src/UOp/Pass/ExpandReuse.idr) rebuilds a value
+   [Reuse expansion](compiler/uop/pipeline/UOp/Pass/ExpandReuse.idr) rebuilds a value
    in the storage of one that just died, and checks that every field's one
    credit is claimed once. Eligible calls under a constructor become loops that
-   [fill the result directly](compiler/uop/src/UOp/Pass/Destination.idr).
+   [fill the result directly](compiler/uop/pipeline/UOp/Pass/Destination.idr).
 6. **Stack.** Tail calls keep the native stack flat. Eligible recursion runs on the
-   native stack within a [fixed budget](compiler/uop/src/UOp/Pass/FrameCycles.idr)
+   native stack within a [fixed budget](compiler/uop/pipeline/UOp/Pass/FrameCycles.idr)
    and then on a [separate frame stack](compiler/uop/src/UOp/Pass/FrameCycles/Transform.idr),
-   whose [records](compiler/uop/src/UOp/Pass/FrameCredits.idr) tie each saved
+   whose [records](compiler/uop/pipeline/UOp/Pass/FrameCredits.idr) tie each saved
    field to the continuation that reads it. The
-   [driver](compiler/uop/src/UOp/Emit/Driver.idr) computes the native depth from
+   [driver](compiler/uop/emit/UOp/Emit/Driver.idr) computes the native depth from
    measured frame sizes and the call graph.
 
 ## What an edit has to recheck
 
-[Constructor dispatch](compiler/uop/src/UOp/Pass/Transition.idr) can remove an
+[Constructor dispatch](compiler/uop/pipeline/UOp/Pass/Transition.idr) can remove an
 unreachable arm. An expression such as `10 / tag` in the default arm may depend
 on the switch sending zero elsewhere, so the arm cannot simply be spliced in,
 even if every caller supplies tag one.
 
-A pass that edits a graph returns [evidence of the edit](compiler/uop/src/UOp/Arena.idr)
+A pass that edits a graph returns [evidence of the edit](compiler/uop/kernel/UOp/Arena.idr)
 in source order. Unchanged functions keep the facts already checked, and the
 erased `residual` proof shows that checking only the changed ones finds the same
 first error as a full scan. A changed signature, phase or import set needs a new
@@ -85,7 +85,7 @@ races a completion, poll, wait and cancel all report the same winner.
 
 ## Arrays and devices
 
-A [product array](compiler/uop/src/UOp/Pass/SoAUnbox/Plan.idr) becomes one column
+A [product array](compiler/uop/pipeline/UOp/Pass/SoAUnbox/Plan.idr) becomes one column
 per field when every access resolves to those columns. The first allocation must
 still reject an oversized shape before the initializer runs. An empty tensor may
 need no work, but eleven rows of width zero still produce eleven reduction seeds.
@@ -101,9 +101,9 @@ that every accepted program is compiled correctly.
 
 | Source | Proved | Assumed or checked per program |
 | --- | --- | --- |
-| [Opcodes](compiler/uop/src/UOp/Proofs.idr), [wire format](compiler/uop/src/UOp/WireProofs.idr) | The opcode list is complete and distinct. Decoding an encoded graph gives the graph back. | The laws of the primitive codecs (`WirePrimLaws`). A decoded graph still needs admission. |
-| [Lowering](compiler/uop/src/UOp/LowerProofs.idr) | Arity, result, phase and renaming facts. | Operand types and visibility are checked on each graph. |
-| [Switch](compiler/uop/src/UOp/Switch.idr) | Every arrival is grouped once and none is invented. | The backend encodes keys at the width admission checked. |
-| [Perceus](compiler/uop/src/UOp/Pass/Perceus.idr), [reuse](compiler/uop/src/UOp/Pass/ExpandReuse.idr) | Path separation, projection grants and credit arithmetic. | The layout and control history match the execution. |
+| [Opcodes](compiler/uop/pipeline/UOp/Proofs.idr), [wire format](compiler/uop/pipeline/UOp/WireProofs.idr) | The opcode list is complete and distinct. Decoding an encoded graph gives the graph back. | The laws of the primitive codecs (`WirePrimLaws`). A decoded graph still needs admission. |
+| [Lowering](compiler/uop/checks/UOp/LowerProofs.idr) | Arity, result, phase and renaming facts. | Operand types and visibility are checked on each graph. |
+| [Switch](compiler/uop/kernel/UOp/Switch.idr) | Every arrival is grouped once and none is invented. | The backend encodes keys at the width admission checked. |
+| [Perceus](compiler/uop/pipeline/UOp/Pass/Perceus.idr), [reuse](compiler/uop/pipeline/UOp/Pass/ExpandReuse.idr) | Path separation, projection grants and credit arithmetic. | The layout and control history match the execution. |
 | [Concurrency](libs/idris-concurrency/Concurrent/Proof.idr) | Interval coverage, ticket retirement and the first rejection in any return order. | The Rust handoff and memory ordering. |
-| [LLVM exits](compiler/uop/src/UOp/Emit/LLVM/PieceLayout.idr) | The driver's view of an exit keeps the transfer decision. | Calling conventions, frame measurements, the linker and the runtime's stack accounting. |
+| [LLVM exits](compiler/uop/emit/UOp/Emit/LLVM/PieceLayout.idr) | The driver's view of an exit keeps the transfer decision. | Calling conventions, frame measurements, the linker and the runtime's stack accounting. |

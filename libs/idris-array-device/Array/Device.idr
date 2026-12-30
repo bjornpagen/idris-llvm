@@ -24,7 +24,7 @@ import UOp.Emit.Error
 import UOp.Emit.GpuBatch
 import UOp.Emit.GpuCommon
 import UOp.ExtSym
-import UOp.Request
+import Front.Request
 import UOp.Schedule.Legality
 import UOp.Schedule.Physical
 import UOp.Wire

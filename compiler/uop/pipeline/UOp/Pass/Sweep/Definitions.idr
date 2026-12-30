@@ -1,0 +1,60 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+module UOp.Pass.Sweep.Definitions
+
+import Data.List
+import Data.List.Elem
+import UOp.Arena
+import UOp.Op
+import UOp.Typed
+import UOp.Types
+
+%default total
+
+public export
+data EraseReason
+  = EraseDeadPure
+  | EraseProjectedCon
+  | EraseFoldedProj
+  | EraseDroppedFormal
+  | EraseLoweredOp
+
+public export
+Eq EraseReason where
+  EraseDeadPure == EraseDeadPure = True
+  EraseProjectedCon == EraseProjectedCon = True
+  EraseFoldedProj == EraseFoldedProj = True
+  EraseDroppedFormal == EraseDroppedFormal = True
+  EraseLoweredOp == EraseLoweredOp = True
+  _ == _ = False
+
+public export
+data IntroReason = IntroWorker | IntroRewrite | IntroPhysical
+
+public export
+Eq IntroReason where
+  IntroWorker == IntroWorker = True
+  IntroRewrite == IntroRewrite = True
+  IntroPhysical == IntroPhysical = True
+  _ == _ = False
+
+public export
+data DefIn : (0 fg : FnGraph) -> (0 u : UOpId) -> Type where
+  InFormal : (0 r : RegionNode) -> (0 rIn : Elem r fg.regions) ->
+             (0 a : BlockArg) -> (0 aIn : Elem a r.args) -> (0 eq : a.argId = u) -> DefIn fg u
+  InNode   : (0 nd : UOpNode) -> (0 nIn : Elem nd fg.nodes) -> (0 eq : nd.nodeId = u) -> DefIn fg u
+
+public export
+record DefSite (0 fg : FnGraph) where
+  constructor MkDefSite
+  id : UOpId
+  0 evidence : DefIn fg id
+
+public export
+data SiteOutcome : (0 after : FnGraph) -> Type where
+  Survives : DefSite after -> SiteOutcome after
+  Erased   : EraseReason -> SiteOutcome after
+
+public export
+0 FateOut : FnGraph -> Type
+FateOut after = List1 (SiteOutcome after)

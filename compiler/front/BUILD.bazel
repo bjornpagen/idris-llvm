@@ -21,6 +21,7 @@ idris_library(
         "//libs/idris-hash:idris_hash",
         "//compiler/checker:idris_llvm_checker",
         "//compiler/uop:idris_llvm_foundation",
+        "//compiler/uop:idris_llvm_pipeline",
     ],
     compiler_mode = "seed",
 )

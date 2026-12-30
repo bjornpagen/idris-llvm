@@ -6,7 +6,7 @@ module FuzzUOp.Native
 
 import Data.List
 import Test.Search
-import UOp.Request
+import Front.Request
 import UOp.TargetProofs
 import UOp.Wire
 import FuzzUOp.Gen

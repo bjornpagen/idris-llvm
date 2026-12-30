@@ -5,9 +5,9 @@ version = 0.2.0
 authors = "Bjorn Pagen"
 license = "0BSD"
 
-sourcedir = "src"
+sourcedir = "pipeline"
 builddir = "build/pipeline"
-depends = base, typecomb, idris-linear, idris-array, idris-concurrency, idris-llvm-checker, idris-llvm-foundation, idris-llvm-worker, idris-hash
+depends = base, typecomb, idris-linear, idris-array, idris-concurrency, idris-llvm-foundation, idris-hash
 opts = "--total"
 
 modules
@@ -16,11 +16,11 @@ modules
   , UOp.Eval.Store, UOp.Eval, UOp.Proofs
   , UOp.Proofs.Wire
   , UOp.WireProofs
-  , UOp.Proofs.Eval, UOp.Proofs.Value
+  , UOp.Proofs.Eval, UOp.Proofs.Value, UOp.Proofs.Value.Visit
+  , UOp.Proofs.Value.Linearity, UOp.Proofs.Value.Immutable, UOp.Proofs.Value.Propagation
   , UOp.Proofs.Pass.STTables, UOp.Proofs.Pass.Layout, UOp.Proofs.Pass.Sweep
   , UOp.Proofs.Pass.Inline.Util, UOp.Proofs.Pass.SoAUnbox.Types
-  , Front
-  , UOp.Request
+  , UOp.Pass.STTables, UOp.Pass.Rewrite.Pure, UOp.Pass.DivConst
   , UOp.Pass.STDbm, UOp.Pass.OptNotes
   , UOp.Pass.Layout.Representation, UOp.Pass.Layout.Plan, UOp.Pass.Layout, UOp.Pass.Defunc.Types
   , UOp.Pass.Defunc.Graph, UOp.Pass.Defunc.Lift, UOp.Pass.Defunc.Collect, UOp.Pass.Defunc

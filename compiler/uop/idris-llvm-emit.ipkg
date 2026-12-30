@@ -7,9 +7,9 @@ authors = "Bjorn Pagen"
 license = "0BSD"
 brief = "Typed planning, LLVM emission and replay"
 
-sourcedir = "src"
-builddir = "build/pipeline"
-depends = base, typecomb, idris-linear, idris-array, idris-concurrency, idris-llvm-pipeline, idris-llvm-checker, idris-hash, idris-llvm-foundation, idris-contrib
+sourcedir = "emit"
+builddir = "build/emit"
+depends = base, typecomb, idris-linear, idris-array, idris-concurrency, idris-llvm-pipeline, idris-llvm-worker, idris-llvm-checker, idris-hash, idris-llvm-foundation, idris-contrib
 opts = "--total"
 
 modules

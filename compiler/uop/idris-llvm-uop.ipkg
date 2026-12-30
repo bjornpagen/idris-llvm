@@ -6,7 +6,7 @@ version = 0.2.0
 authors = "Bjorn Pagen"
 license = "0BSD"
 
-sourcedir = "src"
+sourcedir = "checks"
 depends = base, typecomb, idris-linear, idris-array, idris-concurrency, idris-llvm-checker, idris-llvm-foundation, idris-llvm-worker, idris-llvm-pipeline, idris-llvm-emit, idris-llvm-device, idris-hash
 main = UOp.Main
 executable = uop-check

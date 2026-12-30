@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Top-level function specialization, entry wrapper assembly, and whole-module
-||| lowering into canonical `UOp.Arena.UIRModule`.
+||| lowering into canonical `UOp.Arena.Graph.UIRModule`.
 module Front.Lower
 
 import Algebra

@@ -5,19 +5,19 @@ version = 0.2.0
 authors = "Bjorn Pagen"
 license = "0BSD"
 
-sourcedir = "src"
+sourcedir = "kernel"
 builddir = "build/foundation"
-depends = base, typecomb, idris-linear, idris-array, idris-concurrency, idris-llvm-checker, idris-hash
+depends = base, typecomb, idris-linear, idris-array, idris-concurrency, idris-hash
 opts = "--total"
 
 modules
-  = UOp.Bits, UOp.Effects, UOp.Types, UOp.ExtSym, UOp.Module, UOp.Control, UOp.Op, UOp.Typed, UOp.Refusal
+  = UOp.Bits, UOp.Effects, UOp.Types, UOp.ExtSym, UOp.Module, UOp.Control
+  , UOp.Op.Scalar, UOp.Op.Alu, UOp.Op.Cast, UOp.Op.Execution, UOp.Op.Memory, UOp.Op.Properties
+  , UOp.Op, UOp.Literal, UOp.Typed, UOp.Refusal
   , UOp.Proofs.Alu, UOp.Id
   , UOp.Id.Numbered
-  , UOp.Switch, UOp.HashName, UOp.SumIndex, UOp.Arena, UOp.Value, UOp.Digits, UOp.Wire, UOp.Contract, UOp.Rust
+  , UOp.Switch, UOp.HashName, UOp.SumIndex
+  , UOp.Arena.Node, UOp.Arena.Graph, UOp.Arena.Builder, UOp.Arena.Lower
+  , UOp.Arena.Error, UOp.Arena.Index, UOp.Arena.Declare, UOp.Arena.Scope, UOp.Arena.Phase
+  , UOp.Arena.Typing, UOp.Arena.Body, UOp.Arena.Edit, UOp.Arena, UOp.Value, UOp.Digits, UOp.Wire, UOp.Contract, UOp.Rust
   , UOp.Props, UOp.Target, UOp.TargetProofs
-  , Front.Diag
-  , Front.Prims.Types
-  , Front.Lower.Unify, Front.Lower.Env, Front.Lower.Premise
-  , Front.Builder
-  , UOp.Pass.STTables, UOp.Pass.Rewrite.Pure, UOp.Pass.DivConst
