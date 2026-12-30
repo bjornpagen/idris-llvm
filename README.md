@@ -2,13 +2,11 @@
 <!-- Copyright (c) 2026 Bjorn Pagen -->
 # idris-llvm
 
-**Dependent types and linear ownership, compiled like a systems language — with a closed 38-op IR, no GC, no MLIR, and no runtime proofs.**
+**Dependent types and linear ownership, compiled like a systems language — with a closed 38-op IR, no GC, no MLIR, no GMP, and no runtime proofs.**
 
 Write invariants in Idris 2 types, prove them once at compile time, erase every proof to zero bytes, and emit native LLVM 24 binaries, freestanding zero-import Wasm64 libraries, Apple Metal kernels, or NVIDIA Blackwell PTX — all from a `%default total` compiler written in Idris 2 itself.
 
-No tracing garbage collector. No Chez Scheme at runtime. No MLIR C++ tree, no TableGen, no ODS.
-
-> **Status:** `main` is under active architectural cutover (see [Roadmap](#roadmap) and [TODO.md](TODO.md)). A checkout can fail to build mid-cutover. Check the [Verification](#check-a-change) commands and [What Is Proved vs. Assumed](ARCHITECTURE.md) for exactly what is proven today.
+No tracing garbage collector. No Chez Scheme at runtime. No MLIR C++ tree, no TableGen, no ODS. No LGPL/GPL runtime dependencies — 100% permissive (`0BSD`, `BSD-3-Clause`, `MIT`).
 
 ---
 
@@ -22,17 +20,20 @@ Systems and ML compilers usually force a three-way trade-off:
 
 `idris-llvm` bets that all three problems have the same root cause: **losing facts too early and duplicating representations across passes**.
 
-If the compiler keeps the facts established by Quantitative Type Theory (QTT), lowers directly into one tiny closed **38-op Scoped-Region UOp IR** (hard cap ≤ 45), and runs total Idris 2 passes over it, then:
+If the compiler keeps the facts established by Quantitative Type Theory (QTT), lowers directly into one tiny closed **38-op Scoped-Region UOp IR** (hard cap ≤ 45), and runs total Idris 2 passes over it, the architecture pays off everywhere at once:
 
-| Property | How `idris-llvm` does it |
+| Big Win | How `idris-llvm` achieves it |
 | --- | --- |
-| **Proofs cost zero bytes** | Quantity-`0` arguments vanish before codegen. Erased premises (`LT`, `LTE`, `Fin`, `Equal`, `Void`) are trusted **only** when their transitive `refersTo` closure is total, covering, strictly positive, and escape-hatch-free. |
+| **Proofs cost zero bytes** | Quantity-`0` arguments vanish before codegen. Erased premises (`LT`, `LTE`, `Fin`, `Equal`, `Void`) are trusted **only** when their transitive `refersTo` closure is total, covering, strictly positive, and escape-hatch-free. A general Theocharis–Brady `CertifiedRep` bridge lets libraries supply zero-cost physical carriers without compiler hardcoding. |
+| **5-layout data compiler** | Algebraic types compile to five orthogonal physical layouts: `Zero`, `ScalarBits` (bit-packed pure enums with zero RC), `InlineUnion` (value structs up to 32 bytes / 4 fields with per-slot ownership), `NullablePtr`, and `HeapCell`. `Either Error a` unboxes across distinct `Left`/`Right` keys with zero heap cell and zero `sret`, and single-field wrappers forward unboxed directly. |
+| **Zero-GMP `Nat` / `Integer` & register loops** | Unified `0`-tagged `2x` immediates (`0` is `0x0`, `(a \| b) & 1 == 0` dual-small check, inline LLVM `sadd`/`ssub`/`smul.with.overflow.i64` with `#[cold]` slow fallbacks). Pre-Perceus `SmallNat` unboxing turns proven-bounded `Nat` loops (`Fin`, `String.length`, bounded countdowns) into pure `i64` register loops with zero RC and zero tag checks. Overflow arithmetic runs in a compact `0BSD` Rust + hand-tuned `aarch64`/`x86_64` inline-assembly limb engine verified bit-for-bit against a minimal scalar reference across an exhaustive 4-layer suite with planted mutants. |
 | **Zero-GC counted memory** | [Borrow inference](compiler/uop/pipeline/UOp/Pass/Borrow.idr) + [Perceus](compiler/uop/pipeline/UOp/Pass/Perceus.idr) + [FBIP reuse](compiler/uop/pipeline/UOp/Pass/ExpandReuse.idr) + [destination-passing TRMC](compiler/uop/pipeline/UOp/Pass/Destination.idr). Raw, untagged heap pointers (Apple Silicon DMP friendly). Reference cycles (`knots`) and unproven `in_place` claims on quantity-`1` parameters (`uniqueness`) are refused at compile time. |
-| **Statically bounded stacks** | Tail calls (`tailcc`/`musttail`) never grow the stack. Eligible recursion stays on the native stack within a verified 192-frame budget before spilling to headerless, linkless contiguous LIFO frame stacks ([`runtime/rust/frames.rs`](runtime/rust/frames.rs)). Acyclic native stack depth is computed from LLVM `.stack_sizes` and frame-size reports. |
-| **One tiny IR, no MLIR** | 38 instruction families in [UOp.Op](compiler/uop/kernel/UOp/Op.idr) — pure values kept strictly separate from ordered statements. No MLIR C++, no TableGen, no ODS, no `specgen`. Mechanical token and error-typing ceilings enforced by [UOp.BoundsCheck](compiler/uop/checks/UOp/BoundsCheck.idr). |
-| **No cheating by optimization** | Evaluation is **eager**. Unused computations that can divide by zero or crash still run in order. Passes return incremental [DeltaRow edit evidence](compiler/uop/kernel/UOp/Arena.idr); emission requires an admitted graph and matching transformation evidence. |
+| **Statically bounded stacks** | Tail calls (`tailcc`/`musttail`) never grow the stack. Eligible recursion stays on the native stack within a verified 192-frame budget before spilling to headerless, linkless contiguous LIFO frame stacks ([`runtime/rust/frames.rs`](runtime/rust/frames.rs)). Acyclic native stack depth is verified from LLVM `.stack_sizes` and frame-size reports. |
+| **One tiny IR, one rewrite engine** | 38 instruction families in [UOp.Op](compiler/uop/kernel/UOp/Op.idr) strictly separate pure values from ordered statements (eager crashes are never silently erased or reordered). Sparse interval bounds, dominator path-condition refinement, barrier-aware CSE, constructor/switch folding, and `SmallNat` unboxing share one engine ([`UOp.Pass.Rewrite.Engine`](compiler/uop/pipeline/UOp/Pass/Rewrite/Engine.idr)). Mechanical token and error-typing ceilings are enforced by [UOp.BoundsCheck](compiler/uop/checks/UOp/BoundsCheck.idr). |
+| **Bitcode-first `rustc`-certified FFI** | [`rust2idris`](packages/rust2idris/README.md) derives typed Idris 2 signatures, lifetimes, and ABI checks straight from locked Cargo crates (`idris_rt.r2i`) over one fluent ThinLTO bitcode boundary spanning native and freestanding Wasm64 — keeping the compiler kernel to a handful of core primitives. |
+| **High-throughput elaborator** | Dense mutable `MetaEntry` storage with a compact undo trail, unboxed de Bruijn levels, fused single-pass `rename` with pruning, memoized `VGlue` with optimistic structural `approxConv`, and boundary QTT admission. |
 | **Monomorphic by construction** | Bounded polymorphism compiles via specialization, closed sums, and defunctionalization. Megamorphic constructs fail with a structured 4-field `unsupported` error (`what`, `where`, `why`, `guidance`) — never silently boxed. |
-| **Strict-host discipline** | Tiny static Rust runtime (`snmalloc`, `simdutf`, `simdjson`, GMP) commits nothing before use and starts under `vm.overcommit_memory=2` and tight `ulimit -v`, with explicit Unix exit codes (`0`, `n`, `1` crash, `111` OOM, `126` unsupported CPU/page, `SIGABRT` internal error). |
+| **Strict-host runtime discipline** | Tiny static Rust runtime (`snmalloc`, `simdutf`, `simdjson`, `0BSD` limbs) commits nothing before use and starts under `vm.overcommit_memory=2` and tight `ulimit -v`, with explicit Unix exit codes (`0`, `n`, `1` crash, `111` OOM, `126` unsupported CPU/page, `SIGABRT` internal error). |
 
 ---
 
@@ -87,9 +88,9 @@ Each imported `.idr` module exports `{ open: Effect.Effect<Service, ModuleLoadEr
 
 ## How a program compiles
 
-1. **Check** ([`compiler/checker/src/Core/`](compiler/checker/src/Core/)) — elaborates source, enforces QTT usage counts (`0`/`1`/`ω`), positivity, coverage, and totality.
-2. **Lower & erase** ([`compiler/front/src/Front/Lower/`](compiler/front/src/Front/Lower/)) — erases irrelevant arguments, specializes calls, and emits closed-sum **UOp** graphs of typed regions, ordered statements, and explicit exits.
-3. **Admit & optimize** ([`compiler/uop/kernel/UOp/Arena.idr`](compiler/uop/kernel/UOp/Arena.idr), [`compiler/uop/pipeline/UOp/Pass/Pipeline.idr`](compiler/uop/pipeline/UOp/Pass/Pipeline.idr)) — verifies types, scope, phase, dominance, and linkage; plans borrows, Perceus retains/releases, FBIP reuse, destination loops, and bounded native + LIFO spill frames. Unchanged bodies retain their verified evidence across edits.
+1. **Check** ([`compiler/checker/src/Core/`](compiler/checker/src/Core/)) — elaborates source using a flat `MetaEntry` store, unboxed de Bruijn levels, fused `rename`, and memoized `VGlue`; enforces QTT usage counts (`0`/`1`/`ω`), positivity, coverage, and totality.
+2. **Lower & erase** ([`compiler/front/src/Front/Lower/`](compiler/front/src/Front/Lower/)) — erases irrelevant arguments, specializes calls, applies `CertifiedRep` encodings, and emits closed-sum **UOp** graphs of typed regions, ordered statements, and explicit exits.
+3. **Admit & optimize** ([`compiler/uop/kernel/UOp/Arena.idr`](compiler/uop/kernel/UOp/Arena.idr), [`compiler/uop/pipeline/UOp/Pass/Pipeline.idr`](compiler/uop/pipeline/UOp/Pass/Pipeline.idr)) — verifies types, scope, phase, dominance, and linkage; runs the unified rewrite + `SmallNat` engine; plans borrows, Perceus retains/releases, FBIP reuse, destination loops, 5-layout sum representations, and bounded native + LIFO spill frames. Unchanged bodies retain their verified `CheckedBody` across edits via `DeltaRow` evidence.
 4. **Emit & link** ([`compiler/uop/emit/UOp/Emit/`](compiler/uop/emit/UOp/Emit/), [`compiler/uop/device/`](compiler/uop/device/)) — emits LLVM 24 IR (with ThinLTO + `lld`), freestanding Wasm64, Apple Metal, or NVIDIA PTX, linking statically against everything except the OS C library (`libSystem` / `glibc`).
 
 An arbitrary unverified graph carries no permission to emit: emission requires the admitted source and its matching transformation evidence.
@@ -98,9 +99,9 @@ An arbitrary unverified graph carries no permission to emit: emission requires t
 
 ## Targets and real workloads
 
-| Target | What ships today |
+| Target | Highlights |
 | --- | --- |
-| **Native CPU (LLVM 24)** | ARM64 macOS (16 KiB pages), ARM64 Linux (4 KiB / 16 KiB pages), and x86-64 Linux (4 KiB pages, AVX2/FMA/BMI2 `zen3`/`zen4`/`zen5`). Static linking + ThinLTO + `lld`. |
+| **Native CPU (LLVM 24)** | ARM64 macOS (16 KiB pages), ARM64 Linux (4 KiB / 16 KiB pages), and x86-64 Linux (4 KiB pages, AVX2/FMA/BMI2 `zen3`/`zen4`/`zen5`). Static linking + ThinLTO + `lld`, `0BSD` `asm!` arbitrary-precision limbs, zero GMP. |
 | **Wasm64 library** | Freestanding Memory64 (`+simd128,+bulk-memory,+tail-call`, zero imports) with [TypeScript 7.1 + Effect 4 host](packages/idris2ts/README.md). |
 | **Apple Metal** | Distinct `MetalM2`, `MetalFamily Apple10`, and `MetalFamily Apple11` profiles (`simdgroup_matrix` + Metal 4.0 cooperative tensors). See [device library](libs/idris-array-device/), [U-Net Metal](libs/idris-ml-metal/), [Metal host](packages/device-hosts/Ml/), and [resident projection](workloads/resident_projection/). |
 | **NVIDIA PTX** | Ampere `sm_86` and Blackwell `sm_100a` / `sm_103a` with strict `FpContract` tracking. |
@@ -120,17 +121,6 @@ A compiler that bootstraps itself only proves it reproduces itself — not that 
 
 ---
 
-## Roadmap
-
-The full four-wave architectural cutover contract lives in [TODO.md](TODO.md):
-
-1. **Wave 1 — Hard Cull & Green Baseline *(done)*:** Hard-deleted `CheckedRewrite`, the `Idris.Resident` daemon, and accumulated cutover bloat (**−59,385 net LOC** across the repo vs. `c9d35811`, **−47,919 net LOC** vs. `b5e1aed4`). All hosted build, `uop-check`, archive, device, contract (`1,820/1,820` executed), Wasm64, `idris2ts`, and `rust2idris` gates green.
-2. **Wave 2 — Native Self-Hosting, Perf & Consolidation *(active)*:** Stage 1 (Chez) → Stage 2 (native) byte-identical compiler fixed point already demonstrated across the binary, `.uirm`, build tree, and all 16 packages at **~3.2× lower peak RAM than Chez**; full Stage 2 == Stage 3 qualification, profile-driven self-compile acceleration, Linux strict-host (`overcommit_memory=2`, `ulimit -v`) qualification, package reunification, test-tree compression with mutation proof, and `runtime/rust` shrink are in flight.
-3. **Wave 3 — `elaboration-zoo` / `smalltt` Checker Transplant:** Replace stock Idris 2's `GlobalDef` metas and multi-pass unification with a flat `MetaEntry` array, unboxed `Int` de Bruijn levels, fused 1-pass `rename` with full pruning, recursive memoized `VGlue`, and boundary QTT admission (targeting `stlc10k` ≤ 3.5s vs. 129.6s stock).
-4. **Wave 4 — Single-UOp ML Compiler & Resident `gpucc` Middle-End:** Unify around one flat SoA `UOp` IR, add the 6 movement ops + `rangeify` + automatic fusion + reverse-mode autodiff (`UOp.Gradient`), target 4096³ GEMM / O(N)-HBM FlashAttention / end-to-end transformer training on Metal & PTX, and run data-parallel compiler passes in resident VRAM.
-
----
-
 ## Build and run
 
 Start from the repository root on ARM64 macOS or a supported 64-bit Linux host. Initialize the pinned sources and inspect the host first.
@@ -147,9 +137,9 @@ Read the report even if the command exits successfully. For bootstrap, install G
 ./dev build
 ```
 
-[Bootstrap](tools/bootstrap.sh) builds the [pinned toolchain](toolchain.lock.json) under `.toolchain/` (LLVM 24 with `clang;lld` only, Chez Scheme, stock Idris 2, GMP, `snmalloc`, `simdutf`, `simdjson`, and pinned nightly Rust) without touching global compilers or shell configs. The second command builds the Chez-hosted compiler, runtime, and packages.
+[Bootstrap](tools/bootstrap.sh) builds the [pinned toolchain](toolchain.lock.json) under `.toolchain/` (LLVM 24 with `clang;lld` only, Chez Scheme, stock Idris 2, `snmalloc`, `simdutf`, `simdjson`, and pinned nightly Rust) without touching global compilers or shell configs. The second command builds the Chez-hosted compiler, runtime, and packages.
 
-To run the `dot` example above immediately using the same hosted build:
+To run the `dot` example above using the hosted build:
 
 ```sh
 root=$(pwd -P)
@@ -178,30 +168,28 @@ The [self-host driver](tools/self.sh) starts from the hosted compiler. Each stag
 | --- | --- |
 | `./dev --help` | Commands accepted by the [development driver](tools/idris/Main.idr) |
 | `./dev uop-check` | UOp contracts, proofs, and [BoundsCheck](compiler/uop/checks/UOp/BoundsCheck.idr) ceilings |
+| `./dev check-archive` | Runtime archive integrity across all targets |
 | `./dev test --filter hello` | One [small program](tests/hello/) with the checked runtime |
-| `./dev test` | Full contract suite with checked and release runtimes |
+| `./dev test` | Full contract suite (checked + release runtimes), including exhaustive `0BSD` limb checks |
 | `./dev wasm-test` | Freestanding Wasm64 library contracts in Node.js |
 | `./dev devices` | Device packages and their dependencies |
 | `./dev self` | Native bootstrap, stage parity, and client checks |
 | `./dev bench` | [Idris vs. C benchmarks](bench/README.md) with stdout SHA-256 checks |
-
-The [Bazel targets](BUILD.bazel) are under development. Use `./dev` above for the documented workflow.
 
 ---
 
 ## Explore the tree
 
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — UOp execution contract, demand/guard rules, and proved-vs-assumed table
-- [`TODO.md`](TODO.md) — four-wave architectural cutover contract and passing gates
 - [`compiler/`](compiler/) — `checker/`, `front/`, `uop/{kernel,pipeline,emit,device,checks}/`
-- [`runtime/rust/`](runtime/rust/) — static counted runtime, `frames.rs`, `reactor/`, `shard/`
+- [`runtime/rust/`](runtime/rust/) — static counted runtime, `numeric/limbs.rs` (`0BSD` `asm!`), `frames.rs`, `reactor/`, `shard/`
 - [`libs/idris-linear/`](libs/idris-linear/), [`libs/idris-array/`](libs/idris-array/), [`libs/idris-concurrency/`](libs/idris-concurrency/) — linear, array, and concurrency foundations used by the compiler itself
 - [`libs/idris-ml/`](libs/idris-ml/), [`libs/idris-ml-cpu/`](libs/idris-ml-cpu/), [`libs/idris-ml-metal/`](libs/idris-ml-metal/) — U-Net specification, CPU reference, and Metal backend
 - [`packages/idris2ts/`](packages/idris2ts/README.md) — TypeScript 7.1 + Effect 4 Wasm64 host
 - [`packages/rust2idris/`](packages/rust2idris/README.md) — locked-Cargo typed Idris 2 importer
 - [`workloads/async-postgres/`](workloads/async-postgres/README.md), [`workloads/resident_projection/`](workloads/resident_projection/) — end-to-end async I/O and GPU workloads
-- [`bench/`](bench/README.md) — benchmark harness comparing Idris and C
+- [`bench/`](bench/README.md) — Idris vs. C and elaborator benchmark harnesses
 
 ## License
 
-[0BSD](LICENSE). The [checker](compiler/checker/LICENSE), [JSON library](libs/idris-json/LICENSE), and [hole reporting](compiler/front/src/Front/Holes.idr) include code derived from Idris 2 under BSD-3-Clause. See [NOTICE](NOTICE) and [third-party licenses](LICENSES/).
+[0BSD](LICENSE). Zero LGPL/GPL runtime dependencies. The [checker](compiler/checker/LICENSE) includes code derived from Idris 2, `elaboration-zoo`, and `smalltt` under BSD-3-Clause / MIT; the [JSON library](libs/idris-json/LICENSE) and [hole reporting](compiler/front/src/Front/Holes.idr) include code derived from Idris 2 under BSD-3-Clause; `bench/elaborator/` includes verbatim MIT benchmark ports. See [NOTICE](NOTICE) and [third-party licenses](LICENSES/).
