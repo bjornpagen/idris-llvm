@@ -110,7 +110,7 @@ Restore 100% green across the post-`c9d35811` package split while landing the ra
 ## 3. WAVE 2 — Native Self-Host Byte-Identity (`stage 2 == stage 3`), Strict-Host Linux Proof, Structural Reunification & Test-Tree Compression
 
 ### Objective
-Achieve verified native self-hosting (`stage 2 == stage 3` byte identity) and real Linux strict-host enforcement proof, eliminate the `idris-llvm-worker` package split and repeated `linkProgram` graph re-admissions in `Inline`, attack the measured self-compile CPU hotspots, shrink `packages/idris2ts` and `runtime/rust`, and collapse ~3,354 tiny single-case test files without losing a single assertion.
+Achieve verified native self-hosting (`stage 2 == stage 3` byte identity) and real Linux strict-host enforcement proof, eliminate the `idris-llvm-worker` package split and repeated `linkProgram` graph re-admissions in `Inline`, attack the measured self-compile CPU hotspots, upgrade `Nat`/`Integer` to a machine-friendly `0`-tagged inline-overflow representation with pre-Perceus `SmallNat` unboxing and a unified `0BSD` limb engine (retiring LGPL-3.0 GMP), shrink `packages/idris2ts` and `runtime/rust`, and collapse ~3,354 tiny single-case test files without losing a single assertion.
 
 ### Mandatory Must-Read Before Editing Wave 2
 - **External:**
@@ -125,6 +125,7 @@ Achieve verified native self-hosting (`stage 2 == stage 3` byte identity) and re
   - `compiler/checker/src/Core/Termination/SizeChange.idr` (prior `connect` uniqueness failure site)
   - `tools/idris/Contracts/{Check,Fixture}.idr`
   - `runtime/rust/` (all 5 crates: `idris-rt`, `entry`, `shard`, `reactor`, `reactor/native`) and `packages/idris2ts/src/`
+  - `runtime/rust/word.rs`, `runtime/rust/numeric.rs`, `runtime/rust/numeric/{arithmetic,gmp}.rs`, `runtime/rust/wasm/integer.rs`, `compiler/uop/emit/UOp/Emit/LLVM/{ScalarOps,RcFast,MemoStr}.idr`, `LICENSES/THIRD-PARTY.md`
 
 ### Exact Cutovers
 - **W2.1 — Native Self-Hosting (`./dev self`):**
@@ -140,6 +141,11 @@ Achieve verified native self-hosting (`stage 2 == stage 3` byte identity) and re
 - **W2.4 — Test-Tree Consolidation + `packages/idris2ts` & `runtime/rust` Shrink:**
   - Collapse ~3,354 tiny single-case test directories/files into structured `cases.tsv` / inline-directive suites driven by `Contracts/{Check,Fixture}.idr`, preserving **100% of test cases and independent judges**.
   - Shrink `packages/idris2ts` and `runtime/rust` (`9,991` LOC → `≤ 8,500` LOC) by eliminating duplicated codecs, dead runtime helpers, and boilerplate while preserving every native, Wasm64, shard, and reactor contract.
+- **W2.5 — Machine-Friendly `Nat`/`Integer` Representation, Pre-Perceus `SmallNat` Unboxing & Zero-GMP Unified `0BSD` Limb Engine:**
+  - **Flip tagged small-int polarity (`0 = small 2x`, `1 = heap ptr | 1`)** in `runtime/rust/word.rs` plus LLVM/Wasm emitters: `0` becomes `0x0` (zero-init, `CBZ`/`TEST`), `add`/`sub` drop `- 1`, `mul` drops `| 1`, `neg` becomes `0 - a`, dual-small check becomes `(a | b) & 1 == 0`, and heap `-1` pointer untag lives strictly on the cold >62-bit slow path. Keep `Nat` and `Integer` unified so `natToInteger` remains zero-cost `OpIdentity`.
+  - **Inline LLVM overflow-checked small-int fast paths in `UOp/Emit/LLVM/`** (`llvm.sadd.with.overflow.i64` / `ssub` / `smul`, inline `icmp`, inline `pred`, inline non-negative `Nat` checks, branching to `#[cold]` slow-path calls) instead of opaque `extern "C"` calls waiting for late ThinLTO — exposing `TBig` arithmetic directly to per-CGU `opt` (`InstCombine`, `GVN`, `LICM`, `SCEV`).
+  - **Pre-Perceus static `SmallNat`/`SmallInt` unboxing pass in `UOp`:** Track proven bounded integer intervals (constants, `Int -> Nat`, `Fin`, `List.length`, `String.length`, `Array.length`, monotonically decrementing `Nat` fuel loops) and demote proven-bounded `TBig` values, loops, and fields to raw untagged, unmanaged `TInt W64` **before** Perceus and LLVM — eliminating tag bits, overflow checks, and `emitOnHeapBig` RC branches (`managedSlot = False`), also accelerating the self-hosted compiler's own `Nat` fuel and ID loops.
+  - **Unified `0BSD` pure-Rust limb engine (retire LGPL-3.0 GMP):** Promote and optimize `runtime/rust/wasm/integer.rs` (adding 64-bit `u128` Knuth-D division + Karatsuba multiplication above threshold so large-bignum tests/benchmarks like `runtime-bigs`, `big-past-gmp`, and `pidigits` stay fast) as the ONE shared limb engine for both native and Wasm64. Hard-delete `runtime/rust/numeric/{arithmetic,gmp}.rs`, `__gmp_set_memory_functions` in `runtime/rust/memory/heap.rs`, and GMP linkage from shipped binaries (retiring the only LGPL-3.0 dependency in `LICENSES/THIRD-PARTY.md` and deleting ~400 LOC of duplicated Rust).
 
 ### Strict Passing Criteria (ALL Required Before Wave 2 Commit & Push)
 - [ ] **`./dev self` Byte-Identity Receipt:** Exits `0` with recorded SHA-256 digests proving **exact byte identity** between Stage 2 and Stage 3 for:
@@ -159,6 +165,10 @@ Achieve verified native self-hosting (`stage 2 == stage 3` byte identity) and re
   - `idris-llvm-worker.ipkg` deleted (`0` references anywhere in repo).
   - `runtime/rust/**/*.rs` ≤ **8,500 LOC** (native + wasm64 clean under `-Dwarnings`).
   - Test file count reduced by **≥ 2,500 files**.
+- [ ] **W2.5 Machine-Friendly `Nat`/`Integer` & Zero-GMP Gate:**
+  - `0` GMP symbols or archives linked into shipped native binaries (`otool`/`nm`/`readelf` verified), and `LICENSES/THIRD-PARTY.md` updated to 100% permissive shipped binaries (`0BSD`/`MIT`/`Apache-2.0`).
+  - All numeric/bignum suites (`runtime-bigs`, `big-past-gmp`, `crash-integer-shift-huge`, `wasm-test`, and `pidigits`/arithmetic contracts) pass 100% on both checked and release runtimes.
+  - Emitted LLVM IR verified to inline `0`-tagged small-int overflow ops (`sadd.with.overflow.i64`, `(a | b) & 1 == 0`) AND unbox proven-bounded `Nat` fuel/length loops to raw `i64` with `0` `emitOnHeapBig` RC branches.
 - [ ] Committed & pushed to `origin/main` with `HEAD == origin/main`.
 
 ---
