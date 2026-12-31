@@ -116,6 +116,53 @@ undotted tm = tm
 runs : RigCount -> MetaEntry -> Maybe ClosedTerm
 runs rig entry = if isErased rig then Nothing else metaSolutionTerm entry
 
+-- The type of an unknown given its whole context, as it was made: its own type
+-- and the context are one telescope, and where they are written alike they are
+-- read side by side. `fits` says of each quantity in the type and of its
+-- variable's whether the one may be given the other.
+contextType : {vars : Scope} -> (fits : RigCount -> RigCount -> Bool) ->
+              Env Term vars -> ClosedTerm -> List (Term vars) -> Maybe (Term vars)
+contextType fits envΓ ty args =
+  if inOrder (lengthInt envΓ) args then (\(_ ** (same, rest)) => compatTerm same rest) <$> beside envΓ
+                                   else Nothing
+  where
+    inOrder : Int -> List (Term vars) -> Bool
+    inOrder n [] = n == 0
+    inOrder n (Local _ _ (MkIx i) :: rest) = i == n - 1 && inOrder (n - 1) rest
+    inOrder _ _ = False
+
+    beside : Env Term vs -> Maybe (ts : Scope ** (CompatibleVars ts vs, Term ts))
+    beside [] = Just ([] ** (Pre, ty))
+    beside (b :: env) = case beside env of
+      Just (_ ** (same, Bind _ _ (Pi _ q _ dom) sc)) =>
+        if fits q (multiplicity b) && eqTerm dom (binderType b) then Just (_ ** (Ext same, sc)) else Nothing
+      _ => Nothing
+
+letsIn : SnocList.SizeOf.SizeOf inner -> Env Term vars -> Usage (inner <>> vars)
+letsIn _ [] = []
+letsIn s (b :: env) =
+  let rest = letsIn (s :< _) env in if isLet b && not (isLinear (multiplicity b)) then mkVarChiply s :: rest else rest
+
+-- A use of an unknown given its whole context, by its type and what it is sure
+-- to use. A solution was checked when it was written and is not gone into
+-- again: each solution names the next one, so a chain of them would be walked
+-- once for each of its links. Whether it uses a linear variable it is given is
+-- left open, as for an unknown with no solution yet (`scanHoles`): the check of
+-- the finished term goes into every solution once and counts.
+contextUse : {vars : Scope} -> RigCount -> Env Term vars -> MetaEntry -> List (Term vars) ->
+             Maybe (Term vars, Usage vars)
+contextUse rig envΓ entry args =
+  if isNothing (runs rig entry) then (, []) <$> contextType (\_, _ => True) envΓ entry.type args
+     else if isErased entry.rig then Nothing
+     else (, letsIn zero envΓ) <$> contextType mayUse envΓ entry.type args
+  where
+    mayUse : RigCount -> RigCount -> Bool
+    mayUse q has = isErased q || has == top || isLinear has && isLinear (rig |*| q)
+
+isPending : Def -> Bool
+isPending (PMDef _ _ (PendingCase {})) = True
+isPending _ = False
+
 mutual
   scanErased : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
                HoleOp vars -> Env Term vars -> Var vars -> Term vars -> Core Bool
@@ -235,7 +282,10 @@ mutual
              ignore $ coreLift (reviseMetaType (metaUndoLogger defs) defs.metas i ty')
            pure matched
          -- A solution runs in its unknown's place, and may hold others.
-         (ProbeHoles, Just fn) => scanHoles op envΓ var (expandMeta fc fn args)
+         (ProbeHoles, Just fn) =>
+           if isJust (contextUse linear envΓ entry args)
+              then fst <$> scanHoleType op envΓ var mty args
+              else scanHoles op envΓ var (expandMeta fc fn args)
          -- A rewritten term keeps a solved unknown only where it is erased.
          (RewriteHoles _ _, Just _) => scanPiArgs False op envΓ var !(nfClosed defs envΓ mty) args
   scanHoles op envΓ var (As _ _ a p) = do
@@ -248,7 +298,7 @@ mutual
   scanHoles op envΓ var tm@(App {}) = case getFnArgs tm of
     (Ref _ _ fn, args) => do
       defs <- get Ctxt
-      maybe (pure False) (\g => scanPiArgs False op envΓ var !(nfClosed defs envΓ g.type) args)
+      maybe (pure False) (\g => scanPiArgs (isPending g.definition) op envΓ var !(nfClosed defs envΓ g.type) args)
             !(lookupCtxtExact fn (gamma defs))
     (Local _ _ ix, args) => case getBinderTailAt ix envΓ of
       Just (MkBinderTail same shift b _) =>
@@ -292,6 +342,13 @@ applyUses i es (Bind fc n b@(Pi {}) sc) (KeepPi rest) =
 applyUses i es (Bind fc n (Pi loc Rig1 info dom) sc) (ErasePi rest) =
   let (sc', out) = applyUses (S i) (NatSet.insert i es) sc rest in
   (Bind fc n (Pi loc Rig0 info dom) sc', out)
+
+-- A linear variable given to a case block that is not yet checked, by where the
+-- block takes it.
+leftOpen : (ty : Term ns) -> List (FC, Term vs) -> CaseUse ty
+leftOpen (Bind _ _ (Pi _ Rig1 _ _) sc) ((_, Local {}) :: args) = ErasePi (leftOpen sc args)
+leftOpen (Bind _ _ (Pi {}) sc) (_ :: args) = keepArg (leftOpen sc args)
+leftOpen _ _ = KeepRest
 
 ------------------------------------------------------------------------------
 -- One indexed bidirectional QTT kernel (`OpenElab` and read-only `FinalAdmit`)
@@ -350,86 +407,52 @@ expectConv fc envΓ x₁ x₂ = do
                                      !(quoteCleared defs envΓ x₁)
                                      !(quoteCleared defs envΓ x₂))
 
-data CheckMode : (0 out : Scoped) -> (0 obs : Type) -> Type where
-  OpenElab   : CheckMode Term ()
-  FinalAdmit : (visiting : IntMap ()) -> CheckMode (\_ => ()) (List TypeObligation)
+-- `OpenElab` checks a finished term and gives it back with its solutions in
+-- place; `FinalAdmit` checks a solution against its type, leaves it as it is
+-- and says which types remain to be compared.
+data CheckMode = OpenElab | FinalAdmit
 
-noObs : (m : CheckMode out obs) -> obs
-noObs OpenElab = ()
-noObs (FinalAdmit _) = []
-
-joinObs : (m : CheckMode out obs) -> obs -> obs -> obs
-joinObs OpenElab _ _ = ()
-joinObs (FinalAdmit _) a b = a ++ b
-
-outTerm : (m : CheckMode out obs) -> Term vars -> out vars
-outTerm OpenElab tm = tm
-outTerm (FinalAdmit _) _ = ()
-
-fromOut : (m : CheckMode out obs) -> out vars -> Term vars -> Term vars
-fromOut OpenElab t _ = t
-fromOut (FinalAdmit _) _ orig = orig
-
-rebuildApp : {0 out : Scoped} -> (m : CheckMode out obs) -> out vars -> List (FC, out vars) -> out vars
-rebuildApp OpenElab hd [] = hd
-rebuildApp OpenElab hd ((afc, a) :: rest) = rebuildApp OpenElab (App afc hd a) rest
-rebuildApp (FinalAdmit _) _ _ = ()
-
-outBind : (m : CheckMode out obs) -> FC -> (x : Name) -> Binder (Term vars) -> out (x :: vars) -> out vars
-outBind OpenElab fc x b sc = Bind fc x b sc
-outBind (FinalAdmit _) _ _ _ _ = ()
-
-outAs : (m : CheckMode out obs) -> FC -> UseSide -> out vars -> out vars -> out vars
-outAs OpenElab fc s a p = As fc s a p
-outAs (FinalAdmit _) _ _ _ _ = ()
-
-outDelayed : (m : CheckMode out obs) -> FC -> LazyReason -> out vars -> out vars
-outDelayed OpenElab fc r ty = TDelayed fc r ty
-outDelayed (FinalAdmit _) _ _ _ = ()
-
-outForce : (m : CheckMode out obs) -> FC -> LazyReason -> out vars -> out vars
-outForce OpenElab fc r v = TForce fc r v
-outForce (FinalAdmit _) _ _ _ = ()
-
-bindUses : (m : CheckMode out obs) -> Maybe (Binder (Term vars)) -> Usage vars -> Usage vars -> Usage vars
-bindUses OpenElab _ usedb usedOut = interleave usedb usedOut
-bindUses (FinalAdmit _) Nothing _ _ = []
-bindUses (FinalAdmit _) (Just _) usedb usedOut = interleave usedb usedOut
+-- The type an applied head is applied at. How often a case block that is not
+-- yet checked uses the linear variables it is given is left open, as for an
+-- unknown: the check of the finished term goes into every block once.
+headType : {auto c : Ref Ctxt Defs} -> CheckMode -> Env Term vars -> Term vars ->
+           List (FC, Term vars) -> Glued vars -> Core (Glued vars)
+headType FinalAdmit envΓ (Ref _ _ n) args ty = do
+  Just gdef <- lookupCtxtExact n (gamma !(get Ctxt)) | Nothing => pure ty
+  pure $ if isPending gdef.definition
+            then GlueClosed envΓ [] (fst (applyUses 0 gdef.eraseArgs gdef.type (leftOpen gdef.type args)))
+            else ty
+headType _ _ _ _ ty = pure ty
 
 checkUseMode : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-               CheckMode out obs -> FC -> Name ->
-               (binderRig, rig, used : RigCount) -> Var vars ->
+               CheckMode -> FC -> Name ->
+               (binderRig, rig : RigCount) -> (used : Lazy RigCount) -> Var vars ->
                Env Term vars -> Usage vars -> Lazy (Usage vars) ->
                Term vars -> Lazy Bool -> Core Bool
-checkUseMode OpenElab fc nm binderRig rig used pos envΓ usage zs tm affine = do
+checkUseMode m fc nm binderRig rig used pos envΓ usage zs tm affine = do
   let True = isLinear binderRig | False => pure False
+  let unused = isErased used
+  let op = case m of
+             OpenElab => Just (RewriteHoles (holeUseOf used) zs)
+             FinalAdmit => if unused && isLinear rig && not affine then Just ProbeHoles else Nothing
   found <- if IntMap.isEmpty (holes !(get UST)) then pure False
-              else scanHoles (RewriteHoles (holeUseOf used) (force zs)) envΓ pos tm
-  when (isLinear rig && not (isLinear used) && not (isErased used && (found || force affine))) $
+              else maybe (pure False) (\op => scanHoles op envΓ pos tm) op
+  when (isLinear rig && not (isLinear used) && not (unused && (found || affine))) $
     throw (LinearUsed fc (usesNamed used pos usage) nm)
-  pure (found && isErased used)
-checkUseMode (FinalAdmit _) fc nm binderRig rig used pos envΓ usage _ tm affine = do
-  let True = not (isErased rig) && isLinear binderRig && not (isLinear used) | False => pure False
-  let okAff = isErased used && force affine
-  found <- if isErased used && not (IntMap.isEmpty (holes !(get UST)))
-              then scanHoles ProbeHoles envΓ pos tm
-              else pure False
-  unless (okAff || (isErased used && found)) $
-    throw (LinearUsed fc (usesNamed used pos usage) nm)
-  pure (found && isErased used)
+  pure (found && unused)
 
 checkEnvUsage : {done : SnocList Name} -> {vars : Scope} ->
                 {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-                CheckMode out obs -> FC -> Env Term (done <>> vars) ->
+                FC -> Env Term (done <>> vars) ->
                 (held : List (Maybe (Var (done <>> vars)))) -> SnocList.SizeOf.SizeOf done -> RigCount ->
                 Env Term vars -> Usage (done <>> vars) -> Uses (done <>> vars) ->
                 Term (done <>> vars) -> Core (Usage (done <>> vars))
-checkEnvUsage m fc _ held s rig [] _ _ _ = pure []
-checkEnvUsage m fc fullEnv held s rig {vars = nm :: xs} (b :: envΓ) usage uses tm = do
+checkEnvUsage fc _ held s rig [] _ _ _ = pure []
+checkEnvUsage fc fullEnv held s rig {vars = nm :: xs} (b :: envΓ) usage uses tm = do
   let pos = mkVarChiply s
-  taken <- checkUseMode m fc nm (multiplicity b) rig (usesAt pos uses)
+  taken <- checkUseMode OpenElab fc nm (multiplicity b) rig (usesAt pos uses)
                         pos fullEnv usage [] tm (elem (Just pos) held)
-  rest <- checkEnvUsage m fc fullEnv held (s :< nm) rig envΓ usage uses tm
+  rest <- checkEnvUsage fc fullEnv held (s :< nm) rig envΓ usage uses tm
   pure (if taken then pos :: rest else rest)
 
 data Reading : (0 result : Scoped) -> Type where
@@ -467,11 +490,11 @@ isStuck _ = False
 
 -- A force of what no delayed type is known for.
 forceStuck : {vars : Scope} -> {auto c : Ref Ctxt Defs} ->
-             (m : CheckMode out obs) -> (need : Reading result) ->
-             FC -> LazyReason -> RigCount -> Env Term vars -> NF vars -> out vars -> Usage vars ->
-             Core (out vars, result vars, Usage vars, obs)
+             (m : CheckMode) -> (need : Reading result) ->
+             FC -> LazyReason -> RigCount -> Env Term vars -> NF vars -> Term vars -> Usage vars ->
+             Core (Term vars, result vars, Usage vars, List TypeObligation)
 forceStuck OpenElab need fc r Rig0 _ (NApp _ (NMeta {}) _) valOut u =
-  pure (TForce fc r valOut, observed need (gErased fc), u, ())
+  pure (TForce fc r valOut, observed need (gErased fc), u, [])
 forceStuck _ _ fc _ _ envΓ ty _ _ = do
   defs <- get Ctxt
   if isStuck ty then throw (NotFunctionType fc envΓ !(quoteCleared defs envΓ ty))
@@ -484,35 +507,25 @@ domainOfPi (Erased _ Placeholder) _ = True
 domainOfPi dom expected = dom == expected
 
 mutual
-  checkSpineArg : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-                  (m : CheckMode out obs) -> RigCount -> RigCount -> Env Term vars ->
-                  Closure vars -> Term vars -> Core (out vars, Term vars, Usage vars, obs)
-  checkSpineArg OpenElab rig q envΓ _ arg = do
-    (a', au) <- usedArg (q |*| rig) envΓ arg
-    pure (a', a', au, ())
-  checkSpineArg m@(FinalAdmit _) rig q envΓ dom arg = do
-    (au, ao) <- checkCore m Z (rig |*| q) envΓ arg (GlueClosure envΓ dom)
-    pure ((), arg, au, ao)
-
   elimSpine : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-              (m : CheckMode out obs) -> (need : Reading result) ->
+              (m : CheckMode) -> (need : Reading result) ->
               RigCount -> Env Term vars -> FC -> Glued vars -> List (FC, Term vars) ->
-              Core (List (FC, out vars), result vars, Usage vars, obs)
-  elimSpine m CountUses _ _ _ _ [] = pure ([], (), [], noObs m)
-  elimSpine m InferType _ _ _ gty [] = pure ([], gty, [], noObs m)
+              Core (List (FC, Term vars), result vars, Usage vars, List TypeObligation)
+  elimSpine m CountUses _ _ _ _ [] = pure ([], (), [], [])
+  elimSpine m InferType _ _ _ gty [] = pure ([], gty, [], [])
   elimSpine m need rig envΓ _ gty ((afc, arg) :: rest) = do
     defs <- get Ctxt
     chargeWork defs.gamma.sessionTrace { spineTraversals $= S }
     case undotted !(getNF gty) of
       NBind _ _ (Pi _ q _ dom) sc => do
-        (aOut, aOrig, aUses, aObs) <- checkSpineArg m rig q envΓ dom arg
+        (arg', aUses, aObs) <- checkSub m (rig |*| q) envΓ arg (GlueClosure envΓ dom)
         defs' <- get Ctxt
         case rest of
-          [] => do res <- codomain need defs' envΓ sc aOrig
-                   pure ([(afc, aOut)], res, aUses, aObs)
-          _ => do cod <- codomain InferType defs' envΓ sc aOrig
+          [] => do res <- codomain need defs' envΓ sc arg'
+                   pure ([(afc, arg')], res, aUses, aObs)
+          _ => do cod <- codomain InferType defs' envΓ sc arg'
                   (outs, res, restUses, restObs) <- elimSpine m need rig envΓ afc cod rest
-                  pure ((afc, aOut) :: outs, res, interleave aUses restUses, joinObs m aObs restObs)
+                  pure ((afc, arg') :: outs, res, interleave aUses restUses, aObs ++ restObs)
       NApp _ (NRef _ n) _ => do
         Just _ <- lookupCtxtExact n (gamma defs) | _ => throw (UndefinedName afc n)
         throw (NotFunctionType afc envΓ !(getTerm gty))
@@ -531,170 +544,141 @@ mutual
   usedArg rig envΓ t = (\(t', _, u, _) => (t', u)) <$> synthCore OpenElab CountUses rig envΓ t
 
   checkSub : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-             (m : CheckMode out obs) -> RigCount -> Env Term vars ->
-             Term vars -> Lazy (Glued vars) -> Core (out vars, Usage vars, obs)
-  checkSub OpenElab rig envΓ tm _ = do (t', u) <- usedArg rig envΓ tm; pure (t', u, ())
-  checkSub m@(FinalAdmit _) rig envΓ tm exp = do (u, o) <- checkCore m Z rig envΓ tm (force exp); pure ((), u, o)
+             (m : CheckMode) -> RigCount -> Env Term vars ->
+             Term vars -> Lazy (Glued vars) -> Core (Term vars, Usage vars, List TypeObligation)
+  checkSub OpenElab rig envΓ tm _ = do (t', u) <- usedArg rig envΓ tm; pure (t', u, [])
+  checkSub m@FinalAdmit rig envΓ tm exp = do (u, o) <- checkCore m Z rig envΓ tm (force exp); pure (tm, u, o)
 
   checkBinder : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-                (m : CheckMode out obs) -> RigCount -> Env Term vars -> Binder (Term vars) ->
-                Core (Binder (Term vars), RigCount, Env Term vars, Maybe (Binder (Term vars)), Usage vars, obs)
+                (m : CheckMode) -> RigCount -> Env Term vars -> Binder (Term vars) ->
+                Core (Binder (Term vars), RigCount, Env Term vars, Maybe (Binder (Term vars)), Usage vars, List TypeObligation)
   checkBinder m rig envΓ b = case b of
     Pi pfc q p ty => do
       (d', _, o) <- checkSub m (rig |*| q) envΓ ty (gType pfc (MN (known Ktop) 0))
-      pure (Pi pfc q p (fromOut m d' ty), if isErased rig then erased else top, envΓ, Nothing, [], o)
+      pure (Pi pfc q p d', if isErased rig then erased else top, envΓ, Nothing, [], o)
     PVTy pfc q ty => do
       (d', _, o) <- checkSub m erased envΓ ty (gType pfc (MN (known Ktop) 0))
-      let scRig = case m of { OpenElab => if isErased rig then erased else linear; FinalAdmit _ => erased }
-      pure (PVTy pfc q (fromOut m d' ty), scRig, envΓ, Nothing, [], o)
+      pure (PVTy pfc q d', once, envΓ, Nothing, [], o)
     Lam lfc q p ty => do
       let env0 = if rig == top then eraseLinear envΓ else envΓ
       (d', _, o) <- checkSub m erased envΓ ty (gType lfc (MN (known Ktop) 0))
-      let dTm = fromOut m d' ty
-      pure (Lam lfc q p dTm, if isErased rig then erased else linear, env0, Just (Pi lfc q p dTm), [], o)
+      pure (Lam lfc q p d', once, env0, Just (Pi lfc q p d'), [], o)
     PVar pfc q p ty => do
       (d', _, o) <- checkSub m erased envΓ ty (gType pfc (MN (known Ktop) 0))
-      let dTm = fromOut m d' ty
-      let scRig = case m of { OpenElab => if isErased rig then erased else linear; FinalAdmit _ => rig }
-      pure (PVar pfc q p dTm, scRig, envΓ, Just (PVTy pfc q dTm), [], o)
+      pure (PVar pfc q p d', once, envΓ, Just (PVTy pfc q d'), [], o)
     Let lfc q val ty => bound Let lfc q val ty rig
-    PLet lfc q val ty => bound PLet lfc q val ty
-      (case m of { OpenElab => if isErased rig then erased else linear; FinalAdmit _ => rig })
+    PLet lfc q val ty => bound PLet lfc q val ty once
     where
+      once : RigCount
+      once = evaluatedOnce rig
+
       bound : (FC -> RigCount -> Term vars -> Term vars -> Binder (Term vars)) ->
               FC -> RigCount -> Term vars -> Term vars -> RigCount ->
-              Core (Binder (Term vars), RigCount, Env Term vars, Maybe (Binder (Term vars)), Usage vars, obs)
+              Core (Binder (Term vars), RigCount, Env Term vars, Maybe (Binder (Term vars)), Usage vars, List TypeObligation)
       bound mk lfc q val ty scRig = do
         (t', _, oT) <- checkSub m erased envΓ ty (gType lfc (MN (known Ktop) 0))
-        let tTm = fromOut m t' ty
-        (v', valUses, oV) <- checkSub m (rig |*| evaluatedOnce q) envΓ val (gnf envΓ tTm)
-        let b' = mk lfc (letQuantity envΓ q valUses) (fromOut m v' val) tTm
-        pure (b', scRig, envΓ, Just b', valUses, joinObs m oT oV)
+        (v', valUses, oV) <- checkSub m (rig |*| evaluatedOnce q) envΓ val (gnf envΓ t')
+        let b' = mk lfc (letQuantity envΓ q valUses) v' t'
+        pure (b', scRig, envΓ, Just b', valUses, oT ++ oV)
 
   checkBindScope : {vars : Scope} -> {x : Name} ->
                    {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-                   (m : CheckMode out obs) -> (need : Reading result) ->
+                   (m : CheckMode) -> (need : Reading result) ->
                    FC -> RigCount -> Env Term (x :: vars) ->
                    Maybe (Binder (Term vars)) -> Term (x :: vars) ->
-                   Core (out (x :: vars), result (x :: vars), Usage (x :: vars), obs)
-  checkBindScope OpenElab need fc scRig bodyEnv Nothing sc = do
-    (sc', _, u, ()) <- synthCore OpenElab CountUses scRig bodyEnv sc
-    pure (sc', observed need (gType fc (MN (known Ktop) 0)), u, ())
-  checkBindScope OpenElab need _ scRig bodyEnv (Just _) sc =
-    synthCore OpenElab need scRig bodyEnv sc
-  checkBindScope m@(FinalAdmit _) need fc scRig bodyEnv Nothing sc = do
-    (u, o) <- checkCore m Z scRig bodyEnv sc (gType fc (MN (known Ktop) 0))
-    pure ((), observed need (gType fc (MN (known Ktop) 0)), u, o)
-  checkBindScope m@(FinalAdmit _) need _ scRig bodyEnv (Just _) sc =
-    synthCore m need scRig bodyEnv sc
+                   Core (Term (x :: vars), result (x :: vars), Usage (x :: vars), List TypeObligation)
+  checkBindScope m need fc scRig bodyEnv Nothing sc = do
+    let ty = gType fc (MN (known Ktop) 0)
+    (sc', u, o) <- checkSub m scRig bodyEnv sc ty
+    pure (sc', observed need ty, u, o)
+  checkBindScope m need _ scRig bodyEnv (Just _) sc = synthCore m need scRig bodyEnv sc
 
   checkAsSide : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-                (m : CheckMode out obs) -> RigCount -> Env Term vars -> Term vars ->
-                Core (out vars, obs)
-  checkAsSide OpenElab rig envΓ as = do (a', _) <- usedArg rig envΓ as; pure (a', ())
-  checkAsSide m@(FinalAdmit _) _ envΓ as = do
-    ((), _, _, o) <- synthCore m CountUses erased envΓ as
-    pure ((), o)
+                (m : CheckMode) -> RigCount -> Env Term vars -> Term vars ->
+                Core (Term vars, List TypeObligation)
+  checkAsSide OpenElab rig envΓ as = do (a', _) <- usedArg rig envΓ as; pure (a', [])
+  checkAsSide m@FinalAdmit _ envΓ as = do
+    (_, _, _, o) <- synthCore m CountUses erased envΓ as
+    pure (as, o)
 
   synthCore : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-              (m : CheckMode out obs) -> (need : Reading result) ->
+              (m : CheckMode) -> (need : Reading result) ->
               RigCount -> Env Term vars -> Term vars ->
-              Core (out vars, result vars, Usage vars, obs)
+              Core (Term vars, result vars, Usage vars, List TypeObligation)
   synthCore m need rig envΓ tm@(Local fc _ ix) =
     case getBinderTailAt ix envΓ of
       Just (MkBinderTail same shift b v) => do
         uses <- localUses v fc (multiplicity b) rig
-        pure (outTerm m tm, observed need (gnfTail same shift envΓ (binderType b)), uses, noObs m)
+        pure (tm, observed need (gnfTail same shift envΓ (binderType b)), uses, [])
       Nothing => throw (InternalError ("Local index out of bounds in linearCheck: " ++ show ix))
   synthCore OpenElab need rig envΓ tm@(Ref fc _ fn) = do
     ty <- lcheckDef fc rig fn
-    pure (tm, observed need (GlueClosed envΓ [] ty), [], ())
-  synthCore m@(FinalAdmit visiting) need rig envΓ (Ref fc _ fn) = do
+    pure (tm, observed need (GlueClosed envΓ [] ty), [], [])
+  synthCore FinalAdmit need rig envΓ tm@(Ref fc _ fn) = do
     Just gdef <- lookupCtxtExact fn (gamma !(get Ctxt)) | Nothing => throw (UndefinedName fc fn)
     when (gdef.multiplicity < rig) $ throw (LinearMisuse fc !(getFullName fn) gdef.multiplicity rig)
-    let done : ClosedTerm -> List TypeObligation -> Core ((), result vars, Usage vars, List TypeObligation)
-        done = \ty, obs => pure ((), observed need (GlueClosed envΓ [] ty), [], obs)
-    let PMDef _ _ (PendingCase _ cs) = gdef.definition | _ => done gdef.type []
-    let False = isErased rig | True => done gdef.type []
-    let Just idx = getNameID fn (gamma !(get Ctxt)) | Nothing => throw (UndefinedName fc fn)
-    when (isJust (IntMap.lookup idx visiting)) $
-      throw (GenericMsg fc "Cyclic pending case")
-    (use, _, _, obs) <- getArgUsage (FinalAdmit (IntMap.insert idx () visiting)) linear gdef.type cs
-    done (fst (applyUses 0 gdef.eraseArgs gdef.type use)) obs
-  synthCore OpenElab need rig envΓ (Meta fc n idx args) = do
-    Just entry <- lookupMeta idx | _ => throw (UndefinedName fc n)
-    case runs rig entry of
-      Just fn => synthCore OpenElab need rig envΓ (expandMeta fc fn args)
-      Nothing => do
-        (outs, res, uses, ()) <- elimSpine OpenElab need erased envΓ fc (GlueClosed envΓ [] entry.type) (map (fc,) args)
-        pure (Meta fc n idx (map snd outs), res, uses, ())
-  synthCore m@(FinalAdmit _) need rig envΓ (Meta fc n idx args) = do
+    pure (tm, observed need (GlueClosed envΓ [] gdef.type), [], [])
+  synthCore m need rig envΓ tm@(Meta fc n idx args) = do
     Just entry <- lookupMeta idx | Nothing => throw (UndefinedName fc n)
-    case runs rig entry of
-      Just fn => do
-        (_, res, _, obs) <- elimSpine m InferType erased envΓ fc (GlueClosed envΓ [] entry.type) (map (fc,) args)
-        (uses, extra) <- checkCore m Z rig envΓ (expandMeta fc fn args) res
-        pure ((), observed need res, uses, obs ++ extra)
-      Nothing => do
-        (_, res, uses, obs) <- elimSpine m need erased envΓ fc (GlueClosed envΓ [] entry.type) (map (fc,) args)
-        pure ((), res, uses, obs)
+    case (m, runs rig entry) of
+      (OpenElab, Just fn) => synthCore OpenElab need rig envΓ (expandMeta fc fn args)
+      (_, solution) => do
+        let Nothing = contextUse rig envΓ entry args
+          | Just (ty, uses) => pure (tm, observed need (gnf envΓ ty), uses, [])
+        (outs, ty, uses, obs) <- elimSpine m InferType erased envΓ fc (GlueClosed envΓ [] entry.type) (map (fc,) args)
+        let Just fn = solution | Nothing => pure (Meta fc n idx (map snd outs), observed need ty, uses, obs)
+        (uses, extra) <- checkCore m Z rig envΓ (expandMeta fc fn args) ty
+        pure (tm, observed need ty, uses, obs ++ extra)
   synthCore m need rig envΓ (Bind fc x b sc) = do
     (b', scRig, env0, wrapTy, usedb, obsB) <- checkBinder m rig envΓ b
     let bodyEnv = extend x b' env0
     (scOut, sct, usedsc, obsSc) <- checkBindScope m need fc scRig bodyEnv wrapTy sc
     let (usedIn, usedOut) = closeScope usedsc
-    let doCheck = case (m, b') of
-                       (FinalAdmit _, PVar {}) => False
-                       (FinalAdmit _, Pi {}) => False
-                       (FinalAdmit _, PVTy {}) => False
-                       _ => True
-    when doCheck $
-      ignore $ checkUseMode m fc x (multiplicity b') scRig usedIn Var.first bodyEnv usedsc
-                            (map Var.later (getErased env0)) (fromOut m scOut sc) False
+    ignore $ checkUseMode m fc x (multiplicity b') scRig usedIn Var.first bodyEnv usedsc
+                          (map Var.later (getErased env0)) scOut False
     res <- bindResult need fc envΓ x wrapTy sct
-    let uses = bindUses m wrapTy usedb usedOut
-    pure (outBind m fc x b' scOut, res, uses, joinObs m obsB obsSc)
+    pure (Bind fc x b' scOut, res, interleave usedb usedOut, obsB ++ obsSc)
   synthCore m need rig envΓ tm@(App fc _ _) = do
     let (hd, args) = unwindApp [] tm
     (hdOut, ghd, hdUses, hdObs) <- synthCore m InferType rig envΓ hd
-    (outs, res, spUses, spObs) <- elimSpine m need rig envΓ fc ghd args
-    pure (rebuildApp m hdOut outs, res, interleave hdUses spUses, joinObs m hdObs spObs)
+    (outs, res, spUses, spObs) <- elimSpine m need rig envΓ fc !(headType m envΓ hd args ghd) args
+    pure (foldl (\f, (afc, a) => App afc f a) hdOut outs, res, interleave hdUses spUses, hdObs ++ spObs)
   synthCore m need rig envΓ (As fc s as pat) = do
     (asOut, asObs) <- checkAsSide m rig envΓ as
     (patOut, pty, u, pObs) <- synthCore m need rig envΓ pat
-    pure (outAs m fc s asOut patOut, pty, u, joinObs m asObs pObs)
+    pure (As fc s asOut patOut, pty, u, asObs ++ pObs)
   synthCore m need rig envΓ (TDelayed fc r ty) = do
     (tyOut, u, obs) <- checkSub m rig envΓ ty (gType fc (MN (known Ktop) 0))
-    pure (outDelayed m fc r tyOut,
+    pure (TDelayed fc r tyOut,
           observed need (gType fc (MN (known Ktop) 0)), u, obs)
   synthCore OpenElab need rig envΓ (TDelay fc d ty val) = do
     ty' <- erasedArg envΓ ty
-    (val', gty, u, ()) <- synthCore OpenElab need rig envΓ val
+    (val', gty, u, _) <- synthCore OpenElab need rig envΓ val
     res <- delayResult need fc d.reason envΓ gty
-    pure (TDelay fc d ty' val', res, u, ())
-  synthCore m@(FinalAdmit _) need rig envΓ (TDelay fc d ty val) = do
+    pure (TDelay fc d ty' val', res, u, [])
+  synthCore m@FinalAdmit need rig envΓ tm@(TDelay fc d ty val) = do
     (_, tyObs) <- checkCore m Z erased envΓ ty (gType fc (MN (known Ktop) 0))
     (u, valObs) <- checkCore m Z rig envΓ val (gnf envΓ ty)
-    pure ((), observed need (gnf envΓ (TDelayed fc d.reason ty)), u, tyObs ++ valObs)
+    pure (tm, observed need (gnf envΓ (TDelayed fc d.reason ty)), u, tyObs ++ valObs)
   synthCore m need rig envΓ (TForce fc r val) = do
     (valOut, gty, u, obs) <- synthCore m InferType rig envΓ val
     defs <- get Ctxt
     case undotted !(getNF gty) of
       NDelayed _ r' narg =>
         if compatible r r'
-           then pure (outForce m fc r valOut,
+           then pure (TForce fc r valOut,
                       observed need (glueBack envΓ narg), u, obs)
            else throw (GenericMsg fc "Incompatible lazy reason in force")
       ty => forceStuck m need fc r rig envΓ ty valOut u
-  synthCore m need _ envΓ tm@(PrimVal fc c) = pure (outTerm m tm, observed need (gnf envΓ (primValType fc c)), [], noObs m)
-  synthCore m need _ _ tm@(TType fc _) = pure (outTerm m tm, observed need (gType fc (MN (known Ktop) 0)), [], noObs m)
-  synthCore OpenElab need _ _ tm@(Erased fc _) = pure (tm, observed need (gErased fc), [], ())
-  synthCore m@(FinalAdmit _) need _ envΓ (Erased _ (Dotted t)) = synthCore m need erased envΓ t
-  synthCore (FinalAdmit _) _ _ _ (Erased fc _) = throw (GenericMsg fc "Cannot synthesize type of erased placeholder")
+  synthCore m need _ envΓ tm@(PrimVal fc c) = pure (tm, observed need (gnf envΓ (primValType fc c)), [], [])
+  synthCore m need _ _ tm@(TType fc _) = pure (tm, observed need (gType fc (MN (known Ktop) 0)), [], [])
+  synthCore OpenElab need _ _ tm@(Erased fc _) = pure (tm, observed need (gErased fc), [], [])
+  synthCore m@FinalAdmit need _ envΓ (Erased _ (Dotted t)) = synthCore m need erased envΓ t
+  synthCore FinalAdmit _ _ _ (Erased fc _) = throw (GenericMsg fc "Cannot synthesize type of erased placeholder")
 
   checkLet : {vars : Scope} -> {x : Name} ->
              {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-             CheckMode (\_ => ()) (List TypeObligation) -> Nat -> RigCount -> Env Term vars -> FC ->
+             CheckMode -> Nat -> RigCount -> Env Term vars -> FC ->
              (FC -> RigCount -> Term vars -> Term vars -> Binder (Term vars)) ->
              FC -> RigCount -> Term vars -> Term vars -> Term (x :: vars) -> Glued vars ->
              Core (Usage vars, List TypeObligation)
@@ -730,7 +714,7 @@ mutual
     pure (interleave valUses usedOut, tyObs ++ valObs ++ scObs)
 
   checkCore : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-              CheckMode (\_ => ()) (List TypeObligation) -> Nat -> RigCount ->
+              CheckMode -> Nat -> RigCount ->
               Env Term vars -> Term vars -> Glued vars -> Core (Usage vars, List TypeObligation)
   checkCore m ambient _ envΓ (Erased _ (Dotted t)) exp = checkCore m ambient erased envΓ t exp
   checkCore _ _ rig envΓ (Erased fc _) exp =
@@ -745,7 +729,7 @@ mutual
       GlueTerm Whole _ ty@(Bind _ _ (Pi {}) _) => pure ty
       _ => do ty <- getNF exp
               let NBind _ _ (Pi {}) _ = undotted ty | other => throw (NotFunctionType fc envΓ !(quoteCleared defs envΓ other))
-              quoteSpine defs envΓ (sharingItsLets (undotted ty))
+              quoteSpine defs envΓ (partsShareLets (undotted ty))
     checkLams m ambient rig envΓ Pre tm ty
   checkCore m ambient rig envΓ (Bind fc x (Let lfc q val ty) sc) exp = checkLet m ambient rig envΓ fc Let lfc q val ty sc exp
   checkCore m ambient rig envΓ (Bind fc x (PLet lfc q val ty) sc) exp = checkLet m ambient rig envΓ fc PLet lfc q val ty sc exp
@@ -760,16 +744,16 @@ mutual
                    (valUses, valObs) <- checkCore m Z rig envΓ val (glueBack envΓ inner)
                    pure (valUses, tyObs1 ++ tyObs2 ++ valObs)
            else do defs' <- get Ctxt; throw (CantConvert fc (gamma defs') envΓ tm !(quoteCleared defs' envΓ expNF))
-      _ => do ((), got, uses, obs1) <- synthCore m InferType rig envΓ tm
+      _ => do (_, got, uses, obs1) <- synthCore m InferType rig envΓ tm
               (uses,) . (obs1 ++) <$> expectConv fc envΓ !(getNF got) expNF
   checkCore m _ rig envΓ tm exp = do
-    ((), got, uses, obs1) <- synthCore m InferType rig envΓ tm
+    (_, got, uses, obs1) <- synthCore m InferType rig envΓ tm
     (uses,) . (obs1 ++) <$> expectConv (getLoc tm) envΓ !(getNF got) !(getNF exp)
 
   -- Checks lambdas against the Pis they are written under. The type keeps its
   -- own names on the way in, so each part of it is copied once.
   checkLams : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-              CheckMode (\_ => ()) (List TypeObligation) -> Nat -> RigCount -> Env Term vars ->
+              CheckMode -> Nat -> RigCount -> Env Term vars ->
               CompatibleVars ts vars -> Term vars -> Term ts -> Core (Usage vars, List TypeObligation)
   checkLams m ambient rig envΓ same (Bind fc x (Lam lfc q info dom) sc) (Bind _ _ (Pi _ pq _ pdom) psc) = do
     when (q /= pq) $ throw (LinearMisuse lfc x pq q)
@@ -778,7 +762,7 @@ mutual
         (affine, innerAmb) = case ambient of { S k => (True, k); Z => (False, Z) }
         expected = compatTerm same pdom
     domObs <- if domainOfPi dom expected then pure [] else do
-      ((), _, _, obs) <- synthCore m InferType erased envΓ dom
+      (_, _, _, obs) <- synthCore m InferType erased envΓ dom
       defs <- get Ctxt
       (obs ++) <$> expectConv lfc envΓ !(nf defs envΓ dom) !(nf defs envΓ expected)
     let bodyEnv = extend x (Lam lfc q info expected) env0
@@ -790,21 +774,19 @@ mutual
   checkLams m ambient rig envΓ same tm ty = checkCore m ambient rig envΓ tm (gnf envΓ (compatTerm same ty))
 
   getArgUsage : {auto c : Ref Ctxt Defs} -> {auto e : Ref UST UState} ->
-                (m : CheckMode out obs) -> RigCount -> (ty : ClosedTerm) -> List Clause -> Core (CaseUse ty, List Clause, Bool, obs)
-  getArgUsage m rig ty pats = do
-    (use, cl, changed, firstObs) :: rest <- traverse getPUsage pats | [] => pure (KeepRest, [], False, noObs m)
-    traverse_ (\(other, _, _, _) => agree ty use other) rest
-    let extra = foldr (\(_, _, _, o), acc => joinObs m o acc) (noObs m) rest
-    pure (use, cl :: map (\(_, c, _, _) => c) rest, changed || any (\(_, _, ch, _) => ch) rest, joinObs m firstObs extra)
+                RigCount -> (ty : ClosedTerm) -> List Clause -> Core (CaseUse ty, List Clause, Bool)
+  getArgUsage rig ty pats = do
+    (use, cl, changed) :: rest <- traverse getPUsage pats | [] => pure (KeepRest, [], False)
+    traverse_ (\(other, _, _) => agree ty use other) rest
+    pure (use, cl :: map (\(_, c, _) => c) rest, changed || any (\(_, _, ch) => ch) rest)
     where
-      getPUsage : Clause -> Core (CaseUse ty, Clause, Bool, obs)
+      getPUsage : Clause -> Core (CaseUse ty, Clause, Bool)
       getPUsage (MkClause penv lhs rhs un) = do
-        (out, _, used, extra) <- synthCore m CountUses rig penv rhs
-        let rhs' = fromOut m out rhs
+        (rhs', _, used, _) <- synthCore OpenElab CountUses rig penv rhs
         let held = map heldIn (getArgs lhs)
         let uses = usesOf used
-        taken <- checkEnvUsage m (getLoc rhs) penv held [<] rig penv used uses rhs'
-        pure (caseUses ty held uses taken, MkClause penv lhs rhs' un, rhs /= rhs', extra)
+        taken <- checkEnvUsage (getLoc rhs) penv held [<] rig penv used uses rhs'
+        pure (caseUses ty held uses taken, MkClause penv lhs rhs' un, rhs /= rhs')
 
       agree : (t : Term ns) -> CaseUse t -> CaseUse t -> Core ()
       agree _ KeepRest KeepRest = pure ()
@@ -824,7 +806,7 @@ mutual
     let PMDef info args (PendingCase tree cs) = def.definition | _ => pure def.type
     let False = isErased rig | True => pure def.type
     let Just idx = getNameID n (gamma defs) | Nothing => throw (UndefinedName fc n)
-    Right (use, checked, changed, ()) <- attempt [] (getArgUsage OpenElab linear def.type cs)
+    Right (use, checked, changed) <- attempt [] (getArgUsage linear def.type cs)
       | Left err => throw err
     let (ty, es) = applyUses 0 def.eraseArgs def.type use
     let revised = { type := ty, eraseArgs := es } def
@@ -867,10 +849,10 @@ mutual
       Nothing => pure Nothing
     (Ref _ _ n, args) => do
       Just gdef <- lookupCtxtExact n (gamma !(get Ctxt)) | Nothing => pure Nothing
-      let usable = gdef.multiplicity >= rig && (isErased rig || not (isPending gdef.definition))
-      if usable then writtenCodomain rig envΓ zero Subst.empty (embed gdef.type) args else pure Nothing
+      if gdef.multiplicity >= rig then writtenCodomain rig envΓ zero Subst.empty (embed gdef.type) args else pure Nothing
     (Meta _ _ i args, []) => do
       Just entry <- lookupMeta i | Nothing => pure Nothing
+      let Nothing = contextUse rig envΓ entry args | Just (ty, _) => pure (Just ty)
       let Nothing = runs rig entry | Just _ => pure Nothing
       writtenCodomain erased envΓ zero Subst.empty (embed entry.type) args
     (Bind fc x b@(Pi _ q _ dom) sc, []) => do
@@ -882,10 +864,6 @@ mutual
     (PrimVal fc k, []) => pure (Just (primValType fc k))
     (TType {}, []) => pure (Just tm)
     _ => pure Nothing
-    where
-      isPending : Def -> Bool
-      isPending (PMDef _ _ (PendingCase {})) = True
-      isPending _ = False
 
   writtenCodomain : {vars : Scope} -> {0 ds : Scope} -> {auto c : Ref Ctxt Defs} ->
                     RigCount -> Env Term vars -> SizeOf ds -> SubstEnv ds vars -> Term (ds ++ vars) ->
@@ -939,7 +917,7 @@ linearCheck : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState
               FC -> RigCount -> Env Term vars -> Term vars -> Core (Term vars)
 linearCheck fc rig envΓ tm = do
   (tm', used) <- usedArg rig envΓ tm
-  ignore $ checkEnvUsage OpenElab fc envΓ [] [<] rig envΓ used (usesOf used) tm'
+  ignore $ checkEnvUsage fc envΓ [] [<] rig envΓ used (usesOf used) tm'
   pure tm'
 
 ||| Bidirectional QTT acceptance check of a closed candidate solution against
@@ -954,7 +932,7 @@ checkSolutionQTT : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
                    (rhs : ClosedTerm) -> (expectedTy : ClosedTerm) ->
                    Core (List TypeObligation)
 checkSolutionQTT fc rig ambient rhs expectedTy
-    = catch (snd <$> checkCore (FinalAdmit IntMap.empty) ambient rig Env.empty rhs (gnf Env.empty expectedTy)) $ \err => do
+    = catch (snd <$> checkCore FinalAdmit ambient rig Env.empty rhs (gnf Env.empty expectedTy)) $ \err => do
         let NotFunctionType hfc envΓ ty = err | _ => throw err
         defs <- get Ctxt
         held <- nf defs envΓ ty
