@@ -198,8 +198,7 @@ forwardsPayload _ _ _ = False
 
 -- A direct variable under a sole, exhaustive erased split still denotes
 -- that argument. Never promote a failed split check to an ordinary call.
-projection : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-             {0 t : Scoped} -> Leaves t -> Passage -> Nat -> Nat -> CaseTree' t vs -> Core (Maybe Passage)
+projection : Lowers ({0 t : Scoped} -> Leaves t -> Passage -> Nat -> Nat -> CaseTree' t vs -> Core (Maybe Passage))
 projection leaf path offset atArg (STerm _ rhs) = do
   Local _ _ i <- leafTerm leaf rhs | _ => pure Nothing
   pure (toMaybe (ixNat i == offset + atArg) path)
@@ -223,8 +222,7 @@ projection leaf path offset atArg (Case i _ _ [DelayCase _ _ sc]) = do
 projection _ _ _ _ _ = pure Nothing
 
 export
-passage : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-          Name -> GlobalDef -> Core (Maybe Passage)
+passage : Lowers (Name -> GlobalDef -> Core (Maybe Passage))
 passage name gd = cachedNameMap (.passages) (\f, s => { passages $= f } s) name $ do
   PMDef _ args body <- pure gd.definition | _ => pure Nothing
   ty <- unfoldPiSpine Env.empty gd.type >>= toFullNames
@@ -234,7 +232,7 @@ passage name gd = cachedNameMap (.passages) (\f, s => { passages $= f } s) name 
   pure (Just p)
 
 export
-checksPayload : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> Name -> GlobalDef -> Core Bool
+checksPayload : Lowers (Name -> GlobalDef -> Core Bool)
 checksPayload n gd = isJust <$> passage n gd
 
 -- Integer and Nat share a carrier. Only the inclusion into Integer is free.
@@ -246,8 +244,7 @@ integerToNat _ _ = False
 -- natToFin consumes the full signed coordinate and checks both bounds.
 -- Only an immediate, single-payload projection can share that check.
 export
-finCandidate : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-               LocalEnv vs -> Term vs -> Core (Term vs)
+finCandidate : Lowers (LocalEnv vs -> Term vs -> Core (Term vs))
 finCandidate env arg = do
   (Ref _ Func n, args) <- pure (unwindApp arg) | _ => pure arg
   name <- toFullNames n
@@ -262,8 +259,7 @@ finCandidate env arg = do
 -- Recognize witnesses whose only constructor identifies two indices,
 -- including user-defined equalities. A normal erased parameter transports
 -- nothing, even when supplied by a partial definition.
-transportSite : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                FC -> GlobalDef -> List (Term vars) -> LocalEnv vars -> Core (Maybe Origin)
+transportSite : Lowers (FC -> GlobalDef -> List (Term vars) -> LocalEnv vars -> Core (Maybe Origin))
 transportSite fc gd args env = go gd.type args
   where
     same : Term vs -> Bool
@@ -301,9 +297,8 @@ transportSite fc gd args env = go gd.type args
 -- A rewrite can return an existing value without emitting a call. An
 -- existing value stays unmarked when only the function result is retyped.
 export
-noteTransport : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                (m : CallDest) -> FC -> GlobalDef -> List (Term vars) -> LocalEnv vars ->
-                CallOut m -> Core (CallOut m)
+noteTransport : Lowers ((m : CallDest) -> FC -> GlobalDef -> List (Term vars) -> LocalEnv vars ->
+                CallOut m -> Core (CallOut m))
 noteTransport DestExpr fc gd args env (u, b) = do
   Just (Transport loc) <- transportSite fc gd args env | _ => pure (u, b)
   pure (u, remember (Transport loc) u b)

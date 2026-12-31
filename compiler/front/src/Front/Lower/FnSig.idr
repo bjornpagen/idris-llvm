@@ -124,7 +124,7 @@ ctorShellForCod fc tm cod = do
   pure (Just (full, target, !(choose depth 1)))
 
 -- What types read an argument as, unless it is made already.
-indexOf : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> LocalEnv vars -> (Term vars, Maybe ClosedTerm) -> Core ClosedTerm
+indexOf : Lowers (LocalEnv vars -> (Term vars, Maybe ClosedTerm) -> Core ClosedTerm)
 indexOf lenv (a, made) = maybe (maskIndicesClosed False (substStaticEnv lenv a)) pure made
 
 -- No layout is read from the type of an erased binder that nothing past it
@@ -152,21 +152,23 @@ templateKind : ClosedTerm -> LowerM (Maybe TemplateKind)
 templateKind = terminal False
   where
     terminal : Bool -> ClosedTerm -> LowerM (Maybe TemplateKind)
-    terminal underPi raw = do
-      dom <- normaliseHead raw
-      case dom of
-        Bind fc _ (Pi _ rig _ arg) cod => do
-          depCod <- if isErased rig then pure False else isRelevantInType 0 cod
-          if depCod
-            then ok (Just StrictData)
-            else bindL (terminal True (subst (Erased fc Placeholder) cod)) $ \case
-              Just kind => ok (Just kind)
-              Nothing => if isErased rig then ok Nothing else
-                bindL (terminal True arg) $ \case
-                  Just StrictData => ok (Just StrictData)
-                  _ => ok Nothing
-        Erased {} => ok (if underPi then Nothing else Just TypeOnly)
-        _ => domainKind dom
+    past : Past -> LowerM (Maybe TemplateKind)
+    past rest = openPi rest >>= \case
+      Nothing => terminal True (restOf rest)
+      Just (_ ** (rig, arg, cod, pass)) => do
+        depCod <- if isErased rig || not (needsNext rest) then pure False else isRelevantInType 0 (force cod)
+        if depCod
+          then ok (Just StrictData)
+          else bindL (past !(pass (Erased EmptyFC Placeholder))) $ \case
+            Just kind => ok (Just kind)
+            Nothing => if isErased rig then ok Nothing else
+              bindL (terminal True (force arg)) $ \case
+                Just StrictData => ok (Just StrictData)
+                _ => ok Nothing
+    terminal underPi raw = normaliseHead raw >>= \case
+      fn@(Bind _ _ (Pi {}) _) => past (begin fn)
+      Erased {} => ok (if underPi then Nothing else Just TypeOnly)
+      dom => domainKind dom
 
 -- The dependency question belongs to the same opening as the domain.
 -- A rewrite or exported entry cannot supply its own answer for a slot.
@@ -390,8 +392,8 @@ chosenBody _ _ _ = pure Nothing
 -- through another single-constructor dictionary. Project only a direct
 -- stored field, never run a method to discover what it would return.
 export
-formedConstructor : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> List Name -> Term vs ->
-                    Core (Maybe (List Name, Term vs))
+formedConstructor : Lowers (List Name -> Term vs ->
+                    Core (Maybe (List Name, Term vs)))
 formedConstructor seen tm = case unwindApp tm of
   (Ref _ Func n, xs) => do
     defs <- get Ctxt
@@ -435,8 +437,8 @@ formedConstructor seen tm = case unwindApp tm of
       Just (DCon t size _) <- lookupDefExact full defs.gamma | _ => pure Nothing
       pure (if tag == t && ar == size then Just (path, value) else Nothing)
 
-fieldsOf : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> List Name -> Name -> Term vs ->
-           Core (Maybe (List Name, List (Term vs)))
+fieldsOf : Lowers (List Name -> Name -> Term vs ->
+           Core (Maybe (List Name, List (Term vs))))
 fieldsOf seen cn tm = do
   Just (path, value) <- formedConstructor seen tm | _ => pure Nothing
   let (Ref _ (DataCon _ _) name, args) = unwindApp value | _ => pure Nothing
@@ -445,8 +447,8 @@ fieldsOf seen cn tm = do
 mutual
   -- Only the prefix has been checked to consist of values. Further
   -- applications contribute arity, never evidence for a case split.
-  formation : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> List Name -> GlobalDef ->
-              List (Term vs) -> Nat -> Core Formation
+  formation : Lowers (List Name -> GlobalDef ->
+              List (Term vs) -> Nat -> Core Formation)
   formation seen def known extra = do
     let n = length known + extra
     PMDef _ params source <- pure def.definition
@@ -532,8 +534,8 @@ mutual
 
   -- A method projection is a value only if the exact field in this
   -- already-checked constructor still forms a value after application.
-  project : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> List Name -> Name -> Nat -> Nat -> List (Term vs) -> Nat ->
-            Term vs -> Core Formation
+  project : Lowers (List Name -> Name -> Nat -> Nat -> List (Term vs) -> Nat ->
+            Term vs -> Core Formation)
   project seen cn ar j actuals extra val = case unwindApp val of
     (Bind _ _ b sc, []) => case letBinder b of
       Just _  => project seen cn ar j (map weaken actuals) extra sc
@@ -548,7 +550,7 @@ mutual
         f :: _ <- pure (drop j fields) | [] => pure Executes
         formedTerm path extra (foldl (App EmptyFC) f actuals)
 
-  formedTerm : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> List Name -> Nat -> Term vs -> Core Formation
+  formedTerm : Lowers (List Name -> Nat -> Term vs -> Core Formation)
   formedTerm seen extra t = case unwindApp t of
     (Ref _ Func n, args) => do
       defs <- get Ctxt
@@ -589,7 +591,7 @@ mutual
       literal full [n] = evalClosedNat (App EmptyFC (Ref EmptyFC Func full) n)
       literal _ _ = Nothing
 
-  valueField : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> List Name -> Term vs -> Core Bool
+  valueField : Lowers (List Name -> Term vs -> Core Bool)
   valueField seen t = isValue <$> formedTerm seen 0 t
 
 -- Type readback is not an evaluator for stored data. Admit its
@@ -605,7 +607,7 @@ constructorTree tm = case unwindApp tm of
 -- must already be values after consuming their inputs, including the
 -- initial saturated call. Otherwise preserve ordinary application order.
 export
-canApplyBefore : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> GlobalDef -> List (Term vs) -> List (Term vs) -> Core Bool
+canApplyBefore : Lowers (GlobalDef -> List (Term vs) -> List (Term vs) -> Core Bool)
 canApplyBefore _ _ [] = pure True
 canApplyBefore def args (_ :: more) = isValue <$> formation [] def args (length more)
 
@@ -646,8 +648,8 @@ forward tm = do
 -- A composed function may escape in a stored field before application.
 -- Its closed operands must already be values to enter the returned lambda.
 export
-formedClosure : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> Ty -> LocalEnv vs ->
-                Term vs -> Core (Maybe ClosedTerm)
+formedClosure : Lowers (Ty -> LocalEnv vs ->
+                Term vs -> Core (Maybe ClosedTerm))
 formedClosure (TClosure _) env tm = do
   False <- hasRuntimeArg env tm | True => pure Nothing
   let value = substStaticEnv env tm
@@ -658,8 +660,8 @@ formedClosure _ _ _ = pure Nothing
 -- saturated prefix. Open only a formed value. Substitute into its source
 -- without normalising inside a returned lambda or suspended computation.
 export
-tryUnfoldStaticApp : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> GlobalDef -> List RtArg ->
-                     List (Term vars) -> LocalEnv vars -> Core (Maybe ClosedTerm)
+tryUnfoldStaticApp : Lowers (GlobalDef -> List RtArg ->
+                     List (Term vars) -> LocalEnv vars -> Core (Maybe ClosedTerm))
 tryUnfoldStaticApp _ (_ :: _) _ _ = pure Nothing
 tryUnfoldStaticApp def [] args env = do
   let PMDef _ ps body = def.definition | _ => pure Nothing
@@ -683,7 +685,7 @@ tryUnfoldStaticApp def [] args env = do
 
 -- The representation of Type carries no bits. Its non-erased producer
 -- must satisfy the same formation rule as any other strict input.
-readyTemplate : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> LocalEnv vars -> RigCount -> Term vars -> Core Bool
+readyTemplate : Lowers (LocalEnv vars -> RigCount -> Term vars -> Core Bool)
 readyTemplate env rig arg =
   if isLinear rig then pure False else case unwindApp arg of
     (Local _ _ i, xs@(_ :: _)) => do
@@ -704,7 +706,7 @@ readyTemplate env rig arg =
 -- The dictionary constructor is shared by every implementation. Only
 -- an already formed receiver and a forwarding method license direct use.
 export
-storedDecision : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> LocalEnv vs -> Term vs -> Core (Maybe DecEqKind)
+storedDecision : Lowers (LocalEnv vs -> Term vs -> Core (Maybe DecEqKind))
 storedDecision env dict = do
   True <- readyTemplate env top dict | False => pure Nothing
   Just (_, obj) <- formedConstructor [] (substStaticEnv env dict) | _ => pure Nothing
@@ -755,7 +757,7 @@ bindSupplied fc env (Compute x a ty rest) = do
 -- A nullary producer has no evaluated arguments to duplicate or
 -- lose. Open only its exact constructor, so the same payment rule
 -- applies to each field in source order.
-exposeResult : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> Term vs -> Core (Term vs)
+exposeResult : Lowers (Term vs -> Core (Term vs))
 exposeResult tm@(Ref _ Func _) = do
   Just (_, value) <- formedConstructor [] tm | _ => pure tm
   pure value
@@ -763,8 +765,7 @@ exposeResult tm = pure tm
 
 -- Use definition arity. Counting Pis would look through a returned function
 -- and move arguments across a saturated call.
-supplyView : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-              Term vars -> Core (Maybe (Nat, ClosedTerm, Term vars, List (Term vars)))
+supplyView : Lowers (Term vars -> Core (Maybe (Nat, ClosedTerm, Term vars, List (Term vars))))
 supplyView tm = do
   let (head@(Ref _ nt n), args) = unwindApp tm | _ => pure Nothing
   let supplied = length args

@@ -98,8 +98,7 @@ record CastEnd (0 layout : Ty) where
   payload : ClosedTerm
   bounds : RangeNeed
 
-demands : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-          FC -> ClosedTerm -> (ty : Ty) -> Core (Either FrontErr (CastEnd ty))
+demands : Lowers (FC -> ClosedTerm -> (ty : Ty) -> Core (Either FrontErr (CastEnd ty)))
 demands fc tm ty = do
   Right payload <- transportPayload fc tm | Left err => failE err
   ok (AtBounds payload !(own payload))
@@ -110,9 +109,12 @@ demands fc tm ty = do
       | False => pure (if isFloatTy ty || ty == TStr || ty == TBool || ty == TChar ||
                           (case ty of TInt _ Signed => True; _ => False) then InLayout else Inspect)
     Just index <- finIndex t
-      | Nothing => case t of
-          Ref _ (TyCon _) tn => pure (if classifyTyConName !(toFullNames tn) == Just STNat then Inspect else InLayout)
-          PrimVal _ (PrT _) => pure InLayout
+      | Nothing => case unwindApp t of
+          (Ref _ (TyCon _) tn, args) => do
+            let known = classifyTyConName !(toFullNames tn)
+            pure (if known == Just STNat then Inspect
+                    else if known == Just STLTE || isNil args || ty /= TBig then InLayout else UnknownRange)
+          (PrimVal _ (PrT _), _) => pure InLayout
           _ => pure (if ty == TBig then UnknownRange else InLayout)
     Just n <- closedNatBound index | Nothing => pure UnknownFin
     pure (if maybe True (n <) (tyFinBound ty) then CheckFin n else FinInLayout n)
@@ -149,8 +151,7 @@ transportEvidence (CrossingAt path actuals env from to) =
     Transfer _ _ srcPat dstPat => caller (PassageTerms srcPat dstPat from to)
     UnverifiedTransfer         => caller NoEvidence
 
-casting : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-          FC -> (basis : Basis) -> TransportEvidence -> ClosedTerm -> (s : Ty) -> ClosedTerm -> (d : Ty) -> Core (Either FrontErr (CastPlan s d))
+casting : Lowers (FC -> (basis : Basis) -> TransportEvidence -> ClosedTerm -> (s : Ty) -> ClosedTerm -> (d : Ty) -> Core (Either FrontErr (CastPlan s d)))
 casting fc basis ev srcTm srcTy dstTm dstTy =
   case decEqTy srcTy dstTy of
     Yes eq =>
@@ -397,8 +398,7 @@ coerceUnionVal fc uid src dst b = case decEqTy src dst of
 -- using a partial proof) lowers to `TBig`. Preserve that `TBig` binding at a
 -- `let` site so `finToNat` reads the un-truncated natural while any fixed-bound
 -- consumer checks `< N` on narrowing.
-isUntrustedOpenFinCall : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                         Term vars -> Core Bool
+isUntrustedOpenFinCall : Lowers (Term vars -> Core Bool)
 isUntrustedOpenFinCall tm = case fst (unwindApp tm) of
   Ref _ Func fn => do
     fullN <- toFullNames fn
@@ -407,13 +407,9 @@ isUntrustedOpenFinCall tm = case fst (unwindApp tm) of
     let gdef = call.callee
     let PMDef {} = gdef.definition | _ => pure False
     False <- checksPayload fullN gdef | True => pure False
-    if !(isOpenFinRet gdef.type) then not <$> isProofTermTrusted (Ref EmptyFC Func fullN) else pure False
+    Just bound <- resultOf gdef.type >>= finIndex | Nothing => pure False
+    if isNothing !(closedNatBound bound) then not <$> isProofTermTrusted (Ref EmptyFC Func fullN) else pure False
   _ => pure False
-  where
-    isOpenFinRet : ClosedTerm -> Core Bool
-    isOpenFinRet rawTy = normaliseHead rawTy >>= \case
-      Bind _ _ (Pi {}) sc => isOpenFinRet (subst (Erased EmptyFC Placeholder) sc)
-      ty => finIndex ty >>= maybe (pure False) (map isNothing . closedNatBound)
 
 ||| Classify and lower a `Let`/`PLet`/beta-reduced `Lam` argument into a `LocalVal`.
 public export
@@ -554,8 +550,10 @@ lowerNamedCon cb fc fullN kind tag arity args lenv expTy b0 = do
     Just DCTrue    => emitConstCoerce (CBool True)
     Just DCZ       => emitConstCoerce (CBig 0)
     Just DCFZ      => lowerFZ args
+    Just DCLTEZero => emitConstCoerce (CBig 0)
     Just DCS       => case args of [nTm] => succOf nTm; _ => partialCtor
     Just DCFS      => case args of [kTm, nTm] => lowerFS kTm nTm; _ => partialCtor
+    Just DCLTESucc => case args of [_, _, prf] => succOf prf; _ => partialCtor
     _ => case !(lookupWrapperCon fullN) of
       Just ws => case ws.wsTokIdx of
         Just tokIdx =>
@@ -781,8 +779,8 @@ ioSignature = ioAbiOkWith @{Core.Core.Monad.CORE} normaliseHead
 
 -- Never adapt an arbitrary action by its type. Only a direct primitive
 -- application under the checked coercion wrapper can end in EXIT.
-exitOperand : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> SourceCall world -> LocalEnv vars ->
-              List (Term vars) -> Core (Maybe (FC, SourceCall world, Term vars))
+exitOperand : {0 world : CheckedWorld} -> Lowers {world} (SourceCall world -> LocalEnv vars ->
+              List (Term vars) -> Core (Maybe (FC, SourceCall world, Term vars)))
 exitOperand wrapper env [target, source, App loc (Ref _ Func prim) code] = do
   Just call <- fileCall !(toFullNames prim) | _ => pure Nothing
   let Just (FnHook HookExit) = knownCall call | _ => pure Nothing
@@ -872,8 +870,7 @@ directBindHead tm = do
 
 ||| Shared `IOUnwrap` / pre-world `IOExec` peel for IO execution and static analyzers.
 export
-peelIOUnwrapFn : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                 TokenScope vars -> Name -> List (Term vars) -> Core (Maybe (Term vars))
+peelIOUnwrapFn : Lowers (TokenScope vars -> Name -> List (Term vars) -> Core (Maybe (Term vars)))
 peelIOUnwrapFn scope fullN args = do
   Just kind <- lookupIOUnwrapFn fullN | Nothing => pure Nothing
   let n = length args
@@ -916,9 +913,8 @@ lowerUnitAction m cb fc call args env expTy b = do
       map Just <$> lowerExecWithUnit m cb fc env st (weakenClosed env inner) act more expTy b
 
 export
-unfoldStaticBind : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                   FC -> GlobalDef -> List RtArg -> List (Term vars) -> List (Term vars) -> LocalEnv vars ->
-                   Core (Maybe (Term vars))
+unfoldStaticBind : Lowers (FC -> GlobalDef -> List RtArg -> List (Term vars) -> List (Term vars) -> LocalEnv vars ->
+                   Core (Maybe (Term vars)))
 unfoldStaticBind fc gdef rtTerms callArgs extraArgs lenv = do
   False <- isCertifiedCrossingHead gdef.fullname | True => pure Nothing
   Just unfolded <- tryUnfoldStaticApp gdef rtTerms callArgs lenv | Nothing => pure Nothing
@@ -972,11 +968,10 @@ data PassagePlan : (0 s, d : Ty) -> Type where
   PassErasedFin   : (0 sameS : s = TBig) -> (0 sameD : d = TBig) -> PassagePlan s d
   PassCheck       : IndexAgreement -> CastEnd s -> CastEnd d -> NatSet -> PassagePlan s d
 
-decidePassage : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                FC -> Passage -> List (Term vars) -> LocalEnv vars ->
+decidePassage : Lowers (FC -> Passage -> List (Term vars) -> LocalEnv vars ->
                 (from : Term vars) -> (src : ClosedTerm) -> (s : Ty) ->
                 (to : Term vars) -> (dst : ClosedTerm) -> (d : Ty) ->
-                Core (Either FrontErr (PassagePlan s d))
+                Core (Either FrontErr (PassagePlan s d)))
 decidePassage fc path actuals env from src s to dst d =
   case decEqTy s d of
     Yes eq => if sameIndex Transporting from to

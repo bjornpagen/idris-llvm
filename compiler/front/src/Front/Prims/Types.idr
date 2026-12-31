@@ -79,12 +79,13 @@ hasNsPrefix2 _  _  _           = False
 ||| Built-in type names with special representations or refusals.
 public export
 data SpecialTyCon
-  = STUnit | STBool | STNat | STFin | STIO | STIORes | STArrayData | STMut
+  = STUnit | STBool | STNat | STFin | STLTE | STIO | STIORes | STArrayData | STMut
   | STBuffer | STOSClock | STHandle | STRefuseFinalizer | STRefuseThread
 
 public export
 Eq SpecialTyCon where
   STUnit == STUnit = True; STBool == STBool = True; STNat == STNat = True; STFin == STFin = True
+  STLTE == STLTE = True
   STIO == STIO = True; STIORes == STIORes = True; STArrayData == STArrayData = True; STMut == STMut = True
   STBuffer == STBuffer = True; STOSClock == STOSClock = True; STHandle == STHandle = True
   STRefuseFinalizer == STRefuseFinalizer = True; STRefuseThread == STRefuseThread = True
@@ -102,7 +103,7 @@ classifyTyConName n = case splitLeaf n of
     else Nothing
   Just ([b, a], leaf) => case (a.text, b.text, leaf.text) of
     ("Prelude", "Basics", "Bool") => Just STBool; ("Prelude", "Types", "Nat") => Just STNat
-    ("Data", "Fin", "Fin") => Just STFin; ("Data", "IORef", "Mut") => Just STMut
+    ("Data", "Fin", "Fin") => Just STFin; ("Data", "Nat", "LTE") => Just STLTE; ("Data", "IORef", "Mut") => Just STMut
     ("Data", "Buffer", "Buffer") => Just STBuffer; ("System", "Clock", "OSClock") => Just STOSClock
     ("System", "Concurrency", _) => Just STRefuseThread
     _ => Nothing
@@ -122,13 +123,14 @@ specialTyConRelPos s = case s of
 ||| Built-in data constructors with special lowered representations or shape roles.
 public export
 data KnownDataCon
-  = DCMkUnit | DCFalse | DCTrue | DCZ | DCS | DCFZ | DCFS
+  = DCMkUnit | DCFalse | DCTrue | DCZ | DCS | DCFZ | DCFS | DCLTEZero | DCLTESucc
   | DCMkIORes | DCMkIO | DCSnoc | DCLin
 
 public export
 Eq KnownDataCon where
   DCMkUnit == DCMkUnit = True; DCFalse == DCFalse = True; DCTrue == DCTrue = True
   DCZ == DCZ = True; DCS == DCS = True; DCFZ == DCFZ = True; DCFS == DCFS = True
+  DCLTEZero == DCLTEZero = True; DCLTESucc == DCLTESucc = True
   DCMkIORes == DCMkIORes = True; DCMkIO == DCMkIO = True; DCSnoc == DCSnoc = True; DCLin == DCLin = True
   _ == _ = False
 
@@ -147,9 +149,18 @@ classifyDataCon n = case splitLeaf n of
         let NaturalOf z s = writtenConstructors ValuedNatural
         in if n == z then Just DCZ else if n == s then Just DCS else Nothing
       else Nothing
-    else if a == known KData && b.text == "Fin" then case leaf.text of "FZ" => Just DCFZ; "FS" => Just DCFS; _ => Nothing
+    else if a == known KData then case (b.text, leaf.text) of
+      ("Fin", "FZ") => Just DCFZ; ("Fin", "FS") => Just DCFS
+      ("Nat", "LTEZero") => Just DCLTEZero; ("Nat", "LTESucc") => Just DCLTESucc; _ => Nothing
     else Nothing
   _ => Nothing
+
+||| The two constructors of a type stored as its number of successors: `Nat`,
+||| `Fin` and `LTE`, whose proof of `m <= n` holds one `LTESucc` per unit of m.
+public export
+countsZero, countsSucc : Maybe KnownDataCon -> Bool
+countsZero dc = dc == Just DCZ || dc == Just DCFZ || dc == Just DCLTEZero
+countsSucc dc = dc == Just DCS || dc == Just DCFS || dc == Just DCLTESucc
 
 isNS2 : String -> String -> String -> Name -> Bool
 isNS2 p1 p2 lf n = case splitLeaf n of Just ([b, a], l) => a.text == p1 && b.text == p2 && l.text == lf; _ => False

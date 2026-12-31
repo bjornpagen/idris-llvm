@@ -81,6 +81,7 @@ fixedDomainTy : SpecialTyCon -> Nat -> List ClosedTerm -> Maybe Ty
 fixedDomainTy STUnit    0 []  = Just TUnit
 fixedDomainTy STBool    0 []  = Just TBool
 fixedDomainTy STNat     0 []  = Just TBig
+fixedDomainTy STLTE     2 [_, _] = Just TBig
 fixedDomainTy STBuffer  0 []  = Just TBuffer
 fixedDomainTy STOSClock 0 []  = Just (TInt W64 Signed)
 fixedDomainTy STHandle  0 []  = Just (TInt W64 Signed)

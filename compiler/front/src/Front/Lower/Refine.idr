@@ -73,15 +73,14 @@ fitsType cTy ty = do
 
 ||| Whether a constructor may build a value of a closed type.
 export
-mayBuild : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> ClosedTerm -> Name -> Core Bool
+mayBuild : Lowers (ClosedTerm -> Name -> Core Bool)
 mayBuild ty cn = maybe (pure True) (\cTy => fitsType cTy ty) !(constructorType cn)
 
 -- A runtime tag can force a constructor of an erased selector. Its
 -- family argument still has to agree with this specialization. Reopen
 -- only domains mentioning the discriminant in its original telescope.
 export
-selectorConflict : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                   Maybe Nat -> LocalEnv vs -> Core Bool
+selectorConflict : Lowers (Maybe Nat -> LocalEnv vs -> Core Bool)
 selectorConflict Nothing _ = pure False
 selectorConflict (Just i) env = do
   scope <- (.activeFn) <$> get LSt
@@ -137,8 +136,7 @@ resolveBindings env edges fields = gather (rows fields) (rows (edges ++ map (\(i
 ||| Resolve a source data constructor against a lowered `SumInfo`, mapping
 ||| certified `CtorIso` constructors onto their verified carrier constructors.
 public export
-resolveSumCtor : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                 FC -> SumInfo -> Name -> Core (Either FrontErr (Maybe (CtorInfo, Name, List Bool)))
+resolveSumCtor : Lowers (FC -> SumInfo -> Name -> Core (Either FrontErr (Maybe (CtorInfo, Name, List Bool))))
 resolveSumCtor fc sinfo fullC = case placeCtor sinfo fullC Nothing of
   Just match => ok (Just match)
   Nothing => case !(lookupRepCtor fullC) of
@@ -199,10 +197,9 @@ linkCtorIndices fc width links cTy env =
 ||| Refine lexical environment and constructor fields for a matched GADT constructor branch.
 ||| Returns `Nothing` when the constructor's index pattern conflicts with the scrutinee type.
 public export
-refineEnvForCtor : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                   {0 vars : Scope} -> FC -> LocalEnv vars -> Term vars ->
+refineEnvForCtor : Lowers ({0 vars : Scope} -> FC -> LocalEnv vars -> Term vars ->
                    Name -> List LocalVal -> FnBuilder ->
-                   Core (Either FrontErr (Maybe (LocalEnv vars, List LocalVal, List (Nat, Either Nat ClosedTerm), Maybe ClosedTerm, FnBuilder)))
+                   Core (Either FrontErr (Maybe (LocalEnv vars, List LocalVal, List (Nat, Either Nat ClosedTerm), Maybe ClosedTerm, FnBuilder))))
 refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
   Just cTy <- constructorType fullC | Nothing => ok (Just (lenv, fVals, [], Nothing, bIn))
   closedScrut0 <- normaliseHead (substStaticEnv lenv scrutTyTerm)
@@ -270,12 +267,14 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
                       (fUid, b2) <- emitSelectField (fcToLoc fc) isSole ci rtBefore u b1
                       Right ((outIdx, fUid, fTy) :: rest, b2)
                     _ => skip
-            (u, TBig) => case classifyDataCon !(toFullNames cn) of
-              Just DCS => do
-                st <- get LSt
-                bindL (pure (emitRuntime (fcToLoc fc) st.rustImports "idris_rt_big_pred" [u] b1)) $ \(pu, b2) =>
-                  ok ((outIdx, pu, TBig) :: rest, b2)
-              _       => skip
+            (u, TBig) => do
+              dc <- classifyDataCon <$> toFullNames cn
+              if dc == Just DCS || (dc == Just DCLTESucc && argIdx == 2)
+                then do
+                  st <- get LSt
+                  bindL (pure (emitRuntime (fcToLoc fc) st.rustImports "idris_rt_big_pred" [u] b1)) $ \(pu, b2) =>
+                    ok ((outIdx, pu, TBig) :: rest, b2)
+                else skip
             _ => skip
   bindL (resolveExtract pairs bOut) $ \(fromExt, bOut2) =>
     let resolved = if isNil fromExt then known else resolveBindings lenv eqPairs (fromExt ++ fromFields)

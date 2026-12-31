@@ -52,7 +52,7 @@ import UOp.Types
 -- Neither a closure hidden in a template capture nor an ordinary unary
 -- function with the same representation establishes an IO action.
 export
-sequenceInputs : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> ClosedTerm -> List ParamClass -> Core Bool
+sequenceInputs : Lowers (ClosedTerm -> List ParamClass -> Core Bool)
 sequenceInputs ty [PRuntime _ Owned _, PRuntime _ Owned _] = do
   Bind _ _ (Pi _ _ _ dom) _ <- normaliseHead ty | _ => pure False
   isUnitStateAction dom
@@ -65,8 +65,7 @@ sequenceInputs ty (p :: ps) = do
     _ => pure False
 sequenceInputs _ [] = pure False
 
-bindActArgTy : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-               GlobalDef -> List (Term vars) -> LocalEnv vars -> Core (Maybe ClosedTerm)
+bindActArgTy : Lowers (GlobalDef -> List (Term vars) -> LocalEnv vars -> Core (Maybe ClosedTerm))
 bindActArgTy gd args lenv = scrutTypeAt True gd.type args lenv >>= maybe (pure Nothing) extractUnitActionInnerTy
 
 varUseCount : Nat -> Term vars -> Nat
@@ -98,8 +97,7 @@ hasRuntimePi _ = False
 
 -- Single boundary peel for IO/newtype constructors, `fromPrim`/`toPrim`, and
 -- optionally execution wrappers. Each must establish its token condition.
-peelIOWrapper : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                Bool -> TokenScope vars -> Term vars -> Core (Maybe (Term vars))
+peelIOWrapper : Lowers (Bool -> TokenScope vars -> Term vars -> Core (Maybe (Term vars)))
 peelIOWrapper includeUnwrap scope tm@(App {}) = case unwindApp tm of
   (Ref _ (DataCon _ _) dn, args) => case !(unwrapIOCon dn args) of
     Just (fnTm, cond) => (\okC => toMaybe okC fnTm) <$> condHoldsForDConArgs cond scope args
@@ -115,8 +113,7 @@ peelIOWrapper _ _ _ = pure Nothing
 
 data FormationSite = ClosureInput | ActionPayload
 
-formedAt : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-           FormationSite -> TokenScope vs -> Term vs -> Core Bool
+formedAt : Lowers (FormationSite -> TokenScope vs -> Term vs -> Core Bool)
 formedAt _ _ (Bind _ _ (Lam {}) _) = pure True
 formedAt _ _ (TDelay {}) = pure True
 formedAt _ (AtCall env) x@(Local {}) = inertValue env x
@@ -140,8 +137,7 @@ formedAt site scope tm@(App {}) = case !(peelIOWrapper True scope tm) of
     allPiArgs (\_, rig, a => if isErased rig then pure True else formedAt site scope a) decl.telescope args
 formedAt _ _ _ = pure False
 
-captureStaticVal : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                   FC -> LocalEnv vars -> Term vars -> Core LocalVal
+captureStaticVal : Lowers (FC -> LocalEnv vars -> Term vars -> Core LocalVal)
 captureStaticVal fc lenv val = do
   prepVal <- prepareStatic lenv val
   let (cTm, caps) = abstractRuntimeLocals fc lenv prepVal
@@ -150,8 +146,7 @@ captureStaticVal fc lenv val = do
 deferBindLet : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> RigCount -> Term vars -> Term vars ->
                Term (x :: rest) -> List (Term (x :: rest)) -> FnBuilder -> LowerM {world} (LocalVal, FnBuilder)
 deferBindLet cb fc lenv rig val ty sc extra b0 =
-  let live = any (NatSet.elem 0 . liveFreeIndicesSet 0) (sc :: extra) in
-  if isErased rig || (not (isLinear rig) && not live)
+  if isErased rig || not (isLinear rig || any (NatSet.elem 0 . liveFreeIndicesSet 0) (sc :: extra))
     then bindLetArg cb fc lenv rig val ty (if isNil extra then sc else foldl (App fc) sc extra) b0
     else do
       synVal <- formedAt ClosureInput (AtCall lenv) val
@@ -172,9 +167,8 @@ data InlineBody : Scope -> Type where
   IBTerm     : Term vs -> InlineBody vs
   IBUnwrapIO : (slot : Nat) -> Maybe (Term vs) -> (cargs : Scope) -> InlineBody (Scope.addInner vs cargs) -> InlineBody vs
 
-extractInlineBody : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                    {0 t : Scoped} -> {0 vs : Scope} ->
-                    Leaves t -> CaseTree' t vs -> Core (Maybe (InlineBody vs))
+extractInlineBody : Lowers ({0 t : Scoped} -> {0 vs : Scope} ->
+                    Leaves t -> CaseTree' t vs -> Core (Maybe (InlineBody vs)))
 extractInlineBody leaf (STerm _ r) = do
   tm <- leafTerm leaf r
   pure (Just (IBTerm (replace {p = Term} (appendNilRightNeutral vs) tm)))
@@ -193,8 +187,7 @@ extractInlineBody {vs} leaf (Case idx _ ty [ConCase cn 0 cargs sc]) = do
   map (IBUnwrapIO idx unit cargs) <$> extractInlineBody leaf sc
 extractInlineBody _ _ = pure Nothing
 
-admitInline : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-              TokenScope vars -> List (Term vars) -> Body vs -> Core (Maybe (InlineBody vs))
+admitInline : Lowers (TokenScope vars -> List (Term vars) -> Body vs -> Core (Maybe (InlineBody vs)))
 admitInline scope args body = do
   Just ib <- walkTree body extractInlineBody | Nothing => pure Nothing
   (\ok => toMaybe ok ib) <$> fits 0 ib
@@ -209,7 +202,7 @@ admitInline scope args body = do
         Just ty => condHoldsForFnArgs (Just 0) InBody [ty]) | False => pure False
       fits (depth + length fields) next
 
-isInlineOrForward : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> GlobalDef -> Core Bool
+isInlineOrForward : Lowers (GlobalDef -> Core Bool)
 isInlineOrForward gd = do
   False <- checksPayload !(toFullNames gd.fullname) gd | True => pure False
   if elem Inline gd.flags then pure True else case gd.definition of
@@ -251,8 +244,7 @@ withInlineBody env (IBUnwrapIO slot _ cargs next) k =
      env' <- prependLocalsExact cargs vals env
      withInlineBody env' next k
 
-matchBindSpec : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                TokenScope vars -> Name -> List (Term vars) -> Core (Maybe (IOBindSpec, Term vars, Term vars))
+matchBindSpec : Lowers (TokenScope vars -> Name -> List (Term vars) -> Core (Maybe (IOBindSpec, Term vars, Term vars)))
 matchBindSpec scope fullN args = do
   Just spec <- lookupIOBindFn fullN | Nothing => pure Nothing
   [act, k] <- pure (drop spec.actArgIdx args) | _ => pure Nothing
@@ -262,16 +254,14 @@ matchBindSpec scope fullN args = do
 strictAction : ActionFacts
 strictAction = Observed Nothing False
 
-firstOperand : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-               TokenScope vars -> (Nat -> Nat -> Bool) -> GlobalDef -> ActionFacts -> List (Term vars) -> Core (Maybe Nat)
+firstOperand : Lowers (TokenScope vars -> (Nat -> Nat -> Bool) -> GlobalDef -> ActionFacts -> List (Term vars) -> Core (Maybe Nat))
 firstOperand scope formed gd facts args = do
   Just p <- pure facts.firstRun | Nothing => pure Nothing
   ok <- allPiArgs (\i, rig, a => if formed i p || isErased rig then pure True else formedAt ClosureInput scope a) gd.type args
   pure (toMaybe ok p)
 
 mutual
-  inlineFacts : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                Name -> InlineBody vs -> Core ActionFacts
+  inlineFacts : Lowers (Name -> InlineBody vs -> Core ActionFacts)
   inlineFacts fn ib = cachedNameMap (.inlineActions) (\f, s => { inlineActions $= f } s) fn $ do
     update LSt { inlineActions $= NameMap.insert fn strictAction }
     facts <- bodyFacts ib
@@ -279,7 +269,7 @@ mutual
       Just p  => if inlineUseCount p ib == 1 then facts else { firstRun := Nothing } facts
       Nothing => facts
 
-  bodyFacts : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> InlineBody vs -> Core ActionFacts
+  bodyFacts : Lowers (InlineBody vs -> Core ActionFacts)
   bodyFacts (IBTerm rhs) = actionFacts InBody rhs
   bodyFacts (IBUnwrapIO slot _ cargs next) = do
     facts <- bodyFacts next
@@ -288,8 +278,7 @@ mutual
         liftSlot i = if i == minus n 1 then Just slot else toMaybe (i >= n) (minus i n)
     pure ({ firstRun := (facts.firstRun >>= liftSlot) } facts)
 
-  actionFacts : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                TokenScope vs -> Term vs -> Core ActionFacts
+  actionFacts : Lowers (TokenScope vs -> Term vs -> Core ActionFacts)
   actionFacts _ (Local _ _ i) = pure (Observed (Just (ixNat i)) False)
   actionFacts _ (Bind _ _ (Lam {}) _) = pure (Observed Nothing True)
   actionFacts scope (As _ _ _ p) = actionFacts scope p
@@ -373,8 +362,7 @@ inlineBodyRefFuncs : InlineBody vs -> List Name
 inlineBodyRefFuncs (IBTerm tm) = collectRefFuncs tm []
 inlineBodyRefFuncs (IBUnwrapIO _ _ _ next) = inlineBodyRefFuncs next
 
-isAcyclicInlineVisited : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                         List Name -> Name -> Core Bool
+isAcyclicInlineVisited : Lowers (List Name -> Name -> Core Bool)
 isAcyclicInlineVisited visited rawN = do
   fullN <- toFullNames rawN
   if elem fullN visited then pure False else cachedNameMap (.inlineAcyclicMap) (\f, s => { inlineAcyclicMap $= f } s) fullN $ do
@@ -385,8 +373,7 @@ isAcyclicInlineVisited visited rawN = do
     Just ib <- walkTree body extractInlineBody | Nothing => pure True
     allM (isAcyclicInlineVisited (fullN :: visited)) (inlineBodyRefFuncs ib)
 
-matchPureReceiptReturn : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                         TokenScope vars -> Term vars -> Core (Maybe (Term vars))
+matchPureReceiptReturn : Lowers (TokenScope vars -> Term vars -> Core (Maybe (Term vars)))
 matchPureReceiptReturn scope tm = case unwindApp tm of
   (Ref _ (DataCon _ _) dn, args) => do
     Just ws <- lookupWrapperCon dn | Nothing => pure Nothing
@@ -396,8 +383,7 @@ matchPureReceiptReturn scope tm = case unwindApp tm of
     if !(condHoldsForDConArgs ws.wsTokenCond scope args) then pure (getAt ws.wsValIdx args) else pure Nothing
   _ => pure Nothing
 
-pureOperand : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-              List Name -> Name -> Core (Maybe (Nat, Nat, Maybe Nat))
+pureOperand : Lowers (List Name -> Name -> Core (Maybe (Nat, Nat, Maybe Nat)))
 pureOperand path fn = do
   fullN <- toFullNames fn
   False <- pure (elem fullN path) | True => pure Nothing
@@ -430,16 +416,14 @@ pureOperand path fn = do
         pure (Just (x, unit))
       _ => pure Nothing
 
-unwrapPureAction : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                   LocalEnv vars -> Term vars -> Core (Maybe (Term vars))
+unwrapPureAction : Lowers (LocalEnv vars -> Term vars -> Core (Maybe (Term vars)))
 unwrapPureAction lenv tm = do
   let (Ref _ Func fn, args) = unwindApp tm | _ => pure Nothing
   Just (ar, x, unit) <- pureOperand [] fn | Nothing => pure Nothing
   pure (if length args == ar && !(condHoldsForFnArgs unit (AtCall lenv) args) then getAt x args else Nothing)
 
-matchExecBind : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                Name -> GlobalDef -> LocalEnv vars -> List (Term vars) ->
-                Core (Maybe (ClosedTerm, Term vars, Term vars))
+matchExecBind : Lowers (Name -> GlobalDef -> LocalEnv vars -> List (Term vars) ->
+                Core (Maybe (ClosedTerm, Term vars, Term vars)))
 matchExecBind fullN gdef lenv args = case !(matchBindSpec (AtCall lenv) fullN args) of
   Just (bspec, act, k) => map (\aClosed => (aClosed, act, k)) <$> bindActArgTy gdef (take bspec.actArgIdx args) lenv
   Nothing => pure Nothing

@@ -261,7 +261,7 @@ unfoldEmptyStr (S k) raw = do
     _ => pure False
 unfoldEmptyStr _ _ = pure False
 
-isStdMonoid : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> (ClosedTerm -> Core Bool) -> (Name -> Bool) -> LocalEnv vars -> Term vars -> Core Bool
+isStdMonoid : Lowers ((ClosedTerm -> Core Bool) -> (Name -> Bool) -> LocalEnv vars -> Term vars -> Core Bool)
 isStdMonoid checkNeut checkOp lenv dict = do
   False <- hasRuntimeArg lenv dict | True => pure False
   Just (_, obj) <- formedConstructor [] (substStaticEnv lenv dict) | Nothing => pure False
@@ -273,11 +273,11 @@ isStdMonoid checkNeut checkOp lenv dict = do
   True <- isExactStdName ["Interfaces", "Prelude"] "MkSemigroup" <$> toFullNames mkSem | False => pure False
   unfoldForwardFn 3 checkOp opTm
 
-isStdMonoidStr : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> LocalEnv vars -> Term vars -> Core Bool
+isStdMonoidStr : Lowers (LocalEnv vars -> Term vars -> Core Bool)
 isStdMonoidStr = isStdMonoid (unfoldEmptyStr 3)
   (\n => isExactStdName ["String", "Types", "Prelude"] "++" n || isExactStdName [] "prim__strAppend" n)
 
-isStdMonoidList : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> LocalEnv vars -> Term vars -> Core Bool
+isStdMonoidList : Lowers (LocalEnv vars -> Term vars -> Core Bool)
 isStdMonoidList = isStdMonoid
   (\neutTm => do
     Just (_, neutObj) <- formedConstructor [] neutTm | Nothing => pure False
@@ -285,8 +285,7 @@ isStdMonoidList = isStdMonoid
     isExactStdName ["Basics", "Prelude"] "Nil" <$> toFullNames nilN)
   (isExactStdName ["List", "Types", "Prelude"] "++")
 
-isStdFoldable : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                Bool -> LocalEnv vars -> Term vars -> Core Bool
+isStdFoldable : Lowers (Bool -> LocalEnv vars -> Term vars -> Core Bool)
 isStdFoldable isList lenv dict = do
   False <- hasRuntimeArg lenv dict | True => pure False
   Just (_, obj) <- formedConstructor [] (substStaticEnv lenv dict) | Nothing => pure False
@@ -384,8 +383,7 @@ bindM : Core (Either FrontErr (Maybe a)) -> (a -> Core (Either FrontErr (Maybe b
 bindM m k = bindL m (maybe (ok Nothing) k)
 
 export
-traceIndex : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-             FC -> Lazy String -> ClosedTerm -> Core ()
+traceIndex : Lowers (FC -> Lazy String -> ClosedTerm -> Core ())
 traceIndex fc label closed = when (traceLower !(get LSt)) $ do
   head <- normaliseHead closed
   coreLift (ignore $ fPutStrLn stderr ("[index] " ++ show fc ++ " " ++ force label
@@ -434,36 +432,42 @@ ensureIdx1DFn loc arrSid jTy elTy =
         (empA, b3) <- switchArmE b2 (\bb => Right (CrashAt CrashPremiseFalse loc, bb))
         Right (BranchOn tg [(1, stoA)] empA, b3)
 
-ensureDecEqFn : FC -> Ty -> Nat -> List Ty -> List Ty -> LowerM (Maybe FnInfo)
-ensureDecEqFn fc argTy decSid [TSum eqSid] [TClosure noCid] =
+-- The evidence `Yes` holds says which relation is decided: `Refl` for
+-- equality, and for `LTE m n` the count of its `LTESucc`s, which is m.
+ensureDecisionFn : FC -> Ty -> Nat -> List Ty -> List Ty -> LowerM (Maybe FnInfo)
+ensureDecisionFn fc argTy decSid [evidence] [TClosure noCid] =
   bindL (requireClosHandle fc noCid) $ \noH => case noH.closBinder of
     RuntimeBinder {} =>
       let loc = fcToLoc fc
-          key = "__idr_deceq[" ++ show argTy ++ "," ++ show decSid ++ "," ++ show eqSid ++ "," ++ show noCid ++ "]"
+          key = "__idr_deceq[" ++ show argTy ++ "," ++ show decSid ++ "," ++ show evidence ++ "," ++ show noCid ++ "]"
           mode = if argTy == TBig then Borrow else Owned
-      in bindL (needNamedCtor loc eqSid "Refl" 0) $ \cEq =>
+          relation : Core (Either FrontErr (AluOp, UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)))
+          relation = case evidence of
+            TSum eqSid => bindL (needNamedCtor loc eqSid "Refl" 0) $ \cEq => ok (AluEq, \_, b => emitCon loc cEq [] b)
+            _          => ok (AluSLe, \m, b => Right (m, b))
+      in bindL relation $ \(op, evidenceFor) =>
          bindL (needNamedCtor loc decSid "Yes" 0) $ \cYes =>
          bindL (needNamedCtor loc decSid "No" 1) $ \cNo =>
            map Just <$> withSynth2 key "deceq" (argTy, mode) (argTy, mode) (TSum decSid) (\_, aP, bP, b0 =>
              let mkYes : FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-                 mkYes ba = emitCon loc cEq [] ba >>= \(r, ba1) => emitCon loc cYes [r] ba1
+                 mkYes ba = evidenceFor aP ba >>= \(r, ba1) => emitCon loc cYes [r] ba1
              in case argTy of
                TUnit => yieldB (mkYes b0)
                _ => do
-                 (isEq, b1) <- if argTy == TBig then natCmpZeroB loc AluEq aP bP b0 else emitPrimAlu loc AluEq TBool [aP, bP] b0
+                 (holds, b1) <- if argTy == TBig then natCmpZeroB loc op aP bP b0 else emitPrimAlu loc op TBool [aP, bP] b0
                  (yesA, b2) <- switchArmE b1 (yieldB . mkYes)
                  (noA, b3)  <- switchArmE b2 $ \bb => do
                    (_, bl0) <- enterLambda loc noH [] bb
                    (nl, bb2) <- finishBody loc (CrashAt CrashPremiseFalse loc, bl0)
                    yieldB (emitCon loc cNo [nl] bb2)
-                 Right (BranchOn isEq [(1, yesA)] noA, b3))
+                 Right (BranchOn holds [(1, yesA)] noA, b3))
     ErasedBinder => ok Nothing
-ensureDecEqFn _ _ _ _ _ = ok Nothing
+ensureDecisionFn _ _ _ _ _ = ok Nothing
 
 emitNatDecEq : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> Ty -> Nat -> Term vars -> Term vars -> LocalEnv vars -> FnBuilder -> LowerM {world} (Maybe (UOpId, FnBuilder))
 emitNatDecEq cb fc argTy decSid aTm bTm lenv b0 = bindL (lookupSumInfo decSid) $ \sinfo => case map (.ctors) sinfo of
   Just [cYes, cNo] =>
-    bindM (ensureDecEqFn fc argTy decSid cYes.fieldTys cNo.fieldTys) $ \info =>
+    bindM (ensureDecisionFn fc argTy decSid cYes.fieldTys cNo.fieldTys) $ \info =>
       map Just <$> lowerTwo cb fc argTy argTy lenv [aTm, bTm] b0 (\a, b => emitCall (fcToLoc fc) info [a, b])
   _ => ok Nothing
 
@@ -488,6 +492,7 @@ tryLowerNatDecEq cb fc dk fullN args lenv (TSum decSid) b0 = case (dk, args) of
     mb <- closedNatBound (substStaticEnv lenv nTm)
     emitNatDecEq cb fc (maybe TBig finTyForBound mb) decSid aTm bTm lenv b0
   (DecEqFin, [aTm, bTm])    => emitNatDecEq cb fc TBig decSid aTm bTm lenv b0
+  (DecLTE, [mTm, nTm])      => emitNatDecEq cb fc TBig decSid mTm nTm lenv b0
   (DecEqStd, [aTm, bTm])    => do
     defs <- get Ctxt
     Just gd <- lookupCtxtExact fullN defs.gamma | Nothing => ok Nothing

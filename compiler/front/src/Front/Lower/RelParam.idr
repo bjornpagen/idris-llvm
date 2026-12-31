@@ -48,6 +48,17 @@ returnsType = result []
         _ => pure False
       _ => pure False
 
+||| What a type gives once every argument it takes is passed, none of them known.
+export
+resultOf : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
+resultOf ty = normaliseHead ty >>= \case
+  fn@(Bind _ _ (Pi {}) _) => past [] fn
+  given => pure given
+  where
+    past : SubstEnv vs [] -> Term vs -> Core ClosedTerm
+    past env (Bind _ _ (Pi {}) sc) = past (Erased EmptyFC Placeholder :: env) sc
+    past env t = resultOf (instantiateAll env t)
+
 -- A call of such a function is a value, so never a type, even stuck.
 givesData : Term vs -> Bool
 givesData (Bind _ _ (Pi {}) sc) = givesData sc
@@ -72,6 +83,7 @@ piHead _ (TType {}) = pure NonPi
 piHead env t = case getFn t of Ref _ (TyCon _) _ => pure NonPi; _ => opened env t
 
 -- What a type mentions, and what it does past each of its binders.
+export
 usesOf : Term vs -> Maybe (NatSet, List NatSet)
 usesOf ty = toMaybe (not (computes ty)) (go ty)
   where
@@ -144,7 +156,7 @@ cachedNameMap getM updM key compute = case NameMap.lookup key (getM !(get LSt)) 
   Nothing => do res <- compute; update LSt (updM (NameMap.insert key res)); pure res
 
 ||| Positions in a TyCon's Pi telescope whose domain is itself a function.
-hoParamPositions : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> Name -> Family -> Core NatSet
+hoParamPositions : Lowers (Name -> Family -> Core NatSet)
 hoParamPositions fullN fam = noted fam.functions (\ps => { functions := Just ps }) fullN $ do
   Just tdef <- lookupCtxtExact fullN (!(get Ctxt)).gamma | Nothing => pure NatSet.empty
   scan 0 [] tdef.type
@@ -216,8 +228,7 @@ extractAt positions hoBinds = extractPositions positions read
     read _ = pure Nothing
 
 public export
-extractHoInst : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                Name -> List (Nat, ClosedTerm) -> List (Term vars) -> Core (List (Nat, ClosedTerm))
+extractHoInst : Lowers (Name -> List (Nat, ClosedTerm) -> List (Term vars) -> Core (List (Nat, ClosedTerm)))
 extractHoInst fullN hoBinds args = extractAt !(hoParamPositions fullN !(family fullN)) hoBinds args
 
 export
@@ -227,8 +238,7 @@ mkComposeLam fc f g =
     (App fc (weaken f) (App fc (weaken g) (Local fc Nothing (MkIx 0))))
 
 public export
-extractHoInstClosed : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                      Name -> List ClosedTerm -> Core (List (Nat, ClosedTerm))
+extractHoInstClosed : Lowers (Name -> List ClosedTerm -> Core (List (Nat, ClosedTerm)))
 extractHoInstClosed fullN args = do
   hoPos <- hoParamPositions fullN !(family fullN)
   extractPositions hoPos normHo args
@@ -261,8 +271,7 @@ record Walk where
 
 -- With the flag, every written return index counts as relevant. The
 -- answer then asks no walk, so the walk itself may use it.
-relevantFor : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-              Bool -> Name -> List (Nat, ClosedTerm) -> Core NatSet
+relevantFor : Lowers (Bool -> Name -> List (Nat, ClosedTerm) -> Core NatSet)
 
 -- A cache may repeat an observation of a missing slot. A conversion
 -- needs the same index itself, with its constructor identity intact.
@@ -307,8 +316,7 @@ sourceMask ar mask = case compare (length mask) ar of
 -- Relevance depends on the current arguments and fixed point. Neither
 -- those answers nor the resulting physical fields belong in this cache.
 export
-constructorDecl : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                  Name -> Core (Maybe ConstructorDecl)
+constructorDecl : Lowers (Name -> Core (Maybe ConstructorDecl))
 constructorDecl cn = do
   name <- toFullNames cn
   cachedNameMap (.constructors) (\f, s => { constructors $= f } s) name $ do
@@ -319,7 +327,7 @@ constructorDecl cn = do
     pure (Just (DeclaredCtor name tag ar ty (declaredFamily ty)))
 
 export
-constructorType : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> Name -> Core (Maybe ClosedTerm)
+constructorType : Lowers (Name -> Core (Maybe ClosedTerm))
 constructorType name = map (.telescope) <$> constructorDecl name
 
 export total
@@ -330,7 +338,7 @@ binderMask _ _ = Nothing
 
 -- An unknown telescope cannot establish which binders have a runtime value.
 export
-constructorMask : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> Name -> Int -> Core (Maybe (List Bool))
+constructorMask : Lowers (Name -> Int -> Core (Maybe (List Bool)))
 constructorMask name tag = do
   Just decl <- constructorDecl name | Nothing => pure Nothing
   pure (if tag == decl.ctorTag then binderMask decl.ctorArity decl.telescope else Nothing)
@@ -481,6 +489,10 @@ record Dependencies where
   readers : NameMap (SortedMap (RelevanceMode, List (Nat, List KeyNode)) (SortedMap RelevanceKey RelWork))
   pending : SortedMap RelevanceKey RelWork
 
+||| The relevance walk also notes what each answer was read from.
+0 Relates : {0 world : CheckedWorld} -> Type -> Type
+Relates {world} t = Lowers {world} ({auto rb : Ref RelBatch Dependencies} -> t)
+
 freshBatch : Dependencies
 freshBatch = Watching False Nothing NameMap.empty empty
 
@@ -545,8 +557,7 @@ transportHead _ _ = Nothing
 
 -- Only a complete, saturated family owns all its fields. Resolve it
 -- once, before asking the fixed point for the roles this use needs.
-transportFamily : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                  Name -> Nat -> Core (Maybe Name)
+transportFamily : Lowers (Name -> Nat -> Core (Maybe Name))
 transportFamily tn ar = do
   n <- toFullNames tn
   Just (TCon k _ _ flags _ (Just cs@(_ :: _)) _) <- lookupDefExact n (!(get Ctxt)).gamma | _ => pure Nothing
@@ -555,9 +566,7 @@ transportFamily tn ar = do
   pure (toMaybe valid n)
 
 mutual
-  discoverRelPos : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                   {auto rb : Ref RelBatch Dependencies} ->
-                   RelevanceMode -> Name -> Family -> List (Nat, ClosedTerm) -> Core NatSet
+  discoverRelPos : Relates (RelevanceMode -> Name -> Family -> List (Nat, ClosedTerm) -> Core NatSet)
   discoverRelPos mode fullN fam instArgs = do
     let key = (fullN, mode, map (\(i, t) => (i, termKey t)) instArgs)
     value <- maybe (startRelPos key fullN instArgs) pure (lookup (snd key) fam.relevant)
@@ -566,14 +575,11 @@ mutual
 
   -- A stored type may itself carry a phantom index. A bound or a type
   -- function observes its argument whole, even across that phantom layer.
-  carries : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> {auto rb : Ref RelBatch Dependencies} ->
-            Bool -> List (Nat, ClosedTerm) -> Nat -> Term vs -> Core Bool
+  carries : Relates (Bool -> List (Nat, ClosedTerm) -> Nat -> Term vs -> Core Bool)
   carries observing hb i tm =
     if not (NatSet.elem i (freeIndicesSet 0 tm)) then pure False else carriesGo observing hb i tm
 
-  transportRoles : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                   {auto rb : Ref RelBatch Dependencies} ->
-                   Name -> Nat -> List (Nat, ClosedTerm) -> Core (Maybe (NatSet, NatSet))
+  transportRoles : Relates (Name -> Nat -> List (Nat, ClosedTerm) -> Core (Maybe (NatSet, NatSet)))
   transportRoles n arity heads = do
     Just full <- transportFamily n arity | Nothing => pure Nothing
     fam <- family full
@@ -581,8 +587,7 @@ mutual
     observed <- discoverRelPos (Left True) full fam heads
     pure (Just (stored, observed))
 
-  carriesGo : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> {auto rb : Ref RelBatch Dependencies} ->
-              Bool -> List (Nat, ClosedTerm) -> Nat -> Term vs -> Core Bool
+  carriesGo : Relates (Bool -> List (Nat, ClosedTerm) -> Nat -> Term vs -> Core Bool)
   carriesGo observing _ i (Local _ _ ix) = pure (not observing && i == ixNat ix)
   carriesGo observing hb i tm = do
     let (h, args) = getFnArgs tm
@@ -601,17 +606,13 @@ mutual
 
   -- Both an initial miss and a recursive discovery have already computed
   -- the specialization key. Publish the lower bound before visiting a cycle.
-  startRelPos : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                {auto rb : Ref RelBatch Dependencies} ->
-                RelevanceKey -> Name -> List (Nat, ClosedTerm) -> Core NatSet
+  startRelPos : Relates (RelevanceKey -> Name -> List (Nat, ClosedTerm) -> Core NatSet)
   startRelPos key fullN instArgs = do
     Just (TCon _ paramPos _ fl _ mCons _) <- lookupDefExact fullN (!(get Ctxt)).gamma | _ => pure NatSet.empty
     note fullN { relevant $= insert (snd key) (if fl.external then paramPos else NatSet.empty) }
     if fl.external then pure paramPos else scanEntry key (instArgs, fromMaybe [] mCons) NatSet.empty
 
-  scanEntry : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-              {auto rb : Ref RelBatch Dependencies} ->
-              RelevanceKey -> RelWork -> NatSet -> Core NatSet
+  scanEntry : Relates (RelevanceKey -> RelWork -> NatSet -> Core NatSet)
   scanEntry key@(fullN, mode, _) work@(instArgs, dcons) prev = do
     before <- get RelBatch
     put RelBatch ({ reader := Just (key, work) } before)
@@ -681,7 +682,7 @@ mutual
   scanTreeWritten _ acc _ = pure acc
 
   -- The largest literal in all constructors and functions that a name reaches.
-  writtenIn : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> Nat -> List Name -> NameMap () -> Core Nat
+  writtenIn : Lowers (Nat -> List Name -> NameMap () -> Core Nat)
   writtenIn most [] _ = pure most
   writtenIn most (n :: ns) done = if isJust (NameMap.lookup n done) then writtenIn most ns done else do
     (most', ns') <- lookupDefExact n (!(get Ctxt)).gamma >>= \case
@@ -693,14 +694,13 @@ mutual
   -- Fewer literals grow as `written` rises, so where both ends show the same verdict every bound
   -- gives it. Only elsewhere is the program read for the literals that it could still match.
   export
-  pastWritten : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> Eq v => (Either e a -> v) -> Name -> (Maybe Nat -> Either e a) -> Core (Either e a)
+  pastWritten : Lowers (Eq v => (Either e a -> v) -> Name -> (Maybe Nat -> Either e a) -> Core (Either e a))
   pastWritten shown fullN step = let done = step Nothing in if shown done == shown (step (Just 0)) then pure done else
     step . Just <$> noted (!(family fullN)).written (\most => { written := Just most }) fullN (writtenIn 0 [fullN] NameMap.empty)
 
   -- Adds the steps of one constructor, latest first. Nothing: one of them found a witness.
-  walkExistential : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                    {auto rb : Ref RelBatch Dependencies} -> {auto ev : Ref ExVisited Walk} ->
-                    NameMap (List LayoutVisit) -> IntMap ClosedTerm -> ClosedTerm -> List ScanStep -> Core (Maybe (List ScanStep))
+  walkExistential : Relates ({auto ev : Ref ExVisited Walk} ->
+                    NameMap (List LayoutVisit) -> IntMap ClosedTerm -> ClosedTerm -> List ScanStep -> Core (Maybe (List ScanStep)))
   walkExistential seen bMap cTy steps = do
     (retBound, tyFnBound) <- boundPositions 0 cTy
     walk retBound tyFnBound [] 0 cTy steps
@@ -720,9 +720,8 @@ mutual
         False <- maybe (pure False) (runStep seen) step | True => pure Nothing
         walk retBound tyFnBound (fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap) :: sub) (S pos) sc (maybe acc (:: acc) step)
 
-  scanType : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-             {auto rb : Ref RelBatch Dependencies} -> {auto ev : Ref ExVisited Walk} ->
-             NameMap (List LayoutVisit) -> List ClosedTerm -> List Name -> List ScanStep -> Core (Maybe (List ScanStep))
+  scanType : Relates ({auto ev : Ref ExVisited Walk} ->
+             NameMap (List LayoutVisit) -> List ClosedTerm -> List Name -> List ScanStep -> Core (Maybe (List ScanStep)))
   scanType _ _ [] steps = pure (Just steps)
   scanType seen args (cn :: cns) steps = do
     Just cTy <- constructorType cn | Nothing => scanType seen args cns steps
@@ -731,7 +730,7 @@ mutual
     scanType seen args cns steps'
 
   -- The key leaves out what cannot change the layout, so an index that only counts is one type.
-  fieldStep : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> ClosedTerm -> Core (Maybe ScanStep)
+  fieldStep : Lowers (ClosedTerm -> Core (Maybe ScanStep))
   fieldStep rawTy = case !(normaliseHead rawTy) of
     TDelayed _ _ inner => fieldStep inner
     Erased _ (Dotted inner) => fieldStep inner
@@ -750,9 +749,8 @@ mutual
 
   -- True when the step finds a witness. The visited set and the path are
   -- tested on every visit, before a recorded scan is run again.
-  runStep : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-            {auto rb : Ref RelBatch Dependencies} -> {auto ev : Ref ExVisited Walk} ->
-            NameMap (List LayoutVisit) -> ScanStep -> Core Bool
+  runStep : Relates ({auto ev : Ref ExVisited Walk} ->
+            NameMap (List LayoutVisit) -> ScanStep -> Core Bool)
   runStep _ Unsettled = (.unsure) <$> get ExVisited
   runStep _ (Asks body) = isRelevantInTypeWith FinSpine [] [] 0 body
   runStep seen (Visits key@(fullN, keys) args dcons) = do
@@ -780,9 +778,7 @@ mutual
     note fullN { scans $= insert full (args, reverse steps) }
     pure False
 
-  scanCtorsRel : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                 {auto rb : Ref RelBatch Dependencies} ->
-                 (Name, RelevanceMode) -> List (Nat, ClosedTerm) -> List Name -> NatSet -> Core NatSet
+  scanCtorsRel : Relates ((Name, RelevanceMode) -> List (Nat, ClosedTerm) -> List Name -> NatSet -> Core NatSet)
   scanCtorsRel _ _ [] acc = pure acc
   scanCtorsRel query@(tyName, policy) instArgs (cn :: cns) acc = do
     Just cTy <- constructorType cn | Nothing => scanCtorsRel query instArgs cns acc
@@ -878,9 +874,7 @@ mutual
         else checkPairsInDom pos dom bareP allP acc >>= walkCtorBinders bareP allP (S pos) sc
       walkCtorBinders _ _ _ _ acc = pure acc
 
-  isRelevantInTypeWith : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                         {auto rb : Ref RelBatch Dependencies} ->
-                         FinMode -> List Name -> List (Nat, ClosedTerm) -> Nat -> Term vars -> Core Bool
+  isRelevantInTypeWith : Relates (FinMode -> List Name -> List (Nat, ClosedTerm) -> Nat -> Term vars -> Core Bool)
   isRelevantInTypeWith _ _ _ idx (Local _ _ ix) = pure (ixNat ix == idx)
   isRelevantInTypeWith mode seen hb idx (Bind _ _ b sc) =
     let hb' = map (\(k, v) => (S k, v)) hb
@@ -908,9 +902,7 @@ mutual
   isRelevantInTypeWith mode seen hb idx tm@(Meta {})          = relevantHead mode seen hb idx tm
   isRelevantInTypeWith _ _ _ _ _ = pure False
 
-  relevantHead : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                 {auto rb : Ref RelBatch Dependencies} ->
-                 FinMode -> List Name -> List (Nat, ClosedTerm) -> Nat -> Term vars -> Core Bool
+  relevantHead : Relates (FinMode -> List Name -> List (Nat, ClosedTerm) -> Nat -> Term vars -> Core Bool)
   relevantHead mode seen hb idx tm =
     let (h, args) = getFnArgs tm
         nestedMode = upgradeForTyCon mode
@@ -1044,10 +1036,8 @@ mutual
                       checkAt mode (\p => p >= arity || NatSet.elem p relPos) callArgs
                   pure r)
 
-  scanFnTreeRel : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                  {auto rb : Ref RelBatch Dependencies} ->
-                  {0 t : Scoped} -> {0 vs : Scope} ->
-                  List Name -> Bool -> Nat -> Leaves t -> Nat -> CaseTree' t vs -> NatSet -> Core NatSet
+  scanFnTreeRel : Relates ({0 t : Scoped} -> {0 vs : Scope} ->
+                  List Name -> Bool -> Nat -> Leaves t -> Nat -> CaseTree' t vs -> NatSet -> Core NatSet)
   scanFnTreeRel seen isTy pmLen leaf d (STerm _ rhs) acc = do
     rhsTm <- leafTerm leaf rhs
     let free = freeIndicesSet 0 rhsTm
@@ -1070,9 +1060,7 @@ mutual
       goAlts (alt :: rs) a = withAltTree d alt (\d', sc => scanFnTreeRel seen isTy pmLen leaf d' sc a) >>= goAlts rs
   scanFnTreeRel _ _ _ _ _ _ acc = pure acc
 
-  checkPair : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-              {auto rb : Ref RelBatch Dependencies} ->
-              FinMode -> List Name -> List (Nat, ClosedTerm) -> Nat -> Term vars -> Core Bool -> Core Bool
+  checkPair : Relates (FinMode -> List Name -> List (Nat, ClosedTerm) -> Nat -> Term vars -> Core Bool -> Core Bool)
   checkPair mode seen hb idx t k = if !(isRelevantInTypeWith mode seen hb idx t) then pure True else k
 
   export
@@ -1083,8 +1071,7 @@ mutual
   withAltTree d (ConstCase _ sc)       k = k d sc
   withAltTree d (DefaultCase sc)       k = k d sc
 
-runRelBatchFixpoint : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                      {auto rb : Ref RelBatch Dependencies} -> Core ()
+runRelBatchFixpoint : Relates (Core ())
 runRelBatchFixpoint = do
   batch <- get RelBatch
   let Just ((key, work), rest) = SortedMap.pop batch.pending | Nothing => pure ()
@@ -1092,8 +1079,7 @@ runRelBatchFixpoint = do
   ignore $ scanEntry key work (fromMaybe NatSet.empty (lookup (snd key) (!(family (fst key))).relevant))
   runRelBatchFixpoint
 
-settle : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-         {auto rb : Ref RelBatch Dependencies} -> Core a -> Core a
+settle : Relates (Core a -> Core a)
 settle query = do
   result <- query
   let Just _ = SortedMap.pop (!(get RelBatch)).pending | Nothing => pure result
@@ -1104,8 +1090,7 @@ relevantFor declared fullN instArgs = do
   settle (family fullN >>= \fam => discoverRelPos (Right (declared, True)) fullN fam instArgs)
 
 public export
-relevantParamPos : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                   Name -> List (Nat, ClosedTerm) -> Core NatSet
+relevantParamPos : Lowers (Name -> List (Nat, ClosedTerm) -> Core NatSet)
 relevantParamPos = relevantFor False
 
 ||| Scope-preserving evidence carried from a `Passage` call into transport
@@ -1133,9 +1118,8 @@ predBody target pred =
       eta = App EmptyFC (weaken pred) (Local EmptyFC Nothing (MkIx 0))
   in (\body => (x ** body)) <$> openPredAt target eta
 
-termsAgreeForTransport : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                         {auto rb : Ref RelBatch Dependencies} -> {0 ws : Scope} ->
-                         List (Nat, ClosedTerm) -> Term ws -> Term ws -> Core Bool
+termsAgreeForTransport : Relates ({0 ws : Scope} ->
+                         List (Nat, ClosedTerm) -> Term ws -> Term ws -> Core Bool)
 termsAgreeForTransport hb a b =
   if sameIndex Transporting a b then pure True
   else case (getFnArgs a, getFnArgs b) of
@@ -1170,9 +1154,8 @@ termsAgreeForTransport hb a b =
     checkSlots _ _ _ _ _ = pure False
 
 export
-analyzeTransport : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                   (checkInv : Bool) -> TransportEvidence -> ClosedTerm -> ClosedTerm ->
-                   Core (Bool, NatSet)
+analyzeTransport : Lowers ((checkInv : Bool) -> TransportEvidence -> ClosedTerm -> ClosedTerm ->
+                   Core (Bool, NatSet))
 analyzeTransport checkInv ev src dst = do
   let (Ref _ (TyCon _) n, xs) = getFnArgs src | _ => pure (False, NatSet.empty)
   let (Ref _ (TyCon _) m, ys) = getFnArgs dst | _ => pure (False, NatSet.empty)
@@ -1233,16 +1216,14 @@ analyzeTransport checkInv ev src dst = do
       _ => pure NatSet.empty
 
 public export
-isRelevantInType : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                   Nat -> Term vars -> Core Bool
+isRelevantInType : Lowers (Nat -> Term vars -> Core Bool)
 isRelevantInType idx tm =
   if not (NatSet.elem idx (freeIndicesSet 0 tm)) then pure False else do
     rb <- newRef RelBatch freshBatch
     settle (isRelevantInTypeWith FinSpine [] [] idx tm)
 
 public export
-fnRelevantParamPos : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                     Name -> Core (Maybe (Nat, NatSet))
+fnRelevantParamPos : Lowers (Name -> Core (Maybe (Nat, NatSet)))
 fnRelevantParamPos fullN = cachedNameMap (.fnRelParamMap) (\f, s => { fnRelParamMap $= f } s) fullN $ do
   Just gd <- indexDefinition fullN | Nothing => pure Nothing
   PMDef _ pmArgs body <- pure gd.definition | _ => pure Nothing
@@ -1252,7 +1233,7 @@ fnRelevantParamPos fullN = cachedNameMap (.fnRelParamMap) (\f, s => { fnRelParam
     pure (Just (length pmArgs, relPos))
 
 -- How each argument of a function's own type reaches its callee.
-argSlots : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> Name -> Core (List ArgSlot)
+argSlots : Lowers (Name -> Core (List ArgSlot))
 argSlots fn = cachedNameMap (.argSlotMap) (\f, s => { argSlotMap $= f } s) fn $
   maybe (pure []) (walk . (.type)) !(lookupCtxtExact fn (!(get Ctxt)).gamma)
   where
@@ -1264,10 +1245,10 @@ argSlots fn = cachedNameMap (.argSlotMap) (\f, s => { argSlotMap $= f } s) fn $
 
 mutual
   -- Whether lowering this term lays out a type that depends on variable `i`.
-  readsType : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> Nat -> Term vars -> Core Bool
+  readsType : Lowers (Nat -> Term vars -> Core Bool)
   readsType i tm = if not (NatSet.elem i (freeIndicesSet 0 tm)) then pure False else readsTypeGo i tm
 
-  readsTypeGo : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> Nat -> Term vars -> Core Bool
+  readsTypeGo : Lowers (Nat -> Term vars -> Core Bool)
   readsTypeGo i tm = case tm of
     Bind _ _ (Pi {}) _ => pure False
     Bind _ _ b sc => if isErased (multiplicity b) then readsTypeGo (S i) sc else
@@ -1296,7 +1277,7 @@ mutual
         if used then pure True else arguments name (S j) ss as
 
   -- An argument met again while its own answer is sought adds no reader.
-  readsInBody : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> Name -> Nat -> Core Bool
+  readsInBody : Lowers (Name -> Nat -> Core Bool)
   readsInBody fn j = do
     Nothing <- pure (lookup (fn, j) (!(get LSt)).bodyReadMap) | Just known => pure known
     update LSt { bodyReadMap $= insert (fn, j) False }
@@ -1312,7 +1293,7 @@ mutual
 ||| to the last, a type its own signature does not mention? A search that finds
 ||| no reader settles every argument it passed through.
 export
-bodyReads : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> GlobalDef -> (left : Nat) -> Core Bool
+bodyReads : Lowers (GlobalDef -> (left : Nat) -> Core Bool)
 bodyReads gd left = do
   let PMDef _ ps _ = gd.definition | _ => pure False
       at = (gd.fullname, minus (length ps) left)
@@ -1321,8 +1302,7 @@ bodyReads gd left = do
   when found $ update LSt { bodyReadMap := insert at True before }
   pure found
 
-settleExistential : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                    (unsure : Bool) -> Name -> List ClosedTerm -> Core (Maybe Bool)
+settleExistential : Lowers ((unsure : Bool) -> Name -> List ClosedTerm -> Core (Maybe Bool))
 settleExistential unsure fullN args = do
   rb <- newRef RelBatch freshBatch
   settle $ do
@@ -1336,8 +1316,7 @@ mutual
   ||| Such types cannot have a single monomorphic runtime layout and are specialized statically.
   ||| `Nothing` when the type grew without end and only an unknown argument could show one.
   public export
-  hasExistentialField : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                        Name -> List ClosedTerm -> Core (Maybe Bool)
+  hasExistentialField : Lowers (Name -> List ClosedTerm -> Core (Maybe Bool))
   hasExistentialField fullN args = do
     fam <- family fullN
     let Nothing = fam.kind | Just _ => pure (Just False)
@@ -1371,8 +1350,7 @@ mutual
 
   -- Whether an argument may be a type that hides one, read off the arguments
   -- as they stand: a value of a data type is none, however large.
-  givesType : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-              ClosedTerm -> List ClosedTerm -> Core Bool
+  givesType : Lowers (ClosedTerm -> List ClosedTerm -> Core Bool)
   givesType _ [] = pure False
   givesType ty (arg :: args) = do
     Bind _ _ (Pi _ _ _ dom) sc <- normaliseHead ty | _ => pure True

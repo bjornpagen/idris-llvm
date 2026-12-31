@@ -167,6 +167,20 @@ lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 =
       _ => lowerPartialApp cb fc Func fullN 2 args lenv expTy b0
   FinWeaken idx => maybe (lowerPartialApp cb fc Func fullN (S idx) args lenv expTy b0)
                          (\xTm => lowerExprU cb fc lenv xTm expTy b0) (getAt idx args)
+  -- The equation is erased and may be false, so the value meets n's bound.
+  FinCoerce => case args of
+      (mTm :: nTm :: _ :: xTm :: _) => do
+        let fixed = \tm => closedNatBound (substStaticEnv lenv tm)
+            stored = maybe TBig finTyForBound
+        from <- stored <$> fixed mTm
+        to <- fixed nTm
+        let target = if finStorage expTy then expTy else stored to
+        bindL (lowerExprU cb fc lenv nTm TBig b0) $ \(n, b1) => case to of
+          Just _  => bindL (lowerExprU cb fc lenv xTm from b1) $ \(x, b2) =>
+            bindL (emitFinCoerce fc to x from target b2) $
+              maybe (failE (refuse RefPrimitive fc "expected a Fin result" "check return type")) ok
+          Nothing => bindL (lowerExprU cb fc lenv xTm TBig b1) $ \(x, b2) => requireLiveFin fc target n x b2
+      _ => lowerPartialApp cb fc Func fullN 4 args lenv expTy b0
   FinLast => case args of
       (nTm :: _) => do
         inertN <- inertValue lenv nTm

@@ -52,8 +52,7 @@ import UOp.Wire
 ||| Trust a complete proof only when its entire reference closure is
 ||| total, covering, strictly positive, and escape-hatch-free in `world`.
 export
-isProofTermTrusted : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
-                     {auto ls : Ref LSt (LowerState world)} -> ClosedTerm -> Core Bool
+isProofTermTrusted : {0 world : CheckedWorld} -> Lowers {world} (ClosedTerm -> Core Bool)
 isProofTermTrusted tm = do
   st <- get LSt
   Just rawRoots <- resolveProofTermRoots st.checkedWorld tm | Nothing => pure False
@@ -65,9 +64,7 @@ isProofTermTrusted tm = do
     ClosureRejected ledger' _ => False <$ update LSt { closureLedger := ledger' }
 
 ||| Discover and cache a `CertifiedRep` by name via `resolveDeclW`.
-discoverRepCert : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
-                  {auto ls : Ref LSt (LowerState world)} ->
-                  Name -> Core (Either RepReject (Maybe (h : DeclHandle world ** CertifiedRep world h)))
+discoverRepCert : {0 world : CheckedWorld} -> Lowers {world} (Name -> Core (Either RepReject (Maybe (h : DeclHandle world ** CertifiedRep world h))))
 discoverRepCert raw = do
   f <- toFullNames raw
   Just (tgd ** tdecl) <- resolveDeclW f | Nothing => pure (Right Nothing)
@@ -96,9 +93,7 @@ discoverRepCert raw = do
 -- projected arguments. `Retraction` families keep their nominal sum layout
 -- and optimize round-trips via `CancelRoundTrip`.
 export
-carrierArg : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
-             {auto ls : Ref LSt (LowerState world)} ->
-             Name -> List ClosedTerm -> Core (Either RepReject (Maybe (Name, List ClosedTerm)))
+carrierArg : {0 world : CheckedWorld} -> Lowers {world} (Name -> List ClosedTerm -> Core (Either RepReject (Maybe (Name, List ClosedTerm))))
 carrierArg fullN args = case !(discoverRepCert fullN) of
   Left err => pure (Left err)
   Right Nothing => pure (Right Nothing)
@@ -122,9 +117,7 @@ traverseRep f (x :: xs) = case !(f x) of
 ||| occurrences inside container arguments such as `List (Packet Bool n)` or
 ||| `Packet (Packet Bool n) m`) so isomorphic representations share one carrier sum.
 export
-canonicalizeRepType : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
-                      {auto ls : Ref LSt (LowerState world)} ->
-                      (ClosedTerm -> Core ClosedTerm) -> ClosedTerm -> Core (Either RepReject ClosedTerm)
+canonicalizeRepType : {0 world : CheckedWorld} -> Lowers {world} ((ClosedTerm -> Core ClosedTerm) -> ClosedTerm -> Core (Either RepReject ClosedTerm))
 canonicalizeRepType _ tm@(Erased _ _)  = pure (Right tm)
 canonicalizeRepType _ tm@(PrimVal _ _) = pure (Right tm)
 canonicalizeRepType _ tm@(TType _ _)   = pure (Right tm)
@@ -146,9 +139,7 @@ canonicalizeRepType normHead raw = do
     _ => pure (Right raw)
 
 export
-lookupRepCtor : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
-                {auto ls : Ref LSt (LowerState world)} ->
-                (src : Name) -> Core (Either RepReject (Maybe (CtorProjection src)))
+lookupRepCtor : {0 world : CheckedWorld} -> Lowers {world} ((src : Name) -> Core (Either RepReject (Maybe (CtorProjection src))))
 lookupRepCtor src = do
   Just (DeclaredCtor fullD _ _ _ (Just f)) <- constructorDecl src | _ => pure (Right Nothing)
   Nothing <- pure (classifyDataCon fullD) | _ => pure (Right Nothing)
@@ -215,11 +206,9 @@ mayBeCrossingPi = go False
 -- A non-structural traversal is real work, even with identical storage.
 -- Declining elision when the callee itself is untrusted keeps it as an ordinary function.
 export
-tryCarrierIdentityCall : {0 world : CheckedWorld} -> {0 vs : Scope} -> {auto c : Ref Ctxt Defs} ->
-                         {auto ls : Ref LSt (LowerState world)} ->
-                         Maybe (Maybe Name, Maybe Name, Nat) -> (gd : GlobalDef) ->
+tryCarrierIdentityCall : {0 world : CheckedWorld} -> {0 vs : Scope} -> Lowers {world} (Maybe (Maybe Name, Maybe Name, Nat) -> (gd : GlobalDef) ->
                          Declaration world gd -> (actuals : List (Term vs)) ->
-                         Core (Either RepReject (Maybe (CarrierElision world gd actuals)))
+                         Core (Either RepReject (Maybe (CarrierElision world gd actuals))))
 tryCarrierIdentityCall Nothing _ _ _ = pure (Right Nothing)
 tryCarrierIdentityCall (Just (mDom, mRet, _)) gd decl actuals =
   case !(trySide mDom ToCarrier) of
@@ -258,9 +247,7 @@ tryCarrierIdentityCall (Just (mDom, mRet, _)) gd decl actuals =
 ||| Cached carrier-crossing endpoints per callee name (skips `unfoldPiSpine`
 ||| when the surface Pi telescope already has >= 2 non-erased or any linear binder).
 export
-carrierShapeFor : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
-                  {auto ls : Ref LSt (LowerState world)} ->
-                  Name -> Nat -> ClosedTerm -> Core (Maybe (Maybe Name, Maybe Name, Nat))
+carrierShapeFor : {0 world : CheckedWorld} -> Lowers {world} (Name -> Nat -> ClosedTerm -> Core (Maybe (Maybe Name, Maybe Name, Nat)))
 carrierShapeFor _ Z _ = pure Nothing
 carrierShapeFor fullN ar rawTy =
   if not (mayBeCrossingPi rawTy) then pure Nothing
@@ -271,9 +258,7 @@ carrierShapeFor fullN ar rawTy =
 ||| certified representation family in `world`. Rewriting/unfolding must never
 ||| bypass `tryCarrierIdentityCall`.
 export
-isCertifiedCrossingHead : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
-                          {auto ls : Ref LSt (LowerState world)} ->
-                          Name -> Core Bool
+isCertifiedCrossingHead : {0 world : CheckedWorld} -> Lowers {world} (Name -> Core Bool)
 isCertifiedCrossingHead rawN = do
   fullN <- toFullNames rawN
   Just call <- fileCall fullN | Nothing => pure False
@@ -319,8 +304,7 @@ parameter : RigCount -> Representation -> (Ty, OwnershipMode)
 parameter q (Whole t@(TSum _)) = (t, if isLinear q then Unique else Owned)
 parameter _ r                  = (physical r, Owned)
 
-lookupPmDef : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-              Name -> Core (Maybe (GlobalDef, (pmArgs : Scope ** Body pmArgs)))
+lookupPmDef : Lowers (Name -> Core (Maybe (GlobalDef, (pmArgs : Scope ** Body pmArgs))))
 lookupPmDef fullN = do
   Just (gd ** _) <- resolveDeclW fullN | Nothing => pure Nothing
   PMDef _ pmArgs body <- pure gd.definition | _ => pure Nothing
@@ -395,8 +379,8 @@ ctorFields fc bMap ty end step = go 0 [] ty
       step p (isErased rig) (instantiateAll sub dom)
         (go (S p) (fromMaybe (Erased fc Placeholder) (lookup (cast p) bMap) :: sub) sc)
 
-instantiateDConField : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> Name -> List (Nat, Nat) -> Nat ->
-                       List ClosedTerm -> Core (Maybe ClosedTerm)
+instantiateDConField : Lowers (Name -> List (Nat, Nat) -> Nat ->
+                       List ClosedTerm -> Core (Maybe ClosedTerm))
 instantiateDConField dconName paramBinds targetIdx tyArgs = do
   Just cTy <- constructorType dconName | Nothing => pure Nothing
   let bMap = foldl (\m, (bp, tyP) => maybe m (\t => insert (cast bp) t m) (getAt tyP tyArgs)) IntMap.empty paramBinds
@@ -407,8 +391,7 @@ instantiateDConField dconName paramBinds targetIdx tyArgs = do
 data WrapperField : Type where
   FieldAt : {vs : Scope} -> Nat -> Env Term vs -> Term vs -> WrapperField
 
-singleCtorTCon : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                 Name -> Core (Maybe (Name, Nat, Nat, List (Nat, Nat), WrapperField, Maybe WrapperField))
+singleCtorTCon : Lowers (Name -> Core (Maybe (Name, Nat, Nat, List (Nat, Nat), WrapperField, Maybe WrapperField)))
 singleCtorTCon fullN = do
   Just (tgd ** _) <- resolveDeclW fullN | Nothing => pure Nothing
   TCon arity paramPos _ fl _ (Just [dcon]) _ <- pure tgd.definition | _ => pure Nothing
@@ -443,9 +426,8 @@ unitCondition d params env dom = case !(classifyUnitDom d env dom) of
   Nothing => pure Nothing
 
 mutual
-  analyzeActionDom : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                     {vs : Scope} -> List Name -> Nat -> List (Nat, Nat) ->
-                     Env Term vs -> Term vs -> Core (Maybe UnitTokenCond)
+  analyzeActionDom : Lowers ({vs : Scope} -> List Name -> Nat -> List (Nat, Nat) ->
+                     Env Term vs -> Term vs -> Core (Maybe UnitTokenCond))
   analyzeActionDom visited depth paramBinds env rawDom = do
     dom <- normHeadIn env rawDom
     case dom of
@@ -487,8 +469,7 @@ mutual
           Just spec <- lookupWrapperTyVisited visited n | Nothing => pure Nothing
           pure (toMaybe (isJust spec.wsTokIdx && ar == spec.wsNumParams) spec.wsTokenCond)
 
-  lookupWrapperTyVisited : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                           List Name -> Name -> Core (Maybe WrapperSpec)
+  lookupWrapperTyVisited : Lowers (List Name -> Name -> Core (Maybe WrapperSpec))
   lookupWrapperTyVisited visited rawN = do
     fullN <- toFullNames rawN
     False <- pure (isJust (classifyTyConName fullN) || elem fullN visited) | True => pure Nothing
@@ -505,13 +486,11 @@ mutual
 ||| Classify a non-indexed single-constructor receipt (`IORes`, `STRes`) or
 ||| unit-state action wrapper (`Core`, `Control.Monad.ST.ST`, `Linear.ST.ST`).
 public export
-lookupWrapperTy : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                  Name -> Core (Maybe WrapperSpec)
+lookupWrapperTy : Lowers (Name -> Core (Maybe WrapperSpec))
 lookupWrapperTy = lookupWrapperTyVisited []
 
 public export
-extractUnitReceiptVal : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                        ClosedTerm -> Core (Maybe ClosedTerm)
+extractUnitReceiptVal : Lowers (ClosedTerm -> Core (Maybe ClosedTerm))
 extractUnitReceiptVal rawTy = case unwindApp !(normaliseHead rawTy) of
   (Ref _ (TyCon _) tn, args) => do
     fullN <- toFullNames tn
@@ -525,8 +504,7 @@ extractUnitReceiptVal rawTy = case unwindApp !(normaliseHead rawTy) of
           then instantiateDConField spec.wsDCon spec.wsParams spec.wsValIdx args else pure Nothing
   _ => pure Nothing
 
-unitActionField : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                  Name -> List ClosedTerm -> Core (Maybe ClosedTerm)
+unitActionField : Lowers (Name -> List ClosedTerm -> Core (Maybe ClosedTerm))
 unitActionField n args = do
   Just spec <- lookupWrapperTy n | Nothing => pure Nothing
   True <- pure (isNothing spec.wsTokIdx && length args == spec.wsNumParams) | False => pure Nothing
@@ -536,8 +514,7 @@ unitActionField n args = do
 ||| Unified lookup of a receipt (`MkIORes`, `STRes`) or action wrapper
 ||| (`MkIO`, `Core`, `ST`) constructor.
 public export
-lookupWrapperCon : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                   Name -> Core (Maybe WrapperSpec)
+lookupWrapperCon : Lowers (Name -> Core (Maybe WrapperSpec))
 lookupWrapperCon rawD = do
   fullD <- toFullNames rawD
   case classifyDataCon fullD of
@@ -551,8 +528,7 @@ lookupWrapperCon rawD = do
 ||| Unwrap a `MkIO` or certified action-wrapper constructor application, returning
 ||| its inner action term and optional parameter-index condition.
 public export
-unwrapIOCon : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-              {0 vs : Scope} -> Name -> List (Term vs) -> Core (Maybe (Term vs, UnitTokenCond))
+unwrapIOCon : Lowers ({0 vs : Scope} -> Name -> List (Term vs) -> Core (Maybe (Term vs, UnitTokenCond)))
 unwrapIOCon dn dArgs = do
   Just ws <- lookupWrapperCon dn | Nothing => pure Nothing
   Nothing <- pure ws.wsTokIdx | _ => pure Nothing
@@ -562,8 +538,7 @@ unwrapIOCon dn dArgs = do
 ||| or an instantiated `IONewtypeSpec` whose state parameter normalizes to unit),
 ||| return its inner result type `a`.
 public export
-extractUnitActionInnerTy : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                           ClosedTerm -> Core (Maybe ClosedTerm)
+extractUnitActionInnerTy : Lowers (ClosedTerm -> Core (Maybe ClosedTerm))
 extractUnitActionInnerTy rawTy = case !(normaliseHead rawTy) of
   Bind _ _ (Pi _ rig _ dom) cod => do
     True <- pure (isLinear rig) | False => pure Nothing
@@ -578,8 +553,7 @@ extractUnitActionInnerTy rawTy = case !(normaliseHead rawTy) of
       Nothing   => unitActionField fullT args >>= maybe (pure Nothing) extractUnitActionInnerTy
 
 public export
-isUnitStateAction : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                    ClosedTerm -> Core Bool
+isUnitStateAction : Lowers (ClosedTerm -> Core Bool)
 isUnitStateAction ty = isJust <$> extractUnitActionInnerTy ty
 
 extractAliasArgs : {0 vs : Scope} -> Nat -> Term vs -> Maybe (Name, Nat, List (Either Nat Bool))
@@ -616,8 +590,7 @@ mapAliasUnitPos ar extra argIdxs (Just tIdx) =
 ||| Recognize a pure single-argument action unwrap (`runCore act`, `runSTAct act`),
 ||| a two-argument state-execution unwrap (`execST act st`), or an eta-expanded
 ||| forwarding alias to one.
-lookupIOUnwrapFnVisited : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                          List Name -> Name -> Core (Maybe IOUnwrapKind)
+lookupIOUnwrapFnVisited : Lowers (List Name -> Name -> Core (Maybe IOUnwrapKind))
 lookupIOUnwrapFnVisited visited rawF = do
   fullF <- toFullNames rawF
   False <- pure (elem fullF visited) | True => pure Nothing
@@ -694,12 +667,10 @@ lookupIOUnwrapFnVisited visited rawF = do
               pure $ maybe (Just (IOUnwrap size pos mapped)) (\s => toMaybe (required == mapped) (IOExec size pos s mapped)) st
 
 public export
-lookupIOUnwrapFn : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                   Name -> Core (Maybe IOUnwrapKind)
+lookupIOUnwrapFn : Lowers (Name -> Core (Maybe IOUnwrapKind))
 lookupIOUnwrapFn = lookupIOUnwrapFnVisited []
 
-lookupExecArity : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                  Name -> Core (Maybe (Nat, Nat, Nat, Maybe Nat))
+lookupExecArity : Lowers (Name -> Core (Maybe (Nat, Nat, Nat, Maybe Nat)))
 lookupExecArity rawF = do
   fullF <- toFullNames rawF
   case classifyKnownFn fullF of
@@ -714,8 +685,7 @@ checkRigs linearAct ar actIdx kIdx ty = allPiArgs (\pos, rig, () => pure (if pos
 
 ||| Recognize a unit-state monadic bind (`PrimIO.io_bind`, `Prelude.IO.(>>=)`,
 ||| `Linear.ST.stBind`, or a forwarding implementation method to one).
-lookupIOBindFnVisited : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                        List Name -> Name -> Core (Maybe IOBindSpec)
+lookupIOBindFnVisited : Lowers (List Name -> Name -> Core (Maybe IOBindSpec))
 lookupIOBindFnVisited visited rawF = do
   fullF <- toFullNames rawF
   False <- pure (elem fullF visited) | True => pure Nothing
@@ -814,8 +784,7 @@ lookupIOBindFnVisited visited rawF = do
         admitted _ _ _ = pure Nothing
 
 public export
-lookupIOBindFn : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                 Name -> Core (Maybe IOBindSpec)
+lookupIOBindFn : Lowers (Name -> Core (Maybe IOBindSpec))
 lookupIOBindFn = lookupIOBindFnVisited []
 
 public export
@@ -826,8 +795,7 @@ data TransportSlot
 ||| A shared layout can contain tags excluded by the endpoint. A failed
 ||| reconstruction alone never authorizes a crash.
 export
-transportFields : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                  FC -> ClosedTerm -> CtorInfo -> Core (Either FrontErr TransportSlot)
+transportFields : {0 world : CheckedWorld} -> Lowers {world} (FC -> ClosedTerm -> CtorInfo -> Core (Either FrontErr TransportSlot))
 transportFields fc sumTyTm ct = do
   Right carrier <- canonicalizeRepType normaliseHead sumTyTm
     | Left rej => failE (refuseSequenceRep fc rej)
@@ -896,8 +864,7 @@ recursiveField family used ty = fst (walk 0 [] ty)
 
 data Expansion = ReserveSum | OpenHead
 
-withinLayout : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-               Expansion -> FC -> Name -> TypeArguments -> Lazy (Core (Either FrontErr a)) -> Core (Either FrontErr a)
+withinLayout : Lowers (Expansion -> FC -> Name -> TypeArguments -> Lazy (Core (Either FrontErr a)) -> Core (Either FrontErr a))
 withinLayout step fc n args body = do
   path@(sums, heads) <- (.layoutPath) <$> get LSt
   let active = case step of ReserveSum => sums; OpenHead => heads
@@ -916,9 +883,8 @@ withinLayout step fc n args body = do
 
 -- Storage and transport share one walk from an already opened head.
 -- Only a receipt changes ownership of the represented value.
-payloadAt : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-            FC -> (a -> a) -> (ClosedTerm -> (ClosedTerm, List ClosedTerm) -> Core (Either FrontErr a)) ->
-            ClosedTerm -> Core (Either FrontErr a)
+payloadAt : Lowers (FC -> (a -> a) -> (ClosedTerm -> (ClosedTerm, List ClosedTerm) -> Core (Either FrontErr a)) ->
+            ClosedTerm -> Core (Either FrontErr a))
 payloadAt fc carry finish ty = do
   let app = unwindApp ty
       (Ref _ (TyCon _) full, args) = app | _ => finish ty app
@@ -937,8 +903,7 @@ payloadAt fc carry finish ty = do
       if isJust spec.wsTokIdx then map carry <$> descend field else descend field
 
 export
-transportPayload : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                   FC -> ClosedTerm -> Core (Either FrontErr ClosedTerm)
+transportPayload : Lowers (FC -> ClosedTerm -> Core (Either FrontErr ClosedTerm))
 transportPayload fc raw = normaliseHead raw >>= payloadAt fc id (\t, _ => ok t)
 
 mutual
@@ -1076,20 +1041,18 @@ mutual
   -- Decide the entire telescope before allocating a signature. A single
   -- specialized binder makes the whole function a closed family. Otherwise
   -- each source binder produces exactly one closure, including erased ones.
-  monomorphic : FC -> ClosedTerm -> LowerM (Maybe Ty)
-  monomorphic fc (Bind _ _ (Pi _ rig _ dom) cod) =
-    bindL (if isErased rig then Right <$> isRelevantInType 0 cod
-           else bindL (isStaticDomain dom) $ \stat =>
-             if stat then ok True else Right <$> isRelevantInType 0 cod) $ \specialize =>
-      if specialize then ok Nothing else do
-        next <- normaliseHead (subst (Erased fc Placeholder) cod)
-        bindL (monomorphic fc next) $ \case
+  monomorphic : FC -> Past -> LowerM (Maybe Ty)
+  monomorphic fc past = openPi past >>= \case
+    Nothing => map Just <$> lowerTypeTerm fc (restOf past)
+    Just (_ ** (rig, dom, cod, pass)) =>
+      bindL (if isErased rig then ok False else isStaticDomain (force dom)) $ \stat => do
+        specialize <- if stat || not (needsNext past) then pure stat else isRelevantInType 0 (force cod)
+        if specialize then ok Nothing else bindL (monomorphic fc !(pass (Erased fc Placeholder))) $ \case
           Nothing => ok Nothing
           Just retTy =>
             bindL (if isErased rig then ok ErasedBinder else
-                     map (uncurry RuntimeBinder) <$> lowerParameter fc rig dom) $ \arg =>
+                     map (uncurry RuntimeBinder) <$> lowerParameter fc rig (force dom)) $ \arg =>
               bindL (ensureClosHandle arg retTy) $ \h => ok (Just (TClosure h.closId))
-  monomorphic fc ty = map Just <$> lowerTypeTerm fc ty
 
   ensurePolySum : FC -> ClosedTerm -> LowerM Nat
   ensurePolySum fc rawTy = do
@@ -1128,7 +1091,7 @@ mutual
         "match the value that fixes this type first, or use a closed sum")
       PrimVal _ (PrT pt) => ok (Whole (primTypeToTy pt))
       TDelayed _ _ inner => map (Whole . TMemo) <$> lowerTypeTerm fc inner
-      Bind _ _ (Pi {}) _ => bindL (monomorphic fc ty) $ \case
+      Bind _ _ (Pi {}) _ => bindL (monomorphic fc (begin ty)) $ \case
         Just fn => ok (Whole fn)
         Nothing => map (Whole . TSum) <$> ensurePolySum fc ty
       _ => case app of

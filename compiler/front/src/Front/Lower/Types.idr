@@ -39,7 +39,7 @@ public export
 isTypeData : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
              {auto ls : Ref LSt (LowerState world)} -> ClosedTerm -> Core Bool
 isTypeData (TType _ _)          = pure True
-isTypeData (Bind _ _ (Pi {}) s) = isTypeData !(normaliseHead (subst (Erased EmptyFC Placeholder) s))
+isTypeData fn@(Bind _ _ (Pi {}) _) = resultOf fn >>= isTypeData
 isTypeData tm = case unwindApp tm of
   (Ref _ (TyCon _) tn, args@(_ :: _)) => do
     fullN <- toFullNames tn
@@ -113,7 +113,12 @@ mutual
           else if !(hasRuntimeArg lenv a) then pure True else pass (Erased EmptyFC Placeholder) >>= walkPiArgs as
 
       checkCallArgs : Name -> List (Term vars) -> Core Bool
-      checkCallArgs fn xs = lookupCtxtExact fn (!(get Ctxt)).gamma >>= maybe (anyM (hasRuntimeArg lenv) xs) (walkPiArgs xs . begin . (.type))
+      -- A type that writes out every binder needs no argument put into it.
+      checkCallArgs fn xs = lookupCtxtExact fn (!(get Ctxt)).gamma >>= \case
+        Nothing => anyM (hasRuntimeArg lenv) xs
+        Just def => maybe (walkPiArgs xs (begin def.type))
+                          (\erased => anyM (\(e, a) => if e then pure False else hasRuntimeArg lenv a) (zip erased xs))
+                          (binderMask (length xs) def.type)
   hasRuntimeArg _ _ = pure False
 
 export
@@ -179,10 +184,9 @@ mentionsTType (TDelayed _ _ t)       = mentionsTType t
 mentionsTType _                      = False
 
 returnsConcreteData : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core Bool
-returnsConcreteData rawTy = case !(normaliseHead rawTy) of
-  Bind _ _ (Pi {}) sc => returnsConcreteData (subst (Erased EmptyFC Placeholder) sc)
-  PrimVal _ _         => pure True
-  ty                  => pure (case fst (unwindApp ty) of Ref _ (TyCon _) _ => not (mentionsTType ty); _ => False)
+returnsConcreteData rawTy = resultOf rawTy >>= \case
+  PrimVal _ _ => pure True
+  ty          => pure (case fst (unwindApp ty) of Ref _ (TyCon _) _ => not (mentionsTType ty); _ => False)
 
 isStuckDataCall : {auto c : Ref Ctxt Defs} -> Name -> Term vs -> Core Bool
 isStuckDataCall fullN tm = do
@@ -210,8 +214,7 @@ etaWrapLam fc x bfc r info sc = fromMaybe (Bind fc x (Lam bfc r info (Erased Emp
 
 -- Only a closed spine can supply closed higher-order arguments. Under
 -- a binder the same layout walk keeps its neutrals in their own scope.
-instancesAt : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-              Env Term vs -> Name -> List (Term vs) -> Core (List (Nat, ClosedTerm))
+instancesAt : Lowers (Env Term vs -> Name -> List (Term vs) -> Core (List (Nat, ClosedTerm)))
 instancesAt [] n = extractHoInstClosed n
 instancesAt _ n = extractHoInst n []
 
@@ -227,8 +230,7 @@ indexHead _ t = pure t
 ||| Mask only layout-irrelevant arguments. Every closed subterm enters
 ||| through the same head reader, even when found under a binder.
 public export
-maskIndicesClosed : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                    Bool -> ClosedTerm -> Core ClosedTerm
+maskIndicesClosed : Lowers (Bool -> ClosedTerm -> Core ClosedTerm)
 maskIndicesClosed expand = mask expand Env.empty
   where
     mask : {vs : Scope} -> Bool -> Env Term vs -> Term vs -> Core (Term vs)
@@ -240,8 +242,9 @@ maskIndicesClosed expand = mask expand Env.empty
       let walk = mask up env
           closed = case env of [] => True; _ => False
       case tm of
-        Bind fc x b@(Pi loc r info dom) sc =>
-          Bind fc x (Pi loc r info !(walk dom)) <$> under env x b sc
+        Bind fc x b@(Pi loc r info dom) sc => case closedUses env tm of
+          Just (fn, uses) => arrows [] uses fn
+          Nothing => Bind fc x (Pi loc r info !(walk dom)) <$> under env x b sc
         Bind fc x b@(Lam loc r info _) sc =>
           maybe (etaWrapLam fc x loc (if up then top else r) info <$> under env x b sc) walk (etaDrop sc)
         TDelayed fc r t => TDelayed fc r <$> walk t
@@ -290,3 +293,20 @@ maskIndicesClosed expand = mask expand Env.empty
                             then mask up (b :: Env.empty) sc
                             else weaken <$> mask up Env.empty (subst (Erased EmptyFC Placeholder) sc)
         under outer x b sc = mask up (b :: outer) sc
+
+        closedUses : {0 ws : Scope} -> Env Term ws -> Term ws -> Maybe (ClosedTerm, List NatSet)
+        closedUses [] t = (\(_, uses) => (t, uses)) <$> usesOf t
+        closedUses _ _ = Nothing
+
+        -- A closed function type, written at the scope of the arrows before it.
+        -- An arrow nothing past it mentions leaves the rest closed, so one walk
+        -- reads them all. The first that is mentioned opens a scope.
+        arrows : {0 us, ws : Scope} -> SubstEnv us [] -> List NatSet -> Term us -> Core (Term ws)
+        arrows env (used :: uses) (Bind fc x (Pi loc r info dom) sc) = do
+          let b = map (instantiateAll env) (Pi loc r info dom)
+          dom' <- mask up Env.empty (binderType b)
+          Bind fc x (map embedTerm (Pi loc r (piInfo b) dom')) <$>
+            if NatSet.elem 0 used
+               then embedTerm <$> mask up (b :: Env.empty) (scopeTerm (FillScope WeakenTerm (the (SizeOf [x]) (suc zero)) env) sc)
+               else arrows (Erased EmptyFC Placeholder :: env) uses sc
+        arrows env _ t = embedTerm <$> mask up Env.empty (instantiateAll env t)

@@ -579,6 +579,11 @@ recordPolyMember sid mem reg' st =
 public export
 data LSt : Type where
 
+||| Every question of the lowering reads the definitions and may note its answer.
+public export
+0 Lowers : {0 world : CheckedWorld} -> Type -> Type
+Lowers {world} t = {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> t
+
 public export
 record SourceCall (0 scWorld : CheckedWorld) where
   constructor OnFile
@@ -594,9 +599,7 @@ withWorldEq : {0 world : CheckedWorld} -> (st : LowerState world) ->
 withWorldEq st x = replace {p} st.worldEq x
 
 export
-resolveDeclW : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
-               {auto ls : Ref LSt (LowerState world)} ->
-               Name -> Core (Maybe (gd : GlobalDef ** Declaration world gd))
+resolveDeclW : {0 world : CheckedWorld} -> Lowers {world} (Name -> Core (Maybe (gd : GlobalDef ** Declaration world gd)))
 resolveDeclW nm = do
   st <- get LSt
   res <- resolveDeclaration st.checkedWorld nm

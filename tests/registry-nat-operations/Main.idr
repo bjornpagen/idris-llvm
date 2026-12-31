@@ -2,17 +2,29 @@ module Main
 
 -- The registry's NatOperation hooks: the Prelude's functions on naturals
 -- (natToInteger, integerToNat, plus, mult, minus, equalNat, compareNat)
--- and Data.Nat's lte, gte, lt, gt, maximum and minimum compute on Nat's
+-- and Data.Nat's lte, gte, lt, gt, maximum, minimum and isLTE compute on Nat's
 -- representation, a big that is never negative, as Idris's own backends
--- compute them. The values come from the input, so they are computed at
--- runtime, and are large enough that a unary recursion over them would
--- not finish.
+-- compute them; so does Data.Fin's coerce on a Fin's. The values come from
+-- the input, so they are computed at runtime, and are large enough that a
+-- unary recursion over them would not finish.
 
 import Prelude
+import Data.Fin
 import Data.Nat
 
 digit : Char -> Integer
 digit c = cast (ord c) - 48
+
+steps : LTE a b -> Nat
+steps LTEZero = 0
+steps (LTESucc p) = S (steps p)
+
+-- The proof is read, not only the answer.
+below : Nat -> Nat -> String
+below a b = case isLTE a b of
+  Yes LTEZero => "from zero"
+  Yes (LTESucc _) => "above zero"
+  No _ => "no"
 
 main : IO ()
 main = do
@@ -38,6 +50,12 @@ main = do
   printLn (lte m n, gte m n, lt m m, gt n m)
   let k = n + m
   printLn (maximum n k, maximum k n, minimum n k, minimum k n)
+  printLn (below m n, below n m, below n n)
+  -- A proof that d is at most 9 holds d successors.
+  case isLTE (integerToNat d) 9 of
+    Yes p => printLn (steps p)
+    No _ => putStrLn "no"
+  printLn (finToNat (coerce {n = S n} Refl (last {n})))
   -- Nat's functions partially applied, as closures.
   printLn (map (plus 1) [m, n])
   printLn (map (maximum n) [0, k], map (minimum n) [0, k])

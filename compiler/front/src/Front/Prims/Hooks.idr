@@ -32,7 +32,7 @@ strNatArity NatCmp    = 2
 strNatArity _         = 1
 
 public export
-data FinHook = FinToBig | FinWeaken Nat | FinLast | FinShift | FinFromNat | FinNatToFin | FinStrengthen
+data FinHook = FinToBig | FinWeaken Nat | FinCoerce | FinLast | FinShift | FinFromNat | FinNatToFin | FinStrengthen
 
 ||| Element-type-parameterized mutable array/ref hooks (lowered via `Builder.HookOp`).
 public export
@@ -46,9 +46,9 @@ data KnownControl
   = CtrlAnd | CtrlOr | CtrlIfThenElse | CtrlEither | CtrlMaybe
   | CtrlFromPrim | CtrlToPrim | CtrlIOPure | CtrlIOBind | CtrlIOMap
 
-||| Fast-path overrides (`DecEq` on Nat/Fin and 1D `Array.Core` ops) with fallback to regular lowering.
+||| Fast-path overrides (`DecEq` on Nat/Fin, `isLTE` and 1D `Array.Core` ops) with fallback to regular lowering.
 public export
-data DecEqKind = DecEqCore | DecEqStd | DecEqFin | FastArrIdx1D
+data DecEqKind = DecEqCore | DecEqStd | DecEqFin | DecLTE | FastArrIdx1D
 
 ||| Dictionary-verified fast-path overrides for `Prelude.Interfaces.{concat,concatMap,foldMap}`.
 public export
@@ -175,6 +175,7 @@ classifyExact [b, a] leaf = case a.text of
       _             => Nothing
     "Nat" => case leaf.text of
       "lte" => pureOp (OpNatCmpZero AluSLe) [TBig, TBig]
+      "isLTE" => Just (FnDecEq DecLTE)
       "minimum" => pureOp (OpNatMinMax True) [TBig, TBig]
       "maximum" => pureOp (OpNatMinMax False) [TBig, TBig]
       "divNatNZ" => simple (OpNatDivMod "idris_rt_big_div") [TBig, TBig] False True
@@ -187,6 +188,7 @@ classifyExact [b, a] leaf = case a.text of
     "Fin" => case leaf.text of
       "finToNat" => hk (HookFin FinToBig); "finToInteger" => hk (HookFin FinToBig)
       "weaken" => hk (HookFin (FinWeaken 1)); "weakenN" => hk (HookFin (FinWeaken 2))
+      "coerce" => hk (HookFin FinCoerce)
       "last" => hk (HookFin FinLast); "shift" => hk (HookFin FinShift)
       "natToFinLT" => hk (HookFin FinFromNat); "natToFinLt" => hk (HookFin FinFromNat)
       "natToFin" => hk (HookFin FinNatToFin); "strengthen" => hk (HookFin FinStrengthen)

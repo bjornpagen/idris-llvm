@@ -160,8 +160,7 @@ mutual
   -- `others`? Such a clause took the enclosing erased value apart, and its
   -- patterns on runtime values all hold. The checker admits a pattern on an
   -- erased value only where those determine it, so it holds with them.
-  settles : {0 t : Scoped} -> {0 vs : Scope} -> {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-            IntMap () -> List Bool -> CaseTree' t vs -> Core Bool
+  settles : {0 t : Scoped} -> {0 vs : Scope} -> Lowers (IntMap () -> List Bool -> CaseTree' t vs -> Core Bool)
   settles others _ (STerm i _) = pure (isNothing (IntMap.lookup i others))
   settles others gone (Case i _ _ alts) = case getAt i gone of
     Nothing => pure False
@@ -169,15 +168,13 @@ mutual
     Just False => if !(namesEvery alts) then allM (settlesAlt others gone False) alts else pure False
   settles _ _ _ = pure False
 
-  settled : {0 t : Scoped} -> {0 vs : Scope} -> {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-            IntMap () -> List Bool -> List (CaseAlt' t vs) -> Core (List (CaseAlt' t vs))
+  settled : {0 t : Scoped} -> {0 vs : Scope} -> Lowers (IntMap () -> List Bool -> List (CaseAlt' t vs) -> Core (List (CaseAlt' t vs)))
   settled others gone [alt] = filterM (settlesAlt others gone True) [alt]
   -- A clause that took nothing apart says nothing of the value it ignored.
   settled others gone alts =
     filterM (settlesAlt (sharedClauses others alts) gone True) (filter (not . isDefault) alts)
 
-  settlesAlt : {0 t : Scoped} -> {0 vs : Scope} -> {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-               IntMap () -> List Bool -> Bool -> CaseAlt' t vs -> Core Bool
+  settlesAlt : {0 t : Scoped} -> {0 vs : Scope} -> Lowers (IntMap () -> List Bool -> Bool -> CaseAlt' t vs -> Core Bool)
   settlesAlt others gone erased (ConCase cn tag args sc) = do
     Just fields <- pure (!(constructorMask cn tag) >>= sourceMask (length args)) | Nothing => pure False
     settles others (map (\e => erased || e) fields ++ gone) sc
@@ -186,8 +183,7 @@ mutual
   settlesAlt others gone _ (DefaultCase sc) = settles others gone sc
 
   -- A value no alternative names would reach no clause at all.
-  namesEvery : {0 t : Scoped} -> {0 vs : Scope} -> {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-               List (CaseAlt' t vs) -> Core Bool
+  namesEvery : {0 t : Scoped} -> {0 vs : Scope} -> Lowers (List (CaseAlt' t vs) -> Core Bool)
   namesEvery alts = if any (\case DefaultCase _ => True; DelayCase _ _ _ => True; _ => False) alts then pure True else do
     let ConCase cn _ _ _ :: _ = alts | _ => pure False
     Just (DeclaredCtor _ _ _ _ (Just tn)) <- constructorDecl cn | _ => pure False
@@ -357,14 +353,14 @@ mutual
   lowerZeroSucc : {0 world : CheckedWorld} -> {0 t : Scoped} ->
                   LowerCallbacks world -> LeafLower world t -> FC -> Leaves t ->
                   LocalEnv vars -> Maybe Nat -> UOpId -> Ty -> Maybe ClosedTerm -> Term vars ->
-                  List (CaseAlt' t vars) -> LowerTarget -> Bool ->
+                  List (CaseAlt' t vars) -> LowerTarget ->
                   (Maybe KnownDataCon -> Bool) -> (Maybe KnownDataCon -> Bool) ->
                   (FnBuilder -> Either FrontErr (UOpId, FnBuilder)) ->
                   ((FnBuilder -> Core (Either FrontErr RegionEnd)) ->
                    (FnBuilder -> Core (Either FrontErr RegionEnd)) -> Core (Either FrontErr RegionEnd)) ->
                   LowerM {world} RegionEnd
   lowerZeroSucc cb onLeaf fc leaf lenv mScrutIdx scrutUid predTy mShell scrutTyTerm alts tgt
-                alwaysRefine isZCon isSCon mkPred runSwitch = do
+                isZCon isSCon mkPred runSwitch = do
     (zDead, sDead) <- zeroSuccDead mShell isZCon isSCon
     runSwitch (arm True zDead) (arm False sDead)
     where
@@ -394,11 +390,11 @@ mutual
         let dc = classifyDataCon fullC
         if isZero && (isZCon dc || ctag == 0)
           then let zShell = toMaybe (dc == Just DCZ) (Ref fc (DataCon 0 0) fullC) in
-               enterCtor fullC cargs sc (alwaysRefine || dc == Just DCFZ) zShell (replicate (length cargs) VErased) b
+               enterCtor fullC cargs sc (dc /= Just DCZ) zShell (replicate (length cargs) VErased) b
           else if not isZero && (isSCon dc || ctag == 1)
             then bindL (pure (mkPred b)) $ \(predU, ba) =>
                    let predV = maybe (VRuntime predU predTy) (VRefined predU predTy) mInnerSh in
-                   enterCtor fullC cargs sc (alwaysRefine || dc == Just DCFS) Nothing (replicate (minus (length cargs) 1) VErased ++ [predV]) ba
+                   enterCtor fullC cargs sc (dc /= Just DCS) Nothing (replicate (minus (length cargs) 1) VErased ++ [predV]) ba
             else go isZero mInnerSh rs b
       go isZero mInnerSh (_ :: rs) b = go isZero mInnerSh rs b
 
@@ -415,8 +411,8 @@ mutual
     let loc = fcToLoc fc
         (zBig, b1) = emitConst (CBig 0) b0
     bindL (pure (emitBuiltin loc SymBigCmp [scrutUid, zBig] b1 >>= uncurry (cmpEqZero loc))) $ \(isZ, b3) =>
-      lowerZeroSucc cb onLeaf fc leaf lenv mScrutIdx scrutUid TBig mShell scrutTyTerm alts tgt False
-        (\dc => dc == Just DCZ || dc == Just DCFZ) (\dc => dc == Just DCS || dc == Just DCFS)
+      lowerZeroSucc cb onLeaf fc leaf lenv mScrutIdx scrutUid TBig mShell scrutTyTerm alts tgt
+        countsZero countsSucc
         (emitRuntime loc st.rustImports "idris_rt_big_pred" [scrutUid])
         (\mkZ, mkS => emitTwoWay @{Core.Core.Monad.CORE} isZ 1 mkZ mkS b3)
 
@@ -429,7 +425,7 @@ mutual
     let loc = fcToLoc fc in
     bindL (pure (emitFinUnwrap loc scrutUid scrutTy b0)) $ \fv =>
       let predTy = finTyForBound (fv.fvBound - 1) in
-      lowerZeroSucc cb onLeaf fc leaf lenv mScrutIdx scrutUid predTy mShell scrutTyTerm alts tgt True
+      lowerZeroSucc cb onLeaf fc leaf lenv mScrutIdx scrutUid predTy mShell scrutTyTerm alts tgt
         (== Just DCFZ) (== Just DCFS) (\bS => emitFinPred loc fv bS predTy)
         -- Test the bits themselves, not a flag: that the other arm excludes
         -- zero is what proves the bound of the predecessor there.
@@ -587,6 +583,8 @@ mutual
       unionConTy DCFalse  = Just TBool
       unionConTy DCZ      = Just TBig
       unionConTy DCS      = Just TBig
+      unionConTy DCLTEZero = Just TBig
+      unionConTy DCLTESucc = Just TBig
       unionConTy _        = Nothing
 
       dispatchByTy : Ty -> Core (Either FrontErr RegionEnd)
