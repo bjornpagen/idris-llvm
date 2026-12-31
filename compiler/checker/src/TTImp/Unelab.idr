@@ -18,18 +18,6 @@ import Libraries.Data.NatSet
 
 %default covering
 
-used : (idx : Int) -> Term vars -> Bool
-used idx (Local _ _ ix) = idx == ix.unIx
-used idx (Bind _ _ b sc) = any (used idx) b || used (1 + idx) sc
-used idx (Meta _ _ _ args) = any (used idx) args
-used idx (App _ f a) = used idx f || used idx a
-used idx (As _ _ _ pat) = used idx pat
-used idx (TDelayed _ _ tm) = used idx tm
-used idx (TDelay _ _ _ tm) = used idx tm
-used idx (TForce _ _ tm) = used idx tm
-used idx (Erased _ (Dotted tm)) = used idx tm
-used idx _ = False
-
 public export
 data UnelabMode
      = Full
@@ -188,12 +176,19 @@ mutual
   unelabTm {vars} _ _ _ (Local fc _ ix)
       = pure (IVar fc (scopeNameAt {vars} (MkVar ix)))
   unelabTm umode _ _ (Ref fc _ n) = fst <$> unelabRef umode fc n
-  unelabTm umode _ _ (Meta fc n i _)
+  unelabTm umode nest env (Meta fc n i args)
       = do entry <- lookupMeta i
-           case (map (\e => (isUnsolvedMeta e, e.kind)) entry, umode) of
-                (Nothing, ImplicitHoles) => pure (Implicit fc True)
-                (Just (True, MetaSearch {}), _) => pure (ISearch fc)
-                _ => holeIn umode fc <$> rootIdent n
+           case (umode, map kind entry, entry >>= metaSolutionTerm) of
+                -- Shown, a solution is only named: solutions share others,
+                -- and written out they could double at each.
+                (Full, _, Just _) => hole
+                (_, _, Just soln) => unelabTm umode nest env (expandMeta fc soln args)
+                (ImplicitHoles, Nothing, _) => pure (Implicit fc True)
+                (_, Just (MetaSearch {}), _) => pure (ISearch fc)
+                _ => hole
+      where
+        hole : Core RawImp
+        hole = holeIn umode fc <$> rootIdent n
   unelabTm umode nest env (Bind fc x b sc)
       = do (x' ** body) <- binderScope umode vars x sc
            unelabBinder umode nest fc env x' b body !(unelabTm umode nest (b :: env) body)
@@ -351,7 +346,7 @@ mutual
 
       shown : RigCount -> PiInfo (Term vars) -> Maybe Name
       shown rig p
-          = if isNoSugar umode || used 0 sctm
+          = if isNoSugar umode || foldDependencies (\_, _ => id) (\i, met => met || i == 0) 0 False sctm
                then Just x
                else if rig /= top || isDefImp p
                        then Just (UN Underscore)
