@@ -16,9 +16,10 @@ dynamic n i = case natToFin i (S n) of
   Nothing => i > n
   Just k => valid n i (strengthen k)
 
--- Check the empty type, a singleton and a narrowing across a word boundary.
+-- Check the empty type, a singleton and a narrowing across a word boundary,
+-- and the number below, within a byte and across its boundary.
 fixed : Nat -> Bool
-fixed i = empty && single && byte
+fixed i = empty && single && byte && below3 && below257
   where
     empty : Bool
     empty = case natToFin i 1 of
@@ -32,6 +33,16 @@ fixed i = empty && single && byte
     byte = case natToFin i 257 of
       Nothing => i > 256
       Just k => valid 256 i (strengthen k)
+    below3 : Bool
+    below3 = case natToFin i 3 of
+      Nothing => i > 2
+      Just FZ => i == 0
+      Just (FS k) => S (finToNat k) == i
+    below257 : Bool
+    below257 = case natToFin i 257 of
+      Nothing => i > 256
+      Just FZ => i == 0
+      Just (FS k) => S (finToNat k) == i
 
 main : IO ()
 main = do

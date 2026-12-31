@@ -13,7 +13,6 @@ import public Typecomb.Core.Cursor
 import public Typecomb.Direct
 import public Typecomb.Layout
 import public Parser.Lex
-import public Parser.Warning
 import public Parser.Lexer.Pragma
 import public Parser.Lexer.Reserved
 
@@ -25,12 +24,15 @@ import Data.Buffer
 import public Data.List1
 import Data.Nat
 import Data.Nat.Order.Properties
+import Data.Singleton
 import Data.So
 import Data.String
 import Idris.Syntax
 import Libraries.Data.IntMap
 import Libraries.Text.Bounded
-import public Parser.Support.Escaping
+import Linear.Bytes
+import Linear.Notation
+import Linear.Vec
 
 %default total
 
@@ -45,8 +47,7 @@ public export
 data Expected
   = ExpMsg String
   | ExpEndOfInput
-  | ExpSym Reserved
-  | ExpKw Keyword
+  | ExpTok Reserved
   | ExpKnown Known
   | ExpKnownSym Known
   | ExpPragma KwPragma
@@ -71,7 +72,6 @@ data Expected
   | ExpCantUseReserved String
   | ExpCantUseReservedName Ident
   | ExpNeedCap Ident
-  | ExpMustContinue (Maybe String)
 
 public export
 record PError where
@@ -82,8 +82,7 @@ record PError where
 renderExpected : Expected -> String
 renderExpected (ExpMsg s)                 = s
 renderExpected ExpEndOfInput              = "End of input"
-renderExpected (ExpSym r)                 = "Expected '" ++ reservedText r ++ "'"
-renderExpected (ExpKw k)                  = "Expected '" ++ keywordText k ++ "'"
+renderExpected (ExpTok r)                 = "Expected '" ++ reservedText r ++ "'"
 renderExpected (ExpKnown k)               = "Expected " ++ spelling k
 renderExpected (ExpKnownSym k)            = "Expected '" ++ spelling k ++ "'"
 renderExpected (ExpPragma k)              = "Expected pragma " ++ spelling k
@@ -108,8 +107,6 @@ renderExpected ExpUnexpectedEOF           = "Unexpected end of expression"
 renderExpected (ExpCantUseReserved s)     = "Can't use reserved symbol " ++ s
 renderExpected (ExpCantUseReservedName i) = "Can't use reserved name " ++ i.text
 renderExpected (ExpNeedCap i)             = "Expected a capitalised identifier, got: " ++ i.text
-renderExpected (ExpMustContinue Nothing)  = "Unexpected end of expression"
-renderExpected (ExpMustContinue (Just s)) = "Expected '" ++ s ++ "'"
 
 renderPError : PError -> ParsingError
 renderPError (MkPError e l) = Error (renderExpected e) l
@@ -192,11 +189,37 @@ tapeDotSep env idx = case choose (cast idx < env.dotSepCount) of
   Left lt => index1 env.dotSepPool (natToFinLt (cast idx) @{lt})
   Right _ => (emptyNS, known KType)
 
+||| The token that closes the bracket opened here.
 export %inline
-listHasCompBarIO : PRead -> Int -> IO Bool
-listHasCompBarIO env openPos = do
-  ax <- tapeAuxIO env.tape openPos
-  pure (ax /= 0)
+partnerIO : TokenTape -> Int -> IO Int
+partnerIO tape opener = cast <$> tapeAuxIO tape opener
+
+||| What `look` answers for the first token from `start` on that it answers for;
+||| the groups that `skips` names are passed over whole.
+export
+findFromIO : TokenTape -> (skips : TokTag -> Bool) -> (look : TokTag -> Int -> IO (Maybe Bool)) -> (start : Int) -> IO Bool
+findFromIO tape skips look start = go (cast (tape.count - start)) start
+  where
+    go : (left : Nat) -> Int -> IO Bool
+    go Z _ = pure False
+    go (S left) i = do
+      t <- tapeTagIO tape i
+      Nothing <- look t i | Just found => pure found
+      end <- if skips t then partnerIO tape i else pure i
+      go left (end + 1)
+
+||| Whether a wanted token stands in the group opened here, outside the groups in
+||| it that `skips` names.
+export
+groupHasIO : TokenTape -> (skips, wanted : TokTag -> Bool) -> (opener : Int) -> IO Bool
+groupHasIO tape skips wanted opener = do
+  end <- partnerIO tape opener
+  findFromIO tape skips
+    (\t, i => pure (if i == end then Just False else if wanted t then Just True else Nothing)) (opener + 1)
+
+export
+isGroupOpen : TokTag -> Bool
+isGroupOpen t = t >= tagOf SymDotParen && t <= tagOf SymQuoteBracket
 
 ||| The integer a `TOK_INT` writes. A radix other than ten has a prefix of two bytes.
 export
@@ -223,7 +246,7 @@ tapeBoundsIO t pos =
       pure (Just b)
     else pure Nothing
 
-%inline
+export %inline
 spanBoundsIO : PRead -> (startPos, endPos : Int) -> IO (Maybe Bounds)
 spanBoundsIO env sPos ePos =
   if sPos < ePos then do
@@ -256,7 +279,7 @@ export %inline
 pushPragma : PragmaUse -> PState rem -> PState rem
 pushPragma u = dsUpdateLog (\l => { prags $= (:< u) } l)
 
-%inline
+export %inline
 pushWarn : Maybe Bounds -> ParseWarning -> PState rem -> PState rem
 pushWarn mb w = dsUpdateLog (\l => { warns $= (:< (mb, w)) } l)
 
@@ -292,10 +315,6 @@ fatalAt Nothing  e env st = fatalExp e env st
 export %inline
 failMsg : {0 r, rem : Nat} -> String -> PRead -> PState r -> IO (PRes c rem a)
 failMsg s = errExp Recoverable (ExpMsg s)
-
-export %inline
-fatalMsg : {0 r, rem : Nat} -> String -> PRead -> PState r -> IO (PRes c rem a)
-fatalMsg s = errExp Fatal (ExpMsg s)
 
 export %inline
 fatalLocMsg : {0 r, rem : Nat} -> Maybe Bounds -> String -> PRead -> PState r -> IO (PRes c rem a)
@@ -366,62 +385,22 @@ tokenAs : a -> PRead -> PState rem -> IO (PRes True rem a)
 tokenAs v env st = mapRes (const v) (stepToken env st)
 
 export %inline
-stepTokenWithBounds : PRead -> PState rem -> IO (PRes True rem (WithBounds Int))
-stepTokenWithBounds env st =
-  andThen StepSame (stepToken env st) $ \lt, st1, pos => do
-    b <- tapeBoundsAtIO env.tape pos
-    pure (DOk lt st1 (Relevant pos b))
-
-export %inline
-expectSym : Reserved -> PRead -> PState rem -> IO (PRes True rem ())
-expectSym r env st = mapRes (const ()) (expectTag (reservedTokTag r) (ExpSym r) env st)
-
-export %inline
-expectKw : Keyword -> PRead -> PState rem -> IO (PRes True rem ())
-expectKw k env st = mapRes (const ()) (expectTag (keywordTokTag k) (ExpKw k) env st)
-
-export %inline
-withBounds0 : {0 c : Bool} -> PRead -> PState rem ->
-              (PState rem -> IO (PRes c rem a)) -> IO (PRes c rem (WithBounds a))
-withBounds0 env st f =
-  let sPos = dsPos st in
-  case !(f st) of
-    DOk sp st1 v => do
-      wb <- maybe (Irrelevant v) (Relevant v) <$> spanBoundsIO env sPos (dsPos st1)
-      pure (DOk sp st1 wb)
-    DErr st1 sev es => pure (DErr st1 sev es)
+expectTok : Reserved -> PRead -> PState rem -> IO (PRes True rem ())
+expectTok r env st = mapRes (const ()) (expectTag (tagOf r) (ExpTok r) env st)
 
 export %inline
 withBounds : PRead -> PState rem ->
              (PState rem -> IO (PRes True rem a)) -> IO (PRes True rem (WithBounds a))
-withBounds env st f = withBounds0 {c = True} env st f
+withBounds env st f =
+  let sPos = dsPos st in
+  andThen StepSame (f st) $ \step, st, v => do
+    mb <- spanBoundsIO env sPos (dsPos st)
+    pure (DOk step st (maybe (Irrelevant v) (Relevant v) mb))
 
 export %inline
 withFC : PRead -> PState rem ->
          (PState rem -> IO (PRes True rem a)) -> IO (PRes True rem (WithFC a))
 withFC env st f = located env st MkFCVal (f st)
-
-export %inline
-withWarn : ParseWarning -> PRead -> PState rem ->
-           (PState rem -> IO (PRes True rem a)) -> IO (PRes True rem a)
-withWarn warn env st f =
-  let sPos = dsPos st in
-  andThen StepSame (f st) $ \sp, st1, v => do
-    mb <- spanBoundsIO env sPos (dsPos st1)
-    pure (DOk sp (pushWarn mb warn st1) v)
-
-export %inline
-mustWorkBecause : Maybe Bounds -> String -> PRead ->
-                  PState rem -> (PState rem -> IO (PRes True rem a)) -> IO (PRes True rem a)
-mustWorkBecause loc msg env st f = altIO st f (fatalLocMsg loc msg env)
-
-export %inline
-mustFailBecause : String -> PRead -> PState rem ->
-                  (PState rem -> IO (PRes True rem a)) -> IO (PRes False rem ())
-mustFailBecause msg env st f =
-  alt0IO {c1 = False} {c2 = False} st
-    (\s => andThen StepSame (withBounds env s f) $ \_, s', wb => fatalLocMsg wb.bounds msg env s')
-    (\s => pure (DOk StepSame s ()))
 
 ------------------------------------------------------------------------------
 -- Idris 2 Layout Configuration over `Typecomb.Layout`
@@ -431,31 +410,31 @@ mustFailBecause msg env st f =
 isTerminatorTag : TokTag -> Bool
 isTerminatorTag t =
      t == TOK_END_INPUT
-  || t == TOK_SYM_COMMA
-  || t == TOK_SYM_BRACKET_CLOSE
-  || t == TOK_SYM_SEMICOLON
-  || t == TOK_SYM_BRACE_CLOSE
-  || t == TOK_SYM_PAREN_CLOSE
-  || t == TOK_SYM_BAR
-  || t == TOK_SYM_STAR_STAR
-  || t == TOK_KW_IN
-  || t == TOK_KW_THEN
-  || t == TOK_KW_ELSE
-  || t == TOK_KW_WHERE
+  || t == tagOf SymComma
+  || t == tagOf SymBracketClose
+  || t == tagOf SymSemicolon
+  || t == tagOf SymBraceClose
+  || t == tagOf SymParenClose
+  || t == tagOf SymBar
+  || t == tagOf SymStarStar
+  || t == tagOf KwIn
+  || t == tagOf KwThen
+  || t == tagOf KwElse
+  || t == tagOf KwWhere
   || t == TOK_INTERP_END
 
 mkIdrisLayoutCfg : TokenTape -> LayoutConfig PError
 mkIdrisLayoutCfg tape = MkLayoutConfig
-  { lBraceTag       = TOK_SYM_BRACE
-  , rBraceTag       = TOK_SYM_BRACE_CLOSE
-  , semiTag         = TOK_SYM_SEMICOLON
+  { lBraceTag       = tagOf SymBrace
+  , rBraceTag       = tagOf SymBraceClose
+  , semiTag         = tagOf SymSemicolon
   , isTermTag       = isTerminatorTag
   , errEof          = MkPError ExpEndOfInput Nothing
   , errExpectedEoi  = \pos => do loc <- tapeBoundsIO tape pos; pure (MkPError (ExpMsg "Expected end of input") loc)
   , errEndOfBlock   = \pos => do loc <- tapeBoundsIO tape pos; pure (MkPError (ExpMsg "End of block") loc)
   , errInvalidInd   = \pos => do loc <- tapeBoundsIO tape pos; pure (MkPError ExpInvalidIndent loc)
   , errNotEndBlock  = \pos => do loc <- tapeBoundsIO tape pos; pure (MkPError ExpNotEndOfBlock loc)
-  , errExpectRBrace = \pos => do loc <- tapeBoundsIO tape pos; pure (MkPError (ExpSym SymBraceClose) loc)
+  , errExpectRBrace = \pos => do loc <- tapeBoundsIO tape pos; pure (MkPError (ExpTok SymBraceClose) loc)
   , errNeedNonEmpty = \pos => do loc <- tapeBoundsIO tape pos; pure (MkPError (ExpMsg "Expected an indented non-empty block") loc)
   }
 
@@ -463,7 +442,7 @@ export %inline
 canContinue : Int -> PRead -> Int -> IO Bool
 canContinue indent env pos = do
   t <- tapeTagIO env.tape pos
-  if t == TOK_END_INPUT || t == TOK_KW_WHERE
+  if t == TOK_END_INPUT || t == tagOf KwWhere
     then pure False
     else do
       col <- tapeStartColIO env.tape pos
@@ -487,27 +466,17 @@ checkContinue indent env st = do
       loc <- tapeBoundsIO env.tape pos
       pure (DCErr st Recoverable (MkPError ExpUnexpectedEOF loc ::: []))
 
+||| The token here goes on with the block, or else `missing` was expected.
 export
-mustContinue : Int -> Maybe String -> PRead -> PState rem -> IO (PCheck rem)
-mustContinue indent mreq env st = do
+mustContinue : Int -> Expected -> PRead -> PState rem -> IO (PCheck rem)
+mustContinue indent missing env st = do
   let pos = dsPos st
-  t <- tapeTagIO env.tape pos
-  if t == TOK_END_INPUT
-    then do
-      loc <- tapeBoundsIO env.tape pos
-      pure (DCErr st Fatal (MkPError (ExpMustContinue mreq) loc ::: []))
-    else if t == TOK_KW_WHERE
-      then do
-        -- Match exact error location on token after `where`!
-        loc <- tapeBoundsIO env.tape (pos + 1)
-        pure (DCErr st Fatal (MkPError (ExpMustContinue mreq) loc ::: []))
-      else do
-        col <- tapeStartColIO env.tape pos
-        if col <= indent
-          then do
-            loc <- tapeBoundsIO env.tape pos
-            pure (DCErr st Fatal (MkPError (ExpMustContinue mreq) loc ::: []))
-          else pure (DCOk st)
+  ok <- canContinue indent env pos
+  if ok then pure (DCOk st) else do
+    t <- tapeTagIO env.tape pos
+    -- A `where` ends the rule: the place is the token after it.
+    loc <- tapeBoundsIO env.tape (if t == tagOf KwWhere then pos + 1 else pos)
+    pure (DCErr st Fatal (MkPError missing loc ::: []))
 
 export %inline
 checkAtEnd : Int -> PRead -> PState rem -> IO (PCheck rem)
@@ -516,48 +485,6 @@ checkAtEnd indent env st = checkAtEndIO env.layoutCfg indent env.tape st
 export %inline
 checkAtEndIndent : Int -> PRead -> PState rem -> IO (PCheck rem)
 checkAtEndIndent indent env st = checkAtEndIndentIO env.layoutCfg indent env.tape st
-
-export %inline
-parseBlock : {0 bound, rem : Nat} -> PRead ->
-             (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) ->
-             PState rem ->
-             ({0 r : Nat} -> IndentInfo -> (0 leStep : LTE r rem) -> PState r -> IO (PRes True r a)) ->
-             IO (PRes False rem (List a))
-parseBlock env acc le st item = parseBlockIO env.layoutCfg env.tape acc le st item
-
-export %inline
-parseBlockAfter : {0 bound, rem : Nat} -> Int -> PRead ->
-                  (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) ->
-                  PState rem ->
-                  ({0 r : Nat} -> IndentInfo -> (0 leStep : LTE r rem) -> PState r -> IO (PRes True r a)) ->
-                  IO (PRes False rem (List a))
-parseBlockAfter mincol env acc le st item = parseBlockAfterIO env.layoutCfg mincol env.tape acc le st item
-
-export %inline
-parseNonEmptyBlock : {0 bound, rem : Nat} -> PRead ->
-                     (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) ->
-                     PState rem ->
-                     ({0 r : Nat} -> IndentInfo -> (0 leStep : LTE r rem) -> PState r -> IO (PRes True r a)) ->
-                     IO (PRes True rem (List1 a))
-parseNonEmptyBlock env acc le st item = parseNonEmptyBlockIO env.layoutCfg env.tape acc le st item
-
-export %inline
-parseNonEmptyBlockAfter : {0 bound, rem : Nat} -> Int -> PRead ->
-                          (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) ->
-                          PState rem ->
-                          ({0 r : Nat} -> IndentInfo -> (0 leStep : LTE r rem) -> PState r -> IO (PRes True r a)) ->
-                          IO (PRes True rem (List1 a))
-parseNonEmptyBlockAfter mincol env acc le st item = parseNonEmptyBlockAfterIO env.layoutCfg mincol env.tape acc le st item
-
-export %inline
-parseBlockWithOptHeaderAfter :
-    {0 bound, rem : Nat} -> Int -> PRead ->
-    (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) ->
-    PState rem ->
-    ({0 r : Nat} -> IndentInfo -> (0 leStep : LTE r rem) -> PState r -> IO (PRes True r hd)) ->
-    ({0 r : Nat} -> IndentInfo -> (0 leStep : LTE r rem) -> PState r -> IO (PRes True r a)) ->
-    IO (PRes False rem (Maybe hd, List a))
-parseBlockWithOptHeaderAfter mincol env acc le st hd item = parseBlockWithOptHeaderAfterIO env.layoutCfg mincol env.tape acc le st hd item
 
 ------------------------------------------------------------------------------
 -- Error Conversion Helpers
@@ -586,6 +513,135 @@ fromParsingErrors origin = ParseFail . map fromError
                      else MkFC origin start end
           in (fc, msg ++ ".")
 
+------------------------------------------------------------------------------
+-- String & Character Escapes, over UTF-8 Bytes
+------------------------------------------------------------------------------
+
+||| Safe byte read at offset `p` in `Vector n Bits8`, returning `0` at/past EOF.
+%inline
+peekByte : {n : Nat} -> Vector n Bits8 -> (p : Nat) -> Bits8
+peekByte {n} src p = case choose (p < n) of
+  Left below => index1 src (natToFinLt p @{below})
+  Right _    => 0
+
+||| True iff bytes at `p` start with `k` copies of byte `ch`.
+matchRepeat : {n : Nat} -> Vector n Bits8 -> (p : Nat) -> Bits8 -> (k : Nat) -> Bool
+matchRepeat _ _ _ Z = True
+matchRepeat {n} src p ch (S k) =
+  p < n && peekByte src p == ch && matchRepeat src (S p) ch k
+
+||| Bytes being written, whatever their number.
+data ByteBuf : Type where
+  MkBB : {0 k : Nat} -> (1 vec : Vec k Bits8) -> ByteBuf
+
+pushB : Bits8 -> (1 _ : ByteBuf) -> ByteBuf
+pushB b (MkBB v) = MkBB (push v b)
+
+freezeBB : (1 _ : ByteBuf) -> !* String
+freezeBB (MkBB v) =
+  case Linear.Vec.size v of
+    Val _ # v' => case Linear.Vec.freeze v' of
+      MkBang arr => MkBang (bytesToString arr)
+
+||| Encode a code point `Int` with the exact same validity rule as `cast {from=Int} {to=Char}`
+||| (surrogates and out-of-range values map to `'\0'`).
+pushCodePoint : Int -> (1 _ : ByteBuf) -> ByteBuf
+pushCodePoint cp bb =
+  if cp < 0 || (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF then
+    pushB 0 bb
+  else if cp <= 0x7F then
+    pushB (cast cp) bb
+  else if cp <= 0x7FF then
+    let b0 : Bits8 = 0xC0 .|. cast (shiftR cp 6)
+        b1 : Bits8 = 0x80 .|. cast (cp .&. 0x3F)
+    in pushB b1 (pushB b0 bb)
+  else if cp <= 0xFFFF then
+    let b0 : Bits8 = 0xE0 .|. cast (shiftR cp 12)
+        b1 : Bits8 = 0x80 .|. cast ((shiftR cp 6) .&. 0x3F)
+        b2 : Bits8 = 0x80 .|. cast (cp .&. 0x3F)
+    in pushB b2 (pushB b1 (pushB b0 bb))
+  else
+    let b0 : Bits8 = 0xF0 .|. cast (shiftR cp 18)
+        b1 : Bits8 = 0x80 .|. cast ((shiftR cp 12) .&. 0x3F)
+        b2 : Bits8 = 0x80 .|. cast ((shiftR cp 6) .&. 0x3F)
+        b3 : Bits8 = 0x80 .|. cast (cp .&. 0x3F)
+    in pushB b3 (pushB b2 (pushB b1 (pushB b0 bb)))
+
+||| True iff `src` contains any `'\\'` (0x5C) byte.
+hasBackslash : {n : Nat} -> Vector n Bits8 -> (p, rem : Nat) -> Bool
+hasBackslash _ _ Z = False
+hasBackslash src p (S r) = peekByte src p == 92 || hasBackslash src (S p) r
+
+scanRadix : {n : Nat} -> Int -> (Bits8 -> Bool) -> Vector n Bits8 -> (p, rem : Nat) -> Int -> (Nat, Int)
+scanRadix _ _ _ p Z acc = (p, acc)
+scanRadix base ok src p (S r) acc =
+  let b = peekByte src p in
+  if ok b then scanRadix base ok src (S p) r (acc * base + cast (hexVal b)) else (p, acc)
+
+||| Total escape decoder returning the decoded `String` directly (no dead `Nothing`).
+export
+unescapeString : Nat -> String -> String
+unescapeString hashtag x =
+  let MkSourceBytes n src _ = utf8Bytes x in
+  if not (hasBackslash src 0 n)
+    then x
+    else
+      let MkBang out =
+            withCapacity n (the Bits8 0) (\v =>
+              loop src 0 n (MkBB v) (wellFounded n))
+      in out
+  where
+    loop : {n : Nat} -> Vector n Bits8 -> (p, rem : Nat) -> (1 _ : ByteBuf) ->
+           (0 _ : Accessible LT rem) -> !* String
+    loop _ _ Z bb _ = freezeBB bb
+    loop {n} src p (S r) bb (Access rec) =
+      let jumpTo : (nxt : Nat) -> (1 _ : ByteBuf) -> !* String
+          jumpTo nxt bb' =
+            let delta = minus nxt (S p)
+            in loop src nxt (minus r delta) bb'
+                 (rec (minus r delta) (LTESucc (minusLTE delta r)))
+          b = peekByte src p
+      in if b /= 92 then
+           loop src (S p) r (pushB b bb) (rec r reflexive)
+         else if not (matchRepeat src (S p) 35 hashtag) then
+           loop src (S p) r (pushB 92 bb) (rec r reflexive)
+         else
+           let body = p + S hashtag in
+           if body >= n then freezeBB bb
+           else
+             let b1 = peekByte src body in
+             case b1 of
+               92  => jumpTo (S body) (pushB 92 bb) -- '\\'
+               10  => jumpTo (S body) bb            -- '\n'
+               38  => jumpTo (S body) bb            -- '&'
+               97  => jumpTo (S body) (pushB 7 bb)  -- 'a'
+               98  => jumpTo (S body) (pushB 8 bb)  -- 'b'
+               102 => jumpTo (S body) (pushB 12 bb) -- 'f'
+               110 => jumpTo (S body) (pushB 10 bb) -- 'n'
+               114 => jumpTo (S body) (pushB 13 bb) -- 'r'
+               116 => jumpTo (S body) (pushB 9 bb)  -- 't'
+               118 => jumpTo (S body) (pushB 11 bb) -- 'v'
+               39  => jumpTo (S body) (pushB 39 bb) -- '\''
+               34  => jumpTo (S body) (pushB 34 bb) -- '"'
+               120 => -- 'x'
+                 let (endH, val) = scanRadix 16 isAsciiHex src (S body) (minus n (S body)) 0 in
+                 if endH == S body
+                   then jumpTo (S body) bb
+                   else jumpTo endH (pushCodePoint val bb)
+               111 => -- 'o'
+                 let (endO, val) = scanRadix 8 isAsciiOct src (S body) (minus n (S body)) 0 in
+                 if endO == S body
+                   then jumpTo (S body) bb
+                   else jumpTo endO (pushCodePoint val bb)
+               _ =>
+                 if isAsciiDigit b1 then
+                   let (endD, val) = scanRadix 10 isAsciiDigit src body (minus n body) 0 in
+                   jumpTo endD (pushCodePoint val bb)
+                 else
+                   case controlEscape b1 (peekByte src (S body)) (peekByte src (body + 2)) of
+                     Just (len, c) => jumpTo (body + len) (pushB c bb)
+                     Nothing       => jumpTo body bb
+
 export
 getCharLit : String -> Maybe Char
 getCharLit str
@@ -597,8 +653,6 @@ getCharLit str
 -- Fast 1-Byte Scan for Refused Pragmas & Zero-Copy Interning (`internTapeIO`)
 ------------------------------------------------------------------------------
 
-data CompFrame = ListOpen Int | OtherOpen
-
 record InternAcc where
   constructor MkInternAcc
   iIdx    : Int
@@ -608,7 +662,7 @@ record InternAcc where
   idList  : SnocList Ident
   dsCount : Int
   dsList  : SnocList (Namespace, Ident)
-  compStk : List CompFrame
+  openers : List Int
 
 internSegIO : SourceBuf -> (off, len : Int) -> Idents -> Bool -> IO (Ident, Idents, Bool)
 internSegIO src off len tbl dirty = do
@@ -635,9 +689,10 @@ internDotSepIO src off len tbl0 dirty0 = go [<] off off (cast (if len > 0 then l
         else go segs segStart (cur + 1) r tbl dirty
 
 -- Single fused pass over freshly-lexed `TokenTape`: checks refused pragmas,
--- interns identifiers/dot-seps into `tape.aux`, and marks each `[`/`[>` opener
--- whose top-level body contains `|` in its unused `tape.aux` slot (zero extra
--- token passes, zero allocation outside `[`/`[>`). The session's table grows in
+-- interns identifiers/dot-seps into `tape.aux`, and writes the index of the token
+-- that closes a bracket into the unused `tape.aux` slot of the one that opens it:
+-- the lexer has refused a bracket that nothing closes, and gives no closing token
+-- where another bracket is open. The session's table grows in
 -- place, so a refusal gives back what was interned before it: those ids are taken.
 internTapeIO : OriginDesc -> TokenTape -> Idents -> IO (InternAcc, Either Error PRead)
 internTapeIO origin tape tbl0 = do
@@ -652,7 +707,7 @@ internTapeIO origin tape tbl0 = do
     go : Nat -> InternAcc -> IO (InternAcc, Maybe Error)
     go Z acc = pure (acc, Nothing)
     go (S k) acc@(MkInternAcc i tbl dirty idCnt idLs dsCnt dsLs stk) = do
-        let next : List CompFrame -> IO (InternAcc, Maybe Error)
+        let next : List Int -> IO (InternAcc, Maybe Error)
             next s = go k (MkInternAcc (i + 1) tbl dirty idCnt idLs dsCnt dsLs s)
         tag <- tapeTagIO tape i
         if tag == TOK_IDENT || tag == TOK_HOLE || tag == TOK_DOT_IDENT || tag == TOK_SYMBOL
@@ -679,27 +734,14 @@ internTapeIO origin tape tbl0 = do
                     pure (acc, Just (Unsupported (MkFC origin (startBounds b) (endBounds b)) (RefusedPragma kw why)))
                   Nothing => next stk
                 Nothing => next stk
-          else if tag == TOK_SYM_BRACKET || tag == TOK_SYM_LIST_BRACKET
-            then do
-              setBits32 tape.aux (prim__shl_Int i 2) 0
-              next (ListOpen i :: stk)
-          else case stk of
-            [] => next []
-            (top :: rest) =>
-              if tag == TOK_SYM_BAR then
-                case top of
-                  ListOpen openPos => do
-                    setBits32 tape.aux (prim__shl_Int openPos 2) 1
-                    next (OtherOpen :: rest)
-                  OtherOpen => next stk
-                else if tag == TOK_SYM_BRACKET_CLOSE || tag == TOK_SYM_PAREN_CLOSE || tag == TOK_SYM_BRACE_CLOSE then
-                  next rest
-                else if tag >= TOK_SYM_DOT_PAREN && tag <= TOK_SYM_QUOTE_BRACKET
-                     && tag /= TOK_SYM_DOT_IDIOM && tag /= TOK_SYM_IDIOM then
-                  next (OtherOpen :: stk)
-                else if tag == TOK_END_INPUT then
-                  next []
-                else next stk
+          else if isGroupOpen tag || tag == TOK_INTERP_BEGIN then next (i :: stk)
+          else if (tag >= tagOf SymParenClose && tag <= tagOf SymBracketClose) || tag == TOK_INTERP_END
+            then case stk of
+              []             => next []
+              opener :: rest => do
+                setBits32 tape.aux (prim__shl_Int opener 2) (cast i)
+                next rest
+          else next stk
 
 ------------------------------------------------------------------------------
 -- Post-Parse Live Pragmas & `SourceSpelling` (Excludes Recorded `PFail` Spans)

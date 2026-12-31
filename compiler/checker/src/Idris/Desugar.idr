@@ -18,7 +18,7 @@ import Idris.Elab.Interface
 
 import Idris.Desugar.Mutual
 
-import Parser.Support.Escaping
+import Parser.Source
 
 import TTImp.BindImplicits
 import TTImp.ProcessDecls
@@ -714,17 +714,13 @@ mutual
 
       trimLeft : Nat -> List PStr -> Core (List PStr)
       trimLeft indent [] = pure []
-      trimLeft indent [StrLiteral fc str]
-          = let (trimed, rest) = splitAt indent (fastUnpack str) in
-            if any (not . isSpace) trimed
-              then throw $ BadMultiline fc "Line is less indented than the closing delimiter"
-              else let str = if null rest then "\n" else fastPack rest in
-                   pure [StrLiteral fc str]
       trimLeft indent (StrLiteral fc str :: xs)
-          = let (trimed, rest) = splitAt indent (fastUnpack str) in
-            if any (not . isSpace) trimed || length trimed < indent
+          = let (trimmed, rest) = splitAt indent (fastUnpack str)
+                -- A line that is all blanks may be shorter than the indentation.
+                short = length trimmed < indent && not (null xs) in
+            if any (not . isSpace) trimmed || short
               then throw $ BadMultiline fc "Line is less indented than the closing delimiter"
-             else pure $ (StrLiteral fc (fastPack rest))::xs
+              else pure $ StrLiteral fc (if null xs && null rest then "\n" else fastPack rest) :: xs
       trimLeft indent xs = throw $ BadMultiline fc "Line is less indented than the closing delimiter"
 
       mapLast : (a -> a) -> List a -> List a

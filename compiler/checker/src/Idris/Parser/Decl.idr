@@ -1,7 +1,8 @@
 -- SPDX-License-Identifier: BSD-3-Clause
 -- Copyright (c) 2020 Edwin Brady
 -- Copyright (c) 2026 Bjorn Pagen
-||| Non-recursive top-level declaration and clause parsers for Idris 2.
+||| Top-level declaration and clause parsers for Idris 2, the one recursive
+||| function that ties the grammar's rules together, and the entry points.
 module Idris.Parser.Decl
 
 import Idris.Parser.Common
@@ -26,38 +27,37 @@ someDecls col = gMap (\ds => collectDefs (forget ds)) (gNonEmptyBlockAfter col g
 
 parseWhereBlock : Int -> LeRule True (List PDecl)
 parseWhereBlock col = P.do
-  gKw KwWhere
+  gTok KwWhere
   declBlock col
 
 parseBasicMultiBinder : IndentInfo -> LeRule True BasicMultiBinder
 parseBasicMultiBinder indents = P.do
-  rig <- gLift parseMultiplicity
+  rig <- parseMultiplicity
   nms <- gSepBy1 SymComma (gWithFC (gLift parseUserName))
-  gSym SymColon
+  gTok SymColon
   ty <- gLe (parseTypeExpr pdef indents)
   P.pure (MkBasicMultiBinder rig nms ty)
 
 parseTyDecls : AnyRule True Name -> String -> IndentInfo -> LeRule True PTypeDecl
-parseTyDecls declName predoc indents = P.do
-  start <- gPos
+parseTyDecls declName predoc indents = gLocated MkFCVal $ P.do
   docns <- gSepBy1 SymComma $ P.do
-    d <- gAcc parseOptDocumentation
+    d <- parseOptDocumentation
     nm <- gWithFC declName
     P.pure (d, nm)
-  b <- gWithBounds (gSym SymColon)
+  b <- gWithBounds (gTok SymColon)
   ty <- gMustWorkBecause b.bounds "Expected a type declaration" (gLe (parseTypeExpr pdef indents))
   gCheck (checkAtEnd indents)
-  fc <- gSpanFC start
-  P.pure (MkFCVal fc (MkPTy docns predoc ty))
+  P.pure (MkPTy docns predoc ty)
 
 parseWithProblem : IndentInfo -> LeRule True PWithProblem
 parseWithProblem indents = P.do
-  rig <- gLift parseMultiplicity
-  start <- gMustWork (gWithBounds (gSym SymParen))
+  rig <- parseMultiplicity
+  start <- gPos
+  gMustWork (gTok SymParen)
   wval <- parseBracketedExpr start indents
   prf <- gOptMaybe $ P.do
-    gKw KwProof
-    prig <- gLift parseMultiplicity
+    gTok KwProof
+    prig <- parseMultiplicity
     pnm <- gLift parseUserName
     P.pure (prig, pnm)
   P.pure (MkPWithProblem rig wval prf)
@@ -67,7 +67,7 @@ parseRHS : (withArgs : Nat) -> (start : Int) -> IndentInfo ->
 parseRHS withArgs start indents lhs = P.do
   t <- gPeekTag
   col <- gStartCol start
-  if t == TOK_SYM_EQUALS then
+  if t == tagOf SymEquals then
     gMustWork $ P.do
       gStep
       gCheck (checkContinue indents)
@@ -82,19 +82,19 @@ parseRHS withArgs start indents lhs = P.do
           DCOk st' => Prelude.pure (DCOk st'))
       fc <- gSpanFC start
       P.pure (MkPatClause fc (applyWithArgs lhs) rhs ws)
-    else if t == TOK_KW_WITH then P.do
+    else if t == tagOf KwWith then P.do
       gStep
-      flags <- gAcc parseWithFlags
+      flags <- gMany (gMap (const Syntactic) (gPragma KwSyntactic))
       wps <- gSepBy1 SymBar (gLe (parseWithProblem indents))
       ws <- gMustWork (gNonEmptyBlockAfter col (\ind => gClause (S (length wps.tail) + withArgs) (Just lhs) ind))
       fc <- gSpanFC start
       P.pure (MkWithClause fc (applyWithArgs lhs) wps flags (forget ws))
-    else if t == TOK_KW_IMPOSSIBLE then P.do
+    else if t == tagOf KwImpossible then P.do
       gStep
       gCheck (checkAtEnd indents)
       fc <- gSpanFC start
       P.pure (MkImpossible fc (applyWithArgs lhs))
-    else gFailExp (ExpSym SymEquals)
+    else gFailExp (ExpTok SymEquals)
 
 export
 parseClause : (withArgs : Nat) -> IMaybe (isSucc withArgs) (PTerm, List (FC, PTerm)) ->
@@ -103,7 +103,7 @@ parseClause withArgs mlhs indents = P.do
   start <- gPos
   lhsws <- gMap (ownLHS mlhs) (gLe (parseOpExpr plhs indents))
   extra <- gMany $ P.do
-    gSym SymBar
+    gTok SymBar
     tm <- gWithFC (gLe (parseExpr plhs indents))
     P.pure (tm.fc, tm.val)
   let lhs = mapSnd (++ extra) lhsws
@@ -121,36 +121,32 @@ parseClause withArgs mlhs indents = P.do
 -- --------------------------------------------------------------------------
 
 parseSimpleCon : PTerm -> IndentInfo -> LeRule True PTypeDecl
-parseSimpleCon ret indents = P.do
-  start <- gPos
-  cdoc <- gAcc parseOptDocumentation
+parseSimpleCon ret indents = gLocated MkFCVal $ P.do
+  cdoc <- parseOptDocumentation
   cname <- gWithFC (gLift parseDataConName)
   params <- gMany (gWithFC (gLe (parseArgExpr plhs indents)))
   case mkDataConType ret params of
     Nothing => gFatal "Named arguments not allowed in ADT constructors"
     Just conType => P.do
       gCheck (checkAtEnd indents)
-      fc <- gSpanFC start
-      P.pure (MkFCVal fc (MkPTy (singleton ("", cname)) cdoc conType))
+      P.pure (MkPTy (singleton ("", cname)) cdoc conType)
 
 parseDataDeclBody : IndentInfo -> LeRule True PDataDecl
 parseDataDeclBody indents = P.do
   start <- gPos
-  gKw KwData
+  gTok KwData
   nm <- gMustWork (gWithFC (gLift parseDataTypeName))
   gAlt0 (parseSimpleData start nm) (parseGadtData start nm.val)
   where
     parseSimpleData : Int -> WithFC Name -> LtRule True PDataDecl
     parseSimpleData start tyName = P.do
-      params <- gMany (gWithBounds (gLift parseName))
-      gSym SymEquals
+      params <- gMany (gWithFC (gLift parseName))
+      gTok SymEquals
       tyfc <- gSpanFC start
-      orig <- gOrigin
-      let args = map (\x => PRef (boundToFC orig x) x.val) params
-          conRetTy = papply tyfc (PRef tyName.fc tyName.val) args
+      let conRetTy = papply tyfc (PRef tyName.fc tyName.val) (map (\x => PRef x.fc x.val) params)
       cons <- gMustWork (gSepBy1 SymBar (gLe (parseSimpleCon conRetTy indents)))
       fc <- gSpanFC start
-      P.pure (MkPData fc tyName.val (Just (mkTyConType orig tyfc params)) [] (forget cons))
+      P.pure (MkPData fc tyName.val (Just (mkTyConType tyfc params)) [] (forget cons))
 
     parseDataBody : (start, headEnd : Int) -> Name -> Maybe PTerm -> LtRule False PDataDecl
     parseDataBody start headEnd tyname mty =
@@ -162,8 +158,8 @@ parseDataDeclBody indents = P.do
             fc <- gPeek (\env, _ => spanFCIO env start headEnd)
             P.pure (MkPLater fc tyname ty))
         (P.do
-          gMustWork (gKw KwWhere)
-          opts <- gAcc parseDataOpts
+          gMustWork (gTok KwWhere)
+          opts <- parseDataOpts
           mincol <- gStartCol start
           cs <- gBlockAfter mincol (\ind => gLe (parseTyDecls (gMustWork (gLift parseDataConName)) "" ind))
           fc <- gSpanFC start
@@ -173,111 +169,90 @@ parseDataDeclBody indents = P.do
     parseGadtData start tyName = P.do
       headEnd <- gPos
       mty <- gOptMaybe $ P.do
-        gSym SymColon
+        gTok SymColon
         gCommit
         gLe (parseTypeExpr pdef indents)
       parseDataBody start headEnd tyName mty
 
-nameDirective : KwPragma -> Maybe (Name -> Directive)
-nameDirective KwIntegerLit     = Just PrimInteger
-nameDirective KwStringLit      = Just PrimString
-nameDirective KwCharLit        = Just PrimChar
-nameDirective KwDoubleLit      = Just PrimDouble
-nameDirective KwTTImpLit       = Just PrimTTImp
-nameDirective KwNameLit        = Just PrimName
-nameDirective KwDeclsLit       = Just PrimDecls
-nameDirective KwAllowOverloads = Just Overloadable
-nameDirective KwUnhide         = Just Unhide
-nameDirective _                = Nothing
-
-boolDirective : KwPragma -> Maybe (Bool -> Directive)
-boolDirective KwAutoLazy                = Just LazyOn
-boolDirective KwUnboundImplicits        = Just UnboundImplicits
-boolDirective KwPrefixRecordProjections = Just PrefixRecordProjections
-boolDirective _                         = Nothing
-
 parseDirective : IndentInfo -> LeRule True Directive
 parseDirective indents = P.do
-  mk <- gPragmaHere
-  case mk of
-    Just KwHide => dir1 KwHide (gAlt (gLift parseFixityNS) (gMap HideName (gLift parseName))) Hide
-    Just KwLogging => dir1 KwLogging (gLift parseLogLevel) Logging
-    Just KwNfMetavarThreshold => dir1 KwNfMetavarThreshold (gLift parseIntLit) (\n => NFMetavarThreshold (fromInteger n))
-    Just KwLanguage => dir1 KwLanguage (gMustWork (gLift parseExtension)) Extension
-    Just KwDefault => dir1 KwDefault (gLift parseTotalityOpt) DefaultTotality
-    Just KwPair => P.do
-      gPragma KwPair
+    mk <- gPeek pragmaHere
+    let Just kw = mk
+      | Nothing => gFailExp (ExpPragma KwHide)
+    let Just rule = arguments kw
+      | Nothing => gFailExp (ExpPragma KwHide)
+    gPragma kw
+    d <- rule
+    gCheck (checkAtEnd indents)
+    P.pure d
+  where
+    ||| What follows the pragma of a directive.
+    arguments : {0 bound : Nat} -> KwPragma -> Maybe (GRule bound True True Directive)
+    arguments KwHide = Just (gMap Hide (gAlt (gLift parseFixityNS) (gMap HideName (gLift parseName))))
+    arguments KwUnhide = Just (gMap Unhide (gLift parseName))
+    arguments KwLogging = Just (gMap Logging parseLogLevel)
+    arguments KwNfMetavarThreshold = Just (gMap (NFMetavarThreshold . fromInteger) (gLift parseIntLit))
+    arguments KwLanguage = Just (gMap Extension (gMustWork parseExtension))
+    arguments KwDefault = Just (gMap DefaultTotality parseTotalityOpt)
+    arguments KwAllowOverloads = Just (gMap Overloadable (gLift parseName))
+    arguments KwPair = Just $ P.do
       ty <- gLift parseName
       f <- gLift parseName
-      sc <- gLift parseName
-      gCheck (checkAtEnd indents)
-      P.pure (PairNames ty f sc)
-    Just KwRewrite => P.do
-      gPragma KwRewrite
+      gMap (PairNames ty f) (gLift parseName)
+    arguments KwRewrite = Just $ P.do
       eq <- gLift parseName
-      rw <- gLift parseName
-      gCheck (checkAtEnd indents)
-      P.pure (RewriteName eq rw)
-    Just KwName => P.do
-      gPragma KwName
+      gMap (RewriteName eq) (gLift parseName)
+    arguments KwName = Just $ P.do
       nm <- gLift parseName
-      ns <- gSepBy1 SymComma (gLift parseUserName)
-      gCheck (checkAtEnd indents)
-      P.pure (Names nm (forget (map nameRoot ns)))
-    Just kw => case nameDirective kw of
-      Just f => dir1 kw (gLift parseName) f
-      Nothing => case boolDirective kw of
-        Just f => dir1 kw (gLift parseOnOff) f
-        Nothing => gFailExp (ExpPragma KwHide)
-    Nothing => gFailExp (ExpPragma KwHide)
-  where
-    dir1 : KwPragma -> AnyRule True a -> (a -> Directive) -> AnyRule True Directive
-    dir1 kw p mk = P.do
-      gPragma kw
-      v <- p
-      gCheck (checkAtEnd indents)
-      P.pure (mk v)
+      gMap (Names nm . forget . map nameRoot) (gSepBy1 SymComma (gLift parseUserName))
+    arguments KwIntegerLit = Just (gMap PrimInteger (gLift parseName))
+    arguments KwStringLit = Just (gMap PrimString (gLift parseName))
+    arguments KwCharLit = Just (gMap PrimChar (gLift parseName))
+    arguments KwDoubleLit = Just (gMap PrimDouble (gLift parseName))
+    arguments KwTTImpLit = Just (gMap PrimTTImp (gLift parseName))
+    arguments KwNameLit = Just (gMap PrimName (gLift parseName))
+    arguments KwDeclsLit = Just (gMap PrimDecls (gLift parseName))
+    arguments KwAutoLazy = Just (gMap LazyOn parseOnOff)
+    arguments KwUnboundImplicits = Just (gMap UnboundImplicits parseOnOff)
+    arguments KwPrefixRecordProjections = Just (gMap PrefixRecordProjections parseOnOff)
+    arguments _ = Nothing
 
 parseConstraints : IndentInfo -> LeRule False (List (Maybe Name, PTerm))
 parseConstraints indents =
   gMany $ gAlt
     (P.do
       tm <- gLe (parseAppExpr pdef indents)
-      gSym SymFatArrow
+      gTok SymFatArrow
       P.pure (Nothing, tm))
     (P.do
       res <- gParens $ P.do
         nm <- gLift parseName
-        gSym SymColon
+        gTok SymColon
         ty <- gLe (parseTypeExpr pdef indents)
         P.pure (Just nm, ty)
-      gSym SymFatArrow
+      gTok SymFatArrow
       P.pure res)
 
 parseImplBinds : IndentInfo -> (namedImpl : Bool) -> LeRule False (List (WithFCRigName (PiBindData PTerm)))
 parseImplBinds indents namedImpl = gMap concat (gMany parseBinds)
   where
-    isDefImp : PiInfo a -> Bool
-    isDefImp (DefImplicit _) = True
-    isDefImp _               = False
-
     parseBinds : LeRule True (List (WithFCRigName (PiBindData PTerm)))
     parseBinds = P.do
-      gSym SymBrace
-      piInfo <- gWithBounds0 (gOpt Implicit (parseDefImplicitField indents))
-      if not namedImpl && isDefImp piInfo.val then
-        gFatalLoc piInfo.bounds "Default implicits are allowed only for named implementations"
+      gTok SymBrace
+      def <- gOptMaybe (gWithBounds (parseDefImplicitField indents))
+      if not namedImpl && isJust def then
+        gFatalLoc (def >>= (.bounds)) "Default implicits are allowed only for named implementations"
        else P.do
-        (rig, nms, ty) <- parsePiBindListName indents
+        MkBasicMultiBinder rig nms ty <- parsePiBindListName indents
         gCommitSym SymBraceClose
         gCommitSym SymArrow
-        P.pure (map (\nm => MkWithFCRigName (virtualiseFC nm.fc) rig nm (MkPiBindData piInfo.val ty)) (forget nms))
+        P.pure (map (\nm => MkWithFCRigName (virtualiseFC nm.fc) rig nm (MkPiBindData (maybe Implicit val def) ty)) (forget nms))
 
 parseFieldDecl : IndentInfo -> LeRule True PField
 parseFieldDecl indents = P.do
-  doc <- gAcc parseOptDocumentation
+  doc <- parseOptDocumentation
   t <- gPeekTag
-  fs <- if t == TOK_SYM_BRACE then bracedWithInfo True indents (\pi => gLe (parseFieldBody doc pi))
+  fs <- if t == tagOf SymBrace then bracedWithInfo True indents (\pi => gLe (parseFieldBody doc pi))
           else parseFieldBody doc Explicit
   gCheck (checkAtEnd indents)
   P.pure fs
@@ -285,50 +260,41 @@ parseFieldDecl indents = P.do
     parseFieldName : AnyRule True Name
     parseFieldName = P.do
       t <- gPeekTag
-      if t == TOK_SYM_UNDERSCORE then P.do
-          b <- gPeekBounds
-          gFatalLoc b "Fields have to be named"
-        else gLift parseName
+      if t == tagOf SymUnderscore then gFatal "Fields have to be named" else gLift parseName
 
     parseFieldBody : String -> PiInfo PTerm -> LeRule True PField
-    parseFieldBody doc pi = P.do
-      start <- gPos
-      rig <- gLift parseMultiplicity
+    parseFieldBody doc pi = gSpanned $ P.do
+      rig <- parseMultiplicity
       nms <- gSepBy1 SymComma (gWithFC parseFieldName)
-      gSym SymColon
+      gTok SymColon
       ty <- gLe (parseTypeExpr pdef indents)
-      fc <- gSpanFC start
-      P.pure (MkWithFCDocRigNames fc doc rig (forget nms) (MkPiBindData pi ty))
+      P.pure (\fc => MkWithFCDocRigNames fc doc rig (forget nms) (MkPiBindData pi ty))
 
 parseTypedArg : IndentInfo -> LeRule True PBinder
 parseTypedArg indents = P.do
   t <- gPeekTag
-  if t == TOK_SYM_PAREN then gMap (binder Explicit) (gParens (parsePiBindListName indents))
-    else if t == TOK_SYM_BRACE then bracedWithInfo True indents (\info => gMap (binder info) (parsePiBindListName indents))
-    else gFailExp (ExpSym SymParen)
-  where
-    binder : PiInfo PTerm -> (RigCount, List1 (WithFC Name), PTerm) -> PBinder
-    binder info (rig, nms, ty) = MkPBinder info (MkBasicMultiBinder rig nms ty)
+  if t == tagOf SymParen then gMap (MkPBinder Explicit) (gParens (parsePiBindListName indents))
+    else if t == tagOf SymBrace then bracedWithInfo True indents (\info => gMap (MkPBinder info) (parsePiBindListName indents))
+    else gFailExp (ExpTok SymParen)
 
 parseRecordParam : IndentInfo -> LeRule True PBinder
 parseRecordParam indents = P.do
   t <- gPeekTag
-  if t == TOK_SYM_PAREN || t == TOK_SYM_BRACE then parseTypedArg indents
+  if t == tagOf SymParen || t == tagOf SymBrace then parseTypedArg indents
     else gMap (\nm => MkFullBinder Explicit top nm (PInfer nm.fc)) (gWithFC (gLift parseUserName))
 
 parseIfaceDeclBody : String -> WithDefault Visibility Private -> IndentInfo -> LeRule True PDeclNoFC
 parseIfaceDeclBody doc vis indents = P.do
-  pos <- gPos
-  col <- gStartCol pos
-  gKw KwInterface
+  col <- gCol
+  gTok KwInterface
   cons <- gLe (parseConstraints indents)
   nm <- gLift parseName
   params <- gMany parseIfaceParam
   det <- gOptMaybe $ P.do
-    b <- gWithBounds (gSym SymBar)
+    b <- gWithBounds (gTok SymBar)
     gMustWorkBecause b.bounds "Expected list of determining parameters" (gSepBy1 SymComma (gLift parseName))
-  gKw KwWhere
-  dc <- gOptMaybe (gAcc parseRecordConstructor)
+  gTok KwWhere
+  dc <- gOptMaybe parseRecordConstructor
   body <- declBlock col
   P.pure (PInterface vis cons nm doc params det dc body)
   where
@@ -339,9 +305,8 @@ parseIfaceDeclBody doc vis indents = P.do
 
 parseImplDeclBody : Visibility -> List PFnOpt -> IndentInfo -> LeRule True PDeclNoFC
 parseImplDeclBody vis opts indents = P.do
-  pos <- gPos
-  col <- gStartCol pos
-  gOpt () (gKw KwImplementation)
+  col <- gCol
+  gOpt () (gTok KwImplementation)
   iname <- gOptMaybe (gBrackets (gLift parseName))
   impls <- gLe (parseImplBinds indents (isJust iname))
   cons <- gLe (parseConstraints indents)
@@ -350,7 +315,7 @@ parseImplDeclBody vis opts indents = P.do
     gCheck (checkContinue indents)
     gLe (parseSimpleExpr indents)
   nusing <- gOpt [] $ P.do
-    gKw KwUsing
+    gTok KwUsing
     gMap forget (gSome (gLift parseName))
   body <- gOptMaybe (gLe (parseWhereBlock col))
   gCheck (checkAtEnd indents)
@@ -358,9 +323,8 @@ parseImplDeclBody vis opts indents = P.do
 
 parseRecordDeclBody : String -> WithDefault Visibility Private -> Maybe TotalReq -> IndentInfo -> LeRule True PDeclNoFC
 parseRecordDeclBody doc vis mbtot indents = P.do
-  pos <- gPos
-  col <- gStartCol pos
-  gKw KwRecord
+  col <- gCol
+  gTok KwRecord
   nm <- gMustWork (gLift parseDataTypeName)
   params <- gMany $ P.do
     gCheck (checkContinue indents)
@@ -370,11 +334,11 @@ parseRecordDeclBody doc vis mbtot indents = P.do
       gCheck (checkAtEndIndent indents)
       P.pure (MkPRecordLater nm params))
     (P.do
-      gMustWork (gKw KwWhere)
-      opts <- gAcc parseDataOpts
+      gMustWork (gTok KwWhere)
+      opts <- parseDataOpts
       (dc, flds) <- gBlockOptHeaderAfter col
         (\idt => P.do
-          rc <- gAcc parseRecordConstructor
+          rc <- parseRecordConstructor
           gCheck (checkAtEnd idt)
           P.pure rc)
         (\idt => gLe (parseFieldDecl idt))
@@ -383,9 +347,8 @@ parseRecordDeclBody doc vis mbtot indents = P.do
 
 parseNamespaceDeclBody : IndentInfo -> LeRule True PDeclNoFC
 parseNamespaceDeclBody indents = P.do
-  pos <- gPos
-  col <- gStartCol pos
-  gKw KwNamespace
+  col <- gCol
+  gTok KwNamespace
   ns <- gMustWork (gLift parseNamespaceId)
   ds <- declBlock col
   P.pure (PNamespace ns ds)
@@ -393,7 +356,7 @@ parseNamespaceDeclBody indents = P.do
 parseFailDecls : IndentInfo -> LeRule True PDecl
 parseFailDecls indents = P.do
   start <- gPos
-  col <- gStartCol start
+  col <- gCol
   gStep
   msg <- gOptMaybe (gAlt (gLift parseSimpleMultiStr) (gLift parseSimpleStr))
   ds <- someDecls col
@@ -403,20 +366,18 @@ parseFailDecls indents = P.do
 
 parseMutualDecls : IndentInfo -> LeRule True PDeclNoFC
 parseMutualDecls indents = P.do
-  pos <- gPos
-  col <- gStartCol pos
-  gKw KwMutual
+  col <- gCol
+  gTok KwMutual
   gMap PMutual (someDecls col)
 
 parseUsingDecls : IndentInfo -> LeRule True PDeclNoFC
 parseUsingDecls indents = P.do
-  pos <- gPos
-  col <- gStartCol pos
-  gKw KwUsing
+  col <- gCol
+  gTok KwUsing
   us <- gParens $ gSepBy SymComma $ P.do
     mnm <- gOptMaybe $ P.do
       nm <- gLift parseUserName
-      gSym SymColon
+      gTok SymColon
       P.pure nm
     ty <- gLe (parseTypeExpr pdef indents)
     P.pure (mnm, ty)
@@ -425,14 +386,13 @@ parseUsingDecls indents = P.do
 
 parseParamDecls : IndentInfo -> LeRule True PDeclNoFC
 parseParamDecls indents = P.do
-  pos <- gPos
-  col <- gStartCol pos
-  gKw KwParameters
+  col <- gCol
+  gTok KwParameters
   args <- gAlt
     (gMap Right (gSome (gLe (parseTypedArg indents))))
     (gWarn OldParameterSyntax $ gMap Left $ gParens $ gSepBy1 SymComma $ P.do
       nm <- gWithFC (gLift parseUserName)
-      gSym SymColon
+      gTok SymColon
       ty <- gLe (parseTypeExpr pdef indents)
       P.pure (MkWithName nm ty))
   ds <- someDecls col
@@ -443,13 +403,13 @@ parseTransformDecl indents = P.do
   gPragma KwTransform
   nm <- gLift parseSimpleStr
   lhs <- gLe (parseExpr plhs indents)
-  gSym SymEquals
+  gTok SymEquals
   rhs <- gLe (parseExpr pnowith indents)
   P.pure (PTransform nm lhs rhs)
 
 parseLocalClaimBody : String -> Visibility -> List PFnOpt -> IndentInfo -> LeRule True PDeclNoFC
 parseLocalClaimBody doc vis opts indents = P.do
-  rig <- gLift parseMultiplicity
+  rig <- parseMultiplicity
   cls <- gLe (parseTyDecls (gLift parseName) doc indents)
   P.pure (PClaim (MkPClaim rig vis opts cls))
 
@@ -457,33 +417,18 @@ parseLocalClaimBody doc vis opts indents = P.do
 -- Unified declaration parser (`parseDeclAfterPrefix` + O(1) dispatch)
 -- --------------------------------------------------------------------------
 
--- Zero-alloc lookahead: `True` if a depth-0 `=`, `with`, or `impossible`
--- appears before `where` or end-of-block (rules out `implementation` headers).
+-- Whether `=`, `with` or `impossible` stands outside every bracket before a
+-- `where` or the end of the block: an `implementation` header has none.
 hasClauseMarkerBeforeWhere : IndentInfo -> PRead -> Int -> IO Bool
-hasClauseMarkerBeforeWhere indents env pos = go (cast (env.tape.count - (pos + 1))) (pos + 1) 0
+hasClauseMarkerBeforeWhere indents env pos =
+  findFromIO env.tape (\t => isGroupOpen t || t == TOK_INTERP_BEGIN) look (pos + 1)
   where
-    isGroupOpen : TokTag -> Bool
-    isGroupOpen t = (t >= TOK_SYM_DOT_PAREN && t <= TOK_SYM_QUOTE_BRACKET) || t == TOK_INTERP_BEGIN
-
-    isGroupClose : TokTag -> Bool
-    isGroupClose t = (t >= TOK_SYM_PAREN_CLOSE && t <= TOK_SYM_BRACKET_CLOSE) || t == TOK_INTERP_END
-
-    go : (left : Nat) -> (pos, depth : Int) -> IO Bool
-    go Z _ _ = Prelude.pure False
-    go (S left) i depth = Prelude.do
-      t <- tapeTagIO env.tape i
-      if t == TOK_END_INPUT then Prelude.pure False
-        else if depth == 0 then
-          if t == TOK_KW_WHERE then Prelude.pure False
-            else Prelude.do
-              atEnd <- isAtEnd indents env i
-              if atEnd then Prelude.pure False
-                else if t == TOK_SYM_EQUALS || t == TOK_KW_WITH || t == TOK_KW_IMPOSSIBLE then Prelude.pure True
-                else if isGroupOpen t then go left (i + 1) 1
-                else go left (i + 1) 0
-        else if isGroupOpen t then go left (i + 1) (depth + 1)
-        else if isGroupClose t then go left (i + 1) (depth - 1)
-        else go left (i + 1) depth
+    look : TokTag -> Int -> IO (Maybe Bool)
+    look t i = Prelude.do
+      ended <- isAtEnd indents env i
+      Prelude.pure $ if ended || t == tagOf KwWhere then Just False
+        else if t == tagOf SymEquals || t == tagOf KwWith || t == tagOf KwImpossible then Just True
+        else Nothing
 
 onlyVisibility : {0 d : Visibility} -> List VisOptItem -> Maybe (WithDefault Visibility d)
 onlyVisibility []          = Just defaulted
@@ -491,49 +436,49 @@ onlyVisibility [VisItem v] = Just (specified v)
 onlyVisibility _           = Nothing
 
 isFixityTok : TokTag -> Bool
-isFixityTok t =
-     t == TOK_KW_INFIXL || t == TOK_KW_INFIXR || t == TOK_KW_INFIX
-  || t == TOK_KW_PREFIX || t == TOK_KW_AUTOBIND || t == TOK_KW_TYPEBIND
+isFixityTok t = any ((t ==) . tagOf) [KwInfixl, KwInfixr, KwInfix, KwPrefix, KwAutobind, KwTypebind]
 
 parseDeclAfterPrefix : (hasPrefix : Bool) -> IndentInfo -> LeRule True PDecl
 parseDeclAfterPrefix hasPrefix indents = P.do
   start <- gPos
-  doc <- if hasPrefix then gAcc parseOptDocumentation else P.pure ""
+  doc <- if hasPrefix then parseOptDocumentation else P.pure ""
   t0 <- gPeekTag
-  if hasPrefix && t0 == TOK_KW_NAMESPACE then
+  if hasPrefix && t0 == tagOf KwNamespace then
     declared start (gLe (parseNamespaceDeclBody indents))
     else P.do
       visOpts <- if hasPrefix then gMany parseVisOpt else P.pure []
       t <- gPeekTag
-      if t == TOK_KW_DATA then
-        case extractDataVisOpt visOpts of
-          Just (vis, mbTot) => declared start (gMap (PData doc vis mbTot) (gLe (parseDataDeclBody indents)))
-          Nothing => gFatal "Couldn't parse declaration"
-        else if t == TOK_KW_RECORD then
-          case extractDataVisOpt visOpts of
-            Just (vis, mbTot) => declared start (gLe (parseRecordDeclBody doc vis mbTot indents))
-            Nothing => gFatal "Couldn't parse declaration"
-        else if t == TOK_KW_INTERFACE then
-          case onlyVisibility visOpts of
-            Just vis => declared start (gLe (parseIfaceDeclBody doc vis indents))
-            Nothing => gFatal "Couldn't parse declaration"
+      if t == tagOf KwData then
+        given (extractDataVisOpt visOpts) $ \(vis, mbTot) =>
+          declared start (gMap (PData doc vis mbTot) (gLe (parseDataDeclBody indents)))
+        else if t == tagOf KwRecord then
+          given (extractDataVisOpt visOpts) $ \(vis, mbTot) =>
+            declared start (gLe (parseRecordDeclBody doc vis mbTot indents))
+        else if t == tagOf KwInterface then
+          given (onlyVisibility visOpts) $ \vis => declared start (gLe (parseIfaceDeclBody doc vis indents))
         else if isFixityTok t then
-          case (doc, onlyVisibility visOpts) of
-            ("", Just vis) => P.do
-              bind <- gLift parseOpBindingKw
-              gAcc (parseFixDeclBody vis bind)
-            _ => gFatal "Couldn't parse declaration"
+          given (if doc == "" then onlyVisibility visOpts else Nothing) $ \vis => P.do
+            bind <- parseOpBindingKw
+            parseFixDeclBody vis bind
         else case getVisibilityFrom Nothing visOpts of
           Left msg => gFatal msg
           Right vis =>
             let opts = extractOpts visOpts in
-            if t == TOK_KW_IMPLEMENTATION then declared start (gLe (parseImplDeclBody vis opts indents))
+            if t == tagOf KwImplementation then declared start (gLe (parseImplDeclBody vis opts indents))
               else if hasPrefix then
                 declared start $ gAlt
                   (gLe (parseLocalClaimBody doc vis opts indents))
-                  (gAlt (gLe (parseImplDeclBody vis opts indents)) (gFatal "Couldn't parse declaration"))
+                  (gAlt (gLe (parseImplDeclBody vis opts indents)) refused)
               else parseUnprefixedDecl vis opts t
   where
+    refused : {0 a : Type} -> AnyRule True a
+    refused = gFatal "Couldn't parse declaration"
+
+    ||| What the words before the keyword mean there, or the refusal.
+    given : Maybe a -> (a -> LeRule True PDecl) -> LeRule True PDecl
+    given (Just found) rule = rule found
+    given Nothing _ = refused
+
     declared : Int -> LeRule True PDeclNoFC -> LeRule True PDecl
     declared start act = P.do
       d <- act
@@ -543,7 +488,7 @@ parseDeclAfterPrefix hasPrefix indents = P.do
     parseDefOrFail : LeRule True PDecl
     parseDefOrFail = gAlt
       (gLocated (\fc, cl => MkFCVal fc (PDef (singleton cl))) (parseClause 0 Nothing indents))
-      (gFatal "Couldn't parse declaration")
+      refused
 
     parseImplOrDef : Visibility -> List PFnOpt -> LeRule True PDecl
     parseImplOrDef vis opts = gAlt
@@ -554,7 +499,7 @@ parseDeclAfterPrefix hasPrefix indents = P.do
     parseUnprefixedDecl vis opts t = P.do
       pos <- gPos
       t1 <- gPeekTagAt (pos + 1)
-      if t == TOK_IDENT && t1 /= TOK_SYM_COLON && t1 /= TOK_SYM_COMMA && t1 /= TOK_SYM_DOT_PAREN then P.do
+      if t == TOK_IDENT && t1 /= tagOf SymColon && t1 /= tagOf SymComma && t1 /= tagOf SymDotParen then P.do
           hasMarker <- gPeek (\env, p => hasClauseMarkerBeforeWhere indents env p)
           if hasMarker then parseDefOrFail else parseImplOrDef vis opts
         else gAlt
@@ -564,36 +509,74 @@ parseDeclAfterPrefix hasPrefix indents = P.do
 export
 parseTopDecl : IndentInfo -> LeRule True PDecl
 parseTopDecl indents = P.do
-  sPos <- gPos
   t <- gPeekTag
   if t == TOK_IDENT then P.do
       ident <- gPeek (\env, p => Prelude.do ax <- tapeAuxIO env.tape p; Prelude.pure (tapeIdent env ax))
-      if isReservedName ident then P.do
-          loc <- gPeekBounds
-          gFatalLoc loc "Cannot begin a declaration with a reserved identifier"
+      if isReservedName ident then gFatal "Cannot begin a declaration with a reserved identifier"
         else parseDeclAfterPrefix False indents
-    else if t == TOK_KW_NAMESPACE then gLocated MkFCVal (parseNamespaceDeclBody indents)
-    else if t == TOK_KW_FAILING then parseFailDecls indents
-    else if t == TOK_KW_MUTUAL then gLocated MkFCVal (parseMutualDecls indents)
-    else if t == TOK_KW_PARAMETERS then gLocated MkFCVal (parseParamDecls indents)
-    else if t == TOK_KW_USING then gLocated MkFCVal (parseUsingDecls indents)
-    else if t == TOK_CG_DIRECTIVE then gLocated MkFCVal (gMap (const (PDirective CGAction)) (gLift parseCGDirective))
-    else if t == TOK_KW_IMPORT then P.do
-      loc <- gPeekBounds
-      gFatalLoc loc "Imports must go before any declarations or directives"
+    else if t == tagOf KwNamespace then gLocated MkFCVal (parseNamespaceDeclBody indents)
+    else if t == tagOf KwFailing then parseFailDecls indents
+    else if t == tagOf KwMutual then gLocated MkFCVal (parseMutualDecls indents)
+    else if t == tagOf KwParameters then gLocated MkFCVal (parseParamDecls indents)
+    else if t == tagOf KwUsing then gLocated MkFCVal (parseUsingDecls indents)
+    else if t == TOK_CG_DIRECTIVE then gLocated MkFCVal (gMap (const (PDirective CGAction)) (gTag TOK_CG_DIRECTIVE ExpCGDir))
+    else if t == tagOf KwImport then gFatal "Imports must go before any declarations or directives"
     else if t == TOK_PRAGMA then P.do
-      pt <- gPeek (\env, p => Prelude.do ax <- tapeAuxIO env.tape p; Prelude.pure (cast {to = Int} ax))
-      if pt == pragmaTag KwBuiltin then gLocated MkFCVal (gLift parseBuiltinDecl)
-        else if pt == pragmaTag KwTransform then gLocated MkFCVal (parseTransformDecl indents)
-        else if isFnDirectOptPragma pt then parseDeclAfterPrefix True indents
+      mk <- gPeek pragmaHere
+      if mk == Just KwBuiltin then gLocated MkFCVal parseBuiltinDecl
+        else if mk == Just KwTransform then gLocated MkFCVal (parseTransformDecl indents)
+        else if maybe False isFnDirectOptPragma mk then parseDeclAfterPrefix True indents
         else gLocated MkFCVal (gMap PDirective (parseDirective indents))
     else if t == TOK_DOC_COMMENT then parseDeclAfterPrefix True indents
     else P.do
       visStart <- gPeek isVisOptStart
       if visStart then parseDeclAfterPrefix True indents
-        else if isKeywordTag t && t /= TOK_KW_DATA && t /= TOK_KW_RECORD && t /= TOK_KW_INTERFACE
-                && t /= TOK_KW_IMPLEMENTATION && not (isFixityTok t) then P.do
+        else if isWordTag t && t /= tagOf KwData && t /= tagOf KwRecord && t /= tagOf KwInterface
+                && t /= tagOf KwImplementation && not (isFixityTok t) then P.do
           kw <- gPeek (\env, p => tapeSliceIO env.tape p)
-          loc <- gPeekBounds
-          gFatalLoc loc "Keyword '\{kw}' is not a valid start to a declaration"
+          gFatal "Keyword '\{kw}' is not a valid start to a declaration"
         else parseDeclAfterPrefix False indents
+
+------------------------------------------------------------------------------
+-- The single recursive function in the entire Idris 2 parser (1-function SCC)
+------------------------------------------------------------------------------
+
+runNT : {0 bound : Nat} -> (0 acc : Accessible LT bound) ->
+        PRead -> NT a -> PState bound -> IO (PRes True bound a)
+runNT (Access rec) env nt st =
+  let r : Rec bound
+      r = MkRec (Access rec) (\env', lt, nt', s' => fromPrim (\w => toPrim (runNT (rec _ lt) env' nt' s') w))
+  in case nt of
+       NTType q ind        => parseTypeExpr q ind env r StepSame st
+       NTExpr q ind        => parseExpr q ind env r StepSame st
+       NTOp q ind          => parseOpExpr q ind env r StepSame st
+       NTOpBase q ind      => parseOpExprBase q ind env r StepSame st
+       NTSimple ind        => parseSimpleExpr ind env r StepSame st
+       NTDecl ind          => parseTopDecl ind env r StepSame st
+       NTClause w mlhs ind => parseClause w mlhs ind env r StepSame st
+
+mkRec : {0 bound : Nat} -> (0 acc : Accessible LT bound) -> Rec bound
+mkRec (Access rec) = MkRec (Access rec) (\env', lt, nt', s' => fromPrim (\w => toPrim (runNT (rec _ lt) env' nt' s') w))
+
+------------------------------------------------------------------------------
+-- Top-level module entry points
+------------------------------------------------------------------------------
+
+||| Parse only a module's header (`doc`, `module ...`, `import ...`).
+export
+progHdr : {0 rem : Nat} -> PRead -> (0 acc : Accessible LT rem) -> PState rem -> IO (PRes False rem Module)
+progHdr env acc st = fromPrim (\w => toPrim (parseModuleHead env (mkRec acc) StepSame st) w)
+
+progImpl : {0 rem : Nat} -> PRead -> (0 acc : Accessible LT rem) -> PState rem -> IO (PRes False rem Module)
+progImpl env acc st = parseModule env (mkRec acc) StepSame st
+  where
+    parseModule : LeRule False Module
+    parseModule = P.do
+      mod <- parseModuleHead
+      ds <- gBlock (\ind => parseTopDecl ind)
+      gCheck checkEOI
+      P.pure ({ decls := collectDefs ds } mod)
+||| Parse a complete Idris 2 module (`moduleHead`, `block topDecl`, `eoi`).
+export
+prog : {0 rem : Nat} -> PRead -> (0 acc : Accessible LT rem) -> PState rem -> IO (PRes False rem Module)
+prog env acc st = fromPrim (\w => toPrim (progImpl env acc st) w)

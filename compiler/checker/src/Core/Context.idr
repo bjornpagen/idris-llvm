@@ -800,34 +800,40 @@ public export
 ownScope : {0 vs : Scope} -> Term vs -> Term (vs ++ Scope.empty)
 ownScope tm = replace {p = Term} (sym (appendNilRightNeutral vs)) tm
 
--- A definition's case tree with what reads its leaves.
+-- A definition's case tree as a walk reads it: the terms themselves, or the
+-- roots or the slots of a stored one. Each kind of leaf is named, so a walk
+-- is compiled for each and none has to stand for all.
 data Readable : Scope -> Type where
-  MkReadable : {0 t : Scoped} -> Leaves t -> CaseTree' t args -> Readable args
+  Live : CaseTree args -> Readable args
+  Frozen : CaseTree' Root args -> Readable args
+  Slotted : CaseTree' StoredLeaf args -> Readable args
 
--- A live tree's leaf is its term as it is held; a stored tree's leaf is
--- decoded where a walk first reaches it, and kept, so only the leaves a walk
--- reaches are decoded, each once. A stored tree's slots are made the first
--- time it is walked. A frozen tree decodes purely with no `IORef`.
+-- A stored tree's slots are made the first time it is walked.
 readable : Body args -> NbE (Readable args)
 readable body = case body of
-  PendingCase ct _ => pure (MkReadable live ct)
-  LiveBody ct _ => pure (MkReadable live ct)
-  FrozenBody ct _ => pure (MkReadable (MkLeaves (\r => pure (ownScope (decoded r)))) ct)
+  PendingCase ct _ => pure (Live ct)
+  LiveBody ct _ => pure (Live ct)
+  FrozenBody ct _ => pure (Frozen ct)
   StoredBody tree _ => do
-    Nothing <- liftIO (readIORef tree.slots)
-      | Just leaves => pure (MkReadable stored leaves)
+    Nothing <- liftIO (readIORef tree.slots) | Just leaves => pure (Slotted leaves)
     leaves <- traverseTerms @{Applicative.NBE} (\n => pure n) slotOf tree.roots
     liftIO (writeIORef tree.slots (Just leaves))
-    pure (MkReadable stored leaves)
+    pure (Slotted leaves)
   where
-    decoded : {0 vs : Scope} -> Root vs -> Term vs
-    decoded {vs} r = Stored.decode (mkSizeOf vs) r
-
     slotOf : {0 vs : Scope} -> Root vs -> NbE (StoredLeaf vs)
     slotOf r = MkStoredLeaf r <$> liftIO (newIORef Nothing)
 
-    live : Leaves Term
-    live = MkLeaves (\tm => pure (ownScope tm))
+-- A live tree's leaf is its term as it is held; a stored tree's leaf is
+-- decoded where a walk first reaches it, and kept, so only the leaves a walk
+-- reaches are decoded, each once. A frozen tree decodes purely with no `IORef`.
+walked : Readable args -> ({0 t : Scoped} -> Leaves t -> CaseTree' t args -> r) -> r
+walked tree k = case tree of
+  Live ct => k (MkLeaves (\tm => pure (ownScope tm))) ct
+  Frozen ct => k (MkLeaves (\r => pure (ownScope (decoded r)))) ct
+  Slotted ct => k (MkLeaves storedLeaf) ct
+  where
+    decoded : {0 vs : Scope} -> Root vs -> Term vs
+    decoded {vs} r = Stored.decode (mkSizeOf vs) r
 
     storedLeaf : {0 vs : Scope} -> StoredLeaf vs -> NbE (Term (vs ++ Scope.empty))
     storedLeaf l = do
@@ -837,17 +843,14 @@ readable body = case body of
       liftIO (writeIORef l.decoded (Just tm))
       pure (ownScope tm)
 
-    stored : Leaves StoredLeaf
-    stored = MkLeaves storedLeaf
-
 ||| A pattern-matching definition's case tree, given to a walk that reads it.
 export
 walkTree : Body args -> ({0 t : Scoped} -> Leaves t -> CaseTree' t args -> Core r) -> Core r
-walkTree body k = do MkReadable leaves tree <- liftNbE (readable body); k leaves tree
+walkTree body k = do tree <- liftNbE (readable body); walked tree k
 
 export
 walkTreeNbE : Body args -> ({0 t : Scoped} -> Leaves t -> CaseTree' t args -> NbE r) -> NbE r
-walkTreeNbE body k = do MkReadable leaves tree <- readable body; k leaves tree
+walkTreeNbE body k = do tree <- readable body; walked tree k
 
 export
 HasNames (Env Term vars) where

@@ -25,11 +25,16 @@ idris_rust2idris_binary(
             "contract/Cargo.toml",
             "hosts/**/*.rs",
             "hosts/**/Cargo.toml",
+            "extract/**/*.rs",
             "idris/**/*.rs",
+            "idris/**/*.idr",
             "idris/Cargo.toml",
             "rust/**/*.rs",
             "rust/Cargo.toml",
         ],
         exclude = ["**/target/**"],
-    ),
+    ) + [
+        "rustc-commit",
+        "//runtime:reactor_crate",
+    ],
 )

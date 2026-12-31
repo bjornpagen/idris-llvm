@@ -28,6 +28,7 @@ import UOp.Pass.Inline
 import UOp.Pass.Layout
 import UOp.Pass.OptNotes
 import UOp.Pass.Pipeline.Steps
+import UOp.Pass.Rewrite.Search
 import UOp.Props
 import UOp.Target
 import UOp.TargetProofs
@@ -200,6 +201,27 @@ checkLinkage = do
                  && isRight (decodeModule (encodeModule packed)) == (dense && whole)
                  && either (const Nothing) (Just . fst) (numbered (image root 3 rows)) == (if whole then Just read else Nothing)) $
            Left (Broken ("linkage of entry " ++ show root ++ ", end " ++ show end ++ ", calls " ++ show rows))
+
+-- Where v is zero, v - 1 wraps to the top of its word, past every bound.
+checkPredecessor : Tested (List String)
+checkPredecessor = do
+  r <- assertEq "v - 1 is below v's bound only in the arm that excludes zero" [0]
+         (filter (\key => isRight (verifyModule PhPostDefunc noImports (kernelModule (belowExcept key) []))) [0 .. 63])
+  Right [r]
+  where
+    belowExcept : Integer -> FnGraph
+    belowExcept key = MkFnGraph 0 "below" (TFin 63) 0
+      [ allocatedNode 1 (TInt W8 Unsigned) 0 [0] (InstCast CastBitcast)
+      , (mkTermNode 2 0 [1] (InstSwitch [(key, 1)] 2)).node
+      , allocatedNode 3 (TFin 63) 1 [] (InstConst (CFin 63 0))
+      , (mkTermNode 4 1 [3] InstReturn).node
+      , allocatedNode 5 (TInt W8 Unsigned) 2 [] (InstConst (CBits W8 Unsigned 1))
+      , allocatedNode 6 (TInt W8 Unsigned) 2 [1, 5] (InstAlu AluSub)
+      , allocatedNode 7 (TFin 63) 2 [6] (InstCast CastBitcast)
+      , (mkTermNode 8 2 [7] InstReturn).node ]
+      [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 (TFin 64) Owned] [] [] 2
+      , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [] 4
+      , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [] 8 ]
 
 checkInlineIncremental : Tested (List String)
 checkInlineIncremental = do
@@ -381,5 +403,7 @@ main = do
     , Delay checkWire
     , Delay runHardwareChecks
     , Delay checkLinkage
+    , Delay checkPredecessor
     , Delay checkInlineIncremental
+    , Delay checkSmallNats
     ]

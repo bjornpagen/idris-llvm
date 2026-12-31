@@ -18,9 +18,9 @@ public export
 TokTag : Type
 TokTag = Bits8
 
-||| A word the language reserves.
+||| A word or symbol the language reserves.
 public export
-data Keyword
+data Reserved
   = KwData
   | KwModule
   | KwWhere
@@ -62,312 +62,7 @@ data Keyword
   | KwTotal
   | KwPartial
   | KwCovering
-
-||| How the source writes a word.
-public export
-keywordText : Keyword -> String
-keywordText KwData = "data"
-keywordText KwModule = "module"
-keywordText KwWhere = "where"
-keywordText KwLet = "let"
-keywordText KwIn = "in"
-keywordText KwDo = "do"
-keywordText KwRecord = "record"
-keywordText KwAuto = "auto"
-keywordText KwDefault = "default"
-keywordText KwImplicit = "implicit"
-keywordText KwFailing = "failing"
-keywordText KwMutual = "mutual"
-keywordText KwNamespace = "namespace"
-keywordText KwParameters = "parameters"
-keywordText KwWith = "with"
-keywordText KwProof = "proof"
-keywordText KwImpossible = "impossible"
-keywordText KwCase = "case"
-keywordText KwOf = "of"
-keywordText KwIf = "if"
-keywordText KwThen = "then"
-keywordText KwElse = "else"
-keywordText KwForall = "forall"
-keywordText KwRewrite = "rewrite"
-keywordText KwTypebind = "typebind"
-keywordText KwAutobind = "autobind"
-keywordText KwUsing = "using"
-keywordText KwInterface = "interface"
-keywordText KwImplementation = "implementation"
-keywordText KwOpen = "open"
-keywordText KwImport = "import"
-keywordText KwPublic = "public"
-keywordText KwExport = "export"
-keywordText KwPrivate = "private"
-keywordText KwInfixl = "infixl"
-keywordText KwInfixr = "infixr"
-keywordText KwInfix = "infix"
-keywordText KwPrefix = "prefix"
-keywordText KwTotal = "total"
-keywordText KwPartial = "partial"
-keywordText KwCovering = "covering"
-
-||| The word the UTF-8 byte slice `[off, off + len)` in `SourceBuf` spells (64-bit SWAR, zero allocation).
-public export
-keywordOfBuf : SourceBuf -> (off, len : Int) -> IO (Maybe Keyword)
-keywordOfBuf src off 2 = do
-  w <- u64AtIO src off
-  pure $ case prim__and_Bits64 w 0xffff of
-    28265 => Just KwIn
-    28516 => Just KwDo
-    26223 => Just KwOf
-    26217 => Just KwIf
-    _ => Nothing
-keywordOfBuf src off 3 = do
-  w <- u64AtIO src off
-  pure $ case prim__and_Bits64 w 0xffffff of
-    7628140 => Just KwLet
-    _ => Nothing
-keywordOfBuf src off 4 = do
-  w <- u64AtIO src off
-  pure $ case prim__and_Bits64 w 0xffffffff of
-    1635017060 => Just KwData
-    1869903201 => Just KwAuto
-    1752459639 => Just KwWith
-    1702060387 => Just KwCase
-    1852139636 => Just KwThen
-    1702063205 => Just KwElse
-    1852141679 => Just KwOpen
-    _ => Nothing
-keywordOfBuf src off 5 = do
-  w <- u64AtIO src off
-  pure $ case prim__and_Bits64 w 0xffffffffff of
-    435710945399 => Just KwWhere
-    439956238960 => Just KwProof
-    444234036085 => Just KwUsing
-    517164396137 => Just KwInfix
-    465491488628 => Just KwTotal
-    _ => Nothing
-keywordOfBuf src off 6 = do
-  w <- u64AtIO src off
-  pure $ case prim__and_Bits64 w 0xffffffffffff of
-    111516500389741 => Just KwModule
-    110442657834354 => Just KwRecord
-    119165838194029 => Just KwMutual
-    119212747157350 => Just KwForall
-    128034844732777 => Just KwImport
-    109304441107824 => Just KwPublic
-    128034844735589 => Just KwExport
-    119264420195945 => Just KwInfixl
-    125861489962601 => Just KwInfixr
-    132394084823664 => Just KwPrefix
-    _ => Nothing
-keywordOfBuf src off 7 = do
-  w <- u64AtIO src off
-  pure $ case prim__and_Bits64 w 0xffffffffffffff of
-    32770348699510116 => Just KwDefault
-    29113321670664550 => Just KwFailing
-    28556968888591730 => Just KwRewrite
-    28556934595048048 => Just KwPrivate
-    30506403037864304 => Just KwPartial
-    _ => Nothing
-keywordOfBuf src off 8 = do
-  w <- u64AtIO src off
-  pure $ case w of
-    8388345085396282729 => Just KwImplicit
-    7236837522560547188 => Just KwTypebind
-    7236837522728580449 => Just KwAutobind
-    7453010373394198371 => Just KwCovering
-    _ => Nothing
-keywordOfBuf src off 9 = do
-  w0 <- u64AtIO src off
-  w1 <- u64AtIO src (off + 8)
-  pure (if w0 == 7161128523421016430 && prim__and_Bits64 w1 0xff == 101 then Just KwNamespace else if w0 == 7161117524010233449 && prim__and_Bits64 w1 0xff == 101 then Just KwInterface else Nothing)
-keywordOfBuf src off 10 = do
-  w0 <- u64AtIO src off
-  w1 <- u64AtIO src (off + 8)
-  pure (if w0 == 7310579615589884272 && prim__and_Bits64 w1 0xffff == 29554 then Just KwParameters else if w0 == 7091326027899628905 && prim__and_Bits64 w1 0xffff == 25964 then Just KwImpossible else Nothing)
-keywordOfBuf src off 14 = do
-  w0 <- u64AtIO src off
-  w1 <- u64AtIO src (off + 8)
-  pure (if w0 == 7954884599198281065 && prim__and_Bits64 w1 0xffffffffffff == 121424789660020 then Just KwImplementation else Nothing)
-keywordOfBuf _ _ _ = pure Nothing
-
-||| Base `TokTag` offset for `Keyword`.
-public export
-tokKwBase : Bits8
-tokKwBase = 32
-
-||| Flat `TokTag` (`Bits8`) of a `Keyword` in `TokenTape`.
-public export
-keywordTokTag : Keyword -> Bits8
-keywordTokTag KwData = 32
-keywordTokTag KwModule = 33
-keywordTokTag KwWhere = 34
-keywordTokTag KwLet = 35
-keywordTokTag KwIn = 36
-keywordTokTag KwDo = 37
-keywordTokTag KwRecord = 38
-keywordTokTag KwAuto = 39
-keywordTokTag KwDefault = 40
-keywordTokTag KwImplicit = 41
-keywordTokTag KwFailing = 42
-keywordTokTag KwMutual = 43
-keywordTokTag KwNamespace = 44
-keywordTokTag KwParameters = 45
-keywordTokTag KwWith = 46
-keywordTokTag KwProof = 47
-keywordTokTag KwImpossible = 48
-keywordTokTag KwCase = 49
-keywordTokTag KwOf = 50
-keywordTokTag KwIf = 51
-keywordTokTag KwThen = 52
-keywordTokTag KwElse = 53
-keywordTokTag KwForall = 54
-keywordTokTag KwRewrite = 55
-keywordTokTag KwTypebind = 56
-keywordTokTag KwAutobind = 57
-keywordTokTag KwUsing = 58
-keywordTokTag KwInterface = 59
-keywordTokTag KwImplementation = 60
-keywordTokTag KwOpen = 61
-keywordTokTag KwImport = 62
-keywordTokTag KwPublic = 63
-keywordTokTag KwExport = 64
-keywordTokTag KwPrivate = 65
-keywordTokTag KwInfixl = 66
-keywordTokTag KwInfixr = 67
-keywordTokTag KwInfix = 68
-keywordTokTag KwPrefix = 69
-keywordTokTag KwTotal = 70
-keywordTokTag KwPartial = 71
-keywordTokTag KwCovering = 72
-
-||| Flat `TokTag` constants for `Keyword`.
-public export
-TOK_KW_DATA : Bits8
-TOK_KW_DATA = 32
-public export
-TOK_KW_MODULE : Bits8
-TOK_KW_MODULE = 33
-public export
-TOK_KW_WHERE : Bits8
-TOK_KW_WHERE = 34
-public export
-TOK_KW_LET : Bits8
-TOK_KW_LET = 35
-public export
-TOK_KW_IN : Bits8
-TOK_KW_IN = 36
-public export
-TOK_KW_DO : Bits8
-TOK_KW_DO = 37
-public export
-TOK_KW_RECORD : Bits8
-TOK_KW_RECORD = 38
-public export
-TOK_KW_AUTO : Bits8
-TOK_KW_AUTO = 39
-public export
-TOK_KW_DEFAULT : Bits8
-TOK_KW_DEFAULT = 40
-public export
-TOK_KW_IMPLICIT : Bits8
-TOK_KW_IMPLICIT = 41
-public export
-TOK_KW_FAILING : Bits8
-TOK_KW_FAILING = 42
-public export
-TOK_KW_MUTUAL : Bits8
-TOK_KW_MUTUAL = 43
-public export
-TOK_KW_NAMESPACE : Bits8
-TOK_KW_NAMESPACE = 44
-public export
-TOK_KW_PARAMETERS : Bits8
-TOK_KW_PARAMETERS = 45
-public export
-TOK_KW_WITH : Bits8
-TOK_KW_WITH = 46
-public export
-TOK_KW_PROOF : Bits8
-TOK_KW_PROOF = 47
-public export
-TOK_KW_IMPOSSIBLE : Bits8
-TOK_KW_IMPOSSIBLE = 48
-public export
-TOK_KW_CASE : Bits8
-TOK_KW_CASE = 49
-public export
-TOK_KW_OF : Bits8
-TOK_KW_OF = 50
-public export
-TOK_KW_IF : Bits8
-TOK_KW_IF = 51
-public export
-TOK_KW_THEN : Bits8
-TOK_KW_THEN = 52
-public export
-TOK_KW_ELSE : Bits8
-TOK_KW_ELSE = 53
-public export
-TOK_KW_FORALL : Bits8
-TOK_KW_FORALL = 54
-public export
-TOK_KW_REWRITE : Bits8
-TOK_KW_REWRITE = 55
-public export
-TOK_KW_TYPEBIND : Bits8
-TOK_KW_TYPEBIND = 56
-public export
-TOK_KW_AUTOBIND : Bits8
-TOK_KW_AUTOBIND = 57
-public export
-TOK_KW_USING : Bits8
-TOK_KW_USING = 58
-public export
-TOK_KW_INTERFACE : Bits8
-TOK_KW_INTERFACE = 59
-public export
-TOK_KW_IMPLEMENTATION : Bits8
-TOK_KW_IMPLEMENTATION = 60
-public export
-TOK_KW_OPEN : Bits8
-TOK_KW_OPEN = 61
-public export
-TOK_KW_IMPORT : Bits8
-TOK_KW_IMPORT = 62
-public export
-TOK_KW_PUBLIC : Bits8
-TOK_KW_PUBLIC = 63
-public export
-TOK_KW_EXPORT : Bits8
-TOK_KW_EXPORT = 64
-public export
-TOK_KW_PRIVATE : Bits8
-TOK_KW_PRIVATE = 65
-public export
-TOK_KW_INFIXL : Bits8
-TOK_KW_INFIXL = 66
-public export
-TOK_KW_INFIXR : Bits8
-TOK_KW_INFIXR = 67
-public export
-TOK_KW_INFIX : Bits8
-TOK_KW_INFIX = 68
-public export
-TOK_KW_PREFIX : Bits8
-TOK_KW_PREFIX = 69
-public export
-TOK_KW_TOTAL : Bits8
-TOK_KW_TOTAL = 70
-public export
-TOK_KW_PARTIAL : Bits8
-TOK_KW_PARTIAL = 71
-public export
-TOK_KW_COVERING : Bits8
-TOK_KW_COVERING = 72
-
-||| A symbol the language reserves.
-public export
-data Reserved
-  = SymComma
+  | SymComma
   | SymSemicolon
   | SymUnderscore
   | SymBackquote
@@ -406,9 +101,50 @@ data Reserved
   | SymTilde
   | SymAt
 
-||| How the source writes a symbol.
+||| How the source writes a word or symbol.
 public export
 reservedText : Reserved -> String
+reservedText KwData = "data"
+reservedText KwModule = "module"
+reservedText KwWhere = "where"
+reservedText KwLet = "let"
+reservedText KwIn = "in"
+reservedText KwDo = "do"
+reservedText KwRecord = "record"
+reservedText KwAuto = "auto"
+reservedText KwDefault = "default"
+reservedText KwImplicit = "implicit"
+reservedText KwFailing = "failing"
+reservedText KwMutual = "mutual"
+reservedText KwNamespace = "namespace"
+reservedText KwParameters = "parameters"
+reservedText KwWith = "with"
+reservedText KwProof = "proof"
+reservedText KwImpossible = "impossible"
+reservedText KwCase = "case"
+reservedText KwOf = "of"
+reservedText KwIf = "if"
+reservedText KwThen = "then"
+reservedText KwElse = "else"
+reservedText KwForall = "forall"
+reservedText KwRewrite = "rewrite"
+reservedText KwTypebind = "typebind"
+reservedText KwAutobind = "autobind"
+reservedText KwUsing = "using"
+reservedText KwInterface = "interface"
+reservedText KwImplementation = "implementation"
+reservedText KwOpen = "open"
+reservedText KwImport = "import"
+reservedText KwPublic = "public"
+reservedText KwExport = "export"
+reservedText KwPrivate = "private"
+reservedText KwInfixl = "infixl"
+reservedText KwInfixr = "infixr"
+reservedText KwInfix = "infix"
+reservedText KwPrefix = "prefix"
+reservedText KwTotal = "total"
+reservedText KwPartial = "partial"
+reservedText KwCovering = "covering"
 reservedText SymComma = ","
 reservedText SymSemicolon = ";"
 reservedText SymUnderscore = "_"
@@ -448,7 +184,7 @@ reservedText SymDotDot = ".."
 reservedText SymTilde = "~"
 reservedText SymAt = "@"
 
-||| The symbol the UTF-8 byte slice `[off, off + len)` in `SourceBuf` spells (64-bit SWAR, zero allocation).
+||| The word or symbol the UTF-8 byte slice `[off, off + len)` in `SourceBuf` spells (64-bit SWAR, zero allocation).
 public export
 reservedOfBuf : SourceBuf -> (off, len : Int) -> IO (Maybe Reserved)
 reservedOfBuf src off 1 = do
@@ -478,6 +214,10 @@ reservedOfBuf src off 1 = do
 reservedOfBuf src off 2 = do
   w <- u64AtIO src off
   pure $ case prim__and_Bits64 w 0xffff of
+    28265 => Just KwIn
+    28516 => Just KwDo
+    26223 => Just KwOf
+    26217 => Just KwIf
     10286 => Just SymDotParen
     31552 => Just SymAtBrace
     31835 => Just SymIdiom
@@ -498,170 +238,164 @@ reservedOfBuf src off 2 = do
 reservedOfBuf src off 3 = do
   w <- u64AtIO src off
   pure $ case prim__and_Bits64 w 0xffffff of
+    7628140 => Just KwLet
     8149806 => Just SymDotIdiom
     8158332 => Just SymDocBar
     _ => Nothing
+reservedOfBuf src off 4 = do
+  w <- u64AtIO src off
+  pure $ case prim__and_Bits64 w 0xffffffff of
+    1635017060 => Just KwData
+    1869903201 => Just KwAuto
+    1752459639 => Just KwWith
+    1702060387 => Just KwCase
+    1852139636 => Just KwThen
+    1702063205 => Just KwElse
+    1852141679 => Just KwOpen
+    _ => Nothing
+reservedOfBuf src off 5 = do
+  w <- u64AtIO src off
+  pure $ case prim__and_Bits64 w 0xffffffffff of
+    435710945399 => Just KwWhere
+    439956238960 => Just KwProof
+    444234036085 => Just KwUsing
+    517164396137 => Just KwInfix
+    465491488628 => Just KwTotal
+    _ => Nothing
+reservedOfBuf src off 6 = do
+  w <- u64AtIO src off
+  pure $ case prim__and_Bits64 w 0xffffffffffff of
+    111516500389741 => Just KwModule
+    110442657834354 => Just KwRecord
+    119165838194029 => Just KwMutual
+    119212747157350 => Just KwForall
+    128034844732777 => Just KwImport
+    109304441107824 => Just KwPublic
+    128034844735589 => Just KwExport
+    119264420195945 => Just KwInfixl
+    125861489962601 => Just KwInfixr
+    132394084823664 => Just KwPrefix
+    _ => Nothing
+reservedOfBuf src off 7 = do
+  w <- u64AtIO src off
+  pure $ case prim__and_Bits64 w 0xffffffffffffff of
+    32770348699510116 => Just KwDefault
+    29113321670664550 => Just KwFailing
+    28556968888591730 => Just KwRewrite
+    28556934595048048 => Just KwPrivate
+    30506403037864304 => Just KwPartial
+    _ => Nothing
+reservedOfBuf src off 8 = do
+  w <- u64AtIO src off
+  pure $ case w of
+    8388345085396282729 => Just KwImplicit
+    7236837522560547188 => Just KwTypebind
+    7236837522728580449 => Just KwAutobind
+    7453010373394198371 => Just KwCovering
+    _ => Nothing
+reservedOfBuf src off 9 = do
+  w0 <- u64AtIO src off
+  w1 <- u64AtIO src (off + 8)
+  pure (if w0 == 7161128523421016430 && prim__and_Bits64 w1 0xff == 101 then Just KwNamespace else if w0 == 7161117524010233449 && prim__and_Bits64 w1 0xff == 101 then Just KwInterface else Nothing)
+reservedOfBuf src off 10 = do
+  w0 <- u64AtIO src off
+  w1 <- u64AtIO src (off + 8)
+  pure (if w0 == 7310579615589884272 && prim__and_Bits64 w1 0xffff == 29554 then Just KwParameters else if w0 == 7091326027899628905 && prim__and_Bits64 w1 0xffff == 25964 then Just KwImpossible else Nothing)
+reservedOfBuf src off 14 = do
+  w0 <- u64AtIO src off
+  w1 <- u64AtIO src (off + 8)
+  pure (if w0 == 7954884599198281065 && prim__and_Bits64 w1 0xffffffffffff == 121424789660020 then Just KwImplementation else Nothing)
 reservedOfBuf _ _ _ = pure Nothing
 
-||| Base `TokTag` offset for `Reserved`.
-public export
-tokSymBase : Bits8
-tokSymBase = 73
+||| The kind the lexer gives a reserved word or symbol: from `firstReserved`,
+||| the words, then the symbols. A token's text is its slice of the source, so
+||| this has no inverse.
+public export %inline
+tagOf : Reserved -> TokTag
+tagOf KwData = 32
+tagOf KwModule = 33
+tagOf KwWhere = 34
+tagOf KwLet = 35
+tagOf KwIn = 36
+tagOf KwDo = 37
+tagOf KwRecord = 38
+tagOf KwAuto = 39
+tagOf KwDefault = 40
+tagOf KwImplicit = 41
+tagOf KwFailing = 42
+tagOf KwMutual = 43
+tagOf KwNamespace = 44
+tagOf KwParameters = 45
+tagOf KwWith = 46
+tagOf KwProof = 47
+tagOf KwImpossible = 48
+tagOf KwCase = 49
+tagOf KwOf = 50
+tagOf KwIf = 51
+tagOf KwThen = 52
+tagOf KwElse = 53
+tagOf KwForall = 54
+tagOf KwRewrite = 55
+tagOf KwTypebind = 56
+tagOf KwAutobind = 57
+tagOf KwUsing = 58
+tagOf KwInterface = 59
+tagOf KwImplementation = 60
+tagOf KwOpen = 61
+tagOf KwImport = 62
+tagOf KwPublic = 63
+tagOf KwExport = 64
+tagOf KwPrivate = 65
+tagOf KwInfixl = 66
+tagOf KwInfixr = 67
+tagOf KwInfix = 68
+tagOf KwPrefix = 69
+tagOf KwTotal = 70
+tagOf KwPartial = 71
+tagOf KwCovering = 72
+tagOf SymComma = 73
+tagOf SymSemicolon = 74
+tagOf SymUnderscore = 75
+tagOf SymBackquote = 76
+tagOf SymDotParen = 77
+tagOf SymDotIdiom = 78
+tagOf SymAtBrace = 79
+tagOf SymIdiom = 80
+tagOf SymParen = 81
+tagOf SymBrace = 82
+tagOf SymSnocBracket = 83
+tagOf SymListBracket = 84
+tagOf SymBracket = 85
+tagOf SymQuoteParen = 86
+tagOf SymQuoteBrace = 87
+tagOf SymQuoteBracket = 88
+tagOf SymParenClose = 89
+tagOf SymIdiomClose = 90
+tagOf SymBraceClose = 91
+tagOf SymBracketClose = 92
+tagOf SymPercent = 93
+tagOf SymBackslash = 94
+tagOf SymColon = 95
+tagOf SymEquals = 96
+tagOf SymAssign = 97
+tagOf SymUpdate = 98
+tagOf SymBar = 99
+tagOf SymDocBar = 100
+tagOf SymLeftArrow = 101
+tagOf SymArrow = 102
+tagOf SymFatArrow = 103
+tagOf SymQuestion = 104
+tagOf SymBang = 105
+tagOf SymAmpersand = 106
+tagOf SymStarStar = 107
+tagOf SymDotDot = 108
+tagOf SymTilde = 109
+tagOf SymAt = 110
 
-||| Flat `TokTag` (`Bits8`) of a `Reserved` in `TokenTape`.
 public export
-reservedTokTag : Reserved -> Bits8
-reservedTokTag SymComma = 73
-reservedTokTag SymSemicolon = 74
-reservedTokTag SymUnderscore = 75
-reservedTokTag SymBackquote = 76
-reservedTokTag SymDotParen = 77
-reservedTokTag SymDotIdiom = 78
-reservedTokTag SymAtBrace = 79
-reservedTokTag SymIdiom = 80
-reservedTokTag SymParen = 81
-reservedTokTag SymBrace = 82
-reservedTokTag SymSnocBracket = 83
-reservedTokTag SymListBracket = 84
-reservedTokTag SymBracket = 85
-reservedTokTag SymQuoteParen = 86
-reservedTokTag SymQuoteBrace = 87
-reservedTokTag SymQuoteBracket = 88
-reservedTokTag SymParenClose = 89
-reservedTokTag SymIdiomClose = 90
-reservedTokTag SymBraceClose = 91
-reservedTokTag SymBracketClose = 92
-reservedTokTag SymPercent = 93
-reservedTokTag SymBackslash = 94
-reservedTokTag SymColon = 95
-reservedTokTag SymEquals = 96
-reservedTokTag SymAssign = 97
-reservedTokTag SymUpdate = 98
-reservedTokTag SymBar = 99
-reservedTokTag SymDocBar = 100
-reservedTokTag SymLeftArrow = 101
-reservedTokTag SymArrow = 102
-reservedTokTag SymFatArrow = 103
-reservedTokTag SymQuestion = 104
-reservedTokTag SymBang = 105
-reservedTokTag SymAmpersand = 106
-reservedTokTag SymStarStar = 107
-reservedTokTag SymDotDot = 108
-reservedTokTag SymTilde = 109
-reservedTokTag SymAt = 110
+firstReserved : TokTag
+firstReserved = 32
 
-||| Flat `TokTag` constants for `Reserved`.
 public export
-TOK_SYM_COMMA : Bits8
-TOK_SYM_COMMA = 73
-public export
-TOK_SYM_SEMICOLON : Bits8
-TOK_SYM_SEMICOLON = 74
-public export
-TOK_SYM_UNDERSCORE : Bits8
-TOK_SYM_UNDERSCORE = 75
-public export
-TOK_SYM_BACKQUOTE : Bits8
-TOK_SYM_BACKQUOTE = 76
-public export
-TOK_SYM_DOT_PAREN : Bits8
-TOK_SYM_DOT_PAREN = 77
-public export
-TOK_SYM_DOT_IDIOM : Bits8
-TOK_SYM_DOT_IDIOM = 78
-public export
-TOK_SYM_AT_BRACE : Bits8
-TOK_SYM_AT_BRACE = 79
-public export
-TOK_SYM_IDIOM : Bits8
-TOK_SYM_IDIOM = 80
-public export
-TOK_SYM_PAREN : Bits8
-TOK_SYM_PAREN = 81
-public export
-TOK_SYM_BRACE : Bits8
-TOK_SYM_BRACE = 82
-public export
-TOK_SYM_SNOC_BRACKET : Bits8
-TOK_SYM_SNOC_BRACKET = 83
-public export
-TOK_SYM_LIST_BRACKET : Bits8
-TOK_SYM_LIST_BRACKET = 84
-public export
-TOK_SYM_BRACKET : Bits8
-TOK_SYM_BRACKET = 85
-public export
-TOK_SYM_QUOTE_PAREN : Bits8
-TOK_SYM_QUOTE_PAREN = 86
-public export
-TOK_SYM_QUOTE_BRACE : Bits8
-TOK_SYM_QUOTE_BRACE = 87
-public export
-TOK_SYM_QUOTE_BRACKET : Bits8
-TOK_SYM_QUOTE_BRACKET = 88
-public export
-TOK_SYM_PAREN_CLOSE : Bits8
-TOK_SYM_PAREN_CLOSE = 89
-public export
-TOK_SYM_IDIOM_CLOSE : Bits8
-TOK_SYM_IDIOM_CLOSE = 90
-public export
-TOK_SYM_BRACE_CLOSE : Bits8
-TOK_SYM_BRACE_CLOSE = 91
-public export
-TOK_SYM_BRACKET_CLOSE : Bits8
-TOK_SYM_BRACKET_CLOSE = 92
-public export
-TOK_SYM_PERCENT : Bits8
-TOK_SYM_PERCENT = 93
-public export
-TOK_SYM_BACKSLASH : Bits8
-TOK_SYM_BACKSLASH = 94
-public export
-TOK_SYM_COLON : Bits8
-TOK_SYM_COLON = 95
-public export
-TOK_SYM_EQUALS : Bits8
-TOK_SYM_EQUALS = 96
-public export
-TOK_SYM_ASSIGN : Bits8
-TOK_SYM_ASSIGN = 97
-public export
-TOK_SYM_UPDATE : Bits8
-TOK_SYM_UPDATE = 98
-public export
-TOK_SYM_BAR : Bits8
-TOK_SYM_BAR = 99
-public export
-TOK_SYM_DOC_BAR : Bits8
-TOK_SYM_DOC_BAR = 100
-public export
-TOK_SYM_LEFT_ARROW : Bits8
-TOK_SYM_LEFT_ARROW = 101
-public export
-TOK_SYM_ARROW : Bits8
-TOK_SYM_ARROW = 102
-public export
-TOK_SYM_FAT_ARROW : Bits8
-TOK_SYM_FAT_ARROW = 103
-public export
-TOK_SYM_QUESTION : Bits8
-TOK_SYM_QUESTION = 104
-public export
-TOK_SYM_BANG : Bits8
-TOK_SYM_BANG = 105
-public export
-TOK_SYM_AMPERSAND : Bits8
-TOK_SYM_AMPERSAND = 106
-public export
-TOK_SYM_STAR_STAR : Bits8
-TOK_SYM_STAR_STAR = 107
-public export
-TOK_SYM_DOT_DOT : Bits8
-TOK_SYM_DOT_DOT = 108
-public export
-TOK_SYM_TILDE : Bits8
-TOK_SYM_TILDE = 109
-public export
-TOK_SYM_AT : Bits8
-TOK_SYM_AT = 110
+firstSymbol : TokTag
+firstSymbol = 73

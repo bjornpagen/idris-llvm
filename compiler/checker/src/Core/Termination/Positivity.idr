@@ -172,6 +172,77 @@ ownFields defs con
                            (zip [0 .. length args] args)
          pure (Just (filter (\(n, _) => not (Just n `elem` given)) tys, args))
 
+||| Whether every one of a list passes a check, or the first verdict that says
+||| it does not.
+every : (a -> Core Terminating) -> List a -> Core Terminating
+every check [] = pure IsTerminating
+every check (x :: xs)
+    = do IsTerminating <- check x
+           | bad => pure bad
+         every check xs
+
+-- Whether all a type names may end, a function with no verdict yet asked
+-- first: a type is evaluated only where all do.
+endsIn : {auto c : Ref Ctxt Defs} -> Term vars -> Core Terminating
+endsIn ty = every ends (keys (getRefs (Resolved (-1)) ty))
+  where
+    ends : Name -> Core Terminating
+    ends n
+        = do Just def <- lookupReached n
+               | Nothing => pure IsTerminating
+             IsTerminating <- calcTerminating def.location def.fullname
+               | _ => pure (NotTerminating (BadCall [def.fullname]))
+             pure IsTerminating
+
+-- Whether no value of a type is a type or holds one: a primitive type's, and a
+-- data type's whose parameters, and whose constructors' fields, are of such
+-- types. A variable is a type not known, except as a constructor's own field
+-- is read (`inField`): there it is a parameter, read where it is given, or an
+-- earlier field, itself a type. Each data type's fields are read once (`met`).
+holdsNoType : {auto c : Ref Ctxt Defs} ->
+              Defs -> Question -> IORef (NameMap ()) -> (inField : Bool) -> ClosedNF -> Core Bool
+holdsNoType defs tyns met inField (NPrimVal _ (PrT _)) = pure True
+holdsNoType defs tyns met inField (NApp _ (NRef BoundName _) []) = pure inField
+holdsNoType defs tyns met inField (NTCon _ tc_in _ args)
+    = do tc <- getFullName tc_in
+         False <- tyns.reaches [tc]
+           | True => pure False
+         Just (TCon _ params _ _ _ (Just cons) _) <- map definition <$> lookupReached tc
+           | _ => pure False
+         True <- allM (\(i, (_, x)) => if NatSet.elem i params
+                                          then holdsNoType defs tyns met inField !(evalClosure defs x)
+                                          else pure True)
+                      (zip [0 .. length args] args)
+           | False => pure False
+         Nothing <- lookup tc <$> coreLift (readIORef met)
+           | Just () => pure True
+         coreLift (modifyIORef met (insert tc ()))
+         allM fields cons
+  where
+    fields : Name -> Core Bool
+    fields con
+        = do Just (own, _) <- ownFields defs con
+               | Nothing => pure False
+             allM (\(_, ty) => holdsNoType defs tyns met True !(evalClosure defs ty)) own
+holdsNoType defs tyns met inField nf@(VGlue {})
+    = holdsNoType defs tyns met inField !(continueNF defs Env.empty nf)
+holdsNoType _ _ _ _ _ = pure False
+
+-- Whether what a function gives, applied, can be no type and hold none.
+givesNoType : {auto c : Ref Ctxt Defs} ->
+              Defs -> Question -> Name -> List ClosedClosure -> Core Bool
+givesNoType defs tyns n args
+    = do Just def <- lookupReached n
+           | Nothing => pure False
+         IsTerminating <- endsIn def.type
+           | _ => pure False
+         result args !(nf defs Env.empty def.type)
+  where
+    result : List ClosedClosure -> ClosedNF -> Core Bool
+    result [] ty = holdsNoType defs tyns !(coreLift (newIORef empty)) False ty
+    result (x :: xs) (NBind _ _ (Pi {}) sc) = result xs !(applyScope defs sc x)
+    result _ _ = pure False
+
 mutual
   nameIn : {auto c : Ref Ctxt Defs} ->
            Defs -> Question -> ClosedNF -> Core Bool
@@ -184,13 +255,16 @@ mutual
                    sc' <- applyScope defs sc arg
                    nameIn defs tyns sc'
   -- What `assert_total` is given is trusted; any other stuck function, forced
-  -- or not, may compute any type its body reaches.
+  -- or not, may compute any type its body reaches, where it can give a type.
   nameIn defs tyns (NApp _ (NRef _ n) args)
       = do False <- (== NS builtinNS (knownUN Kassert_total)) <$> getFullName n
              | True => pure False
            False <- tyns.reaches [n]
-             | True => pure True
-           anyM (nameInClosure defs tyns . snd) args
+             | True => if !(givesNoType defs tyns n (map snd args)) then given else pure True
+           given
+    where
+      given : Core Bool
+      given = anyM (nameInClosure defs tyns . snd) args
   nameIn defs tyns (NApp _ (NMeta _ _ margs) args)
       = if !(anyM (nameInClosure defs tyns) margs)
            then pure True
@@ -237,15 +311,6 @@ mutual
       = do True <- mayName tyns cl
              | False => pure False
            nameIn defs tyns !(evalClosure defs cl)
-
-||| Whether every one of a list passes a check, or the first verdict that says
-||| it does not.
-every : (a -> Core Terminating) -> List a -> Core Terminating
-every check [] = pure IsTerminating
-every check (x :: xs)
-    = do IsTerminating <- check x
-           | bad => pure bad
-         every check xs
 
 mutual
   ||| Whether a type names the checked things only where a value of it holds
@@ -317,19 +382,6 @@ mutual
            | True => pure False
          allM (\(_, ty) => do True <- mayName tyns ty | False => pure True
                               posArg defs tyns !(evalClosure defs ty)) tys
-
--- Whether all a type names may end, a function with no verdict yet asked
--- first: a type is evaluated only where all do.
-endsIn : {auto c : Ref Ctxt Defs} -> Term vars -> Core Terminating
-endsIn ty = every ends (keys (getRefs (Resolved (-1)) ty))
-  where
-    ends : Name -> Core Terminating
-    ends n
-        = do Just def <- lookupReached n
-               | Nothing => pure IsTerminating
-             IsTerminating <- calcTerminating def.location def.fullname
-               | _ => pure (NotTerminating (BadCall [def.fullname]))
-             pure IsTerminating
 
 checkCon : {auto c : Ref Ctxt Defs} ->
            FC -> Defs -> Question -> Name -> Core Terminating

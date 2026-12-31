@@ -38,7 +38,7 @@ checkHole rig _ _ env fc n_in expected = do
           Nothing => do
             nmty <- genName !(intern ("type_of_" ++ show n_in))
             metaVar fc erased env' nmty (TType fc !uniVar)
-  (_, metaval) <- newMeta fc rig env' nm ty MetaGoal True
+  (_, metaval) <- newMeta fc rig env' nm ty MetaGoal
   -- The goal is declared at once: what follows may refer to it, and no other
   -- definition may take its name.
   ignore $ addDef nm (newDef fc nm rig Scope.empty (abstractEnvTypePruned fc env' ty) (specified Public) Hole)

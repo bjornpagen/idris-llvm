@@ -26,9 +26,12 @@ import Libraries.Data.SnocList.SizeOf
 
 public export
 data Constraint : Type where
+     ||| `misuse`: the solution the equation gives an unknown is refused for
+     ||| how often it uses a variable, by this error.
      MkConstraint : {vars : _} ->
                     FC ->
                     (withLazy : Bool) ->
+                    (misuse : Maybe Error) ->
                     (env : Env Term vars) ->
                     (x : NF vars) -> (y : NF vars) ->
                     Constraint
@@ -649,41 +652,35 @@ addDot fc env x reason y
     = do defs <- get Ctxt
          xnf <- nf defs env x
          ynf <- nf defs env y
-         update UST { dotConstraints $= ((reason, MkConstraint fc False env xnf ynf) ::) }
+         update UST { dotConstraints $= ((reason, MkConstraint fc False Nothing env xnf ynf) ::) }
 
 data EntryKind = HoleEntry | GuessEntry
 
-data ScopeBind = DropLets | SearchLets | KeepLets
-
 -- The environment visits the innermost binder first. Consing its local
 -- directly gives application order. Even an omitted let occupies a slot.
-scopeArgs : {0 vars : Scope} -> ScopeBind -> FC -> Env Term vars -> List (Term vars)
-scopeArgs bind fc env = go [<] env []
+scopeArgs : {0 vars : Scope} -> (keepLets : Bool) -> FC -> Env Term vars -> List (Term vars)
+scopeArgs keepLets fc env = go [<] env []
   where
     go : {0 seen : SnocList Name} -> {0 rest : Scope} ->
          SnocList.SizeOf.SizeOf seen -> Env Term rest ->
          List (Term (seen <>> rest)) -> List (Term (seen <>> rest))
     go s [] acc = acc
     go {rest = x :: xs} s (b :: bs) acc =
-      let bound = isLet b
-          keep = case bind of
-                      KeepLets => True
-                      SearchLets => not bound
-                      DropLets => not bound in
+      let bound = isLet b in
       go (s :< x) bs $
-        if keep
+        if keepLets || not bound
            then Local fc (Just bound) (MkIx s.sizeInt) :: acc
            else acc
 
 export
 applyTo : {vars : _} ->
           FC -> Term vars -> Env Term vars -> Term vars
-applyTo fc tm env = apply fc tm (scopeArgs DropLets fc env)
+applyTo fc tm env = apply fc tm (scopeArgs False fc env)
 
 export
 applyToFull : {vars : _} ->
               FC -> Term vars -> Env Term vars -> Term vars
-applyToFull fc tm env = apply fc tm (scopeArgs KeepLets fc env)
+applyToFull fc tm env = apply fc tm (scopeArgs True fc env)
 
 ||| A new metavariable, and its entry in the unification state.
 newEntry : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
@@ -707,30 +704,19 @@ newHole = newEntry HoleEntry
 -- answer, so it counts what is abstracted: a hole's arguments, and for a
 -- search, whose type keeps the lets it is not applied to, those lets too.
 registerEntry : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-                EntryKind -> ScopeBind -> (noCyc : Bool) -> (ambient : Maybe Nat) ->
-                FC -> RigCount -> Env Term vars -> Name -> Term vars -> MetaKind ->
+                EntryKind -> (ambient : Maybe Nat) ->
+                FC -> RigCount -> Env Term vars -> Name -> (closedTy : ClosedTerm) -> MetaKind ->
                 Core (MetaId, Term vars)
-registerEntry kind bind nocyc amb fc rig env n ty mkind = do
-  let args = scopeArgs bind fc env
-      hty  = case bind of
-               KeepLets => abstractFullEnvType fc env ty
-               SearchLets => abstractEnvType fc env ty
-               DropLets => abstractEnvTypePruned fc env ty
-  idx <- newEntry kind (MkMetaEntry fc n rig hty (fromMaybe (length args) amb) nocyc False False mkind Unsolved)
+registerEntry kind amb fc rig env n closedTy mkind = do
+  let args = scopeArgs False fc env
+  idx <- newEntry kind (MkMetaEntry fc n rig closedTy (fromMaybe (length args) amb) False False mkind Unsolved)
   pure (idx, Meta fc n idx args)
-
-export
-newMetaLets : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-              FC -> RigCount -> Env Term vars -> Name -> Term vars -> MetaKind ->
-              Bool -> Bool -> Core (MetaId, Term vars)
-newMetaLets fc rig env n ty mkind nocyc lets
-    = registerEntry HoleEntry (if lets then KeepLets else DropLets) nocyc Nothing fc rig env n ty mkind
 
 export
 newMeta : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
           FC -> RigCount -> Env Term vars -> Name -> Term vars -> MetaKind ->
-          Bool -> Core (MetaId, Term vars)
-newMeta fc r env n ty mkind cyc = newMetaLets fc r env n ty mkind cyc False
+          Core (MetaId, Term vars)
+newMeta fc rig env n ty = registerEntry HoleEntry Nothing fc rig env n (abstractEnvTypePruned fc env ty)
 
 -- A refinement in a clause is a definition, so closing a term keeps any let
 -- it mentions, matching abstractEnvTypePruned and the arguments supplied by
@@ -759,7 +745,7 @@ newConstant fc rig env tm ty constrs
              cids = postponedIds constrs
              guessDeps = IntMap.keys (termMetas IntMap.empty closedTm)
              mkind = MetaGuess closedTm cids guessDeps
-         (idx, res) <- registerEntry GuessEntry DropLets False (Just amb) fc rig env cn ty mkind
+         (idx, res) <- registerEntry GuessEntry (Just amb) fc rig env cn (abstractEnvTypePruned fc env ty) mkind
          update Ctxt { frontiers $= onGuessWritten idx [] guessDeps }
          pure res
 
@@ -768,14 +754,14 @@ newSearch : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} 
             FC -> RigCount -> Name -> Env Term vars -> Name -> Term vars ->
             Core (MetaId, Term vars)
 newSearch fc rig def env n ty
-    = registerEntry GuessEntry SearchLets False (Just (length env)) fc rig env n ty (MetaSearch rig def)
+    = registerEntry GuessEntry (Just (length env)) fc rig env n (abstractEnvType fc env ty) (MetaSearch rig def)
 
 export
 newDelayed : {vars : _} -> {auto u : Ref UST UState} -> {auto c : Ref Ctxt Defs} ->
              FC -> RigCount -> Env Term vars -> Name -> (ty : Term vars) ->
              Core (MetaId, Term vars)
 newDelayed fc rig env n ty
-    = registerEntry HoleEntry DropLets False Nothing fc rig env n ty MetaDelayed
+    = newMeta fc rig env n ty MetaDelayed
 
 ||| The references a trial may write beside the unification state and the
 ||| context, which are always put back: one left out keeps what a failed trial
@@ -1024,6 +1010,7 @@ checkUserHolesAfter base now
            MetaGuess _ (con :: _) _ =>
              case lookup con (constraints ust) of
                   Nothing => pure ()
-                  Just (MkConstraint cfc _ env x y) =>
+                  Just (MkConstraint _ _ (Just misuse) _ _ _) => throw misuse
+                  Just (MkConstraint cfc _ Nothing env x y) =>
                     throw (CantSolveEq cfc (gamma defs) env !(quoteCleared defs env x) !(quoteCleared defs env y))
            _ => pure ()

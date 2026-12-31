@@ -46,7 +46,6 @@ copy_rel() {
 
 _RESOLVE_NATIVE_TOOLS = (
     'LLVM_BIN=$(cd "$(dirname "$CLANG")" && pwd -P)\n' +
-    'GMP_ABS=$(cd "$(dirname "$GMP")" && pwd -P)/$(basename "$GMP")\n' +
     'RT_ABS=$(cd "$RT_DIR" && pwd -P)\n' +
     'COMPILER_ABS=$(abs_path "$COMPILER")\n' +
     'DEP_FLAGS=""\n' +
@@ -191,7 +190,7 @@ def _idris_library_impl(ctx):
         rt_dir_path = rt.runtime_dir if rt else ""
         run_cmd = (
             _RESOLVE_NATIVE_TOOLS +
-            '(cd "$WORK/pkg" && "$COMPILER_ABS" --no-lto-cache --llvm-bin="$LLVM_BIN" --gmp="$GMP_ABS" --runtime-dir="$RT_ABS" --prefix "$OUT" $DEP_FLAGS --install-pkg "$(basename "$IPKG")")\n'
+            '(cd "$WORK/pkg" && "$COMPILER_ABS" --no-lto-cache --llvm-bin="$LLVM_BIN" --runtime-dir="$RT_ABS" --prefix "$OUT" $DEP_FLAGS --install-pkg "$(basename "$IPKG")")\n'
         )
         inputs = depset(
             direct = [ctx.file.ipkg, native_tc.parity_receipt] + ctx.files.srcs,
@@ -199,7 +198,6 @@ def _idris_library_impl(ctx):
         )
         extra_args = [
             llvm.clang.path,
-            llvm.gmp_archive.path,
             rt_dir_path,
             native_tc.compiler.path,
         ]
@@ -234,7 +232,7 @@ for d in $DEP_DIRS; do PKG_PATH="$(abs_path "$d")/idris2-$IDRIS_VER:$PKG_PATH"; 
 """ + (
         'seed_env "$1" "$2"\n'
         if mode == "seed" else
-        'CLANG="$(abs_path "$1")"; GMP="$(abs_path "$2")"; RT_DIR="$(abs_path "$3")"; COMPILER="$(abs_path "$4")"\n'
+        'CLANG="$(abs_path "$1")"; RT_DIR="$(abs_path "$2")"; COMPILER="$(abs_path "$3")"\n'
     ) + run_cmd + _assert_clean_outputs('"$OUT"', "package outputs")
     dep_paths = [d.path for d in dep_dirs.to_list()] + ([native_tc.prefix_dir.path] if mode == "native" else [])
     ctx.actions.run_shell(
@@ -395,7 +393,7 @@ def _idris_binary_impl(ctx):
             'OUT_UIRM_ABS=""\n' +
             '[ -n "$OUT_UIRM" ] && OUT_UIRM_ABS=$(cd "$(dirname "$OUT_UIRM")" && pwd -P)/$(basename "$OUT_UIRM")\n' +
             '(cd "$WORK/src" && "$COMPILER_ABS" --source-dir "$WORK/src" $DEP_FLAGS ' +
-            '--llvm-bin="$LLVM_BIN" --gmp="$GMP_ABS" --runtime-dir="$RT_ABS" ' +
+            '--llvm-bin="$LLVM_BIN" --runtime-dir="$RT_ABS" ' +
             ' '.join(flags).replace("$OUT_UIRM", "$OUT_UIRM_ABS") +
             ' "$WORK/src/$MAIN_REL" -o "$OUT_ABS")\n'
         )
@@ -405,7 +403,6 @@ def _idris_binary_impl(ctx):
         )
         extra_args = [
             llvm.clang.path,
-            llvm.gmp_archive.path,
             rt.runtime_dir if rt else "",
             native_tc.compiler.path,
         ]
@@ -429,7 +426,7 @@ for d in $DEP_DIRS; do PKG_PATH="${PKG_PATH:+$PKG_PATH:}$(abs_path "$d")/idris2-
         'seed_env "$1" "$2"\n' +
         ('SUPPORT_BUILDER="$3"; CLANG="$4"; RT_DIR="$5"; STOCK_A="$6"; TRIPLE="$7"; PAGE_SIZE="$8"\n' if compose_support else '')
         if mode == "seed" else
-        'CLANG="$(abs_path "$1")"; GMP="$(abs_path "$2")"; RT_DIR="$(abs_path "$3")"; COMPILER="$(abs_path "$4")"\n'
+        'CLANG="$(abs_path "$1")"; RT_DIR="$(abs_path "$2")"; COMPILER="$(abs_path "$3")"\n'
     ) + build_step + _assert_clean_outputs('"$OUT"', "binary output")
     dep_paths = [d.path for d in dep_dirs.to_list()] + ([native_tc.prefix_dir.path] if mode == "native" else [])
     outputs = [out] + ([out_so] if out_so else []) + ([out_support] if out_support else []) + ([out_uirm] if out_uirm else [])
@@ -650,9 +647,9 @@ trap 'rm -rf "$WORK"' EXIT
 OUT_BIN_ABS="$(abs_path "$1")"; OUT_UIRM_ABS="$(abs_path "$2")"
 OUT_BUILD_ABS="$(abs_path "$3")"; OUT_PFX_ABS="$(abs_path "$4")"
 MAIN="$(abs_path "$5")"; SRC_BASE="$6"; PREV="$(abs_path "$7")"
-CLANG="$(abs_path "$8")"; GMP_ABS="$(abs_path "$9")"; RT_ABS="$(abs_path "${10}")"
-SO="$(abs_path "${11}")"
-ORACLE="$(abs_path "${12}")"; ORACLE_SCHEME="$(abs_path "${13}")"; PLATFORM_KIND="${14}"
+CLANG="$(abs_path "$8")"; RT_ABS="$(abs_path "$9")"
+SO="$(abs_path "${10}")"
+ORACLE="$(abs_path "${11}")"; ORACLE_SCHEME="$(abs_path "${12}")"; PLATFORM_KIND="${13}"
 OUT_EXP_ABS="$(abs_path "$OUT_EXPECTED")"
 PLAN_TOOL="$(abs_path "$SELF_PLAN_TOOL")"
 FRONT_IPKG_ABS="$(abs_path "$FRONT_IPKG")"
@@ -668,7 +665,7 @@ install_pkg() {
   pkg_name="$1"
   pkg_file="$2"
   pkg_dir=$(dirname "$pkg_file")
-  (cd "$pkg_dir" && "$PREV" --no-lto-cache --llvm-bin="$LLVM_BIN" --gmp="$GMP_ABS" --runtime-dir="$RT_ABS" --prefix "$OUT_PFX_ABS" --install-pkg "$(basename "$pkg_file")")
+  (cd "$pkg_dir" && "$PREV" --no-lto-cache --llvm-bin="$LLVM_BIN" --runtime-dir="$RT_ABS" --prefix "$OUT_PFX_ABS" --install-pkg "$(basename "$pkg_file")")
   metadata=$(find "$OUT_PFX_ABS" -name "$pkg_name.ipkg" -type f)
   [ -s "$metadata" ] || { echo "missing installed manifest for $pkg_name" >&2; exit 1; }
   "$ORACLE" --check-interfaces "$WORK/ifaces/$pkg_name.interfaces" "$(dirname "$metadata")"
@@ -681,7 +678,7 @@ copy_rel "$MAIN" "$SRC_BASE" "$WORK/front"
 MAIN_REL="${MAIN#${EXECROOT}/${SRC_BASE}/}"
 [ "$MAIN_REL" != "$MAIN" ] || MAIN_REL="${MAIN##*/}"
 (cd "$WORK/front" && "$PREV" --source-dir "$WORK/front" --prefix "$OUT_PFX_ABS" \\
-  --llvm-bin="$LLVM_BIN" --gmp="$GMP_ABS" --runtime-dir="$RT_ABS" \\
+  --llvm-bin="$LLVM_BIN" --runtime-dir="$RT_ABS" \\
   --tool-processes="$PROC_BUDGET" --no-lto-cache --cgu=""" + str(ctx.attr.cgu_count) + """ \\
   """ + pkg_flags + """ --save-request="$WORK/out/idris-llvm.uirm" "$WORK/front/$MAIN_REL" -o "$WORK/out/idris-llvm")
 [ -d "$WORK/out/idris-llvm.idris-build" ] || { echo "stage """ + stage_name + """ missing compiler .idris-build output" >&2; exit 1; }
@@ -719,7 +716,6 @@ cp -RP "$WORK/out/idris-llvm.idris-build/." "$OUT_BUILD_ABS/"
             src_base,
             prev_exe.path,
             llvm.clang.path,
-            llvm.gmp_archive.path,
             rt.runtime_dir,
             seed.idris2_so.path,
             ctx.executable._payload_oracle.path,
@@ -804,7 +800,6 @@ def _self_host_parity_gate_impl(ctx):
 export IDRIS_BAZEL_SCHEME="$(abs_path "$SCHEME_PATH")"
 export IDRIS_LLVM_RUNTIME_DIR="$(abs_path "$RT_DIR")"
 export IDRIS_LLVM_LLVM_BIN="$(abs_path "$LLVM_BIN")"
-export IDRIS_LLVM_GMP="$(abs_path "$GMP_PATH")"
 export IDRIS_LLVM_TIMEOUT=$(command -v timeout || command -v gtimeout || ([ -x /opt/local/bin/gtimeout ] && echo /opt/local/bin/gtimeout) || ([ -x /opt/homebrew/bin/gtimeout ] && echo /opt/homebrew/bin/gtimeout) || { echo "missing timeout/gtimeout" >&2; exit 1; })
 export PATH="$IDRIS_LLVM_LLVM_BIN:$PATH"
 OUT="$(abs_path "$RECEIPT_PATH")"
@@ -875,7 +870,6 @@ H=$(""" + _SHA256_RESOLVE + """)
             "SCHEME_PATH": seed.chez_scheme.path,
             "RT_DIR": rt.release_archive.dirname,
             "LLVM_BIN": llvm.clang.dirname,
-            "GMP_PATH": llvm.gmp_archive.path,
             "RECEIPT_PATH": receipt.path,
             "ORACLE_BIN": ctx.executable.parity_oracle.path,
             "WITNESS_BIN": ctx.executable.semantic_witness.path,

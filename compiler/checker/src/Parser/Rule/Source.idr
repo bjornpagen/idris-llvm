@@ -47,22 +47,12 @@ parseConstant env st = do
         Nothing        => failExp ExpConstant env st
     else failExp ExpConstant env st
 
+export
 parseDocLine : PRead -> PState rem -> IO (PRes True rem String)
 parseDocLine env st =
   andThen StepSame (expectTag TOK_DOC_COMMENT ExpDoc env st) $ \lt, st, pos => do
     s <- tapeSliceIO env.tape pos
     pure (DOk lt st s)
-
-export
-parseOptDocumentation : {0 bound, rem : Nat} -> PRead ->
-                        (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) ->
-                        PState rem -> IO (PRes False rem String)
-parseOptDocumentation env acc le st = do
-  t <- tapeTagIO env.tape (dsPos st)
-  if t /= TOK_DOC_COMMENT then pure (DOk StepSame st "")
-    else
-      andThen StepSame (someIO acc le st (\_, s => parseDocLine env s)) $ \lt, st, ds =>
-      pure (DOk (stepWeaken lt) st (unlines (forget ds)))
 
 export
 parseIntLit : PRead -> PState rem -> IO (PRes True rem Integer)
@@ -140,14 +130,6 @@ export
 parseStrEnd : PRead -> PState rem -> IO (PRes True rem ())
 parseStrEnd env st = mapRes (const ()) (expectTag TOK_STR_END ExpStrEnd env st)
 
-export
-parseInterpBegin : PRead -> PState rem -> IO (PRes True rem ())
-parseInterpBegin env st = mapRes (const ()) (expectTag TOK_INTERP_BEGIN ExpInterpBegin env st)
-
-export
-parseInterpEnd : PRead -> PState rem -> IO (PRes True rem ())
-parseInterpEnd env st = mapRes (const ()) (expectTag TOK_INTERP_END ExpInterpEnd env st)
-
 %inline
 parseSimpleStrWith : (PRead -> PState rem -> IO (PRes True rem Nat)) ->
                      PRead -> PState rem -> IO (PRes True rem String)
@@ -205,24 +187,6 @@ parsePragma kw env st = do
         else failExp (ExpPragma kw) env st
     else failExp (ExpPragma kw) env st
 
-export
-parseCGDirective : PRead -> PState rem -> IO (PRes True rem ())
-parseCGDirective env st = mapRes (const ()) (expectTag TOK_CG_DIRECTIVE ExpCGDir env st)
-
-export
-parseBuiltinType : PRead -> PState rem -> IO (PRes True rem BuiltinType)
-parseBuiltinType env st = do
-  let pos = dsPos st
-  t <- tapeTagIO env.tape pos
-  if t == TOK_IDENT then do
-      ax <- tapeAuxIO env.tape pos
-      let i = tapeIdent env ax
-      if i == known KNatural then tokenAs BuiltinNatural env st
-        else if i == known KNaturalToInteger then tokenAs NaturalToInteger env st
-        else if i == known KIntegerToNatural then tokenAs IntegerToNatural env st
-        else failExp (ExpKnown KNatural) env st
-    else failExp (ExpKnown KNatural) env st
-
 %inline
 parseTagIdent : TokTag -> Expected -> PRead -> PState rem -> IO (PRes True rem Ident)
 parseTagIdent tok err env st =
@@ -274,10 +238,10 @@ parseNamespacedSymbol : Reserved -> Reserved -> PRead ->
                         PState rem -> IO (PRes True rem (Maybe Namespace))
 parseNamespacedSymbol plain dotted env st = do
   t <- tapeTagIO env.tape (dsPos st)
-  if t == reservedTokTag plain then tokenAs Nothing env st
+  if t == tagOf plain then tokenAs Nothing env st
     else
       andThen StepSame (parseNamespaceId env st) $ \lt, st, ns =>
-      andThen lt (expectSym dotted env st) $ \lt, st, _ =>
+      andThen lt (expectTok dotted env st) $ \lt, st, _ =>
       pure (DOk lt st (Just ns))
 
 export
@@ -287,39 +251,27 @@ parseModuleIdent env st = mapRes nsAsModuleIdent (parseNamespaceId env st)
 export
 isReservedName : Ident -> Bool
 isReservedName i = case knownOf i of
-  Just KType    => True
-  Just KInt     => True
-  Just KInt8    => True
-  Just KInt16   => True
-  Just KInt32   => True
-  Just KInt64   => True
-  Just KInteger => True
-  Just KBits8   => True
-  Just KBits16  => True
-  Just KBits32  => True
-  Just KBits64  => True
-  Just KString  => True
-  Just KChar    => True
-  Just KDouble  => True
-  Just KLazy    => True
-  Just KInf     => True
-  Just KForce   => True
-  Just KDelay   => True
-  _             => False
+  Just KType  => True
+  Just KLazy  => True
+  Just KInf   => True
+  Just KForce => True
+  Just KDelay => True
+  Just _      => isJust (isConstantType (UN (Basic i)))
+  Nothing     => False
 
 ||| An operator or a projection between `opening` and `)`.
 parseOpNonNS : (opening : Reserved) -> PRead -> PState rem -> IO (PRes True rem Name)
 parseOpNonNS opening env st =
-  andThen StepSame (expectSym opening env st) $ \lt, st, _ => do
+  andThen StepSame (expectTok opening env st) $ \lt, st, _ => do
   let pos = dsPos st
   t <- tapeTagIO env.tape pos
   if t == TOK_SYMBOL || t == TOK_DOT_IDENT then do
       ax <- tapeAuxIO env.tape pos
       let nm = UN (if t == TOK_SYMBOL then Basic (tapeIdent env ax) else Field (tapeIdent env ax))
       andThen lt (stepToken env st) $ \lt, st, _ =>
-        andThen lt (expectSym SymParenClose env st) $ \lt, st, _ =>
+        andThen lt (expectTok SymParenClose env st) $ \lt, st, _ =>
           pure (DOk lt st nm)
-    else if isReservedTag t then do
+    else if isSymbolTag t then do
       s <- tapeSliceIO env.tape pos
       loc <- tapeBoundsIO env.tape pos
       andThen lt (stepToken env st) $ \_, st, _ => failAt loc (ExpCantUseReserved s) st
@@ -328,7 +280,7 @@ parseOpNonNS opening env st =
 parseNameWithCapital : Bool -> PRead -> PState rem -> IO (PRes True rem Name)
 parseNameWithCapital cap env st = do
   t0 <- tapeTagIO env.tape (dsPos st)
-  if t0 == TOK_SYM_PAREN then parseOpNonNS SymParen env st
+  if t0 == tagOf SymParen then parseOpNonNS SymParen env st
     else
       andThen StepSame (withBounds env st (parseNamespacedIdent env)) $ \lt, st, nsx => do
       let (mns, i) = nsx.val
@@ -336,8 +288,8 @@ parseNameWithCapital cap env st = do
       t3 <- tapeTagIO env.tape (dsPos st + 1)
       t4 <- tapeTagIO env.tape (dsPos st + 2)
       -- `Foo.(+)` or `Foo.(.f)`; any other `.(` opens the dotted argument after the name, as in `Foo .(x)`
-      if t2 == TOK_SYM_DOT_PAREN && (t3 == TOK_SYMBOL || t3 == TOK_DOT_IDENT)
-           && t4 == TOK_SYM_PAREN_CLOSE && identClass i == Upper then
+      if t2 == tagOf SymDotParen && (t3 == TOK_SYMBOL || t3 == TOK_DOT_IDENT)
+           && t4 == tagOf SymParenClose && identClass i == Upper then
         andThen lt (parseOpNonNS SymDotParen env st) $ \lt, st, nm =>
         pure (DOk lt st (NS (mkNestedNamespace mns i) nm))
         else if cap && identClass i /= Upper then failAt nsx.bounds (ExpNeedCap i) st
@@ -359,7 +311,7 @@ export
 parseDataConName : PRead -> PState rem -> IO (PRes True rem Name)
 parseDataConName env st = do
   t <- tapeTagIO env.tape (dsPos st)
-  if t == TOK_SYM_PAREN then parseOpNonNS SymParen env st
+  if t == tagOf SymParen then parseOpNonNS SymParen env st
     else mapRes (\i => UN (Basic i)) (parseCapIdent env st)
 
 export %inline
@@ -374,9 +326,9 @@ parseFixityNS env st =
   case checkFx (knownOf i) of
     Nothing => failAt nsPfx.bounds (ExpMsg "") st
     Just fx =>
-      andThen lt (expectSym SymDotParen env st) $ \lt, st, _ =>
+      andThen lt (expectTok SymDotParen env st) $ \lt, st, _ =>
       andThen lt (parseUnqualOpName env st) $ \lt, st, op =>
-      andThen lt (expectSym SymParenClose env st) $ \lt, st, _ =>
+      andThen lt (expectTok SymParenClose env st) $ \lt, st, _ =>
       pure (DOk lt st (HideFixity fx (NS (mkNestedNamespace mns i) (UN (Basic op)))))
   where
     checkFx : Maybe Known -> Maybe Fixity

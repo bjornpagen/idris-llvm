@@ -740,22 +740,34 @@ Row = Maybe (Nat, FilePos, FilePos)
 rowOf : {auto sp : Spelling} -> FC -> Core Row
 rowOf fc = traverseOpt (\(l, s, e) => pure (!(numberOfLocale l), s, e)) (localeOf fc)
 
+||| The rows met so far and their numbers, under a key two rows seldom share.
+Rows : Type
+Rows = IntMap (List (Row, Nat))
+
+rowKey : Row -> Int
+rowKey Nothing = 0
+rowKey (Just (locale, (line, col), (endLine, endCol))) =
+  (((cast locale * 8191 + line) * 8191 + col) * 8191 + endLine) * 8191 + endCol
+
 ||| A definition's locations as its arena holds them: each distinct one
 ||| once, in the order it is first met, and each slot's by its number
 ||| among them, in order, so the reader makes a location once. A slot at the
 ||| location of the one before is of its row, which is not looked up again.
 distinctLocations : {auto sp : Spelling} -> List FC -> Core (List FC, List Nat)
 distinctLocations [] = pure ([], [])
-distinctLocations (fc :: fcs) = go (SortedMap.singleton !(rowOf fc) 0) 1 [<fc] [<0] fc 0 fcs
+distinctLocations (fc :: fcs) = do
+  r <- rowOf fc
+  go (IntMap.singleton (rowKey r) [(r, 0)]) 1 [<fc] [<0] fc 0 fcs
   where
-    go : SortedMap Row Nat -> Nat -> SnocList FC -> SnocList Nat -> FC -> Nat -> List FC -> Core (List FC, List Nat)
+    go : Rows -> Nat -> SnocList FC -> SnocList Nat -> FC -> Nat -> List FC -> Core (List FC, List Nat)
     go _ _ found named _ _ [] = pure (found <>> [], named <>> [])
     go seen next found named before row (fc :: fcs)
         = if fc == before then go seen next found (named :< row) before row fcs else do
              r <- rowOf fc
-             case SortedMap.lookup r seen of
+             let key = rowKey r
+             case List.lookup r (fromMaybe [] (IntMap.lookup key seen)) of
                   Just i => go seen next found (named :< i) fc i fcs
-                  Nothing => go (SortedMap.insert r next seen) (S next) (found :< fc) (named :< next) fc next fcs
+                  Nothing => go (IntMap.insertWith (++) key [(r, next)] seen) (S next) (found :< fc) (named :< next) fc next fcs
 
 ||| A definition's arena: how many nodes it has and how many location slots;
 ||| the nodes, by id, each after the nodes it holds; each distinct location

@@ -6,6 +6,12 @@ package(default_visibility = ["//visibility:public"])
 
 exports_files(["rust/Cargo.lock"])
 
+# rust2idris holds the reactor's crate in its text.
+filegroup(
+    name = "reactor_crate",
+    srcs = glob(["rust/reactor/*.rs"]) + ["rust/reactor/Cargo.toml"],
+)
+
 idris_native_runtime(
     name = "idris_rt",
     cargo_toml = "rust/Cargo.toml",
@@ -13,7 +19,7 @@ idris_native_runtime(
         ["rust/**/*.rs", "rust/**/Cargo.toml", "rust/Cargo.lock"],
         exclude = ["rust/target/**"],
     ),
-    runtime_hdrs = glob(["*.h", "Tables/*.h"], allow_empty = True),
+    runtime_hdrs = glob(["**/*.h"], exclude = ["rust/target/**"]),
     cpu_c = "rust/platform/cpu.c",
     link_check_c = "link_check.c",
     stack_sh = "rust/reactor/stack.sh",

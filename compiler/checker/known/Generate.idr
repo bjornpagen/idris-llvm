@@ -81,18 +81,6 @@ atPosition from type doc es
     table : String
     table = from ++ "Table"
 
--- Render an uppercase constant name from a constructor name:
--- "KwPublic" -> "TOK_KW_PUBLIC", "SymDotParen" -> "TOK_SYM_DOT_PAREN".
-upperSnake : String -> String
-upperSnake s = pack (go True (unpack s))
-  where
-    go : Bool -> List Char -> List Char
-    go _ [] = []
-    go first (c :: cs) =
-      if isUpper c && not first
-        then '_' :: c :: go False cs
-        else toUpper c :: go False cs
-
 -- Group entries by byte length (all vocabularies are ASCII).
 groupByLen : List Entry -> List (Nat, List (String, List Char))
 groupByLen es =
@@ -165,25 +153,6 @@ bufMatcher name type noun es =
      , name ++ " : SourceBuf -> (off, len : Int) -> IO (Maybe " ++ type ++ ")"
      ] ++ concatMap clause groups
        ++ [name ++ " _ _ _ = pure Nothing"]
-
--- Emit the token-tag numbering (`base..base+k-1`) and named `TOK_*` constants.
--- It has no inverse: a token's text is its slice of the source.
-tokNumbering : (tokTagFn, baseName : String) -> (base : Nat) -> (type, prefixStr : String) -> List Entry -> List String
-tokNumbering tokTagFn baseName base type prefixStr es =
-  [ ""
-  , "||| Base `TokTag` offset for `" ++ type ++ "`."
-  , "public export"
-  , baseName ++ " : Bits8"
-  , baseName ++ " = " ++ show base
-  ] ++
-  byConstructor tokTagFn (type ++ " -> Bits8") ("Flat `TokTag` (`Bits8`) of a `" ++ type ++ "` in `TokenTape`.")
-                (\i, _ => show (base + i)) es ++
-  [ ""
-  , "||| Flat `TokTag` constants for `" ++ type ++ "`."
-  ] ++
-  concatMap (\(i, e) =>
-    let cname = prefixStr ++ upperSnake (fst e) in
-    [ "public export", cname ++ " : Bits8", cname ++ " = " ++ show (base + i) ]) (numbered es)
 
 -- The class the first character of a text gives it, as `identClasses`
 -- says: the first class one of whose initials the character is, `Other`
@@ -297,8 +266,8 @@ lexed type noun text es
       byConstructor text (type ++ " -> String") ("How the source writes a " ++ noun ++ ".")
                     (\_, e => literal (snd e)) es
 
--- `Parser.Lexer.Reserved`: the words and the symbols the language
--- reserves.
+-- `Parser.Lexer.Reserved`: the words, then the symbols, the language
+-- reserves. No word is spelled as a symbol, so one matcher reads both.
 reservedModule : (words, symbols : List Entry) -> String
 reservedModule ws ss
     = unlines $
@@ -318,25 +287,38 @@ reservedModule ws ss
         , "TokTag : Type"
         , "TokTag = Bits8"
         ] ++
-        lexed "Keyword" "word" "keywordText" ws ++
-        bufMatcher "keywordOfBuf" "Keyword" "word" ws ++
-        tokNumbering "keywordTokTag" "tokKwBase" 32 "Keyword" "TOK_" ws ++
-        lexed "Reserved" "symbol" "reservedText" ss ++
-        bufMatcher "reservedOfBuf" "Reserved" "symbol" ss ++
-        tokNumbering "reservedTokTag" "tokSymBase" (32 + length ws) "Reserved" "TOK_" ss
+        lexed "Reserved" "word or symbol" "reservedText" (ws ++ ss) ++
+        bufMatcher "reservedOfBuf" "Reserved" "word or symbol" (ws ++ ss) ++
+        [ ""
+        , "||| The kind the lexer gives a reserved word or symbol: from `firstReserved`,"
+        , "||| the words, then the symbols. A token's text is its slice of the source, so"
+        , "||| this has no inverse."
+        , "public export %inline"
+        , "tagOf : Reserved -> TokTag" ] ++
+        map (\(i, e) => "tagOf " ++ fst e ++ " = " ++ show (firstTag + i)) (numbered (ws ++ ss)) ++
+        [ "", "public export", "firstReserved : TokTag", "firstReserved = " ++ show firstTag
+        , "", "public export", "firstSymbol : TokTag", "firstSymbol = " ++ show (firstTag + length ws) ]
+  where
+    -- `Parser.Lex` numbers the kinds of the other tokens below it.
+    firstTag : Nat
+    firstTag = 32
 
 -- `Parser.Lexer.Pragma`: the pragmas, how the source writes each, the one
 -- a text spells, their equality, and each one's tag in a TTC with its
--- inverse. A module of its own, since a pragma and a keyword share
--- spellings (`default`, `export`, `rewrite`) and so constructor names.
-pragmaModule : List Entry -> String
-pragmaModule ps
+-- inverse; and the properties of a package description, how it writes each,
+-- the one a word spells, and their equality. Apart from the reserved words,
+-- which share spellings (`default`, `export`, `rewrite`) and so constructor
+-- names with the pragmas.
+pragmaModule : (pragmas, properties : List Entry) -> String
+pragmaModule ps props
     = unlines $
         banner ++
         [ "||| The pragmas the language has: a `%` and a word. The lexer gives each"
         , "||| as its kind, so a rule names the pragma it takes by a value it cannot"
         , "||| misspell and compares kinds, never text, and a module's uses of"
-        , "||| pragmas are facts a reader matches on, which its TTC keeps by tag."
+        , "||| pragmas are facts a reader matches on, which its TTC keeps by tag. The"
+        , "||| same for the properties a package description writes: the word that opens"
+        , "||| it, and each field's."
         , "module Parser.Lexer.Pragma"
         , ""
         , "import Array"
@@ -349,30 +331,10 @@ pragmaModule ps
         bufMatcher "pragmaOfBuf" "KwPragma" "pragma" ps ++
         byConstructor "pragmaTag" "KwPragma -> Int" "The pragma's tag in a TTC." (\i, _ => show i) ps ++
         atPosition "pragmaAt" "KwPragma" "The pragma at a tag, if the tag is one." ps ++
-        [ "", "public export", "Eq KwPragma where", "  p == q = pragmaTag p == pragmaTag q" ]
-
--- `Parser.Lexer.Property`: the properties of a package description, how
--- the description writes each, the one a word spells, and their equality. A
--- module of its own, since a property is a word of the package
--- description's grammar, not of the language's.
-propertyModule : List Entry -> String
-propertyModule ps
-    = unlines $
-        banner ++
-        [ "||| The properties a package description writes: the word that opens it,"
-        , "||| and each field's. The lexer gives a word that spells one as its kind,"
-        , "||| so the grammar reads a property by a value it cannot misspell, and"
-        , "||| compares kinds, never text."
-        , "module Parser.Lexer.Property"
-        , ""
-        , "import Data.Bits"
-        , "import Typecomb.Core.Cursor"
-        , ""
-        , "%default total"
-        ] ++
-        lexed "Property" "property" "propertySpelling" ps ++
+        [ "", "public export", "Eq KwPragma where", "  p == q = pragmaTag p == pragmaTag q" ] ++
+        lexed "Property" "property" "propertySpelling" props ++
         [ "", "public export", "Eq Property where", "  p == q = propertySpelling p == propertySpelling q" ] ++
-        bufMatcher "propertyOfBuf" "Property" "property" ps
+        bufMatcher "propertyOfBuf" "Property" "property" props
 
 ||| Each module the vocabularies define: its path under the checkout's
 ||| root, and its text.
@@ -381,8 +343,7 @@ outputs : List (String, String)
 outputs =
   [ ("compiler/checker/src/Core/Name/Known.idr", knownModule known)
   , ("compiler/checker/src/Parser/Lexer/Reserved.idr", reservedModule keywords reservedSymbols)
-  , ("compiler/checker/src/Parser/Lexer/Pragma.idr", pragmaModule pragmas)
-  , ("compiler/checker/src/Parser/Lexer/Property.idr", propertyModule properties)
+  , ("compiler/checker/src/Parser/Lexer/Pragma.idr", pragmaModule pragmas properties)
   ]
 
 -- A text two entries of a vocabulary share, if there is one. The table of
@@ -467,7 +428,7 @@ main = do
       case commandOf m of
         Nothing => usage
         Just command =>
-          case mapMaybe repeated [known, keywords, reservedSymbols, pragmas, properties] of
+          case mapMaybe repeated [known, keywords ++ reservedSymbols, pragmas, properties] of
             (t :: _) => do
               putStrLn ("knowngen: a vocabulary spells " ++ literal t ++ " twice")
               exitWith (ExitFailure 1)

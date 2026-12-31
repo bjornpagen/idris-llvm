@@ -635,26 +635,23 @@ emitFinSucc loc xU predTy dstTy b0 = do
       b4 <- guardFinBelow loc sumU dstBnd b3
       emitFinWrapChecked loc sumU b4 dstTy
 
-||| Branch on `fv.fvRaw == 0`, invoking `onSucc` with the nonzero successor builder.
+||| Switch on `fv.fvRaw` itself, not on a flag: that its other arm excludes zero
+||| is what proves the bound of the predecessor there.
 export
 emitFinZeroSuccSwitch : Monad eff =>
-  (loc : Loc) -> (fv : FinVal) ->
+  (fv : FinVal) ->
   (onZero : FnBuilder -> eff (Either FrontErr RegionEnd)) ->
   (onSucc : FnBuilder -> eff (Either FrontErr RegionEnd)) ->
   eff (Either FrontErr RegionEnd)
-emitFinZeroSuccSwitch loc fv onZero onSucc =
-  let (zU, b1) = emitConst (CBits fv.fvWidth Unsigned 0) fv.fvBuilder in
-  case emitPrimAlu loc AluEq TBool [fv.fvRaw, zU] b1 of
+emitFinZeroSuccSwitch fv onZero onSucc = do
+  Right zeroEnd <- onZero (enterArm fv.fvBuilder) | Left err => pure (Left err)
+  case mapFst (ErrInternal (builderFnName (snd zeroEnd)) . Misbuilt . show) (finishSubRegion zeroEnd) of
     Left err => pure (Left err)
-    Right (isZ, b2) => do
-      Right zeroEnd <- onZero (enterArm b2) | Left err => pure (Left err)
-      case mapFst (ErrInternal (builderFnName (snd zeroEnd)) . Misbuilt . show) (finishSubRegion zeroEnd) of
+    Right (zRgn, b1) => do
+      Right succEnd <- onSucc (enterArm b1) | Left err => pure (Left err)
+      case mapFst (ErrInternal (builderFnName (snd succEnd)) . Misbuilt . show) (finishSubRegion succEnd) of
         Left err => pure (Left err)
-        Right (zRgn, b3) => do
-          Right succEnd <- onSucc (enterArm b3) | Left err => pure (Left err)
-          case mapFst (ErrInternal (builderFnName (snd succEnd)) . Misbuilt . show) (finishSubRegion succEnd) of
-            Left err => pure (Left err)
-            Right (sRgn, b4) => pure (Right (BranchOn isZ [(1, zRgn)] sRgn, b4))
+        Right (sRgn, b2) => pure (Right (BranchOn fv.fvRaw [(0, zRgn)] sRgn, b2))
 
 ||| Predecessor for a nonzero `Fin` scalar, returning `CUnit` when `predTy = TUnit`
 ||| and rejecting bounds `<= 1`.

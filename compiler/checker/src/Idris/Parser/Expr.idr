@@ -20,41 +20,9 @@ import Idris.Parser.ExprAtom
 %hide Core.Core.traverse
 %hide Core.Core.map
 
-data ParenEnclosure = DottedExpr | QuotedExpr
-
--- Indexed by body type so body parser, closer, and AST constructor cannot disagree.
-data ExprEnclosure : Type -> Type where
-  EncParen : ParenEnclosure -> ExprEnclosure PTerm
-  EncName  : ExprEnclosure Name
-  EncDecl  : ExprEnclosure (List1 PDecl)
-
-enclosureCloser : {0 a : Type} -> ExprEnclosure a -> Reserved
-enclosureCloser (EncParen _) = SymParenClose
-enclosureCloser EncName      = SymBraceClose
-enclosureCloser EncDecl      = SymBracketClose
-
-buildEnclosure : {0 a : Type} -> ExprEnclosure a -> FC -> a -> PTerm
-buildEnclosure (EncParen DottedExpr) fc tm = PDotted fc tm
-buildEnclosure (EncParen QuotedExpr) fc tm = PQuote fc tm
-buildEnclosure EncName               fc nm = PQuoteName fc nm
-buildEnclosure EncDecl               fc ds = PQuoteDecl fc (collectDefs (forget ds))
-
-parseEnclosure : {0 a : Type} -> ExprEnclosure a -> IndentInfo -> LeRule True PTerm
-parseEnclosure enc indents =
-  gLocated (buildEnclosure enc) $ P.do
-    gStep
-    body <- parseBody enc
-    gSym (enclosureCloser enc)
-    P.pure body
-  where
-    parseBody : {0 b : Type} -> ExprEnclosure b -> LtRule True b
-    parseBody (EncParen _) = gType pdef indents
-    parseBody EncName      = gLift parseName
-    parseBody EncDecl      = gNonEmptyBlock gDecl
-
 parseBracketedEntry : IndentInfo -> LeRule True PTerm
 parseBracketedEntry indents = P.do
-  start <- gStepBounds
+  start <- gStep
   parseBracketedExpr start indents
 
 parseSimplerNonTilde : IndentInfo -> LeRule True PTerm
@@ -63,45 +31,47 @@ parseSimplerNonTilde indents = P.do
   t <- gPeekTag
   if t == TOK_IDENT then P.do
       t1 <- gPeekTagAt (pos + 1)
-      if t1 == TOK_SYM_AT then
+      if t1 == tagOf SymAt then
         gLocated (\fc, (x, e) => PAs fc x.fc x.val e) $ P.do
           x <- gWithFC (gLift parseUserName)
-          gSym SymAt
+          gTok SymAt
           e <- gSimple indents
           P.pure (x, e)
-        else if t1 == TOK_SYM_DOT_IDIOM then parseIdiomExpr indents
+        else if t1 == tagOf SymDotIdiom then parseIdiomExpr indents
         else gLift parseAtom
     else if t == TOK_DOT_SEP then P.do
       t1 <- gPeekTagAt (pos + 1)
-      if t1 == TOK_SYM_DOT_IDIOM then parseIdiomExpr indents else gLift parseAtom
-    else if t == TOK_SYM_IDIOM then parseIdiomExpr indents
-    else if t == TOK_SYM_PAREN then P.do
+      if t1 == tagOf SymDotIdiom then parseIdiomExpr indents else gLift parseAtom
+    else if t == tagOf SymIdiom then parseIdiomExpr indents
+    else if t == tagOf SymParen then P.do
       t1 <- gPeekTagAt (pos + 1)
       t2 <- gPeekTagAt (pos + 2)
-      let singleTok = t2 == TOK_SYM_PAREN_CLOSE && t1 /= TOK_SYM_PAREN_CLOSE
+      let singleTok = t2 == tagOf SymParenClose && t1 /= tagOf SymParenClose
       if singleTok && (t1 == TOK_SYMBOL || t1 == TOK_DOT_IDENT) then gLift parseAtom
-        else if singleTok && isReservedTag t1 then gAlt (gLift parseAtom) (parseBracketedEntry indents)
+        else if singleTok && isSymbolTag t1 then gAlt (gLift parseAtom) (parseBracketedEntry indents)
         else parseBracketedEntry indents
     else if t == TOK_STR_BEGIN_SINGLE then parseSinglelineStr pdef indents
     else if t == TOK_STR_BEGIN_MULTI then parseMultilineStr pdef indents
-    else if t == TOK_SYM_BRACE || t == TOK_KW_RECORD then parseRecordUpdate indents
-    else if t == TOK_SYM_SNOC_BRACKET then P.do
-      start <- gStepBounds
+    else if t == tagOf SymBrace || t == tagOf KwRecord then parseRecordUpdate indents
+    else if t == tagOf SymSnocBracket then P.do
+      start <- gStep
       parseSnocListExpr start indents
-    else if t == TOK_SYM_BRACKET || t == TOK_SYM_LIST_BRACKET then P.do
-      start <- gStepBounds
+    else if t == tagOf SymBracket || t == tagOf SymListBracket then P.do
+      start <- gStep
       parseListExpr start indents
-    else if t == TOK_SYM_DOT_PAREN then parseEnclosure (EncParen DottedExpr) indents
-    else if t == TOK_SYM_QUOTE_PAREN then parseEnclosure (EncParen QuotedExpr) indents
-    else if t == TOK_SYM_QUOTE_BRACE then parseEnclosure EncName indents
-    else if t == TOK_SYM_QUOTE_BRACKET then parseEnclosure EncDecl indents
-    else if t == TOK_SYM_BANG then
+    else if t == tagOf SymDotParen then gLocated PDotted (gEnclosed SymDotParen SymParenClose (gType pdef indents))
+    else if t == tagOf SymQuoteParen then gLocated PQuote (gEnclosed SymQuoteParen SymParenClose (gType pdef indents))
+    else if t == tagOf SymQuoteBrace then gLocated PQuoteName (gEnclosed SymQuoteBrace SymBraceClose (gLift parseName))
+    else if t == tagOf SymQuoteBracket then
+      gLocated (\fc, ds => PQuoteDecl fc (collectDefs (forget ds)))
+               (gEnclosed SymQuoteBracket SymBracketClose (gNonEmptyBlock gDecl))
+    else if t == tagOf SymBang then
       gLocated (\fc, e => PBang (virtualiseFC fc) e) $ P.do
         gStep
         gSimple indents
     else if t == TOK_PRAGMA then P.do
-      ax <- gPeek (\env, p => tapeAuxIO env.tape p)
-      if cast ax == pragmaTag KwLogging then
+      mk <- gPeek pragmaHere
+      if mk == Just KwLogging then
         gLocated (\fc, (lvl, e) => PUnifyLog fc lvl e) $ P.do
           gPragma KwLogging
           mTopic <- gOptMaybe (gLift parseSimpleStr)
@@ -109,7 +79,7 @@ parseSimplerNonTilde indents = P.do
           e <- gExpr pdef indents
           P.pure (mkLogLevel' (map (split ('.' ==)) mTopic) (integerToNat lvl), e)
         else gLift parseAtom
-    else if t == TOK_SYM_BACKSLASH then gWarn TrailingLambda (parseLam indents)
+    else if t == tagOf SymBackslash then gWarn TrailingLambda (parseLam indents)
     else gLift parseAtom
 
 export
@@ -119,7 +89,7 @@ parseSimplerExpr indents env rec le st = go (stepAccLe rec.acc (stepLte le)) le 
     go : {0 cur : Nat} -> (0 _ : Accessible LT cur) -> (0 leC : Step False cur bound) -> PState cur -> IO (PRes True cur PTerm)
     go (Access recG) leC s = Prelude.do
       t <- tapeTagIO env.tape (dsPos s)
-      if t == TOK_SYM_TILDE then
+      if t == tagOf SymTilde then
         located env s PUnquote $
           andThen StepSame (stepToken env s) $ \lt, s, _ =>
           andThen lt (go (recG _ (stepLt lt)) (stepWeaken (stepRel lt leC)) s) $ \lt, s, e =>
@@ -164,41 +134,40 @@ export
 parseBraceArgs : IndentInfo -> LeRule True (List ArgType)
 parseBraceArgs indents = P.do
   t <- gPeekTag
-  if t == TOK_SYM_AT_BRACE then P.do
+  if t == tagOf SymAtBrace then P.do
       gStep
       gMustWork $ P.do
         gCommit
         tm <- gType pdef indents
-        gSym SymBraceClose
+        gTok SymBraceClose
         P.pure [UnnamedAutoArg tm]
     else P.do
-      start <- gWithBounds (gSym SymBrace)
+      start <- gPos
+      gTok SymBrace
       gMustWork (parseBraceBody start)
   where
     parseNamedItem : LtRule True ArgType
     parseNamedItem = P.do
-      x <- gWithFC (gMap (\i => UN (Basic i)) (gLift parseSimpleNamedArg))
+      x <- gWithFC (gMap (\i => UN (Basic i)) parseSimpleNamedArg)
       t2 <- gPeekTag
-      if t2 == TOK_SYM_EQUALS then gWeaken $ P.do
+      if t2 == tagOf SymEquals then gWeaken $ P.do
           gStep
           tm <- gType pdef indents
           P.pure (NamedArg x.val tm)
         else P.pure (NamedArg x.val (PRef x.fc x.val))
 
-    parseBraceBody : WithBounds () -> LtRule True (List ArgType)
+    parseBraceBody : (start : Int) -> LtRule True (List ArgType)
     parseBraceBody start = P.do
       list <- gSepBy SymComma parseNamedItem
       matchAny <- gOpt [] $
         if isCons list then P.do
-            gSym SymComma
-            x <- gWithFC (gSym SymUnderscore)
+            gTok SymComma
+            x <- gWithFC (gTok SymUnderscore)
             P.pure [NamedArg (UN Underscore) (PImplicit x.fc)]
           else gFail "non-empty list required"
-      end <- gWithBounds (gSym SymBraceClose)
-      orig <- gOrigin
-      if isNil list then
-        P.pure (NamedArg (UN Underscore) (PImplicit (boundToFC orig (mergeBounds start end))) :: list)
-        else P.pure (matchAny ++ list)
+      gTok SymBraceClose
+      fc <- gSpanFC start
+      P.pure (if isNil list then [NamedArg (UN Underscore) (PImplicit fc)] else matchAny ++ list)
 
 export
 parseArgExpr : ParseOpts -> IndentInfo -> LeRule True (List ArgType)
@@ -208,11 +177,11 @@ parseArgExpr q indents = P.do
   if not ok then gFailExp ExpUnexpectedEOF
     else P.do
       t <- gPeekTag
-      if t == TOK_SYM_BRACE then
+      if t == tagOf SymBrace then
         gAlt (gMap (\arg => [UnnamedExpArg arg]) (gLe (parseSimpleExpr indents)))
              (gLe (parseBraceArgs indents))
-        else if t == TOK_SYM_AT_BRACE then gLe (parseBraceArgs indents)
-        else if t == TOK_SYM_BAR then
+        else if t == tagOf SymAtBrace then gLe (parseBraceArgs indents)
+        else if t == tagOf SymBar then
           if withOK q then P.do
               gStep
               arg <- gExpr ({ withOK := False } q) indents
@@ -225,27 +194,27 @@ isArgStartByte t =
      (t >= TOK_IDENT && t <= TOK_STR_BEGIN_MULTI && t /= TOK_SYMBOL)
   || t == TOK_PRAGMA
   || (t >= TOK_DBG_LOC && t <= TOK_DBG_COL)
-  || t == TOK_KW_RECORD
-  || t == TOK_SYM_TILDE
-  || t == TOK_SYM_PAREN
-  || t == TOK_SYM_DOT_PAREN
-  || t == TOK_SYM_QUOTE_PAREN
-  || t == TOK_SYM_QUOTE_BRACE
-  || t == TOK_SYM_QUOTE_BRACKET
-  || t == TOK_SYM_BRACKET
-  || t == TOK_SYM_LIST_BRACKET
-  || t == TOK_SYM_SNOC_BRACKET
-  || t == TOK_SYM_IDIOM
-  || t == TOK_SYM_BRACE
-  || t == TOK_SYM_AT_BRACE
-  || t == TOK_SYM_BANG
-  || t == TOK_SYM_BACKSLASH
-  || t == TOK_SYM_UNDERSCORE
-  || t == TOK_SYM_QUESTION
+  || t == tagOf KwRecord
+  || t == tagOf SymTilde
+  || t == tagOf SymParen
+  || t == tagOf SymDotParen
+  || t == tagOf SymQuoteParen
+  || t == tagOf SymQuoteBrace
+  || t == tagOf SymQuoteBracket
+  || t == tagOf SymBracket
+  || t == tagOf SymListBracket
+  || t == tagOf SymSnocBracket
+  || t == tagOf SymIdiom
+  || t == tagOf SymBrace
+  || t == tagOf SymAtBrace
+  || t == tagOf SymBang
+  || t == tagOf SymBackslash
+  || t == tagOf SymUnderscore
+  || t == tagOf SymQuestion
 
 %inline
 canStartArg : Bool -> TokTag -> Bool
-canStartArg allowBar t = (allowBar && t == TOK_SYM_BAR) || isArgStartByte t
+canStartArg allowBar t = (allowBar && t == tagOf SymBar) || isArgStartByte t
 
 export
 parseSimpleApp : ParseOpts -> IndentInfo -> LeRule True PTerm
@@ -273,7 +242,7 @@ export
 parsePrefixOp : IndentInfo -> LeRule True PTerm
 parsePrefixOp indents =
   gLocated (\fc, (op, arg) => PPrefixOp fc op arg) $ P.do
-    op <- gWithFC (gLift parseIOperator)
+    op <- gWithFC parseIOperator
     arg <- gExpr pdef indents
     P.pure (op, arg)
 
@@ -282,19 +251,19 @@ parseAppExpr : ParseOpts -> IndentInfo -> LeRule True PTerm
 parseAppExpr q indents = P.do
   pos <- gPos
   t <- gPeekTag
-  if t == TOK_KW_CASE then parseCase indents
-    else if t == TOK_KW_DO then parseDoBlock indents
-    else if t == TOK_SYM_BACKSLASH then parseLam indents
-    else if t == TOK_KW_IF then parseIf indents
-    else if t == TOK_KW_WITH then parseWith indents
-    else if t == TOK_SYMBOL || t == TOK_SYM_BACKQUOTE then parsePrefixOp indents
+  if t == tagOf KwCase then parseCase indents
+    else if t == tagOf KwDo then parseDoBlock indents
+    else if t == tagOf SymBackslash then parseLam indents
+    else if t == tagOf KwIf then parseIf indents
+    else if t == tagOf KwWith then parseWith indents
+    else if t == TOK_SYMBOL || t == tagOf SymBackquote then parsePrefixOp indents
     else if t == TOK_PRAGMA then P.do
-      ax <- gPeek (\env, p => tapeAuxIO env.tape p)
-      if isFnDirectOptPragma (cast ax) then gAlt (parseCase indents) (parseSimpleApp q indents)
+      mk <- gPeek pragmaHere
+      if maybe False isFnDirectOptPragma mk then gAlt (parseCase indents) (parseSimpleApp q indents)
         else fallback
     else if t == TOK_IDENT then P.do
-      ident <- gPeek (\env, p => Prelude.do ax <- tapeAuxIO env.tape p; Prelude.pure (tapeIdent env ax))
-      case knownOf ident of
+      word <- gPeek knownAt
+      case word of
         Just KLazy  => parseLazy "Lazy only takes one argument" (\fc, x => PDelayed fc LLazy x) indents
         Just KInf   => parseLazy "Inf only takes one argument" (\fc, x => PDelayed fc LInf x) indents
         Just KDelay => parseLazy "Delay only takes one argument" PDelay indents
@@ -318,15 +287,15 @@ parseOpExprBase q indents = P.do
   if not ok then P.pure lVal
     else P.do
       t2 <- gPeekTagAt p2
-      if eqOK q && t2 == TOK_SYM_EQUALS then
+      if eqOK q && t2 == tagOf SymEquals then
         tryInfixOp sPos p2 lVal $ P.do
           gStep
           rhs <- gOpBase q indents
           fc <- gSpanFC sPos
           P.pure (MkFCVal (virtualiseFC fc) (OpSymbols (knownUN KEquals)), rhs)
-        else if t2 == TOK_SYMBOL || t2 == TOK_SYM_BACKQUOTE then
+        else if t2 == TOK_SYMBOL || t2 == tagOf SymBackquote then
           tryInfixOp sPos p2 lVal $ P.do
-            op <- gWithFC (gLift parseIOperator)
+            op <- gWithFC parseIOperator
             rhs <- case op.val of
                      OpSymbols nm => case knownRoot nm of
                        Just KDollar => gType q indents
@@ -346,67 +315,38 @@ parseOpExprBase q indents = P.do
 
 %inline
 isParenOpen : TokTag -> Bool
-isParenOpen t = t == TOK_SYM_PAREN || t == TOK_SYM_DOT_PAREN || t == TOK_SYM_QUOTE_PAREN
-
--- Shared zero-alloc flat-array paren scanner: returns the index immediately
--- after the matching `)` when `trackSep` is False or a depth-1 `:`/`<-` was seen.
-scanParenTail : TokenTape -> (trackSep : Bool) -> (i, depth : Int) -> (sawSep : Bool) -> (fuel : Nat) -> IO (Maybe Int)
-scanParenTail _ _ _ _ _ Z = Prelude.pure Nothing
-scanParenTail tape trackSep i depth sawSep (S fuel) = Prelude.do
-  t <- tapeTagIO tape i
-  if isParenOpen t then scanParenTail tape trackSep (i + 1) (depth + 1) sawSep fuel
-    else if t == TOK_SYM_PAREN_CLOSE then
-      if depth == 1 then Prelude.pure (if not trackSep || sawSep then Just (i + 1) else Nothing)
-        else if depth > 1 then scanParenTail tape trackSep (i + 1) (depth - 1) sawSep fuel
-        else Prelude.pure Nothing
-    else if t == TOK_END_INPUT then Prelude.pure Nothing
-    else scanParenTail tape trackSep (i + 1) depth
-           (sawSep || (trackSep && depth == 1 && (t == TOK_SYM_COLON || t == TOK_SYM_LEFT_ARROW))) fuel
+isParenOpen t = t == tagOf SymParen || t == tagOf SymDotParen || t == tagOf SymQuoteParen
 
 hasAutobindShape : PRead -> Int -> IO Bool
 hasAutobindShape env pos = Prelude.do
-  let start = pos + 1
-      cnt   = env.tape.count
-      fuel  = if start < cnt then cast (cnt - start) else Z
-  Just after <- scanParenTail env.tape True start 1 False fuel | Nothing => Prelude.pure False
-  tNext <- tapeTagIO env.tape after
-  Prelude.pure (tNext == TOK_SYMBOL || tNext == TOK_SYM_BACKQUOTE)
+  end <- partnerIO env.tape pos
+  after <- tapeTagIO env.tape (end + 1)
+  if after /= TOK_SYMBOL && after /= tagOf SymBackquote then Prelude.pure False
+    else groupHasIO env.tape isParenOpen (\t => t == tagOf SymColon || t == tagOf SymLeftArrow) pos
 
 hasExplicitPiShape : PRead -> Int -> IO Bool
 hasExplicitPiShape env pos = Prelude.do
-  let p1 = pos + 1
-  t1 <- tapeTagIO env.tape p1
-  let p2 = if t1 == TOK_INT then p1 + 1 else p1
-  t2 <- tapeTagIO env.tape p2
-  if t2 /= TOK_IDENT && t2 /= TOK_SYM_UNDERSCORE then Prelude.pure False
-    else
-      let p3   = p2 + 1
-          cnt  = env.tape.count
-          fuel = if p3 < cnt then cast (cnt - p3) else Z
-      in skipNames p3 fuel
+    end <- partnerIO env.tape pos
+    after <- tapeTagIO env.tape (end + 1)
+    if after /= tagOf SymArrow && after /= tagOf SymFatArrow then Prelude.pure False else Prelude.do
+      t <- tapeTagIO env.tape (pos + 1)
+      names (cast (end - pos)) (if t == TOK_INT then pos + 2 else pos + 1)
   where
-    skipNames : Int -> Nat -> IO Bool
-    skipNames _ Z = Prelude.pure False
-    skipNames i (S fuel) = Prelude.do
-      t <- tapeTagIO env.tape i
-      if t == TOK_SYM_COLON then Prelude.do
-          Just after <- scanParenTail env.tape False (i + 1) 1 False fuel | Nothing => Prelude.pure False
-          tNext <- tapeTagIO env.tape after
-          Prelude.pure (tNext == TOK_SYM_ARROW || tNext == TOK_SYM_FAT_ARROW)
-        else if t == TOK_SYM_COMMA then Prelude.do
-          tN <- tapeTagIO env.tape (i + 1)
-          if tN == TOK_IDENT || tN == TOK_SYM_UNDERSCORE then
-            case fuel of
-              S fuel' => skipNames (i + 2) fuel'
-              Z       => Prelude.pure False
-            else Prelude.pure False
-        else Prelude.pure False
+    -- Names with commas between them, and a colon.
+    names : (left : Nat) -> Int -> IO Bool
+    names Z _ = Prelude.pure False
+    names (S left) i = Prelude.do
+      name <- tapeTagIO env.tape i
+      t <- tapeTagIO env.tape (i + 1)
+      if name /= TOK_IDENT && name /= tagOf SymUnderscore then Prelude.pure False
+        else if t == tagOf SymComma then names left (i + 2)
+        else Prelude.pure (t == tagOf SymColon)
 
 export
 parseOpExpr : ParseOpts -> IndentInfo -> LeRule True PTerm
 parseOpExpr q indents = P.do
   t <- gPeekTag
-  if t == TOK_SYM_PAREN then P.do
+  if t == tagOf SymParen then P.do
       ok <- gPeek hasAutobindShape
       if ok then gAlt (parseAutobindOp q indents) (parseOpExprBase q indents)
         else parseOpExprBase q indents
@@ -416,8 +356,8 @@ export
 parseExpr : ParseOpts -> IndentInfo -> LeRule True PTerm
 parseExpr q indents = P.do
   t <- gPeekTag
-  if t == TOK_KW_LET then parseLet indents
-    else if t == TOK_KW_REWRITE then parseRewrite indents
+  if t == tagOf KwLet then parseLet indents
+    else if t == tagOf KwRewrite then parseRewrite indents
     else parseOpExpr q indents
 
 parseTypeExprPlain : ParseOpts -> IndentInfo -> LeRule True PTerm
@@ -426,10 +366,10 @@ parseTypeExprPlain q indents = P.do
   argVal <- gLe (parseExpr q indents)
   p2 <- gPos
   t2 <- gPeekTagAt p2
-  if t2 == TOK_SYM_ARROW || t2 == TOK_SYM_FAT_ARROW then P.do
+  if t2 == tagOf SymArrow || t2 == tagOf SymFatArrow then P.do
       ok <- gPeek (\env, p => canContinue indents env p)
       if ok then gWeaken $ P.do
-          bd <- gLift parseBindSymbol
+          bd <- parseBindSymbol
           scVal <- gMustWork (gType q indents)
           fc <- gSpanFC sPos
           P.pure (PPi fc top bd Nothing argVal scVal)
@@ -441,15 +381,15 @@ parseTypeExpr : ParseOpts -> IndentInfo -> LeRule True PTerm
 parseTypeExpr q indents = P.do
   pos <- gPos
   t <- gPeekTag
-  if t == TOK_KW_FORALL then parseForall indents
-    else if t == TOK_SYM_BACKSLASH then parseLam indents
-    else if t == TOK_SYM_BRACE then P.do
+  if t == tagOf KwForall then parseForall indents
+    else if t == tagOf SymBackslash then parseLam indents
+    else if t == tagOf SymBrace then P.do
       t1 <- gPeekTagAt (pos + 1)
-      let form = if t1 == TOK_KW_AUTO then AutoPi
-                   else if t1 == TOK_KW_DEFAULT then DefaultPi
+      let form = if t1 == tagOf KwAuto then AutoPi
+                   else if t1 == tagOf KwDefault then DefaultPi
                    else ImplicitPi
       gAlt (parsePiForm form indents) (parseTypeExprPlain q indents)
-    else if t == TOK_SYM_PAREN then P.do
+    else if t == tagOf SymParen then P.do
       ok <- gPeek hasExplicitPiShape
       if ok then gAlt (parsePiForm ExplicitPi indents) (parseTypeExprPlain q indents)
         else parseTypeExprPlain q indents

@@ -60,7 +60,6 @@ record MetaEntry where
   rig         : RigCount
   type        : ClosedTerm
   ambient     : Nat
-  noCycles    : Bool
   invertible  : Bool
   transparent : Bool
   kind        : MetaKind

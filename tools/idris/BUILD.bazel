@@ -4,6 +4,19 @@ load("//bazel:idris.bzl", "idris_binary", "self_host_parity_gate", "self_host_pa
 
 package(default_visibility = ["//visibility:public"])
 
+# The tool behind ./dev, of the inputs tools/host.sh's dev_source_paths names.
+idris_binary(
+    name = "dev",
+    main = "Main.idr",
+    srcs = glob(["**/*.idr"]) + ["MetalProbe.m"],
+    deps = [
+        "//bazel/stdlib:base",
+        "//libs/idris-array:idris_array",
+        "//libs/idris-json:idris_json",
+    ],
+    compiler_mode = "seed",
+)
+
 idris_binary(
     name = "deps_builder",
     main = "Dependencies.idr",

@@ -19,7 +19,6 @@ import Libraries.Data.WithDefault
 import Libraries.Text.Distance.Levenshtein
 
 import Parser.Lexer.Pragma
-import Parser.Lexer.Property
 
 import System.File
 
@@ -369,6 +368,18 @@ ploc2 {excerpts = WithSource source} fc1 fc2 =
                        (False, True, True) => afterFirst
                        (False, True, False) => block (nums sr1 (sr2 `minus` 1) ++ [one sr2 sc2 ec2])
                        (_, _, _) => vsep (emptyDoc :: head :: nums sr1 er2) <+> line
+
+||| The warning's message.
+warningText : ParseWarning -> String
+warningText TrailingLambda = "DEPRECATED: trailing lambda. Use a $ or parens"
+warningText OldRecordUpdate
+    = unlines
+        [ "DEPRECATED: old record update syntax."
+        , #"  Use "{ f := v } p" instead of "record { f = v } p""#
+        , #"  and "{ f $= v } p" instead of "record { f $= v } p""#
+        ]
+warningText OldParameterSyntax
+    = "DEPRECATED: old parameter syntax https://github.com/idris-lang/Idris2/issues/3447"
 
 pwarningRaw : {auto c : Ref Ctxt Defs} ->
               {auto s : Ref Syn SyntaxInfo} ->

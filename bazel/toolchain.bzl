@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Bjorn Pagen
 
 LlvmToolchainInfo = provider(
-    doc = "Pinned stage-2 LLVM 24 + sysroot GMP + patched snmalloc/simdutf source exports.",
+    doc = "Pinned stage-2 LLVM 24 + patched snmalloc/simdutf source exports.",
     fields = {
         "triple": "Closed target triple (e.g. arm64-apple-macosx14.0).",
         "platform_kind": "Closed enum: apple | linux_x64 | linux_arm4 | linux_arm16.",
@@ -20,7 +20,6 @@ LlvmToolchainInfo = provider(
         "wasm_ld": "File",
         "lld": "File",
         "clang_cfg": "File: bin/<triple>.cfg",
-        "gmp_archive": "File: sysroot/usr/lib/libgmp.a",
         "snmalloc_hdrs": "depset[File]",
         "simdutf_srcs": "depset[File]",
         "llvm_tree_files": "depset[File]: complete physical .toolchain/{llvm,sysroot} tree.",
@@ -262,7 +261,6 @@ llvm_toolchain_def(
     wasm_ld = "llvm/bin/wasm-ld",
     lld = "llvm/bin/lld",
     clang_cfg = "llvm/bin/{triple}.cfg",
-    gmp_archive = "sysroot/usr/lib/libgmp.a",
     snmalloc_hdrs = glob(["snmalloc/src/**"], allow_empty = False),
     simdutf_srcs = glob(["simdutf/src/**"], allow_empty = True),
     llvm_tree_files = glob(["llvm/**", "sysroot/**"], allow_empty = True),
@@ -383,7 +381,6 @@ def _llvm_toolchain_def_impl(ctx):
             wasm_ld = ctx.file.wasm_ld,
             lld = ctx.file.lld,
             clang_cfg = ctx.file.clang_cfg,
-            gmp_archive = ctx.file.gmp_archive,
             snmalloc_hdrs = depset(ctx.files.snmalloc_hdrs),
             simdutf_srcs = depset(ctx.files.simdutf_srcs),
             llvm_tree_files = depset(ctx.files.llvm_tree_files),
@@ -410,7 +407,6 @@ llvm_toolchain_def = rule(
         "wasm_ld": attr.label(mandatory = True, allow_single_file = True),
         "lld": attr.label(mandatory = True, allow_single_file = True),
         "clang_cfg": attr.label(mandatory = True, allow_single_file = True),
-        "gmp_archive": attr.label(mandatory = True, allow_single_file = True),
         "snmalloc_hdrs": attr.label_list(allow_files = True),
         "simdutf_srcs": attr.label_list(allow_files = True),
         "llvm_tree_files": attr.label_list(allow_files = True),

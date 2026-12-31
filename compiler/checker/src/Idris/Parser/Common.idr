@@ -121,11 +121,6 @@ Rule : (0 c : Bool) -> Type -> Type
 Rule c a = {0 rem : Nat} -> PRead -> PState rem -> IO (PRes c rem a)
 
 public export
-AccRule : (0 c : Bool) -> Type -> Type
-AccRule c a = {0 bound, rem : Nat} -> PRead -> (0 _ : Accessible LT bound) -> (0 _ : LTE rem bound) ->
-              PState rem -> IO (PRes c rem a)
-
-public export
 GRule : (0 bound : Nat) -> (0 s, c : Bool) -> Type -> Type
 GRule bound s c a = {0 rem : Nat} -> PRead -> Rec bound -> (0 _ : Step s rem bound) ->
                     PState rem -> IO (PRes c rem a)
@@ -170,9 +165,25 @@ export %inline
 gLift : {0 bound : Nat} -> {0 s, c : Bool} -> Rule c a -> GRule bound s c a
 gLift f env _ _ st = f env st
 
-export %inline
-gAcc : {0 bound : Nat} -> {0 s, c : Bool} -> AccRule c a -> GRule bound s c a
-gAcc f env rec h st = f env rec.acc (stepLte h) st
+-- First-argument reduction of Prelude.(||) lets `c1 || s` reduce definitionally
+-- to `True` as soon as `c1 = True`, and to `s` when `c1 = False`.
+namespace P
+  export %inline
+  pure : {0 bound : Nat} -> {0 s : Bool} -> a -> GRule bound s False a
+  pure v _ _ _ st = Prelude.pure (DOk StepSame st v)
+
+  export %inline
+  (>>=) : {0 bound : Nat} -> {0 s, c1, c2 : Bool} ->
+          GRule bound s c1 a -> (a -> GRule bound (c1 || s) c2 b) -> GRule bound s (c1 || c2) b
+  (>>=) f k env rec h st =
+    andThen StepSame (f env rec h st) $ \step, st', v =>
+      andThen step (k v env rec (stepRel step h) st') $ \both, end, x =>
+        Prelude.pure (DOk both end x)
+
+  export %inline
+  (>>) : {0 bound : Nat} -> {0 s, c1, c2 : Bool} ->
+         GRule bound s c1 a -> GRule bound (c1 || s) c2 b -> GRule bound s (c1 || c2) b
+  (>>) f g = P.(>>=) {s} {c1} {c2} f (\_ => g)
 
 export %inline
 gCheck : {0 bound : Nat} -> {0 s : Bool} ->
@@ -181,7 +192,7 @@ gCheck chk env _ _ st = andCheck (chk env st) (\st' => Prelude.pure (DOk StepSam
 
 export %inline
 gPeek : {0 bound : Nat} -> {0 s : Bool} -> (PRead -> Int -> IO a) -> GRule bound s False a
-gPeek f env _ _ st = do v <- f env (dsPos st); Prelude.pure (DOk StepSame st v)
+gPeek f env _ _ st = Prelude.do v <- f env (dsPos st); Prelude.pure (DOk StepSame st v)
 
 export %inline
 gPeekTag : {0 bound : Nat} -> {0 s : Bool} -> GRule bound s False TokTag
@@ -189,35 +200,32 @@ gPeekTag = gPeek (\env, p => tapeTagIO env.tape p)
 
 export %inline
 gPeekTagAt : {0 bound : Nat} -> {0 s : Bool} -> Int -> GRule bound s False TokTag
-gPeekTagAt p env _ _ st = do t <- tapeTagIO env.tape p; Prelude.pure (DOk StepSame st t)
+gPeekTagAt p = gPeek (\env, _ => tapeTagIO env.tape p)
 
 export %inline
 gPeekBounds : {0 bound : Nat} -> {0 s : Bool} -> GRule bound s False (Maybe Bounds)
 gPeekBounds = gPeek (\env, p => tapeBoundsIO env.tape p)
 
 export %inline
-gPeekBoundsAt : {0 bound : Nat} -> {0 s : Bool} -> Int -> GRule bound s False (Maybe Bounds)
-gPeekBoundsAt p env _ _ st = do b <- tapeBoundsIO env.tape p; Prelude.pure (DOk StepSame st b)
-
-export %inline
 gStartCol : {0 bound : Nat} -> {0 s : Bool} -> Int -> GRule bound s False Int
-gStartCol p env _ _ st = do c <- tapeStartColIO env.tape p; Prelude.pure (DOk StepSame st c)
+gStartCol p = gPeek (\env, _ => tapeStartColIO env.tape p)
+
+||| The column of the token here.
+export %inline
+gCol : {0 bound : Nat} -> {0 s : Bool} -> GRule bound s False Int
+gCol = gPeek (\env, p => tapeStartColIO env.tape p)
 
 export %inline
 gPos : {0 bound : Nat} -> {0 s : Bool} -> GRule bound s False Int
 gPos _ _ _ st = Prelude.pure (DOk StepSame st (dsPos st))
 
 export %inline
-gOrigin : {0 bound : Nat} -> {0 s : Bool} -> GRule bound s False OriginDesc
-gOrigin env _ _ st = Prelude.pure (DOk StepSame st env.origin)
-
-export %inline
 gSpanFC : {0 bound : Nat} -> {0 s : Bool} -> Int -> GRule bound s False FC
-gSpanFC start env _ _ st = do fc <- spanFCIO env start (dsPos st); Prelude.pure (DOk StepSame st fc)
+gSpanFC start = gPeek (\env, end => spanFCIO env start end)
 
 export %inline
-gTokFC : {0 bound : Nat} -> {0 s : Bool} -> GRule bound s False FC
-gTokFC = gPeek (\env, p => tokFCIO env p)
+gTokFC : {0 bound : Nat} -> {0 s : Bool} -> Int -> GRule bound s False FC
+gTokFC p = gPeek (\env, _ => tokFCIO env p)
 
 export %inline
 gCommit : {0 bound : Nat} -> {0 s : Bool} -> GRule bound s False ()
@@ -247,13 +255,21 @@ export %inline
 gWithBounds : {0 bound : Nat} -> {0 s : Bool} -> GRule bound s True a -> GRule bound s True (WithBounds a)
 gWithBounds p env rec h st = withBounds env st (\s => p env rec h s)
 
+||| A rule whose value needs its own span.
 export %inline
-gWithBounds0 : {0 bound : Nat} -> {0 s, c : Bool} -> GRule bound s c a -> GRule bound s c (WithBounds a)
-gWithBounds0 p env rec h st = withBounds0 env st (\s => p env rec h s)
+gSpanned : {0 bound : Nat} -> {0 s, c : Bool} -> GRule bound s c (FC -> a) -> GRule bound s c a
+gSpanned = gLocated (\fc, mk => mk fc)
 
 export %inline
 gWarn : {0 bound : Nat} -> {0 s : Bool} -> ParseWarning -> GRule bound s True a -> GRule bound s True a
-gWarn w p env rec h st = withWarn w env st (\s => p env rec h s)
+gWarn warn p env rec h st =
+  andThen StepSame (p env rec h st) $ \step, end, v => Prelude.do
+    mb <- spanBoundsIO env (dsPos st) (dsPos end)
+    Prelude.pure (DOk step (pushWarn mb warn end) v)
+
+export %inline
+gTag : {0 bound : Nat} -> {0 s : Bool} -> TokTag -> Expected -> GRule bound s True ()
+gTag tag missing = gLift (\env, st => mapRes (const ()) (expectTag tag missing env st))
 
 export %inline
 gMustWork : {0 bound : Nat} -> {0 s, c : Bool} -> GRule bound s c a -> GRule bound s c a
@@ -262,16 +278,6 @@ gMustWork p env rec h st = mustWorkIO (p env rec h st)
 export %inline
 gTry : {0 bound : Nat} -> {0 s, c : Bool} -> GRule bound s c a -> GRule bound s c a
 gTry p env rec h st = tryRes <$> p env rec h st
-
-export %inline
-gMustWorkBecause : {0 bound : Nat} -> {0 s : Bool} -> Maybe Bounds -> String ->
-                   GRule bound s True a -> GRule bound s True a
-gMustWorkBecause loc msg p env rec h st = mustWorkBecause loc msg env st (\s => p env rec h s)
-
-export %inline
-gMustFailBecause : {0 bound : Nat} -> {0 s : Bool} -> String ->
-                   GRule bound s True a -> GRule bound s False ()
-gMustFailBecause msg p env rec h st = mustFailBecause msg env st (\s => p env rec h s)
 
 export %inline
 gFailExp : {0 bound : Nat} -> {0 s, c : Bool} -> Expected -> GRule bound s c a
@@ -283,7 +289,7 @@ gFail msg env _ _ st = failMsg msg env st
 
 export %inline
 gFatal : {0 bound : Nat} -> {0 s, c : Bool} -> String -> GRule bound s c a
-gFatal msg env _ _ st = fatalMsg msg env st
+gFatal msg env _ _ st = fatalLocMsg Nothing msg env st
 
 export %inline
 gFatalLoc : {0 bound : Nat} -> {0 s, c : Bool} -> Maybe Bounds -> String -> GRule bound s c a
@@ -298,6 +304,18 @@ export %inline
 gAlt : {0 bound : Nat} -> {0 s : Bool} ->
        GRule bound s True a -> GRule bound s True a -> GRule bound s True a
 gAlt f g env rec h st = altIO st (\s => f env rec h s) (\s => g env rec h s)
+
+||| `p`, or the error `msg` at `loc`.
+export %inline
+gMustWorkBecause : {0 bound : Nat} -> {0 s : Bool} -> Maybe Bounds -> String ->
+                   GRule bound s True a -> GRule bound s True a
+gMustWorkBecause loc msg p = gAlt p (gFatalLoc loc msg)
+
+export %inline
+gMustFailBecause : {0 bound : Nat} -> {0 s : Bool} -> String ->
+                   GRule bound s True a -> GRule bound s False ()
+gMustFailBecause msg p =
+  gAlt0 {c2 = False} (P.do found <- gWithBounds p; gFatalLoc {c = False} found.bounds msg) (P.pure ())
 
 export %inline
 gAltEither : {0 bound : Nat} -> {0 s : Bool} ->
@@ -328,35 +346,35 @@ gSome f env rec h st = someIO rec.acc (stepLte h) st (\leStep, s => f env rec (s
 export %inline
 gSepBy1 : {0 bound : Nat} -> {0 s : Bool} -> Reserved -> GRule bound s True a -> GRule bound s True (List1 a)
 gSepBy1 sep f env rec h st =
-  sepBy1IO rec.acc (stepLte h) st (expectSym sep env) (\leStep, s => f env rec (stepRelLte leStep h) s)
+  sepBy1IO rec.acc (stepLte h) st (expectTok sep env) (\leStep, s => f env rec (stepRelLte leStep h) s)
 
 export %inline
 gSepBy : {0 bound : Nat} -> {0 s : Bool} -> Reserved -> GRule bound s True a -> GRule bound s False (List a)
 gSepBy sep f env rec h st =
-  sepByIO rec.acc (stepLte h) st (expectSym sep env) (\leStep, s => f env rec (stepRelLte leStep h) s)
+  sepByIO rec.acc (stepLte h) st (expectTok sep env) (\leStep, s => f env rec (stepRelLte leStep h) s)
 
 export %inline
 gBlock : {0 bound : Nat} -> {0 s : Bool} -> (IndentInfo -> GRule bound s True a) -> GRule bound s False (List a)
-gBlock f env rec h st = parseBlock env rec.acc (stepLte h) st (\ind, leStep, s => f ind env rec (stepRelLte leStep h) s)
+gBlock f env rec h st = parseBlockIO env.layoutCfg env.tape rec.acc (stepLte h) st (\ind, leStep, s => f ind env rec (stepRelLte leStep h) s)
 
 export %inline
 gNonEmptyBlock : {0 bound : Nat} -> {0 s : Bool} -> (IndentInfo -> GRule bound s True a) -> GRule bound s True (List1 a)
-gNonEmptyBlock f env rec h st = parseNonEmptyBlock env rec.acc (stepLte h) st (\ind, leStep, s => f ind env rec (stepRelLte leStep h) s)
+gNonEmptyBlock f env rec h st = parseNonEmptyBlockIO env.layoutCfg env.tape rec.acc (stepLte h) st (\ind, leStep, s => f ind env rec (stepRelLte leStep h) s)
 
 export %inline
 gBlockAfter : {0 bound : Nat} -> {0 s : Bool} -> Int -> (IndentInfo -> GRule bound s True a) -> GRule bound s False (List a)
-gBlockAfter col f env rec h st = parseBlockAfter col env rec.acc (stepLte h) st (\ind, leStep, s => f ind env rec (stepRelLte leStep h) s)
+gBlockAfter col f env rec h st = parseBlockAfterIO env.layoutCfg col env.tape rec.acc (stepLte h) st (\ind, leStep, s => f ind env rec (stepRelLte leStep h) s)
 
 export %inline
 gNonEmptyBlockAfter : {0 bound : Nat} -> {0 s : Bool} -> Int -> (IndentInfo -> GRule bound s True a) -> GRule bound s True (List1 a)
-gNonEmptyBlockAfter col f env rec h st = parseNonEmptyBlockAfter col env rec.acc (stepLte h) st (\ind, leStep, s => f ind env rec (stepRelLte leStep h) s)
+gNonEmptyBlockAfter col f env rec h st = parseNonEmptyBlockAfterIO env.layoutCfg col env.tape rec.acc (stepLte h) st (\ind, leStep, s => f ind env rec (stepRelLte leStep h) s)
 
 export %inline
 gBlockOptHeaderAfter : {0 bound : Nat} -> {0 s : Bool} -> Int ->
                        (IndentInfo -> GRule bound s True hd) -> (IndentInfo -> GRule bound s True a) ->
                        GRule bound s False (Maybe hd, List a)
 gBlockOptHeaderAfter col hd f env rec h st =
-  parseBlockWithOptHeaderAfter col env rec.acc (stepLte h) st
+  parseBlockWithOptHeaderAfterIO env.layoutCfg col env.tape rec.acc (stepLte h) st
     (\ind, leStep, s => hd ind env rec (stepRelLte leStep h) s)
     (\ind, leStep, s => f ind env rec (stepRelLte leStep h) s)
 
@@ -364,58 +382,47 @@ gBlockOptHeaderAfter col hd f env rec h st =
 -- Delimiter & Lookahead Helpers (built on `Parser.Source` sequencing primitives)
 ------------------------------------------------------------------------------
 
-||| The known word the next token is, if it is one.
+||| The known word at a place, if one stands there.
 export
-knownHere : PRead -> PState rem -> IO (Maybe Known)
-knownHere env st = do
-  t <- tapeTagIO env.tape (dsPos st)
-  if t /= TOK_IDENT then pure Nothing
-    else do
-      ax <- tapeAuxIO env.tape (dsPos st)
-      pure (knownOf (tapeIdent env ax))
+knownAt : PRead -> Int -> IO (Maybe Known)
+knownAt env pos = do
+  t <- tapeTagIO env.tape pos
+  if t /= TOK_IDENT then pure Nothing else knownOf . tapeIdent env <$> tapeAuxIO env.tape pos
 
-||| The pragma the next token is, if it is one.
+||| The pragma at a place, if one stands there.
 export
-pragmaHere : PRead -> PState rem -> IO (Maybe KwPragma)
-pragmaHere env st = do
-  t <- tapeTagIO env.tape (dsPos st)
-  if t /= TOK_PRAGMA then pure Nothing
-    else do
-      ax <- tapeAuxIO env.tape (dsPos st)
-      pure (pragmaAt (cast ax))
+pragmaHere : PRead -> Int -> IO (Maybe KwPragma)
+pragmaHere env pos = do
+  t <- tapeTagIO env.tape pos
+  if t /= TOK_PRAGMA then pure Nothing else pragmaAt . cast <$> tapeAuxIO env.tape pos
 
-export %inline
-gPragmaHere : {0 bound : Nat} -> {0 s : Bool} -> GRule bound s False (Maybe KwPragma)
-gPragmaHere env _ _ st = do mk <- pragmaHere env st; Prelude.pure (DOk StepSame st mk)
+export %inline gStep   : {0 bound : Nat} -> {0 s : Bool} -> GRule bound s True Int
+gStep = gLift stepToken
+export %inline gTok    : {0 bound : Nat} -> {0 s : Bool} -> Reserved -> GRule bound s True ()
+gTok r = gLift (expectTok r)
+export %inline gPragma : {0 bound : Nat} -> {0 s : Bool} -> KwPragma -> GRule bound s True ()
+gPragma kw = gLift (parsePragma kw)
+export %inline gTokenAs : {0 bound : Nat} -> {0 s : Bool} -> a -> GRule bound s True a
+gTokenAs v = gLift (tokenAs v)
 
-%inline
-enclosed : {0 consumes : Bool} -> Reserved -> Reserved -> PRead -> PState rem ->
-           ({0 r : Nat} -> (0 lt : LT r rem) -> PState r -> IO (PRes consumes r a)) ->
-           IO (PRes True rem a)
-enclosed opening closing env st p =
-  andThen StepSame (expectSym opening env st) $ \lt, st, _ =>
-  andThen lt (p (stepLt lt) st) $ \lt, st, v =>
-  andThen lt (expectSym closing env st) $ \lt, st, _ =>
-  pure (DOk lt st v)
-
--- Wrap `p` in `(` ... `)`
+||| What the token here stands for in this table, whose first token is the one
+||| an error names.
 export
-parens : {0 consumes : Bool} -> PRead -> PState rem ->
-         ({0 r : Nat} -> (0 lt : LT r rem) -> PState r -> IO (PRes consumes r a)) ->
-         IO (PRes True rem a)
-parens = enclosed SymParen SymParenClose
-
--- Wrap `p` in `[` ... `]`
-export
-brackets : {0 consumes : Bool} -> PRead -> PState rem ->
-           ({0 r : Nat} -> (0 lt : LT r rem) -> PState r -> IO (PRes consumes r a)) ->
-           IO (PRes True rem a)
-brackets = enclosed SymBracket SymBracketClose
+gOneOf : List1 (Reserved, a) -> AnyRule True a
+gOneOf table = P.do
+  t <- gPeekTag
+  case find ((t ==) . tagOf . fst) (forget table) of
+    Just (_, v) => gTokenAs v
+    Nothing     => gFailExp (ExpTok (fst (head table)))
 
 export %inline
 gEnclosed : {0 bound : Nat} -> {0 s, c : Bool} -> Reserved -> Reserved ->
             GRule bound True c a -> GRule bound s True a
-gEnclosed o cl f env rec h st = enclosed o cl env st (\lt, s => f env rec (StepLt (transitive lt (stepLte h))) s)
+gEnclosed opening closing p env rec h st =
+  andThen StepSame (expectTok opening env st) $ \lt, st, _ =>
+  andThen lt (p env rec (stepRel lt h) st) $ \lt, st, v =>
+  andThen lt (expectTok closing env st) $ \lt, st, _ =>
+  Prelude.pure (DOk lt st v)
 
 export %inline gParens   : {0 bound : Nat} -> {0 s, c : Bool} -> GRule bound True c a -> GRule bound s True a
 gParens = gEnclosed SymParen SymParenClose
@@ -424,56 +431,39 @@ gCurly = gEnclosed SymBrace SymBraceClose
 export %inline gBrackets : {0 bound : Nat} -> {0 s, c : Bool} -> GRule bound True c a -> GRule bound s True a
 gBrackets = gEnclosed SymBracket SymBracketClose
 
-export %inline gStep       : {0 bound : Nat} -> {0 s : Bool} -> GRule bound s True Int
-gStep = gLift stepToken
-export %inline gStepBounds : {0 bound : Nat} -> {0 s : Bool} -> GRule bound s True (WithBounds Int)
-gStepBounds = gLift stepTokenWithBounds
-export %inline gSym        : {0 bound : Nat} -> {0 s : Bool} -> Reserved -> GRule bound s True ()
-gSym r = gLift (expectSym r)
-export %inline gKw         : {0 bound : Nat} -> {0 s : Bool} -> Keyword -> GRule bound s True ()
-gKw k = gLift (expectKw k)
-export %inline gPragma     : {0 bound : Nat} -> {0 s : Bool} -> KwPragma -> GRule bound s True ()
-gPragma kw = gLift (parsePragma kw)
 export
-parseSimpleNamedArg : PRead -> PState rem -> IO (PRes True rem Ident)
-parseSimpleNamedArg env st = do
-  t <- tapeTagIO env.tape (dsPos st)
-  if t == TOK_SYM_PAREN
-    then parens env st (\_, s => parseUnqualOpName env s)
-    else parseUnqualifiedName env st
+parseOptDocumentation : AnyRule False String
+parseOptDocumentation = gMap unlines (gMany (gLift parseDocLine))
 
 export
-commitKeyword : IndentInfo -> Keyword -> PRead -> PState rem -> IO (PRes True rem ())
-commitKeyword indents req env st =
-  andCheck (mustContinue indents (Just (keywordText req)) env st) $ \st =>
-  andThen StepSame (mustWorkIO (expectKw req env st)) $ \lt, st, _ =>
-  andCheck (mustContinue indents Nothing env st) $ \st =>
-  pure (DOk lt st ())
+parseSimpleNamedArg : AnyRule True Ident
+parseSimpleNamedArg = P.do
+  t <- gPeekTag
+  if t == tagOf SymParen then gParens (gLift parseUnqualOpName) else gLift parseUnqualifiedName
 
 export
-commitSymbol : Reserved -> PRead -> PState rem -> IO (PRes True rem ())
-commitSymbol req env st = mustWorkIO (expectSym req env st)
+gCommitSym : Reserved -> AnyRule True ()
+gCommitSym r = gMustWork (gTok r)
 
 export
-continueWith : IndentInfo -> Reserved -> PRead -> PState rem -> IO (PRes True rem ())
-continueWith indents req env st =
-  andCheck (mustContinue indents (Just (reservedText req)) env st) (expectSym req env)
-
-export %inline gCommitSym  : {0 bound : Nat} -> {0 s : Bool} -> Reserved -> GRule bound s True ()
-gCommitSym r = gLift (commitSymbol r)
-export %inline gCommitKw   : {0 bound : Nat} -> {0 s : Bool} -> IndentInfo -> Keyword -> GRule bound s True ()
-gCommitKw ind k = gLift (commitKeyword ind k)
-export %inline gContinueWith : {0 bound : Nat} -> {0 s : Bool} -> IndentInfo -> Reserved -> GRule bound s True ()
-gContinueWith ind r = gLift (continueWith ind r)
+gContinueWith : IndentInfo -> Reserved -> AnyRule True ()
+gContinueWith indents r = P.do
+  gCheck (mustContinue indents (ExpTok r))
+  gTok r
 
 export
-parseIOperator : PRead -> PState rem -> IO (PRes True rem OpStr)
-parseIOperator env st = do
-  t <- tapeTagIO env.tape (dsPos st)
-  if t == TOK_SYMBOL then mapRes OpSymbols (parseOperator env st)
-    else if t == TOK_SYM_BACKQUOTE then
-      mapRes Backticked (enclosed SymBackquote SymBackquote env st (\_, s => parseName env s))
-    else failExp ExpOp env st
+gCommitKw : IndentInfo -> Reserved -> AnyRule True ()
+gCommitKw indents r = P.do
+  gMustWork (gContinueWith indents r)
+  gCheck (mustContinue indents ExpUnexpectedEOF)
+
+export
+parseIOperator : AnyRule True OpStr
+parseIOperator = P.do
+  t <- gPeekTag
+  if t == TOK_SYMBOL then gMap OpSymbols (gLift parseOperator)
+    else if t == tagOf SymBackquote then gMap Backticked (gEnclosed SymBackquote SymBackquote (gLift parseName))
+    else gFailExp ExpOp
 
 -- Build left-associated application nodes directly as typed `PTerm`, from the
 -- arguments as they were read: one group for each place an argument stands.
@@ -510,7 +500,7 @@ collectDefs ds = foldl before [] (reverse ds)
 
 export
 parseDebugString : PRead -> PState rem -> IO (PRes True rem PTerm)
-parseDebugString env st = do
+parseDebugString env st = Prelude.do
   t <- tapeTagIO env.tape (dsPos st)
   bnds <- tapeBoundsAtIO env.tape (dsPos st)
   if t == TOK_DBG_LOC then literal bnds $
@@ -532,61 +522,38 @@ parseDebugString env st = do
     literal bnds str = tokenAs (PPrimVal (boundToFC' env.origin bnds) (Str str)) env st
 
 export
-parseTotalityOpt : PRead -> PState rem -> IO (PRes True rem TotalReq)
-parseTotalityOpt env st = do
-  t <- tapeTagIO env.tape (dsPos st)
-  if t == TOK_KW_PARTIAL then tokenAs PartialOK env st
-    else if t == TOK_KW_TOTAL then tokenAs Total env st
-    else if t == TOK_KW_COVERING then tokenAs CoveringOnly env st
-    else failExp (ExpKw KwPartial) env st
+parseTotalityOpt : AnyRule True TotalReq
+parseTotalityOpt = gOneOf ((KwPartial, PartialOK) ::: [(KwTotal, Total), (KwCovering, CoveringOnly)])
 
 export
-parseMultiplicity : PRead -> PState rem -> IO (PRes False rem RigCount)
-parseMultiplicity env st = do
-  t <- tapeTagIO env.tape (dsPos st)
-  if t /= TOK_INT then pure (DOk StepSame st top)
-    else
-      andThen StepSame (parseIntLit env st) $ \lt, st, v =>
-      if v == 0 then pure (DOk (stepWeaken lt) st erased)
-        else if v == 1 then pure (DOk (stepWeaken lt) st linear)
-        else failMsg "Invalid multiplicity (must be 0 or 1)" env st
+parseMultiplicity : AnyRule False RigCount
+parseMultiplicity = P.do
+  t <- gPeekTag
+  if t /= TOK_INT then P.pure top else gWeaken $ P.do
+    v <- gLift parseIntLit
+    if v == 0 then P.pure erased
+      else if v == 1 then P.pure linear
+      else gFail "Invalid multiplicity (must be 0 or 1)"
 
 export
-parseBindSymbol : Rule True (PiInfo PTerm)
-parseBindSymbol env st = do
-  t <- tapeTagIO env.tape (dsPos st)
-  if t == TOK_SYM_ARROW then tokenAs Explicit env st
-    else if t == TOK_SYM_FAT_ARROW then tokenAs AutoImplicit env st
-    else failExp (ExpSym SymArrow) env st
+parseBindSymbol : AnyRule True (PiInfo PTerm)
+parseBindSymbol = gOneOf ((SymArrow, Explicit) ::: [(SymFatArrow, AutoImplicit)])
+
+parseVisOption : AnyRule True Visibility
+parseVisOption = P.do
+  loc <- gPeekBounds
+  t <- gPeekTag
+  if t /= tagOf KwPublic then gOneOf ((KwExport, Export) ::: [(KwPrivate, Private)]) else P.do
+    gStep
+    gMustWorkBecause loc
+      #""public" keyword by itself is not an export modifier, did you mean "public export"?"#
+      (gMap (const Public) (gTok KwExport))
 
 export
-parseVisOption : Rule True Visibility
-parseVisOption env st = do
-  t <- tapeTagIO env.tape (dsPos st)
-  if t == TOK_KW_PUBLIC then
-    andThen StepSame (stepToken env st) $ \lt, st, pPub => do
-    t2 <- tapeTagIO env.tape (pPub + 1)
-    if t2 == TOK_KW_EXPORT then
-      andThen lt (stepToken env st) $ \lt, st, _ => pure (DOk lt st Public)
-      else do
-        b <- tapeBoundsIO env.tape pPub
-        fatalLocMsg b
-          #""public" keyword by itself is not an export modifier, did you mean "public export"?"#
-          env st
-    else if t == TOK_KW_EXPORT then tokenAs Export env st
-    else if t == TOK_KW_PRIVATE then tokenAs Private env st
-    else failExp (ExpKw KwPublic) env st
-
-export
-parseWithFlags : AccRule False (List WithFlag)
-parseWithFlags env acc le st =
-  manyIO acc le st (\_, s => mapRes (const Syntactic) (parsePragma KwSyntactic env s))
-
-export
-mkTyConType : OriginDesc -> FC -> List (WithBounds Name) -> PTerm
-mkTyConType fname fc params =
+mkTyConType : FC -> List (WithFC Name) -> PTerm
+mkTyConType fc params =
   let ty = PType (virtualiseFC fc) in
-  foldr (\x, acc => PPi (boundToFC fname x) top Explicit Nothing ty acc) ty params
+  foldr (\x, acc => PPi x.fc top Explicit Nothing ty acc) ty params
 
 -- The type of a data constructor, if none of its arguments is named.
 export
@@ -601,162 +568,131 @@ mkDataConType ret params = foldr fields (Just ret) params
     fields : WithFC (List ArgType) -> Maybe PTerm -> Maybe PTerm
     fields param rest = foldr (field param.fc) rest param.val
 
-export
-parseDataOpt : PRead -> {0 bound, rem : Nat} -> (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) -> PState rem -> IO (PRes True rem DataOpt)
-parseDataOpt env acc le st =
-  case !(knownHere env st) of
-    Just KnoHints      => tokenAs NoHints env st
-    Just KuniqueSearch => tokenAs UniqueSearch env st
-    Just Kexternal     => tokenAs External env st
-    Just KnoNewtype    => tokenAs NoNewtype env st
-    Just Ksearch =>
-      andThen StepSame (withBounds env st (stepToken env)) $ \lt, st, b =>
-      andThen lt (mustWorkBecause b.bounds "Expected list of determining parameters" env st
-                   (\s => someIO acc (transitive (stepLte lt) le) s (\_, s' => parseName env s'))) $ \lt, st, det =>
-      pure (DOk lt st (SearchBy det))
-    _ => failExp (ExpKnown KnoHints) env st
+parseDataOpt : AnyRule True DataOpt
+parseDataOpt = P.do
+  word <- gPeek knownAt
+  case word of
+    Just KnoHints      => gTokenAs NoHints
+    Just KuniqueSearch => gTokenAs UniqueSearch
+    Just Kexternal     => gTokenAs External
+    Just KnoNewtype    => gTokenAs NoNewtype
+    Just Ksearch => P.do
+      loc <- gPeekBounds
+      gStep
+      gMap SearchBy (gMustWorkBecause loc "Expected list of determining parameters" (gSome (gLift parseName)))
+    _ => gFailExp (ExpKnown KnoHints)
 
 export
-parseDataOpts : AccRule False (List DataOpt)
-parseDataOpts env acc le st = do
-  t <- tapeTagIO env.tape (dsPos st)
-  if t /= TOK_SYM_BRACKET then pure (DOk StepSame st [])
-    else
-      optWithIO [] st (\s =>
-        mapRes forget $ brackets env s $ \lt, s =>
-          sepBy1IO acc (transitive (lteSuccLeft lt) le) s (expectSym SymComma env)
-            (\leStep, s' => parseDataOpt env acc (transitive leStep (transitive (lteSuccLeft lt) le)) s'))
+parseDataOpts : AnyRule False (List DataOpt)
+parseDataOpts = gOpt [] (gBrackets (gMap forget (gSepBy1 SymComma parseDataOpt)))
 
 export
-parseOnOff : PRead -> PState rem -> IO (PRes True rem Bool)
-parseOnOff env st =
-  case !(knownHere env st) of
-    Just Kon  => tokenAs True env st
-    Just Koff => tokenAs False env st
-    _         => failMsg "expected 'on' or 'off'" env st
+parseOnOff : AnyRule True Bool
+parseOnOff = P.do
+  word <- gPeek knownAt
+  case word of
+    Just Kon  => gTokenAs True
+    Just Koff => gTokenAs False
+    _         => gFail "expected 'on' or 'off'"
 
 export
-parseExtension : PRead -> PState rem -> IO (PRes True rem LangExt)
-parseExtension env st =
-  case !(knownHere env st) of
-    Just KElabReflection => tokenAs ElabReflection env st
-    _                    => failMsg "expected 'ElabReflection'" env st
+parseExtension : AnyRule True LangExt
+parseExtension = P.do
+  word <- gPeek knownAt
+  case word of
+    Just KElabReflection => gTokenAs ElabReflection
+    _                    => gFail "expected 'ElabReflection'"
 
 export
-parseLogLevel : PRead -> PState rem -> IO (PRes True rem (Maybe LogLevel))
-parseLogLevel env st =
-  case !(knownHere env st) of
-    Just Koff => tokenAs Nothing env st
-    _ =>
-      andThen StepSame (optMaybeIO st (parseSimpleStr env)) $ \le, st, mTopic =>
-      case !(parseIntLit env st) of
-        DOk lt st lvl =>
-          let topic = map (split ('.' ==)) mTopic in
-          pure (DOk (stepAdd le lt) st (Just (mkLogLevel' topic (fromInteger lvl))))
-        DErr st sev es =>
-          -- Match old fallback message if topic was absent and int failed
-          if isNothing mTopic then failMsg "expected a log level" env st else pure (DErr st sev es)
+parseLogLevel : AnyRule True (Maybe LogLevel)
+parseLogLevel = P.do
+  word <- gPeek knownAt
+  case word of
+    Just Koff => gTokenAs Nothing
+    _ => P.do
+      topic <- gOptMaybe (gLift parseSimpleStr)
+      t <- gPeekTag
+      if isNothing topic && t /= TOK_INT then gFail "expected a log level"
+        else gMap (Just . mkLogLevel' (map (split ('.' ==)) topic) . fromInteger) (gLift parseIntLit)
 
 export
-parseFix : PRead -> PState rem -> IO (PRes True rem Fixity)
-parseFix env st = do
-  t <- tapeTagIO env.tape (dsPos st)
-  if t == TOK_KW_INFIXL then tokenAs InfixL env st
-    else if t == TOK_KW_INFIXR then tokenAs InfixR env st
-    else if t == TOK_KW_INFIX then tokenAs Infix env st
-    else if t == TOK_KW_PREFIX then tokenAs Prefix env st
-    else failExp (ExpKw KwInfixl) env st
+parseOpBindingKw : AnyRule False BindingModifier
+parseOpBindingKw = gOpt NotBinding (gOneOf ((KwAutobind, Autobind) ::: [(KwTypebind, Typebind)]))
 
 export
-parseOpBindingKw : PRead -> PState rem -> IO (PRes False rem BindingModifier)
-parseOpBindingKw env st = do
-  t <- tapeTagIO env.tape (dsPos st)
-  if t == TOK_KW_AUTOBIND then
-    andThen StepSame (stepToken env st) $ \lt, st, _ => pure (DOk (stepWeaken lt) st Autobind)
-    else if t == TOK_KW_TYPEBIND then
-      andThen StepSame (stepToken env st) $ \lt, st, _ => pure (DOk (stepWeaken lt) st Typebind)
-    else pure (DOk StepSame st NotBinding)
+parseRecordConstructor : AnyRule True (WithDocFC Name)
+parseRecordConstructor = P.do
+  doc <- parseOptDocumentation
+  gLift (parseExactIdent Kconstructor)
+  nm <- gMustWork (gWithFC (gLift parseDataConName))
+  P.pure (doc :+ nm)
 
 export
-parseRecordConstructor : AccRule True (WithDocFC Name)
-parseRecordConstructor env acc le st =
-  andThen StepSame (parseOptDocumentation env acc le st) $ \lt, st, doc =>
-  andThen lt (parseExactIdent Kconstructor env st) $ \lt, st, _ =>
-  andThen lt (mustWorkIO (withFC env st (parseDataConName env))) $ \lt, st, nm =>
-  pure (DOk lt st (doc :+ nm))
+parseFixDeclBody : WithDefault Visibility Export -> BindingModifier -> AnyRule True PDecl
+parseFixDeclBody vis binding = gLocated (\fc, fixity => MkFCVal fc (PFixity fixity)) $ P.do
+  fx <- gOneOf ((KwInfixl, InfixL) ::: [(KwInfixr, InfixR), (KwInfix, Infix), (KwPrefix, Prefix)])
+  gCommit
+  prec <- gLift parseIntLit
+  ops <- gSepBy1 SymComma parseIOperator
+  P.pure (MkPFixityData vis binding fx (fromInteger prec) ops)
+
+parseImport : IndentInfo -> AnyRule True Import
+parseImport indents = gSpanned $ P.do
+  gTok KwImport
+  reexp <- gOpt False (gMap (const True) (gTok KwPublic))
+  ns <- gMustWork (gLift parseModuleIdent)
+  nsAs <- gOpt (miAsNamespace ns) $ P.do
+    gLift (parseExactIdent Kas)
+    gMustWork (gLift parseNamespaceId)
+  gCheck (checkAtEnd indents)
+  P.pure (\fc => MkImport fc reexp ns nsAs)
 
 export
-parseFixDeclBody : WithDefault Visibility Export -> BindingModifier ->
-                   AccRule True PDecl
-parseFixDeclBody vis binding env acc le st =
-  located env st (\fc, fixity => MkFCVal fc (PFixity fixity)) $
-    andThen StepSame (parseFix env st) $ \lt, st, fx =>
-    andThen lt (parseIntLit env (dsCommit st)) $ \lt, st, prec =>
-    andThen lt (sepBy1IO acc (transitive (stepLte lt) le) st (expectSym SymComma env)
-                 (\_, s => parseIOperator env s)) $ \lt, st, ops =>
-    pure (DOk lt st (MkPFixityData vis binding fx (fromInteger prec) ops))
-
-export
-parseImport : IndentInfo -> PRead -> PState rem -> IO (PRes True rem Import)
-parseImport indents env st =
-  let start = dsPos st in
-  andThen StepSame (expectKw KwImport env st) $ \lt, st, _ =>
-  andThen lt (optWithIO False st (\s => mapRes (const True) (expectKw KwPublic env s))) $ \lt, st, reexp =>
-  andThen lt (mustWorkIO (parseModuleIdent env st)) $ \lt, st, ns =>
-  andThen lt (optWithIO (miAsNamespace ns) st (\st =>
-                andThen StepSame (parseExactIdent Kas env st) $ \lt, st, _ =>
-                andThen lt (mustWorkIO (parseNamespaceId env st)) $ \lt, st, nsAs =>
-                pure (DOk lt st nsAs))) $ \lt, st, nsAs =>
-  andCheck (checkAtEnd indents env st) $ \st => do
-  fc <- spanFCIO env start (dsPos st)
-  pure (DOk lt st (MkImport fc reexp ns nsAs))
-
-export
-parseModuleHead : PRead -> {0 bound, rem : Nat} -> (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) -> PState rem -> IO (PRes False rem Module)
-parseModuleHead env acc le st =
-  let start = dsPos st in
-  andThen StepSame (parseOptDocumentation env acc le st) $ \lt, st, doc =>
-  andThen lt (optWithIO (nsAsModuleIdent mainNS) st (\st =>
-                andThen StepSame (expectKw KwModule env st) $ \lt, st, _ =>
-                andThen lt (mustWorkIO (parseModuleIdent env st)) $ \lt, st, mid =>
-                pure (DOk lt st mid))) $ \lt, st, nspace =>
-  andThen lt (parseBlock env acc (transitive (stepLte lt) le) st (\ind, _, s => parseImport ind env s)) $ \lt, st, imps => do
-  fc <- spanFCIO env start (dsPos st)
-  pure (DOk lt st (MkModule fc nspace imps doc []))
+parseModuleHead : AnyRule False Module
+parseModuleHead = gSpanned $ P.do
+  doc <- parseOptDocumentation
+  nspace <- gOpt (nsAsModuleIdent mainNS) $ P.do
+    gTok KwModule
+    gMustWork (gLift parseModuleIdent)
+  imps <- gBlock (\i => parseImport i)
+  P.pure (\fc => MkModule fc nspace imps doc [])
 
 export
 parseAtom : PRead -> PState rem -> IO (PRes True rem PTerm)
-parseAtom env st = do
+parseAtom env st = Prelude.do
   let pos = dsPos st
   t <- tapeTagIO env.tape pos
-  if t == TOK_IDENT then do
+  if t == TOK_IDENT then Prelude.do
       ax <- tapeAuxIO env.tape pos
       let i = tapeIdent env ax
       if i == known KType then token PType
-        else do
+        else Prelude.do
           tNext <- tapeTagIO env.tape (pos + 1)
-          if tNext == TOK_SYM_DOT_PAREN then
+          if tNext == tagOf SymDotParen then
             -- Qualified operator `Foo.(+)`
             located env st PRef (parseName env st)
             else if not (isReservedName i) then
               -- Fast path (98% of all atoms!): plain non-reserved identifier, zero `alt`/`saveMark`!
               token (\fc => PRef fc (UN (Basic i)))
-            else
+            else Prelude.do
               -- Reserved identifier: primitive type (`Int`, `String`, ...) or `Lazy`/`Inf`/`Force`/`Delay`
-              case !(constant) of
-                DErr s1 sev es => do
+              read <- constant
+              case read of
+                DErr s1 sev es => Prelude.do
                   -- Match old error list when a non-constant reserved ident (`Lazy`, etc.) fails `atom`
                   b <- tapeBoundsIO env.tape pos
                   pure (DErr s1 sev (MkPError (ExpCantUseReservedName i) b ::: forget es))
                 ok => pure ok
-    else if t == TOK_DOT_SEP || t == TOK_SYM_PAREN then located env st PRef (parseName env st)
+    else if t == TOK_DOT_SEP || t == tagOf SymParen then located env st PRef (parseName env st)
     else if t == TOK_INT || t == TOK_DOUBLE || t == TOK_CHAR then constant
-    else if t == TOK_SYM_UNDERSCORE then token PImplicit
-    else if t == TOK_SYM_QUESTION then token PInfer
-    else if t == TOK_HOLE then do
+    else if t == tagOf SymUnderscore then token PImplicit
+    else if t == tagOf SymQuestion then token PInfer
+    else if t == TOK_HOLE then Prelude.do
       ax <- tapeAuxIO env.tape pos
       token (\fc => PHole fc (tapeIdent env ax))
-    else case !(pragmaHere env st) of
+    else Prelude.do
+     mk <- pragmaHere env pos
+     case mk of
       Just KwMkWorld => pragma KwMkWorld (\fc => PPrimVal fc WorldVal)
       Just KwWorld   => pragma KwWorld (\fc => PPrimVal fc (PrT WorldType))
       Just KwSearch  => pragma KwSearch PSearch
@@ -792,23 +728,19 @@ simpleFnOpt KwMacro       = Just (False, Macro)
 simpleFnOpt _             = Nothing
 
 export
-isFnDirectOptPragma : Int -> Bool
-isFnDirectOptPragma tag =
-  case pragmaAt tag of
-    Just kw => isJust (simpleFnOpt kw) || kw == KwSpec || kw == KwForeign
-    Nothing => False
+isFnDirectOptPragma : KwPragma -> Bool
+isFnDirectOptPragma kw = isJust (simpleFnOpt kw) || kw == KwSpec || kw == KwForeign
+
+isVisibilityTag, isTotalityTag : TokTag -> Bool
+isVisibilityTag t = t == tagOf KwPublic || t == tagOf KwExport || t == tagOf KwPrivate
+isTotalityTag t = t == tagOf KwPartial || t == tagOf KwTotal || t == tagOf KwCovering
 
 export
 isVisOptStart : PRead -> Int -> IO Bool
 isVisOptStart env pos = do
   t <- tapeTagIO env.tape pos
-  if    t == TOK_KW_PUBLIC || t == TOK_KW_EXPORT || t == TOK_KW_PRIVATE
-     || t == TOK_KW_PARTIAL || t == TOK_KW_TOTAL || t == TOK_KW_COVERING
-    then pure True
-    else if t == TOK_PRAGMA then do
-      ax <- tapeAuxIO env.tape pos
-      pure (isFnDirectOptPragma (cast ax))
-    else pure False
+  if isVisibilityTag t || isTotalityTag t then pure True
+    else maybe False isFnDirectOptPragma <$> pragmaHere env pos
 
 export
 getVisibilityFrom : Maybe Visibility -> List VisOptItem -> Either String Visibility
@@ -835,46 +767,17 @@ extractDataVisOpt [VisItem v, TotItem t] = Just (specified v, Just t)
 extractDataVisOpt [TotItem t, VisItem v] = Just (specified v, Just t)
 extractDataVisOpt _ = Nothing
 
--- Helper for `getInitRange`
-export
-getInitRange : List (WithBounds PTerm) -> Either String (PTerm, Maybe PTerm)
-getInitRange [x]    = Right (x.val, Nothing)
-getInitRange [x, y] = Right (x.val, Just y.val)
-getInitRange _      = Left "Invalid list range syntax"
-
--- First-argument reduction of Prelude.(||) lets `c1 || s` reduce definitionally
--- to `True` as soon as `c1 = True`, and to `s` when `c1 = False`.
-namespace P
-  export %inline
-  pure : {0 bound : Nat} -> {0 s : Bool} -> a -> GRule bound s False a
-  pure v _ _ _ st = Prelude.pure (DOk StepSame st v)
-
-  export %inline
-  (>>=) : {0 bound : Nat} -> {0 s, c1, c2 : Bool} ->
-          GRule bound s c1 a -> (a -> GRule bound (c1 || s) c2 b) -> GRule bound s (c1 || c2) b
-  (>>=) f k env rec h st =
-    andThen StepSame (f env rec h st) $ \step, st', v =>
-      andThen step (k v env rec (stepRel step h) st') $ \both, end, x =>
-        Prelude.pure (DOk both end x)
-
-  export %inline
-  (>>) : {0 bound : Nat} -> {0 s, c1, c2 : Bool} ->
-         GRule bound s c1 a -> GRule bound (c1 || s) c2 b -> GRule bound s (c1 || c2) b
-  (>>) f g = P.(>>=) {s} {c1} {c2} f (\_ => g)
-
 export
 parseFnDirectOpt : AnyRule True PFnOpt
 parseFnDirectOpt = P.do
-  mk <- gPragmaHere
+  mk <- gPeek pragmaHere
   case mk of
     Just KwSpec => P.do
       gPragma KwSpec
-      ns <- gSepBy SymComma (gLift parseName)
-      P.pure (IFnOpt (SpecArgs ns))
+      gMap (IFnOpt . SpecArgs) (gSepBy SymComma (gLift parseName))
     Just KwForeign => P.do
       gPragma KwForeign
-      cs <- gBlock (gExpr pdef)
-      P.pure (PForeign cs)
+      gMap PForeign (gBlock (gExpr pdef))
     Just kw => case simpleFnOpt kw of
       Just (doCommit, o) => P.do
         gPragma kw
@@ -887,17 +790,22 @@ export
 parseVisOpt : AnyRule True VisOptItem
 parseVisOpt = P.do
   t <- gPeekTag
-  if t == TOK_KW_PUBLIC || t == TOK_KW_EXPORT || t == TOK_KW_PRIVATE
-    then gMap VisItem (gLift parseVisOption)
-    else if t == TOK_KW_PARTIAL || t == TOK_KW_TOTAL || t == TOK_KW_COVERING
-      then gMap TotItem (gLift parseTotalityOpt)
-      else gMap OptItem parseFnDirectOpt
+  if isVisibilityTag t then gMap VisItem parseVisOption
+    else if isTotalityTag t then gMap TotItem parseTotalityOpt
+    else gMap OptItem parseFnDirectOpt
 
+parseBuiltinType : AnyRule True BuiltinType
+parseBuiltinType = P.do
+  word <- gPeek knownAt
+  case word of
+    Just KNatural          => gTokenAs BuiltinNatural
+    Just KNaturalToInteger => gTokenAs NaturalToInteger
+    Just KIntegerToNatural => gTokenAs IntegerToNatural
+    _                      => gFailExp (ExpKnown KNatural)
 
 export
-parseBuiltinDecl : PRead -> PState rem -> IO (PRes True rem PDeclNoFC)
-parseBuiltinDecl env st =
-  andThen StepSame (parsePragma KwBuiltin env st) $ \lt, st, _ =>
-  andThen lt (parseBuiltinType env st) $ \lt, st, bt =>
-  andThen lt (parseName env st) $ \lt, st, nm =>
-  pure (DOk lt st (PBuiltin bt nm))
+parseBuiltinDecl : AnyRule True PDeclNoFC
+parseBuiltinDecl = P.do
+  gPragma KwBuiltin
+  builtin <- parseBuiltinType
+  gMap (PBuiltin builtin) (gLift parseName)

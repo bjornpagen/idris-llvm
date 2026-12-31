@@ -286,7 +286,7 @@ mkArgs fc rigc env (NBind nfc x (Pi fc' c p ty) sc)
          nm <- genName (known Ksa)
          argTy <- quoteCleared defs env ty
          let argRig = rigMult rigc c
-         (idx, arg) <- newMeta fc' argRig env nm argTy MetaInfer False
+         (idx, arg) <- newMeta fc' argRig env nm argTy MetaInfer
          setMetaInvertibleCtxt idx True
          (rest, restTy) <- mkArgs fc rigc env
                               !(applyScope defs sc (toClosure defaultOpts env arg))

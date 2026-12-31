@@ -2,10 +2,11 @@ module Main
 
 -- The registry's NatOperation hooks: the Prelude's functions on naturals
 -- (natToInteger, integerToNat, plus, mult, minus, equalNat, compareNat)
--- and Data.Nat's lte, gte, lt and gt compute on Nat's representation, a
--- big that is never negative, as Idris's own backends compute them. The
--- values come from the input, so they are computed at runtime, and are
--- large enough that a unary recursion over them would not finish.
+-- and Data.Nat's lte, gte, lt, gt, maximum and minimum compute on Nat's
+-- representation, a big that is never negative, as Idris's own backends
+-- compute them. The values come from the input, so they are computed at
+-- runtime, and are large enough that a unary recursion over them would
+-- not finish.
 
 import Prelude
 import Data.Nat
@@ -35,8 +36,11 @@ main = do
   printLn (compareNat n m, compareNat m n, compareNat m m)
   printLn (compare n m, n < m, n > m, n <= n, max n m)
   printLn (lte m n, gte m n, lt m m, gt n m)
+  let k = n + m
+  printLn (maximum n k, maximum k n, minimum n k, minimum k n)
   -- Nat's functions partially applied, as closures.
   printLn (map (plus 1) [m, n])
+  printLn (map (maximum n) [0, k], map (minimum n) [0, k])
   printLn (foldr mult 1 [m, m, 2])
   -- fromInteger and cast go through integerToNat and natToInteger.
   printLn (the Nat 12 + cast (the Integer (-3)))

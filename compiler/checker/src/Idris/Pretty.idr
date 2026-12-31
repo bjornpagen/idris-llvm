@@ -70,7 +70,7 @@ mutual
   prettyPDo (DoLetPat _ l _ tm alts) =
     "let" <++> pretty l <++> equals <++> pretty tm <+> hang 4 (hsep $ prettyAlt <$> alts)
   prettyPDo (DoLetLocal _ _) = "let" <++> braces (angles (angles "definitions"))
-  prettyPDo (DoRewrite _ rule) = "rewrite" <+> pretty rule
+  prettyPDo (DoRewrite _ rule) = "rewrite" <++> pretty rule
 
   prettyPFieldUpdate : PrettyName nameT => PFieldUpdate' nameT -> Doc
   prettyPFieldUpdate (PSetField path v) = prettyFieldPath (map (.text) path) <++> equals <++> pretty v
@@ -99,34 +99,18 @@ mutual
     prettyPrec d (Forall (MkFCVal _ (names, scope))) =
       parenthesise (d > Open) $ group $
         "forall" <++> commaSep (map (pretty . val) (forget names)) <++> dot <++> pretty scope
-    prettyPrec d (PPi _ rig Explicit Nothing arg ret) =
-      parenthesise (d > Open) $ group $
-        branchVal (pretty arg <++> "->" <++> pretty ret)
-                  (parens (prettyRig rig <+> "_" <++> colon <++> pretty arg) <++> "->" <+> space <+> pretty ret)
-                  rig
-    prettyPrec d (PPi _ rig Explicit (Just n) arg ret) =
-      parenthesise (d > Open) $ group $
-        parens (prettyRig rig <+> pretty n <++> colon <++> pretty arg) <++> "->" <+> space <+> pretty ret
-    prettyPrec d (PPi _ rig Implicit Nothing arg ret) =
-      parenthesise (d > Open) $ group $
-        braces (prettyRig rig <+> pretty Underscore <++> colon <++> pretty arg) <++> "->" <+> space <+> pretty ret
-    prettyPrec d (PPi _ rig Implicit (Just n) arg ret) =
-      parenthesise (d > Open) $ group $
-        braces (prettyRig rig <+> pretty n <++> colon <++> pretty arg) <++> "->" <+> space <+> pretty ret
-    prettyPrec d (PPi _ rig AutoImplicit Nothing arg ret) =
-      parenthesise (d > Open) $ group $
-        branchVal (pretty arg <++> "=>" <+> space <+> pretty ret)
-                  (braces ("auto" <++> prettyRig rig <+> "_" <++> colon <++> pretty arg) <++> "->" <+> space <+> pretty ret)
-                  rig
-    prettyPrec d (PPi _ rig AutoImplicit (Just n) arg ret) =
-      parenthesise (d > Open) $ group $
-        braces ("auto" <++> prettyRig rig <+> pretty n <++> colon <++> pretty arg) <++> "->" <+> space <+> pretty ret
-    prettyPrec d (PPi _ rig (DefImplicit t) Nothing arg ret) =
-      parenthesise (d > Open) $ group $
-        braces ("default" <++> prettyPrec App t <++> prettyRig rig <+> "_" <++> colon <++> pretty arg) <++> "->" <+> space <+> pretty ret
-    prettyPrec d (PPi _ rig (DefImplicit t) (Just n) arg ret) =
-      parenthesise (d > Open) $ group $
-        braces ("default" <++> prettyPrec App t <++> prettyRig rig <+> pretty n <++> colon <++> pretty arg) <++> "->" <+> space <+> pretty ret
+    prettyPrec d (PPi _ rig info mn arg ret) =
+        parenthesise (d > Open) $ group $ case (info, mn) of
+          (Explicit, Nothing)     => branchVal (pretty arg <++> to) (parens bound <++> to) rig
+          (Explicit, Just _)      => parens bound <++> to
+          (Implicit, _)           => braces bound <++> to
+          (AutoImplicit, Nothing) => branchVal (pretty arg <++> "=>" <++> pretty ret) (braces ("auto" <++> bound) <++> to) rig
+          (AutoImplicit, Just _)  => braces ("auto" <++> bound) <++> to
+          (DefImplicit t, _)      => braces ("default" <++> prettyPrec App t <++> bound) <++> to
+      where
+        bound, to : Doc
+        bound = prettyRig rig <+> maybe "_" pretty mn <++> colon <++> pretty arg
+        to = "->" <++> pretty ret
     prettyPrec d (PLam _ rig _ n ty sc) =
       let (ns, sc) = getLamNames [(rig, n, ty)] sc in
       parenthesise (d > Open) $ group $ backslash <+> prettyBindings ns <++> "=>" <+> space <+> pretty sc

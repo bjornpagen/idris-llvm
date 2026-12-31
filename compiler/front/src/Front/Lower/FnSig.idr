@@ -386,14 +386,11 @@ chosenBody leaf obj (ConCase cn _ fields tree :: rest) = do
 chosenBody leaf _ (DefaultCase (STerm _ rhs) :: _) = (\body => Just ([] ** body)) <$> leafTerm leaf rhs
 chosenBody _ _ _ = pure Nothing
 
-isCrossingDef : {auto c : Ref Ctxt Defs} -> Nat -> GlobalDef -> Core Bool
-isCrossingDef n def = isJust . carrierShapeOf n <$> toFullNames def.type
-
 -- Keep the actual receiver in scope. Dictionaries may inherit a field
 -- through another single-constructor dictionary. Project only a direct
 -- stored field, never run a method to discover what it would return.
 export
-formedConstructor : {auto c : Ref Ctxt Defs} -> List Name -> Term vs ->
+formedConstructor : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> List Name -> Term vs ->
                     Core (Maybe (List Name, Term vs))
 formedConstructor seen tm = case unwindApp tm of
   (Ref _ Func n, xs) => do
@@ -402,7 +399,7 @@ formedConstructor seen tm = case unwindApp tm of
     False <- pure (opaqueProducer seen full) | True => pure Nothing
     Just def <- lookupCtxtExact full defs.gamma | _ => pure Nothing
     let PMDef _ ps body = def.definition | _ => pure Nothing
-    False <- isCrossingDef (length ps) def | True => pure Nothing
+    False <- isCertifiedCrossingHead full | True => pure Nothing
     let (before, extra) = splitAt (length ps) xs
     Just env <- pure (bindFields ps before []) | _ => pure Nothing
     let applyExtra : Term vs -> Term vs
@@ -438,7 +435,7 @@ formedConstructor seen tm = case unwindApp tm of
       Just (DCon t size _) <- lookupDefExact full defs.gamma | _ => pure Nothing
       pure (if tag == t && ar == size then Just (path, value) else Nothing)
 
-fieldsOf : {auto c : Ref Ctxt Defs} -> List Name -> Name -> Term vs ->
+fieldsOf : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> List Name -> Name -> Term vs ->
            Core (Maybe (List Name, List (Term vs)))
 fieldsOf seen cn tm = do
   Just (path, value) <- formedConstructor seen tm | _ => pure Nothing
@@ -448,7 +445,7 @@ fieldsOf seen cn tm = do
 mutual
   -- Only the prefix has been checked to consist of values. Further
   -- applications contribute arity, never evidence for a case split.
-  formation : {auto c : Ref Ctxt Defs} -> List Name -> GlobalDef ->
+  formation : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> List Name -> GlobalDef ->
               List (Term vs) -> Nat -> Core Formation
   formation seen def known extra = do
     let n = length known + extra
@@ -462,7 +459,7 @@ mutual
         rest = minus n (length params)
     if n < length params then pure PartialFn
       else if opaqueProducer seen name then pure Executes
-        else if !(isCrossingDef (length params) def) then pure Executes
+        else if !(isCertifiedCrossingHead name) then pure Executes
         else walkTree source (\leaf, tree => case tree of
           STerm _ rhs => do
             rhsTm <- leafTerm leaf rhs
@@ -535,7 +532,7 @@ mutual
 
   -- A method projection is a value only if the exact field in this
   -- already-checked constructor still forms a value after application.
-  project : {auto c : Ref Ctxt Defs} -> List Name -> Name -> Nat -> Nat -> List (Term vs) -> Nat ->
+  project : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> List Name -> Name -> Nat -> Nat -> List (Term vs) -> Nat ->
             Term vs -> Core Formation
   project seen cn ar j actuals extra val = case unwindApp val of
     (Bind _ _ b sc, []) => case letBinder b of
@@ -551,7 +548,7 @@ mutual
         f :: _ <- pure (drop j fields) | [] => pure Executes
         formedTerm path extra (foldl (App EmptyFC) f actuals)
 
-  formedTerm : {auto c : Ref Ctxt Defs} -> List Name -> Nat -> Term vs -> Core Formation
+  formedTerm : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> List Name -> Nat -> Term vs -> Core Formation
   formedTerm seen extra t = case unwindApp t of
     (Ref _ Func n, args) => do
       defs <- get Ctxt
@@ -592,7 +589,7 @@ mutual
       literal full [n] = evalClosedNat (App EmptyFC (Ref EmptyFC Func full) n)
       literal _ _ = Nothing
 
-  valueField : {auto c : Ref Ctxt Defs} -> List Name -> Term vs -> Core Bool
+  valueField : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> List Name -> Term vs -> Core Bool
   valueField seen t = isValue <$> formedTerm seen 0 t
 
 -- Type readback is not an evaluator for stored data. Admit its
@@ -608,7 +605,7 @@ constructorTree tm = case unwindApp tm of
 -- must already be values after consuming their inputs, including the
 -- initial saturated call. Otherwise preserve ordinary application order.
 export
-canApplyBefore : {auto c : Ref Ctxt Defs} -> GlobalDef -> List (Term vs) -> List (Term vs) -> Core Bool
+canApplyBefore : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> GlobalDef -> List (Term vs) -> List (Term vs) -> Core Bool
 canApplyBefore _ _ [] = pure True
 canApplyBefore def args (_ :: more) = isValue <$> formation [] def args (length more)
 
@@ -649,7 +646,7 @@ forward tm = do
 -- A composed function may escape in a stored field before application.
 -- Its closed operands must already be values to enter the returned lambda.
 export
-formedClosure : {auto c : Ref Ctxt Defs} -> Ty -> LocalEnv vs ->
+formedClosure : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> Ty -> LocalEnv vs ->
                 Term vs -> Core (Maybe ClosedTerm)
 formedClosure (TClosure _) env tm = do
   False <- hasRuntimeArg env tm | True => pure Nothing
@@ -661,12 +658,11 @@ formedClosure _ _ _ = pure Nothing
 -- saturated prefix. Open only a formed value. Substitute into its source
 -- without normalising inside a returned lambda or suspended computation.
 export
-tryUnfoldStaticApp : {auto c : Ref Ctxt Defs} -> GlobalDef -> List RtArg ->
+tryUnfoldStaticApp : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> GlobalDef -> List RtArg ->
                      List (Term vars) -> LocalEnv vars -> Core (Maybe ClosedTerm)
 tryUnfoldStaticApp _ (_ :: _) _ _ = pure Nothing
 tryUnfoldStaticApp def [] args env = do
   let PMDef _ ps body = def.definition | _ => pure Nothing
-  False <- isCrossingDef (length ps) def | True => pure Nothing
   let values = map (substStaticEnv env) args
   True <- isValue <$> formation [] def values 0 | False => pure Nothing
   Just bindings <- pure (prependLocalsExact ps (map VStatic values) LNil) | Nothing => pure Nothing
@@ -687,7 +683,7 @@ tryUnfoldStaticApp def [] args env = do
 
 -- The representation of Type carries no bits. Its non-erased producer
 -- must satisfy the same formation rule as any other strict input.
-readyTemplate : {auto c : Ref Ctxt Defs} -> LocalEnv vars -> RigCount -> Term vars -> Core Bool
+readyTemplate : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> LocalEnv vars -> RigCount -> Term vars -> Core Bool
 readyTemplate env rig arg =
   if isLinear rig then pure False else case unwindApp arg of
     (Local _ _ i, xs@(_ :: _)) => do
@@ -708,7 +704,7 @@ readyTemplate env rig arg =
 -- The dictionary constructor is shared by every implementation. Only
 -- an already formed receiver and a forwarding method license direct use.
 export
-storedDecision : {auto c : Ref Ctxt Defs} -> LocalEnv vs -> Term vs -> Core (Maybe DecEqKind)
+storedDecision : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> LocalEnv vs -> Term vs -> Core (Maybe DecEqKind)
 storedDecision env dict = do
   True <- readyTemplate env top dict | False => pure Nothing
   Just (_, obj) <- formedConstructor [] (substStaticEnv env dict) | _ => pure Nothing
@@ -759,7 +755,7 @@ bindSupplied fc env (Compute x a ty rest) = do
 -- A nullary producer has no evaluated arguments to duplicate or
 -- lose. Open only its exact constructor, so the same payment rule
 -- applies to each field in source order.
-exposeResult : {auto c : Ref Ctxt Defs} -> Term vs -> Core (Term vs)
+exposeResult : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> Term vs -> Core (Term vs)
 exposeResult tm@(Ref _ Func _) = do
   Just (_, value) <- formedConstructor [] tm | _ => pure tm
   pure value
@@ -767,7 +763,7 @@ exposeResult tm = pure tm
 
 -- Use definition arity. Counting Pis would look through a returned function
 -- and move arguments across a saturated call.
-supplyView : {auto c : Ref Ctxt Defs} ->
+supplyView : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
               Term vars -> Core (Maybe (Nat, ClosedTerm, Term vars, List (Term vars)))
 supplyView tm = do
   let (head@(Ref _ nt n), args) = unwindApp tm | _ => pure Nothing

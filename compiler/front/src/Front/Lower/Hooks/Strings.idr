@@ -263,7 +263,7 @@ unfoldEmptyStr (S k) raw = do
     _ => pure False
 unfoldEmptyStr _ _ = pure False
 
-isStdMonoid : {auto c : Ref Ctxt Defs} -> (ClosedTerm -> Core Bool) -> (Name -> Bool) -> LocalEnv vars -> Term vars -> Core Bool
+isStdMonoid : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> (ClosedTerm -> Core Bool) -> (Name -> Bool) -> LocalEnv vars -> Term vars -> Core Bool
 isStdMonoid checkNeut checkOp lenv dict = do
   False <- hasRuntimeArg lenv dict | True => pure False
   Just (_, obj) <- formedConstructor [] (substStaticEnv lenv dict) | Nothing => pure False
@@ -275,11 +275,11 @@ isStdMonoid checkNeut checkOp lenv dict = do
   True <- isExactStdName ["Interfaces", "Prelude"] "MkSemigroup" <$> toFullNames mkSem | False => pure False
   unfoldForwardFn 3 checkOp opTm
 
-isStdMonoidStr : {auto c : Ref Ctxt Defs} -> LocalEnv vars -> Term vars -> Core Bool
+isStdMonoidStr : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> LocalEnv vars -> Term vars -> Core Bool
 isStdMonoidStr = isStdMonoid (unfoldEmptyStr 3)
   (\n => isExactStdName ["String", "Types", "Prelude"] "++" n || isExactStdName [] "prim__strAppend" n)
 
-isStdMonoidList : {auto c : Ref Ctxt Defs} -> LocalEnv vars -> Term vars -> Core Bool
+isStdMonoidList : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> LocalEnv vars -> Term vars -> Core Bool
 isStdMonoidList = isStdMonoid
   (\neutTm => do
     Just (_, neutObj) <- formedConstructor [] neutTm | Nothing => pure False

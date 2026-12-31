@@ -133,27 +133,16 @@ extractNat acc tm = case tm of
   PBracketed _ k    => extractNat acc k
   _                 => Nothing
 
-||| Attempt to extract a constant integer
-extractInteger : IPTerm -> Maybe Integer
-extractInteger tm = case tm of
-  PApp _ (PRef _ (MkKindedName _ (NS ns (UN (Basic n))) rn)) k => case knownOf n of
-    Just KfromInteger => extractInteger k
-    Just Knegate      => negate <$> extractInteger k
-    _ => Nothing
-  PPrimVal _ (BI i) => pure i
-  PBracketed _ t    => extractInteger t
-  _                 => Nothing
-
-||| Attempt to extract a constant double
-extractDouble : IPTerm -> Maybe Double
-extractDouble tm = case tm of
-  PApp _ (PRef _ (MkKindedName _ (NS ns (UN (Basic n))) rn)) k => case knownOf n of
-    Just KfromDouble => extractDouble k
-    Just Knegate     => negate <$> extractDouble k
-    _ => Nothing
-  PPrimVal _ (Db d) => pure d
-  PBracketed _ t    => extractDouble t
-  _                 => Nothing
+||| A constant under the brackets, minus signs and uses of `from` around it.
+extractNumber : Neg a => (from : Known) -> (Constant -> Maybe a) -> IPTerm -> Maybe a
+extractNumber from constant tm = case tm of
+  PApp _ (PRef _ (MkKindedName _ (NS ns (UN (Basic n))) rn)) k =>
+    if n == known from then extractNumber from constant k
+      else if n == known Knegate then negate <$> extractNumber from constant k
+      else Nothing
+  PPrimVal _ c   => constant c
+  PBracketed _ t => extractNumber from constant t
+  _              => Nothing
 
 ||| Put the special names of primitive operations (+, *, ++, etc.) back as syntax.
 ||| Returns `Nothing` in case there was nothing to resugar.
@@ -214,9 +203,9 @@ mutual
   -- refolding natural numbers if the expression is a constant
     let Nothing = extractNat 0 tm
           | Just k => pure $ PPrimVal (getPTermLoc tm) (BI (cast k))
-        Nothing = extractInteger tm
+        Nothing = extractNumber KfromInteger (\case BI i => Just i; _ => Nothing) tm
           | Just k => pure $ PPrimVal (getPTermLoc tm) (BI k)
-        Nothing = extractDouble tm
+        Nothing = extractNumber KfromDouble (\case Db d => Just d; _ => Nothing) tm
           | Just d => pure $ PPrimVal (getPTermLoc tm) (Db d)
     in case tm of
         PRef fc (MkKindedName nt (NS ns nm) rn) =>

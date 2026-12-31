@@ -20,7 +20,8 @@ import TTImp.ProcessDecls.Totality
 import Idris.Desugar
 import Idris.Desugar.Mutual
 import Idris.Error
-import Idris.Parser
+import Idris.Parser.Common
+import Idris.Parser.Decl
 import Idris.Syntax.TTC
 import Idris.Pretty
 

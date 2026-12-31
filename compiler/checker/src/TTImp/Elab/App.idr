@@ -565,7 +565,7 @@ ownHoles = mapTermM ownHole
       Just entry <- elaborationHole defs i | Nothing => pure hole
       let False = isPV entry.name | True => pure hole
       nm <- genMVName (dropNS entry.name)
-      (idx, _) <- newMeta fc entry.rig Env.empty nm entry.type entry.kind entry.noCycles
+      (idx, _) <- newMeta fc entry.rig Env.empty nm entry.type entry.kind
       update OwnHoles ((i, entry.name, idx) ::)
       pure (Meta fc nm idx args)
     ownHole tm = pure tm

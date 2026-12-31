@@ -155,8 +155,10 @@ parseUirFunctions txt = do
     Just _ => Left "incomplete UIR function definition"
     Nothing =>
       if null revFns then Left "missing UIR definitions"
-      else Right $ map (\(fid, fn) =>
-        (fid, { calls := map (\t => fromMaybe t (SM.lookup t names)) fn.calls } fn)) (reverse revFns)
+      else for (reverse revFns) $ \(fid, fn) => do
+        calls <- for fn.calls $ \t =>
+          maybe (Left ("unknown UIR callee " ++ t)) Right (SM.lookup (fst (break (== '@') t)) names)
+        Right (fid, { calls := calls } fn)
   where
     step : (List (String, UirFn), Maybe (String, UirFn), SortedMap String String) ->
            String -> Either String (List (String, UirFn), Maybe (String, UirFn), SortedMap String String)
@@ -333,10 +335,8 @@ runExpect budget label cwd logPrefix args = do
 toolchainFlags : String -> IO (List String)
 toolchainFlags runtimeDir = do
   mLlvm <- getEnv "IDRIS_LLVM_LLVM_BIN"
-  mGmp <- getEnv "IDRIS_LLVM_GMP"
   pure (["--runtime-dir=" ++ runtimeDir]
-        ++ maybe [] (\b => ["--llvm-bin=" ++ b]) mLlvm
-        ++ maybe [] (\g => ["--gmp=" ++ g]) mGmp)
+        ++ maybe [] (\b => ["--llvm-bin=" ++ b]) mLlvm)
 
 mkDirs : String -> IO ()
 mkDirs p = do

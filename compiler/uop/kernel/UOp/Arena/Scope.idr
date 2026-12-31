@@ -518,6 +518,9 @@ checkDemands isPre ix nodes slots bodies scope inventory rn factsIn kids = do
           (InstCast CastZExt, [src]) => rawFits facts src bnd
           (InstCast CastTrunc, [src]) => maybe False (<= bnd) (SM.lookup src facts.upperBounds)
           (InstAlu AluAdd, [x, y]) => offsetFits facts bnd x y || offsetFits facts bnd y x
+          -- Without the nonzero fact the subtraction wraps to the top of the word.
+          (InstAlu AluSub, [x, y]) =>
+            constUint y == Just 1 && hasUnary GuardNonZero facts x && rawFits facts x (bnd + 1)
           (InstAlu AluURem, [_, d]) => maybe False (\m => m > 0 && m <= bnd) (constUint d)
           (InstAlu AluAnd, [a, b]) => maybe False (< bnd) (constUint a) || maybe False (< bnd) (constUint b)
           _ => False

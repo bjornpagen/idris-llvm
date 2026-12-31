@@ -368,7 +368,7 @@ metaVarWithId : {vars : _} ->
                 {auto u : Ref UST UState} ->
                 FC -> RigCount -> Env Term vars -> Name -> Term vars ->
                 Core (MetaId, Term vars)
-metaVarWithId fc rig env n ty = newMeta fc rig env n ty MetaInfer True
+metaVarWithId fc rig env n ty = newMeta fc rig env n ty MetaInfer
 
 export
 metaVar : {vars : _} ->
@@ -384,7 +384,7 @@ implBindVarWithId : {vars : _} ->
                     {auto u : Ref UST UState} ->
                     FC -> RigCount -> Env Term vars -> Name -> Term vars ->
                     Core (MetaId, Term vars)
-implBindVarWithId fc rig env n ty = newMeta fc rig env n ty MetaImplicit True
+implBindVarWithId fc rig env n ty = newMeta fc rig env n ty MetaImplicit
 
 -- A universe has a fresh identity for sharing and readback. The name
 -- claim itself supplies the reverse mapping needed by the TTC writer.

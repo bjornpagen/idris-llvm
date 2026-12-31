@@ -12,8 +12,6 @@ import Data.SnocList
 import Data.Vect
 
 import Parser.Lexer.Pragma
-import Parser.Lexer.Property
-import public Parser.Warning
 
 import Libraries.Data.List01
 import Libraries.Data.IMaybe
@@ -108,6 +106,24 @@ Eq CheckerRefusal where
   RefusedPragma p _ == RefusedPragma q _ = p == q
   RefusedElab x == RefusedElab y = x == y
   Script p _ == Script q _ = p == q
+  _ == _ = False
+
+-- What a parse warns of: syntax upstream deprecated. The grammar gives the kind
+-- where it reads the syntax.
+public export
+data ParseWarning
+  = ||| A lambda written after an application's last argument.
+    TrailingLambda
+  | ||| `record { f = v } p`, the old record update.
+    OldRecordUpdate
+  | ||| A `parameters` block's old syntax.
+    OldParameterSyntax
+
+export
+Eq ParseWarning where
+  TrailingLambda == TrailingLambda = True
+  OldRecordUpdate == OldRecordUpdate = True
+  OldParameterSyntax == OldParameterSyntax = True
   _ == _ = False
 
 public export

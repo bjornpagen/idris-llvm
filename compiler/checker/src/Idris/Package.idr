@@ -9,8 +9,6 @@ import Data.List
 import Data.List1
 import Data.String
 
-import Parser.Lexer.Property
-import Parser.Lexer.Tables
 import Parser.Source
 import System
 import System.Escape
@@ -62,9 +60,15 @@ data DescField  : Type where
 
 -- Compact `.ipkg` Lexer & Recursive-Descent Parser over `SourceBuf`
 
+data PkgBound = BLT PkgVersion Bool | BGT PkgVersion Bool
+
 data PkgTokKind
-  = PKEq | PKIdent String | PKDotIdent (List1 String) | PKProp Property String
-  | PKSep | PKDot | PKLte | PKGte | PKLt | PKGt | PKEqOp | PKAndOp
+  = PKEq
+  | ||| A name by its parts, and the property that it spells.
+    PKName (List1 String) (Maybe Property)
+  | ||| A comparison, as the bounds that the version after it sets.
+    PKBound (PkgVersion -> List PkgBound)
+  | PKSep | PKDot | PKAndOp
   | PKString String | PKInt Integer
 
 record PkgTok where
@@ -122,20 +126,21 @@ lexPkgTokens src lenI (S fuel) p line col acc =
       if not hasDot then do
         txt <- sliceUtf8IO src p endD
         mp <- propertyOfBuf src p (endD - p)
-        emit (maybe (PKIdent txt) (\pr => PKProp pr txt) mp) endD line colD
+        emit (PKName (txt ::: []) mp) endD line colD
        else if !(isCapStartBufIO src p) then do
-        (endN, colN, hasD) <- scanNamespacedIdentIO src p col
+        (endN, colN, _) <- scanNamespacedIdentIO src p col
         txt <- sliceUtf8IO src p endN
-        emit (if hasD then PKDotIdent (splitDotParts txt) else PKIdent txt) endN line colN
+        emit (PKName (splitDotParts txt) Nothing) endN line colN
        else pure (Left (NoRuleApply line col))
      else if b == 44 then emit PKSep (p + 1) line (col + 1)
      else if b == 46 then emit PKDot (p + 1) line (col + 1)
      else if b == 60 || b == 61 || b == 62 then do
       isEq <- if p + 1 < lenI then (== 61) <$> byteAtIO src (p + 1) else pure False
       let n : Int = if isEq then 2 else 1
-          k = if b == 60 then (if isEq then PKLte else PKLt)
-               else if b == 61 then (if isEq then PKEqOp else PKEq)
-               else (if isEq then PKGte else PKGt)
+          k = if b == 60 then PKBound (\v => [BLT v isEq])
+               else if b == 62 then PKBound (\v => [BGT v isEq])
+               else if isEq then PKBound (\v => [BLT v True, BGT v True])
+               else PKEq
       emit k (p + n) line (col + n)
      else if b == 38 && p + 1 < lenI then do
       isAnd <- (== 38) <$> byteAtIO src (p + 1)
@@ -171,17 +176,12 @@ parseIntList (MkPkgTok (PKInt n) _ e :: rest) = go (fromInteger n) [<] e rest
 parseIntList ts = pkgErr "Expected integer" ts
 
 parsePkgName : List PkgTok -> Either ParsingError (String, List PkgTok)
-parsePkgName (MkPkgTok (PKIdent s) _ _ :: ts) = Right (s, ts)
-parsePkgName (MkPkgTok (PKProp _ s) _ _ :: ts) = Right (s, ts)
+parsePkgName (MkPkgTok (PKName (s ::: []) _) _ _ :: ts) = Right (s, ts)
 parsePkgName ts = pkgErr "Expected package name" ts
 
 parseModIdent : List PkgTok -> Either ParsingError ((Int, Int), (Int, Int), List1 String, List PkgTok)
-parseModIdent (MkPkgTok (PKIdent s) s0 e0 :: ts) = Right (s0, e0, s ::: [], ts)
-parseModIdent (MkPkgTok (PKProp _ s) s0 e0 :: ts) = Right (s0, e0, s ::: [], ts)
-parseModIdent (MkPkgTok (PKDotIdent ps) s0 e0 :: ts) = Right (s0, e0, ps, ts)
+parseModIdent (MkPkgTok (PKName ps _) s0 e0 :: ts) = Right (s0, e0, ps, ts)
 parseModIdent ts = pkgErr "Expected module identifier" ts
-
-data PkgBound = BLT PkgVersion Bool | BGT PkgVersion Bool
 
 applyBounds : List PkgBound -> PkgVersionBounds -> List PkgTok -> Either ParsingError PkgVersionBounds
 applyBounds [] b _ = Right b
@@ -193,34 +193,22 @@ applyBounds (BGT v i :: bs) b ts =
         (\_ => pkgErr "Dependency already has a lower bound" ts) b.lowerBound
 
 parseBoundOne : List PkgTok -> Either ParsingError (List PkgBound, (Int, Int), List PkgTok)
-parseBoundOne (MkPkgTok PKLte _ _ :: ts) = do (vs, e, r) <- parseIntList ts; Right ([BLT (MkPkgVersion vs) True], e, r)
-parseBoundOne (MkPkgTok PKGte _ _ :: ts) = do (vs, e, r) <- parseIntList ts; Right ([BGT (MkPkgVersion vs) True], e, r)
-parseBoundOne (MkPkgTok PKLt  _ _ :: ts) = do (vs, e, r) <- parseIntList ts; Right ([BLT (MkPkgVersion vs) False], e, r)
-parseBoundOne (MkPkgTok PKGt  _ _ :: ts) = do (vs, e, r) <- parseIntList ts; Right ([BGT (MkPkgVersion vs) False], e, r)
-parseBoundOne (MkPkgTok PKEqOp _ _ :: ts) = do (vs, e, r) <- parseIntList ts; Right ([BLT (MkPkgVersion vs) True, BGT (MkPkgVersion vs) True], e, r)
+parseBoundOne (MkPkgTok (PKBound set) _ _ :: ts) = do (vs, e, r) <- parseIntList ts; Right (set (MkPkgVersion vs), e, r)
 parseBoundOne ts = pkgErr "Expected version bound" ts
 
 parseBounds : (Int, Int) -> List PkgTok -> Either ParsingError (PkgVersionBounds, (Int, Int), List PkgTok)
-parseBounds defEnd ts = case ts of
-  (MkPkgTok PKLte _ _ :: _) => parseAll
-  (MkPkgTok PKGte _ _ :: _) => parseAll
-  (MkPkgTok PKLt _ _ :: _) => parseAll
-  (MkPkgTok PKGt _ _ :: _) => parseAll
-  (MkPkgTok PKEqOp _ _ :: _) => parseAll
-  _ => Right (anyBounds, defEnd, ts)
+parseBounds _ ts@(MkPkgTok (PKBound _) _ _ :: _) = do
+    (b0, e0, r0) <- parseBoundOne ts
+    (bs, e1, r1) <- more b0 e0 r0
+    bnds <- applyBounds bs anyBounds r1
+    Right (bnds, e1, r1)
   where
     more : List PkgBound -> (Int, Int) -> List PkgTok -> Either ParsingError (List PkgBound, (Int, Int), List PkgTok)
     more acc lastE (MkPkgTok PKAndOp _ _ :: r) = do
       (bn, en, r') <- parseBoundOne r
       more (acc ++ bn) en r'
     more acc lastE r = Right (acc, lastE, r)
-
-    parseAll : Either ParsingError (PkgVersionBounds, (Int, Int), List PkgTok)
-    parseAll = do
-      (b0, e0, r0) <- parseBoundOne ts
-      (bs, e1, r1) <- more b0 e0 r0
-      bnds <- applyBounds bs anyBounds r1
-      Right (bnds, e1, r1)
+parseBounds defEnd ts = Right (anyBounds, defEnd, ts)
 
 parseSep : (List PkgTok -> Either ParsingError (a, List PkgTok)) -> List PkgTok -> Either ParsingError (List a, List PkgTok)
 parseSep item ts = do
@@ -232,7 +220,7 @@ parseSep item ts = do
     go acc r = Right (reverse acc, r)
 
 parseField : String -> List PkgTok -> Either ParsingError (DescField, List PkgTok)
-parseField fname (MkPkgTok (PKProp p _) start end :: ts) =
+parseField fname toks@(MkPkgTok (PKName _ (Just p)) start end :: ts) =
   let strField : (FC -> String -> DescField) -> List PkgTok -> Either ParsingError (DescField, List PkgTok)
       strField ctor (MkPkgTok PKEq _ _ :: MkPkgTok (PKString s) _ e :: r) = Right (ctor (fcSpan fname start e) s, r)
       strField _ (MkPkgTok PKEq _ _ :: r) = pkgErr "Expected string" r
@@ -245,7 +233,7 @@ parseField fname (MkPkgTok (PKProp p _) start end :: ts) =
       script : (pr : Property) -> (0 _ : IsScript pr) -> FC -> String -> DescField
       script pr isS fc _ = PUnsupported fc (Script pr isS)
   in case p of
-    PropPackage     => pkgErr "Expected property" (MkPkgTok (PKProp p "") start end :: ts)
+    PropPackage     => pkgErr "Expected property" toks
     PropLangVersion => do (bnds, e, r) <- parseBounds end ts; Right (PLangVersions (fcSpan fname start e) bnds, r)
     PropAuthors     => strField describes ts; PropMaintainers => strField describes ts
     PropLicense     => strField describes ts; PropBrief       => strField describes ts
@@ -275,10 +263,7 @@ parseField fname (MkPkgTok (PKProp p _) start end :: ts) =
     PropExecutable  => eqThen (\r => case r of
       MkPkgTok (PKString e) _ _ :: r' => Right (PExecutable e, r')
       _ => do (e, r') <- parsePkgName r; Right (PExecutable e, r')) ts
-parseField _ (MkPkgTok (PKIdent nm) s e :: ts) =
-  pkgErr "Unrecognised property \{show nm}" (MkPkgTok (PKIdent nm) s e :: ts)
-parseField _ (MkPkgTok (PKDotIdent ps) s e :: ts) =
-  pkgErr "Unrecognised property \{show (List1.last ps)}" (MkPkgTok (PKDotIdent ps) s e :: ts)
+parseField _ ts@(MkPkgTok (PKName ps Nothing) _ _ :: _) = pkgErr "Unrecognised property \{show (List1.last ps)}" ts
 parseField _ ts = pkgErr "Expected end of file" ts
 
 parseFields : String -> SnocList DescField -> List PkgTok -> Either ParsingError (List DescField)
@@ -288,7 +273,7 @@ parseFields fname acc ts = do
   parseFields fname (acc :< f) rest
 
 parsePkgTokens : String -> List PkgTok -> Either ParsingError (String, List DescField)
-parsePkgTokens fname (MkPkgTok (PKProp PropPackage _) _ _ :: rest) = do
+parsePkgTokens fname (MkPkgTok (PKName _ (Just PropPackage)) _ _ :: rest) = do
   (pkgName, afterName) <- parsePkgName rest
   fields <- parseFields fname [<] afterName
   Right (pkgName, fields)

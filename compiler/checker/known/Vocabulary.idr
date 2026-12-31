@@ -413,7 +413,7 @@ public export
 known : List Entry
 known = symbols ++ names ++ stems ++ types ++ parsing ++ elaboration
 
-||| The words the language reserves (`Parser.Lexer.Reserved`'s `Keyword`):
+||| The words the language reserves (`Parser.Lexer.Reserved`'s `Reserved`):
 ||| no identifier is spelled as one.
 public export
 keywords : List Entry
@@ -557,7 +557,7 @@ pragmas =
   , ("KwWorld", "World")
   ]
 
-||| The properties a package description writes (`Parser.Lexer.Property`'s
+||| The properties a package description writes (`Parser.Lexer.Pragma`'s
 ||| `Property`): the word that opens the description, and each field's.
 public export
 properties : List Entry

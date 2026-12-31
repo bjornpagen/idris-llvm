@@ -436,7 +436,7 @@ mutual
       let predTy = finTyForBound (fv.fvBound - 1) in
       lowerZeroSucc cb onLeaf fc leaf lenv mScrutIdx scrutUid predTy mShell scrutTyTerm alts tgt True
         (== Just DCFZ) (== Just DCFS) (\bS => emitFinPred loc fv bS predTy)
-        (emitFinZeroSuccSwitch @{Core.Core.Monad.CORE} loc fv)
+        (emitFinZeroSuccSwitch @{Core.Core.Monad.CORE} fv)
 
   lowerNonScrutConstCases : {0 world : CheckedWorld} -> {0 t : Scoped} ->
                             LowerCallbacks world -> LeafLower world t -> FC -> Leaves t ->

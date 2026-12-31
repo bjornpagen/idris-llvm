@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-load("//bazel:idris.bzl", "idris_library")
+load("//bazel:idris.bzl", "idris_binary", "idris_library")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -51,4 +51,35 @@ idris_library(
         "//compiler/checker:idris_llvm_checker",
     ],
     compiler_mode = "seed",
+)
+
+idris_library(
+    name = "idris_llvm_device",
+    package_name = "idris-llvm-device",
+    version = "0.2.0",
+    source_dir = "device",
+    ipkg = "idris-llvm-device.ipkg",
+    srcs = glob(["device/**/*.idr"]),
+    deps = _BASE_DEPS + [
+        ":idris_llvm_foundation",
+        ":idris_llvm_pipeline",
+        ":idris_llvm_emit",
+    ],
+    compiler_mode = "seed",
+)
+
+idris_binary(
+    name = "uop_check",
+    main = "checks/UOp/Main.idr",
+    source_dir = "checks",
+    srcs = glob(["checks/**/*.idr"]),
+    deps = _BASE_DEPS + [
+        "//compiler/checker:idris_llvm_checker",
+        ":idris_llvm_foundation",
+        ":idris_llvm_pipeline",
+        ":idris_llvm_emit",
+        ":idris_llvm_device",
+    ],
+    compiler_mode = "seed",
+    total = True,
 )

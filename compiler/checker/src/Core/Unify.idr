@@ -254,7 +254,7 @@ unknownsOfConstraints cids = do
   where
     addConstr : Context -> IntMap Constraint -> NfSeeds -> Int -> NfSeeds
     addConstr gam store acc cid = case IntMap.lookup cid store of
-      Just (MkConstraint _ _ env x y) =>
+      Just (MkConstraint _ _ _ env x y) =>
         let res = Just (\nm => getNameID nm gam) in
         nfSeeds res (nfSeeds res ({ metaIds $= (\m => envMetas m env) } acc) x) y
       Nothing => acc
@@ -285,12 +285,12 @@ openLazyBinders defs env lbs = go {bs = []} 0 env (reverse lbs)
       go {bs = bx :: bs} (bdepth + 1) (extend bx btm curEnv) rest
 
 postpone : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-           FC -> UnifyInfo -> Env Term vars -> NF vars -> NF vars -> Core UnifyResult
-postpone loc mode env x y = do
+           (misuse : Maybe Error) -> FC -> UnifyInfo -> Env Term vars -> NF vars -> NF vars -> Core UnifyResult
+postpone misuse loc mode env x y = do
   defs <- get Ctxt
   checkDefined defs x
   checkDefined defs y
-  constrain <$> addConstraint (MkConstraint loc (atTop mode) env x y)
+  constrain <$> addConstraint (MkConstraint loc (atTop mode) misuse env x y)
   where
     checkDefined : Defs -> NF vars -> Core ()
     checkDefined defs (NApp _ (NRef _ n) _) = do
@@ -299,9 +299,9 @@ postpone loc mode env x y = do
     checkDefined _ _ = pure ()
 
 postponeS : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-            Sides -> FC -> UnifyInfo -> Env Term vars -> NF vars -> NF vars -> Core UnifyResult
-postponeS InOrder loc mode env x y = postpone loc mode env x y
-postponeS Swapped loc mode env x y = postpone loc (lower mode) env y x
+            (misuse : Maybe Error) -> Sides -> FC -> UnifyInfo -> Env Term vars -> NF vars -> NF vars -> Core UnifyResult
+postponeS misuse InOrder loc mode env x y = postpone misuse loc mode env x y
+postponeS misuse Swapped loc mode env x y = postpone misuse loc (lower mode) env y x
 
 ||| A solution under a `let`, which is left out where the solution does not
 ||| use it: its value would run with the solution.
@@ -424,7 +424,13 @@ transact = attempt []
 
 data Unconverted = Postponed | Refused
 data DemandMode = Ordinary | LazyAware
-data AdmitResult = Admitted | Rejected String
+data AdmitResult = Admitted | Rejected Error
+
+misusesVariable : Error -> Bool
+misusesVariable err = case innermost err of
+  LinearUsed {} => True
+  LinearMisuse {} => True
+  _ => False
 
 isPatName : Name -> Bool
 isPatName (PV {}) = True
@@ -601,7 +607,8 @@ invertSpine defs env cod = go 0 IntMap.empty
 
 ||| What solving a metavariable came to. Of one that is not applied to distinct
 ||| variables, or cannot be solved here at all, it says if it is invertible.
-data HoleAttempt = NotAPattern Bool | Blocked | Answered UnifyResult
+||| One whose solution misuses a variable is blocked with that error.
+data HoleAttempt = NotAPattern Bool | Blocked (Maybe Error) | Answered UnifyResult
 
 export
 isHoleApp : NF vars -> Bool
@@ -820,11 +827,15 @@ parameters {auto c : Ref Ctxt Defs} {auto u : Ref UST UState}
 
     postponeL : {vars : Scope} -> LazyBinders vars -> Sides -> FC -> UnifyInfo ->
                 Env Term vars -> NF vars -> NF vars -> Core UnifyResult
-    postponeL [] sides loc mode env x y = postponeS sides loc mode env x y
-    postponeL lbs sides loc mode env x y = do
+    postponeL = postponeFor Nothing
+
+    postponeFor : {vars : Scope} -> (misuse : Maybe Error) -> LazyBinders vars -> Sides -> FC -> UnifyInfo ->
+                  Env Term vars -> NF vars -> NF vars -> Core UnifyResult
+    postponeFor misuse [] sides loc mode env x y = postponeS misuse sides loc mode env x y
+    postponeFor misuse lbs sides loc mode env x y = do
       (_ ** (env', tmx, tmy)) <- writtenUnder lbs env x y
       defs <- get Ctxt
-      postponeS sides loc mode env' !(nf defs env' tmx) !(nf defs env' tmy)
+      postponeS misuse sides loc mode env' !(nf defs env' tmx) !(nf defs env' tmy)
 
     convertErrorL : {vars : Scope} -> LazyBinders vars -> Sides -> FC -> Env Term vars ->
                     NF vars -> NF vars -> Core a
@@ -872,23 +883,26 @@ parameters {auto c : Ref Ctxt Defs} {auto u : Ref UST UState}
       (_, f) :: fs <- pure (reverse args') | [] => later
       Just v <- lastDomain defs !(nfClosed defs env entry.type) (margs ++ margs') | Nothing => later
       Just n <- lastDomain defs headTy (held ++ map snd args') | Nothing => later
+      -- Arguments of types that clash are never equal, so neither are the
+      -- applications: postponed, the clash would keep a reading of an ambiguous
+      -- name that cannot hold. What fails past it may yet be solved.
+      tys <- unifyNFL lbs lvl mode fc env v n
       recover []
-        (do tys <- unifyNFL lbs lvl mode fc env v n
-            case (constraints tys, con []) of
-              (Just _, NTCon {}) => later
-              (Just _, NDCon {}) => later
-              _ => do
-                let (ah, af) = oriented sides h f
-                let (hx, hy) = oriented sides (NApp fc (NMeta mname mref margs) (reverse $ map (EmptyFC,) hs))
-                                              (con (reverse fs))
-                args <- unifyClosureL lbs lvl mode fc env ah af
-                heads <- unifyNFL lbs lvl mode fc env hx hy
-                -- The caller may retry with the solved heads. Keep the domain
-                -- obligation alive independently of that equation.
-                whenJust (constraints tys) $ \cs => do
-                  (_ ** (env', htm, ntm)) <- writtenUnder lbs env !(evalClosure defs h) n
-                  ignore $ newConstant fc erased env' htm ntm cs
-                union args heads)
+        (case (constraints tys, con []) of
+           (Just _, NTCon {}) => later
+           (Just _, NDCon {}) => later
+           _ => do
+             let (ah, af) = oriented sides h f
+             let (hx, hy) = oriented sides (NApp fc (NMeta mname mref margs) (reverse $ map (EmptyFC,) hs))
+                                           (con (reverse fs))
+             args <- unifyClosureL lbs lvl mode fc env ah af
+             heads <- unifyNFL lbs lvl mode fc env hx hy
+             -- The caller may retry with the solved heads. Keep the domain
+             -- obligation alive independently of that equation.
+             whenJust (constraints tys) $ \cs => do
+               (_ ** (env', htm, ntm)) <- writtenUnder lbs env !(evalClosure defs h) n
+               ignore $ newConstant fc erased env' htm ntm cs
+             union args heads)
         (\_ => later)
       where
         -- Inversion peels one argument. Instantiate only the prefix on the way
@@ -983,17 +997,17 @@ parameters {auto c : Ref Ctxt Defs} {auto u : Ref UST UState}
         Left Cyclic => do
           (_ ** (env', tm, _)) <- writtenUnder lbs env tmnf tmnf
           throw (CyclicMeta loc env' mname tm)
-        Left MayCycle => pure Blocked
+        Left MayCycle => pure (Blocked Nothing)
         found => if noSolve
-          then pure (if umode mode == InLHS then Answered success else Blocked)
+          then pure (if umode mode == InLHS then Answered success else Blocked Nothing)
           else case found of
-            Left _ => pure Blocked
+            Left _ => pure (Blocked Nothing)
             Right (sol, deps, alias) => do
               when (isPatName entry.name) $ do
                 (_ ** (env', tm, _)) <- writtenUnder lbs env tmnf tmnf
                 rejectPattern mfc env' entry tm
               Admitted <- admitAndCommitWith mfc mref (FromHole (min num entry.ambient)) sol (Just deps) alias
-                | Rejected _ => pure Blocked
+                | Rejected err => pure (Blocked (err <$ guard (misusesVariable err)))
               pure (Answered solvedHole)
 
     unifyHole : {vars : Scope} -> LazyBinders vars -> Int -> Sides -> UnifyInfo ->
@@ -1008,7 +1022,7 @@ parameters {auto c : Ref Ctxt Defs} {auto u : Ref UST UState}
         NDelayed _ LUnknown _ => postponeL lbs sides loc mode env hole tmnf
         _ => solveHole lbs lvl mode loc env mfc mname mref margs margs' tmnf >>= \case
           Answered res => pure res
-          Blocked => postponeL lbs sides loc mode env hole tmnf
+          Blocked misuse => postponeFor misuse lbs sides loc mode env hole tmnf
           NotAPattern True => unifyHoleApp lbs lvl sides mode loc env mname mref margs margs' tmnf
           NotAPattern False => convertOrPostpone lbs lvl sides mode loc env hole tmnf
 
@@ -1259,7 +1273,7 @@ parameters {auto c : Ref Ctxt Defs} {auto u : Ref UST UState}
         pure ({ addLazy := if compatible r r' then NoLazy else Redelay r r' } vs)
       (NDelayed _ r tmx, tmy) =>
         if isHoleApp tmy && not (umode mode == InMatch)
-           then postpone loc mode env x tmy
+           then postpone Nothing loc mode env x tmy
            else (\vs => { addLazy := AddForce r } vs) <$> unifyNF (lower mode) loc env tmx tmy
       (tmx, NDelayed _ r tmy) =>
         (\vs => { addLazy := AddDelay r } vs) <$> unifyNF (lower mode) loc env tmx tmy
@@ -1367,23 +1381,23 @@ parameters {auto c : Ref Ctxt Defs} {auto u : Ref UST UState}
       defs <- get Ctxt
       ust <- get UST
       let False = isNoSolve mref ust
-        | True => pure (Rejected "Target metavariable is in noSolve")
-      Just entry <- lookupMeta mref | Nothing => pure (Rejected "Target metavariable not found")
+        | True => pure (Rejected (GenericMsg loc "Target metavariable is in noSolve"))
+      Just entry <- lookupMeta mref | Nothing => pure (Rejected (GenericMsg loc "Target metavariable not found"))
       let True = isLocalMeta defs.metas mref && matchesMetaKind kind entry
-        | False => pure (Rejected "Target metavariable state does not match writer kind")
+        | False => pure (Rejected (GenericMsg loc "Target metavariable state does not match writer kind"))
       Just reaching <- acyclic mref deps (isRevisionKind kind)
-        | Nothing => pure (Rejected "Cyclic metavariable solution")
+        | Nothing => pure (Rejected (GenericMsg loc "Cyclic metavariable solution"))
       NeedsFullQTT <- (if inferred then fastCheckQTT entry.rig rhs entry.type else pure NeedsFullQTT)
         | FastAdmitted => commitWrite entry reaching *> pure Admitted
-        | QttRejected err => pure (Rejected (describeError err))
+        | QttRejected err => pure (Rejected err)
       Right obs <- catch (Right <$> ticketQTT loc (ambient entry) rhs entry) (pure . Left)
-        | Left err => pure (Rejected (describeError err))
+        | Left err => pure (Rejected err)
       if isNil obs then commitWrite entry reaching *> pure Admitted
         else if any isUnknownHead obs then do
           commitWrite entry reaching
           enqueuePendingQtt (MkPendingQtt loc mref (ambient entry) rhs)
           pure Admitted
-        else map (either (Rejected . describeError) (const Admitted)) $ transact $ do
+        else map (either Rejected (const Admitted)) $ transact $ do
           dischargeObs obs
           Just now <- lookupMeta mref
             | Nothing => throw (GenericMsg loc "Target metavariable vanished during obligation check")
@@ -1468,7 +1482,7 @@ publishDelayedSolution : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -
                          FC -> MetaId -> Nat -> ClosedTerm -> Core Bool
 publishDelayedSolution fc hid amb rhs = do
   Admitted <- admitAndCommitWith fc hid (FromDelayed amb) rhs Nothing Nothing
-    | Rejected msg => throw (GenericMsg fc msg)
+    | Rejected err => throw (GenericMsg fc (describeError err))
   pure True
 
 export
@@ -1538,10 +1552,10 @@ writeSolution edit env (Meta fc _ mid args) rhs = do
         Left _ => do
           -- Only the original complete argument spine can use a refinement.
           -- Keep its equation on both sides of the typing judgement.
-          let Just ty = inEnvDropLets env entry.type | Nothing => pure (Rejected "Solution escapes metavariable domain")
+          let Just ty = inEnvDropLets env entry.type | Nothing => pure (Rejected (GenericMsg fc "Solution escapes metavariable domain"))
           let True = length args == entry.ambient && entry.type == abstractEnvTypePruned fc env ty &&
                      args == getArgs (applyTo fc (Meta fc entry.name mid []) env)
-            | False => pure (Rejected "Solution escapes metavariable domain")
+            | False => pure (Rejected (GenericMsg fc "Solution escapes metavariable domain"))
           let (closedBody, amb) = mkConstantCount fc env !(if dots then pure rhs else undotted rhs)
           admitAndCommitWith fc mid (solutionFor entry amb) closedBody Nothing Nothing
       pure (isAdmitted res)
@@ -1589,7 +1603,7 @@ retry mode c = do
   ust <- get UST
   case lookup c (constraints ust) of
     Nothing => pure success
-    Just (MkConstraint loc withLazy env xold yold) => do
+    Just (MkConstraint loc withLazy _ env xold yold) => do
       defs <- get Ctxt
       let resume = withLazy || umode mode == InMatch
       x <- if resume then continueNF defs env xold else pure xold
@@ -1624,7 +1638,7 @@ retryGuess mode smode (hid, (loc, hname)) = do
            Gave (Found tm) end => do
              adopt [] end
              Admitted <- admitAndCommitWith loc hid FromSearch tm Nothing Nothing
-               | Rejected msg => failed mty (GenericMsg loc ("Rejected search solution: " ++ msg))
+               | Rejected err => failed mty (GenericMsg loc ("Rejected search solution: " ++ describeError err))
              pure True
            Gave (Repeated r) _ => failed mty (CantSolveGoal loc r.context Env.empty r.sought Nothing)
            Gave (Grows g) _    => grown mty g
@@ -1641,8 +1655,8 @@ retryGuess mode smode (hid, (loc, hname)) = do
            Nothing => do
              let depMap = foldl (\m, k => IntMap.insert k () m) IntMap.empty newDeps
              Admitted <- admitAndCommitWith loc hid (FromGuess entry.ambient) tm' (Just depMap) Nothing
-               | Rejected msg => case smode of
-                   LastChance => throw (GenericMsg loc ("Rejected guess solution: " ++ msg))
+               | Rejected err => case smode of
+                   LastChance => throw (GenericMsg loc ("Rejected guess solution: " ++ describeError err))
                    _ => do
                      when (tm' /= tm) $ do
                        updateMetaGuessCtxt hid tm' [] newDeps
@@ -1856,7 +1870,7 @@ checkDots = do
   pure (not (null (dotConstraints ust)))
   where
     checkConstraint : (DotReason, Constraint) -> Core ()
-    checkConstraint (reason, MkConstraint fc _ env xold yold) = do
+    checkConstraint (reason, MkConstraint fc _ _ env xold yold) = do
       defs <- get Ctxt
       x <- continueNF defs env xold
       y <- continueNF defs env yold

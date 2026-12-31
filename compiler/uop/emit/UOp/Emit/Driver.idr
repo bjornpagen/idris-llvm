@@ -156,7 +156,7 @@ record Parsed where
   debugInfo      : Bool
   timeTrace      : Maybe FileName
   rustPackages   : List String
-  llvmBinDir, gmpPath, runtimeDir : Maybe FileName
+  llvmBinDir, runtimeDir : Maybe FileName
   delivery       : Delivery
 
 export
@@ -206,7 +206,7 @@ record RawCli where
 emptyRawCli : RawCli
 emptyRawCli = MkRawCli Nothing Nothing ByTarget Nothing Nothing
   (MkSourceOptions Nothing Nothing [] [] False False False False)
-  (Arguments "" "" SpecHost EmitExe 1 Nothing False False False OptNotesNone True True Nothing False Nothing [] Nothing Nothing Nothing (GenerateCode Nothing))
+  (Arguments "" "" SpecHost EmitExe 1 Nothing False False False OptNotesNone True True Nothing False Nothing [] Nothing Nothing (GenerateCode Nothing))
 
 public export
 usageText : String
@@ -236,7 +236,6 @@ usageText = fastUnlines
   , "  --lto-cache=<dir>             Enable ThinLTO incremental cache in <dir> (default: disabled)"
   , "  --no-lto-cache                Disable incremental ThinLTO cache"
   , "  --llvm-bin=<dir>              Explicit absolute path to LLVM bin directory"
-  , "  --gmp=<path>                  Explicit absolute path to libgmp.a"
   , "  --runtime-dir=<dir>           Explicit absolute path to runtime archive directory"
   , "  -g, --debug                   Emit DWARF v4 line/inline debug info (and .dSYM on macOS)"
   , "  --time-trace=<path.json>      Write Chrome/Perfetto/Tracy JSON phase trace"
@@ -336,7 +335,6 @@ parseCli args = go args emptyRawCli
         "--cgu" => Just $ \v, _, r => bimap (const (BadUnits v)) (\c => { config->cguCount := requestedProcesses c } r) (parseProcessRequest v)
         "--lto-cache" => Just $ withPath (\d => { config->ltoCache := Just d })
         "--llvm-bin" => Just $ withPath (\d => { config->llvmBinDir := Just d })
-        "--gmp" => Just $ withPath (\d => { config->gmpPath := Just d })
         "--runtime-dir" => Just $ withPath (\d => { config->runtimeDir := Just d })
         "--save-request" => Just $ req Save
         "--replay-request" => Just $ req Revalidate
@@ -388,7 +386,7 @@ parseCli args = go args emptyRawCli
 
 record ToolchainPaths where
   constructor MkToolchainPaths
-  llvmDir, runtimeDir, gmpArchive : String
+  llvmDir, runtimeDir : String
 
 public export
 record NativeBindings where
@@ -1032,16 +1030,15 @@ targetProduct tp = case hwBackend tp.hw of
   BackendWasm64 => PublicLibrary
   _ => MainProgram
 
-requireToolchain : Maybe FileName -> Maybe FileName -> Maybe FileName -> Build ToolchainPaths
-requireToolchain mLlvm mGmp mRt = do
+requireToolchain : Maybe FileName -> Maybe FileName -> Build ToolchainPaths
+requireToolchain mLlvm mRt = do
   let checkAbs : String -> String -> Build String
       checkAbs = \key, dir => if isPrefixOf "/" dir then pure dir else throwE (MissingBinding key)
       fromEnv : String -> Build String
       fromEnv = \key => getEnv key >>= maybe (throwE (MissingBinding key)) (checkAbs key)
   llvmDir <- maybe ((\r => r ++ "/.toolchain/llvm/bin") <$> fromEnv "IDRIS_LLVM_ROOT") (checkAbs "llvm-bin" . (.text)) mLlvm
-  gmpPath <- maybe ((\r => r ++ "/.toolchain/sysroot/usr/lib/libgmp.a") <$> fromEnv "IDRIS_LLVM_ROOT") (checkAbs "gmp" . (.text)) mGmp
   rtDir <- maybe (fromEnv "IDRIS_LLVM_RUNTIME_DIR") (checkAbs "runtime-dir" . (.text)) mRt
-  pure (MkToolchainPaths llvmDir rtDir gmpPath)
+  pure (MkToolchainPaths llvmDir rtDir)
 
 readHostTarget : ToolchainPaths -> Build ConcreteTarget
 readHostTarget tc = do
@@ -1063,7 +1060,7 @@ export
 runQuery : QueryKind -> TargetSpec -> Build ()
 runQuery QueryHelp _ = putStr usageText
 runQuery query spec = do
-  tc <- requireToolchain Nothing Nothing Nothing
+  tc <- requireToolchain Nothing Nothing
   let use = case query of
               QueryLinkFlags _ => InstalledRuntime
               _ => ProfileOnly
@@ -1113,7 +1110,7 @@ export
 loadInputs : CompileCli -> SourceOptions -> Build BuildInputs
 loadInputs (Command cli) cfg = do
   budget <- traverse (MkEitherT . map (mapFst BadBudget) . admitProcessBudget) cli.toolProcesses
-  tc <- requireToolchain cli.llvmBinDir cli.gmpPath cli.runtimeDir
+  tc <- requireToolchain cli.llvmBinDir cli.runtimeDir
   let use = case (budget, cli.rustPackages) of
         (Nothing, []) => case (cli.delivery, cli.emit, targetBackend (resolveHost cli.targetSpec)) of
           (GenerateCode _, EmitExe, BackendWasm64) => InstalledRuntime

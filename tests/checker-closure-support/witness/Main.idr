@@ -86,12 +86,12 @@ constIntDef n rhs = mkDef n intTy (PMDef defaultPI [] (LiveBody (STerm 0 rhs) []
 covering
 meta0 : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
         Name -> ClosedTerm -> Core (Int, ClosedTerm)
-meta0 n ty = newMeta EmptyFC top Env.empty n ty MetaInfer True
+meta0 n ty = newMeta EmptyFC top Env.empty n ty MetaInfer
 
 covering
 metaE : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
         RigCount -> Env Term vars -> Name -> Term vars -> Core (Int, Term vars)
-metaE r env n ty = newMeta EmptyFC r env n ty MetaInfer True
+metaE r env n ty = newMeta EmptyFC r env n ty MetaInfer
 
 closed : ClosedTerm -> ClosedClosure
 closed = MkClosure Leaf defaultOpts EmptyL Env.empty
@@ -561,7 +561,7 @@ covering
 parkGuessOn : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
               String -> Name -> Int -> Core Int
 parkGuessOn label nm targetId = do
-  cid <- addConstraint (MkConstraint EmptyFC False Env.empty
+  cid <- addConstraint (MkConstraint EmptyFC False Nothing Env.empty
            (NApp EmptyFC (NMeta nm targetId []) []) (NPrimVal EmptyFC (I 0)))
   Meta _ _ gid _ <- newConstant EmptyFC top Env.empty (iLit 1) intTy (One cid)
     | _ => throw (InternalError (label ++ ": missing guess"))
@@ -802,7 +802,7 @@ exercise = do
   require "read lost a side" (sort (IntMap.keys (closureMetas IntMap.empty held)) == sort [dead, live])
   let waits = nfSeeds (Just (\n => getNameID n defs.gamma)) emptyNfSeeds stuck
   require "wrong wait set" (IntMap.keys waits.metaIds == [live] && IntMap.keys waits.defIds == [headId])
-  cid <- addConstraint (MkConstraint EmptyFC False Env.empty stuck (NPrimVal EmptyFC (I 0)))
+  cid <- addConstraint (MkConstraint EmptyFC False Nothing Env.empty stuck (NPrimVal EmptyFC (I 0)))
   Meta _ _ guess _ <- newConstant EmptyFC top Env.empty (iLit 1) intTy (One cid)
     | _ => throw (InternalError "missing guess")
   solveConstraints inTerm Normal
@@ -846,15 +846,15 @@ exercise = do
   refused "erased call argument App (I 3) (I 4)" [Unknown hErCall] (solveIfUndefined Env.empty hErCallTm (app (fnRef (nm gName)) app34))
   require "legal erased lambda rejected" !(solveIfUndefined Env.empty hErTm goodErBody)
 
-  -- 3. m := m on argVar-style hole (noCycles = False) MUST still be refused.
-  (mSelf, mSelfTm) <- newMetaLets EmptyFC top Env.empty (MN stem 6) intTy MetaInfer False True
+  -- 3. m := m on a hole MUST still be refused.
+  (mSelf, mSelfTm) <- newMeta EmptyFC top Env.empty (MN stem 6) intTy MetaInfer
   refused "self-cycle on argVar hole" [Unknown mSelf] (solveIfUndefined Env.empty mSelfTm mSelfTm)
   require "mSelf hole missing after refusal" !(isCurrentHole mSelf)
   require "legal fill failed after m := m refusal" !(solveIfUndefined Env.empty mSelfTm (iLit 5))
 
-  -- 4. a := b, b := 0, replace b with a (argVar noCycles = False) refused; valid replacement succeeds.
-  (aId, aTm) <- newMetaLets EmptyFC top Env.empty (MN stem 7) intTy MetaInfer False True
-  (bId, bTm) <- newMetaLets EmptyFC top Env.empty (MN stem 8) intTy MetaInfer False True
+  -- 4. a := b, b := 0, replace b with a refused; valid replacement succeeds.
+  (aId, aTm) <- newMeta EmptyFC top Env.empty (MN stem 7) intTy MetaInfer
+  (bId, bTm) <- newMeta EmptyFC top Env.empty (MN stem 8) intTy MetaInfer
   require "a := b rejected" !(solveIfUndefined Env.empty aTm bTm)
   require "b := 0 rejected" !(solveIfUndefined Env.empty bTm (iLit 0))
   refused "replace b with a mutual cycle" [Unknown aId, Unknown bId] (updateSolution Env.empty bTm aTm)

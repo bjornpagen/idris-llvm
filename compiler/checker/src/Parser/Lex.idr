@@ -5,11 +5,12 @@
 |||
 ||| Zero `Vector n Bits8` byte copies, zero `LArray` tape builders, machine `Int`
 ||| cursors in the scanning loops, 64-bit SWAR keyword/symbol/pragma
-||| dispatch (`keywordOfBuf`/`reservedOfBuf`/`pragmaOfBuf`), and explicit group
+||| dispatch (`reservedOfBuf`/`pragmaOfBuf`), and explicit group
 ||| stack for exact `ComposeNotClosing` diagnostics.
 module Parser.Lex
 
 import Array
+import Core.Name.Known
 import Data.Bits
 import Data.Buffer
 import Data.List
@@ -18,7 +19,6 @@ import Data.Nat
 import Data.String
 import Parser.Lexer.Pragma
 import public Parser.Lexer.Reserved
-import Parser.Lexer.Tables
 import public Typecomb.Core.Cursor
 import public Typecomb.Lex.Swar
 
@@ -35,8 +35,8 @@ data StopReason
   | NotUtf8 Int Int
   | ComposeNotClosing (Int, Int) (Int, Int)
 
--- Non-keyword, non-reserved 1-byte token tags (1..24; keywords 32..72,
--- symbols 73..110; Typecomb sentinel TOK_END_INPUT = 255).
+-- The tags of the tokens that are not reserved words or symbols: below
+-- `firstReserved`, but for Typecomb's sentinel TOK_END_INPUT, 255.
 public export TOK_IDENT            : TokTag; TOK_IDENT            = 1
 public export TOK_DOT_SEP          : TokTag; TOK_DOT_SEP          = 2
 public export TOK_HOLE             : TokTag; TOK_HOLE             = 3
@@ -63,12 +63,151 @@ public export TOK_DBG_LINE         : TokTag; TOK_DBG_LINE         = 23
 public export TOK_DBG_COL          : TokTag; TOK_DBG_COL          = 24
 
 public export %inline
-isKeywordTag : TokTag -> Bool
-isKeywordTag t = t >= tokKwBase && t < tokSymBase
+isWordTag : TokTag -> Bool
+isWordTag t = t >= firstReserved && t < firstSymbol
 
 public export %inline
-isReservedTag : TokTag -> Bool
-isReservedTag t = t >= tokSymBase && t < TOK_END_INPUT
+isSymbolTag : TokTag -> Bool
+isSymbolTag t = t >= firstSymbol && t < TOK_END_INPUT
+
+------------------------------------------------------------------------------
+-- Byte Classes
+------------------------------------------------------------------------------
+
+public export %inline
+hexVal : Bits8 -> Bits8
+hexVal b =
+  if b >= 48 && b <= 57 then b - 48
+  else if b >= 97 && b <= 102 then b - 87
+  else if b >= 65 && b <= 70  then b - 55
+  else 0xFF
+
+public export %inline
+isAsciiSpace : Bits8 -> Bool
+isAsciiSpace b = b == 32 || (b >= 9 && b <= 13)
+
+public export %inline
+isAsciiDigit : Bits8 -> Bool
+isAsciiDigit b = b >= 48 && b <= 57
+
+public export %inline
+isAsciiHex : Bits8 -> Bool
+isAsciiHex b = hexVal b < 16
+
+public export %inline
+isAsciiOct : Bits8 -> Bool
+isAsciiOct b = b >= 48 && b <= 55
+
+public export %inline
+isAsciiOp : Bits8 -> Bool
+isAsciiOp b = isOpChar (cast b)
+
+%inline
+isAsciiUpper : Bits8 -> Bool
+isAsciiUpper b = b >= 65 && b <= 90
+
+%inline
+isAsciiAlpha : Bits8 -> Bool
+isAsciiAlpha b = (b >= 97 && b <= 122) || isAsciiUpper b
+
+public export %inline
+isAsciiAlphaNum : Bits8 -> Bool
+isAsciiAlphaNum b = isAsciiAlpha b || isAsciiDigit b
+
+public export %inline
+isAsciiIdentStart : Bits8 -> Bool
+isAsciiIdentStart b = b == 95 || isAsciiAlpha b
+
+public export %inline
+isAsciiCapStart : Bits8 -> Bool
+isAsciiCapStart b = b == 95 || isAsciiUpper b
+
+-- What a token may be by its first byte.
+data LeadClass
+  = ClOther
+  | ClSpace
+  | ClLower
+  | ClUpper
+  | ClDigit
+  | ClDash
+  | ClBar
+  | ClString
+  | ClCharLit
+  | ClBracket
+  | ClPercent
+  | ClHole
+  | ClMark Reserved
+  | ClUnderscore
+  | ClOp
+  | ClUtf8
+
+leadClass : Bits8 -> LeadClass
+leadClass b =
+  if b >= 0x80 then ClUtf8
+  else if b >= 97 && b <= 122 then ClLower
+  else if isAsciiUpper b then ClUpper
+  else if isAsciiDigit b then ClDigit
+  else if isAsciiSpace b then ClSpace
+  else case b of
+    45  => ClDash              -- '-'
+    124 => ClBar               -- '|'
+    34  => ClString            -- '"'
+    35  => ClString            -- '#'
+    39  => ClCharLit           -- '\''
+    40  => ClBracket           -- '('
+    46  => ClBracket           -- '.'
+    64  => ClBracket           -- '@'
+    91  => ClBracket           -- '['
+    96  => ClBracket           -- '`'
+    123 => ClBracket           -- '{'
+    37  => ClPercent           -- '%'
+    63  => ClHole              -- '?'
+    44  => ClMark SymComma     -- ','
+    59  => ClMark SymSemicolon -- ';'
+    95  => ClUnderscore        -- '_'
+    _   => if isAsciiOp b then ClOp else ClOther
+
+||| The ASCII control character an escape names, by the first three bytes after
+||| the backslash: the name's length and the character. 3-byte names come before
+||| 2-byte ones, so `SOH` wins over `SO`. Past the end of its text a reader gives
+||| 0, which is in no name.
+public export
+controlEscape : (b0, b1, b2 : Bits8) -> Maybe (Nat, Bits8)
+controlEscape 78 85 76 = Just (3, 0)   -- NUL
+controlEscape 83 79 72 = Just (3, 1)   -- SOH
+controlEscape 83 84 88 = Just (3, 2)   -- STX
+controlEscape 69 84 88 = Just (3, 3)   -- ETX
+controlEscape 69 79 84 = Just (3, 4)   -- EOT
+controlEscape 69 78 81 = Just (3, 5)   -- ENQ
+controlEscape 65 67 75 = Just (3, 6)   -- ACK
+controlEscape 66 69 76 = Just (3, 7)   -- BEL
+controlEscape 68 76 69 = Just (3, 16)  -- DLE
+controlEscape 68 67 49 = Just (3, 17)  -- DC1
+controlEscape 68 67 50 = Just (3, 18)  -- DC2
+controlEscape 68 67 51 = Just (3, 19)  -- DC3
+controlEscape 68 67 52 = Just (3, 20)  -- DC4
+controlEscape 78 65 75 = Just (3, 21)  -- NAK
+controlEscape 83 89 78 = Just (3, 22)  -- SYN
+controlEscape 69 84 66 = Just (3, 23)  -- ETB
+controlEscape 67 65 78 = Just (3, 24)  -- CAN
+controlEscape 83 85 66 = Just (3, 26)  -- SUB
+controlEscape 69 83 67 = Just (3, 27)  -- ESC
+controlEscape 68 69 76 = Just (3, 127) -- DEL
+controlEscape 66 83 _  = Just (2, 8)   -- BS
+controlEscape 72 84 _  = Just (2, 9)   -- HT
+controlEscape 76 70 _  = Just (2, 10)  -- LF
+controlEscape 86 84 _  = Just (2, 11)  -- VT
+controlEscape 70 70 _  = Just (2, 12)  -- FF
+controlEscape 67 82 _  = Just (2, 13)  -- CR
+controlEscape 83 79 _  = Just (2, 14)  -- SO
+controlEscape 83 73 _  = Just (2, 15)  -- SI
+controlEscape 69 77 _  = Just (2, 25)  -- EM
+controlEscape 70 83 _  = Just (2, 28)  -- FS
+controlEscape 71 83 _  = Just (2, 29)  -- GS
+controlEscape 82 83 _  = Just (2, 30)  -- RS
+controlEscape 85 83 _  = Just (2, 31)  -- US
+controlEscape 83 80 _  = Just (2, 32)  -- SP
+controlEscape _ _ _ = Nothing
 
 ------------------------------------------------------------------------------
 -- Low-Level Byte & Identifier Helpers over Sentinel-Padded SourceBuf
@@ -80,30 +219,15 @@ isReservedTag t = t >= tokSymBase && t < TOK_END_INPUT
 bytesFrom : SourceBuf -> Int -> Nat
 bytesFrom src p = cast (sourceLen src - p)
 
-%inline
-match2Buf : SourceBuf -> Int -> Bits8 -> Bits8 -> IO Bool
-match2Buf src p b0 b1 =
-  if p + 2 <= sourceLen src then do
-    x0 <- byteAtIO src p
-    if x0 /= b0 then pure False
-      else do
-        x1 <- byteAtIO src (p + 1)
-        pure (x1 == b1)
-  else pure False
-
+-- Whether these three bytes stand at `p`. No caller asks for a 0, so the ones
+-- past the end match nothing.
 %inline
 match3Buf : SourceBuf -> Int -> Bits8 -> Bits8 -> Bits8 -> IO Bool
-match3Buf src p b0 b1 b2 =
-  if p + 3 <= sourceLen src then do
-    x0 <- byteAtIO src p
-    if x0 /= b0 then pure False
-      else do
-        x1 <- byteAtIO src (p + 1)
-        if x1 /= b1 then pure False
-          else do
-            x2 <- byteAtIO src (p + 2)
-            pure (x2 == b2)
-  else pure False
+match3Buf src p b0 b1 b2 = do
+  x0 <- byteAtIO src p
+  if x0 /= b0 then pure False else do
+    x1 <- byteAtIO src (p + 1)
+    if x1 /= b1 then pure False else (== b2) <$> byteAtIO src (p + 2)
 
 matchRepeatBuf : SourceBuf -> Int -> Bits8 -> Int -> IO Bool
 matchRepeatBuf src p ch k =
@@ -373,41 +497,19 @@ scanBlockCommentIO src pos line col = do
 -- Numeric, `%cg`, Multiline String, String Piece, and Magic Debug Scanners
 ------------------------------------------------------------------------------
 
+-- The end of the floating-point literal at `p`, if one stands there: digits, a
+-- point, digits, and an exponent where it has a digit.
 scanDoubleLitIO : SourceBuf -> Int -> IO (Maybe Int)
 scanDoubleLitIO src p = do
-  let len = sourceLen src
-  d1 <- swarScanDigitsIO src p
-  if d1 + 1 < len
-    then do
-      bDot <- byteAtIO src d1
-      bDig <- byteAtIO src (d1 + 1)
-      if bDot == 46 && isAsciiDigit bDig
-        then do
-          d2 <- swarScanDigitsIO src (d1 + 1)
-          if d2 < len
-            then do
-              bE <- byteAtIO src d2
-              if bE == 101
-                then do -- 'e'
-                  let e1 = d2 + 1
-                  e2 <- if e1 < len
-                          then do
-                            bS <- byteAtIO src e1
-                            pure (if bS == 45 || bS == 43 then e1 + 1 else e1)
-                          else pure e1
-                  if e2 < len
-                    then do
-                      bEd <- byteAtIO src e2
-                      if isAsciiDigit bEd
-                        then do
-                          endD <- swarScanDigitsIO src e2
-                          pure (Just endD)
-                        else pure (Just d2)
-                    else pure (Just d2)
-                else pure (Just d2)
-            else pure (Just d2)
-        else pure Nothing
-    else pure Nothing
+  point <- swarScanDigitsIO src p
+  46 <- byteAtIO src point | _ => pure Nothing
+  True <- isAsciiDigit <$> byteAtIO src (point + 1) | _ => pure Nothing
+  end <- swarScanDigitsIO src (point + 1)
+  101 <- byteAtIO src end | _ => pure (Just end)
+  sign <- byteAtIO src (end + 1)
+  let digits = if sign == 45 || sign == 43 then end + 2 else end + 1
+  True <- isAsciiDigit <$> byteAtIO src digits | _ => pure (Just end)
+  Just <$> swarScanDigitsIO src digits
 
 skipInlineSpacesIO : SourceBuf -> Int -> Int -> IO (Int, Int)
 skipInlineSpacesIO src p col = go (bytesFrom src p) p col
@@ -421,22 +523,16 @@ skipInlineSpacesIO src p col = go (bytesFrom src p) p col
         else if nbsp then go k (cur + 2) (c + 1)
         else pure (cur, c)
 
+-- The end of the line that ends at `p`, if one does. A carriage return alone
+-- ends one here, and moves on by a column.
 matchNewlineIO : SourceBuf -> Int -> Int -> Int -> IO (Maybe ScanPos)
-matchNewlineIO src p line col =
-  if p >= sourceLen src then pure Nothing
-  else do
-    b <- byteAtIO src p
-    if b == 10 then pure (Just (MkScanPos (p + 1) (line + 1) 0))
-      else if b == 13 then do
-        isCrLf <- if p + 1 < sourceLen src
-                    then do
-                      b1 <- byteAtIO src (p + 1)
-                      pure (b1 == 10)
-                    else pure False
-        if isCrLf
-          then pure (Just (MkScanPos (p + 2) (line + 1) 0))
-          else pure (Just (MkScanPos (p + 1) line (col + 1)))
-      else pure Nothing
+matchNewlineIO src p line col = do
+  b <- byteAtIO src p
+  b1 <- byteAtIO src (p + 1)
+  pure $ if b == 10 then Just (MkScanPos (p + 1) (line + 1) 0)
+    else if b /= 13 then Nothing
+    else if b1 == 10 then Just (MkScanPos (p + 2) (line + 1) 0)
+    else Just (MkScanPos (p + 1) line (col + 1))
 
 tryMultilineBeginIO : SourceBuf -> Int -> Int -> Int -> IO (Maybe ScanPos)
 tryMultilineBeginIO src afterHash line colAfterHash = do
@@ -446,35 +542,22 @@ tryMultilineBeginIO src afterHash line colAfterHash = do
       (afterSp, colSp) <- skipInlineSpacesIO src (afterHash + 3) (colAfterHash + 3)
       matchNewlineIO src afterSp line colSp
 
+-- The end of the `%cg` directive at `p`: a word and a braced text, or else the
+-- rest of the line.
 scanCgDirectiveIO : SourceBuf -> Int -> Int -> Int -> IO ScanPos
 scanCgDirectiveIO src p line col = do
-  let len = sourceLen src
-      p3  = p + 3
-      c3  = col + 3
-  MkScanPos sp1 l1 c1 <- swarSkipSpacesIO src p3 line c3 0 True
-  if sp1 == p3 then fallback p3 c3
-    else do
-      anEnd <- scanRunIO isAsciiAlphaNum src sp1
-      if anEnd == sp1 then fallback p3 c3
-        else do
-          let c2 = c1 + (anEnd - sp1)
-          MkScanPos sp2 l2 c4 <- swarSkipSpacesIO src anEnd l1 c2 0 True
-          if sp2 < len
-            then do
-              b <- byteAtIO src sp2
-              if b == 123
-                then do
-                  MkScanPos endB endL endC <- swarScanUntil4IO src (sp2 + 1) l2 (c4 + 1) 0 125 125 125 125
-                  if endB < len
-                    then pure (MkScanPos (endB + 1) endL (endC + 1))
-                    else fallback p3 c3
-                else fallback p3 c3
-            else fallback p3 c3
+  MkScanPos word l1 c1 <- swarSkipSpacesIO src (p + 3) line (col + 3) 0 True
+  wordEnd <- scanRunIO isAsciiAlphaNum src word
+  MkScanPos brace l2 c2 <- swarSkipSpacesIO src wordEnd l1 (c1 + (wordEnd - word)) 0 True
+  b <- byteAtIO src brace
+  if word == p + 3 || wordEnd == word || b /= 123 then restOfLine else do
+    MkScanPos end l3 c3 <- swarScanUntil4IO src (brace + 1) l2 (c2 + 1) 0 125 125 125 125
+    if end < sourceLen src then pure (MkScanPos (end + 1) l3 (c3 + 1)) else restOfLine
   where
-    fallback : Int -> Int -> IO ScanPos
-    fallback p3 c3 = do
-      (eolP, eolC) <- swarScanToEolIO src p3 c3
-      pure (MkScanPos eolP line eolC)
+    restOfLine : IO ScanPos
+    restOfLine = do
+      (end, c) <- swarScanToEolIO src (p + 3) (col + 3)
+      pure (MkScanPos end line c)
 
 record StrScanRes where
   constructor MkStrScanRes
@@ -483,29 +566,18 @@ record StrScanRes where
   endCol  : Int
   hasEsc  : Bool
 
+-- Whether the quotes and the `k` hashes that close a string stand at `p`.
 isStringCloserIO : SourceBuf -> Bool -> Int -> Int -> IO Bool
-isStringCloserIO src True k p = do
-  ok3 <- match3Buf src p 34 34 34
-  if ok3 then matchRepeatBuf src (p + 3) 35 k else pure False
-isStringCloserIO src False k p =
-  if p < sourceLen src then do
-    b <- byteAtIO src p
-    if b == 34 then matchRepeatBuf src (p + 1) 35 k else pure False
-  else pure False
+isStringCloserIO src isMulti k p = do
+  let quotes : Int = if isMulti then 3 else 1
+  quoted <- matchRepeatBuf src p 34 quotes
+  if quoted then matchRepeatBuf src (p + quotes) 35 k else pure False
 
 isStringInterpIO : SourceBuf -> Int -> Int -> IO Bool
-isStringInterpIO src k p =
-  if p + 1 + k < sourceLen src then do
-    b0 <- byteAtIO src p
-    if b0 /= 92 then pure False
-      else do
-        okH <- matchRepeatBuf src (p + 1) 35 k
-        if not okH
-          then pure False
-          else do
-            b1 <- byteAtIO src (p + 1 + k)
-            pure (b1 == 123)
-  else pure False
+isStringInterpIO src k p = do
+  92 <- byteAtIO src p | _ => pure False
+  True <- matchRepeatBuf src (p + 1) 35 k | _ => pure False
+  (== 123) <$> byteAtIO src (p + 1 + k)
 
 scanStringPieceIO : SourceBuf -> Bool -> Int -> Int -> Int -> Int -> IO StrScanRes
 scanStringPieceIO src isMulti k p line col = go (bytesFrom src p) p line col False
@@ -566,26 +638,45 @@ matchDebugInfoIO src p = do
 -- Explicit Group Stack & Main SWAR Lexer Loop
 ------------------------------------------------------------------------------
 
-data CloseKind
-  = CloseParen
-  | CloseIdiom
-  | CloseBrace
-  | CloseBracket
-  | CloseInterp
-  | CloseSingleStr Int
-  | CloseMultiStr  Int
+-- What ends a group: a token spelled by one byte, or by two (else the second is
+-- 0); or a string's quotes, three or one, and its hashes.
+data Closer
+  = Closes TokTag Bits8 Bits8
+  | ClosesString Bool Int
+
+-- The bracket three bytes open: its token, its width and what closes it.
+bracketOf : (b0, b1, b2 : Bits8) -> Maybe (Reserved, Int, Closer)
+bracketOf = \b0, b1, b2 => case b0 of
+    40  => Just (SymParen, 1, paren)
+    46  => case b1 of
+      40 => Just (SymDotParen, 2, paren)
+      91 => if b2 == 124 then Just (SymDotIdiom, 3, idiom) else Nothing
+      _  => Nothing
+    64  => if b1 == 123 then Just (SymAtBrace, 2, brace) else Nothing
+    91  => case b1 of
+      124 => Just (SymIdiom, 2, idiom)
+      60  => Just (SymSnocBracket, 2, bracket)
+      62  => Just (SymListBracket, 2, bracket)
+      _   => Just (SymBracket, 1, bracket)
+    96  => case b1 of
+      40  => Just (SymQuoteParen, 2, paren)
+      123 => Just (SymQuoteBrace, 2, brace)
+      91  => Just (SymQuoteBracket, 2, bracket)
+      _   => Nothing
+    123 => Just (SymBrace, 1, brace)
+    _   => Nothing
+  where
+    paren, idiom, brace, bracket : Closer
+    paren   = Closes (tagOf SymParenClose) 41 0
+    idiom   = Closes (tagOf SymIdiomClose) 124 93
+    brace   = Closes (tagOf SymBraceClose) 125 0
+    bracket = Closes (tagOf SymBracketClose) 93 0
 
 record GroupFrame where
   constructor MkGroupFrame
-  kind    : CloseKind
+  closer  : Closer
   openSLC : Bits64
   openELC : Bits64
-
-record LexCtx where
-  constructor MkLexCtx
-  lcSrc      : SourceBuf
-  lcLen      : Int
-  lcStopCol  : Bool
 
 -- What a step at the cursor did: a token or a blank read and the state after it,
 -- or nothing, since no rule applies there.
@@ -596,375 +687,182 @@ data LexStep
 unclosed : GroupFrame -> StopReason
 unclosed top = ComposeNotClosing (unpackPos top.openSLC) (unpackPos top.openELC)
 
-%inline
-advLex : TapeWriter -> List GroupFrame -> Int -> Int -> Int -> Int -> IO LexStep
-advLex tw stk' p nxt l' c' =
-  if nxt <= p then pure (LexFail (NoRuleApply l' c'))
-  else pure (LexMore tw stk' nxt l' c')
+-- One step at `p`, with these groups open.
+parameters (src : SourceBuf) (tw : TapeWriter) (stk : List GroupFrame) (p, line, col : Int)
+  %inline
+  blank : ScanPos -> IO LexStep
+  blank (MkScanPos end l c) = pure (LexMore tw stk end l c)
 
-%inline
-emitFixedLex : TapeWriter -> List GroupFrame -> Int -> Int -> Int -> Bits64 -> TokTag -> Int ->
-               IO LexStep
-emitFixedLex tw stk p line col sLC tok w = do
-  let endC = col + w
-  tw' <- pushTapeTokIO tw tok 0 p w sLC (packLC line endC)
-  pure (LexMore tw' stk (p + w) line endC)
+  -- The token from `p` to this place, whose text is `len` bytes from `off`.
+  %inline
+  emitSlice : TokTag -> (aux : Bits32) -> (off, len : Int) -> List GroupFrame -> ScanPos -> IO LexStep
+  emitSlice tag aux off len stk' (MkScanPos end l c) = do
+    tw' <- pushTapeTokIO tw tag aux off len (packLC line col) (packLC l c)
+    pure (LexMore tw' stk' end l c)
 
-%inline
-openGroupLex : TapeWriter -> List GroupFrame -> Int -> Int -> Int -> Bits64 -> CloseKind -> TokTag -> Int ->
-               IO LexStep
-openGroupLex tw stk p line col sLC ck tok w = do
-  let endC = col + w
-      eLC  = packLC line endC
-  tw' <- pushTapeTokIO tw tok 0 p w sLC eLC
-  pure (LexMore tw' (MkGroupFrame ck sLC eLC :: stk) (p + w) line endC)
+  %inline
+  emitTo : TokTag -> (aux : Bits32) -> ScanPos -> IO LexStep
+  emitTo tag aux end = emitSlice tag aux p (end.pos - p) stk end
 
-%inline
-emitValidSymbolLex : LexCtx -> TapeWriter -> Int -> Int -> Bits64 -> Bits64 -> IO TapeWriter
-emitValidSymbolLex ctx tw p endP sLC eLC = do
-  let blen = endP - p
-  case !(reservedOfBuf ctx.lcSrc p blen) of
-    Just r  => pushTapeTokIO tw (reservedTokTag r) 0 p blen sLC eLC
-    Nothing => pushTapeTokIO tw TOK_SYMBOL 0 p blen sLC eLC
+  -- The same for a token of `w` ASCII bytes.
+  %inline
+  emit : TokTag -> (aux : Bits32) -> (w : Int) -> IO LexStep
+  emit tag aux w = emitTo tag aux (MkScanPos (p + w) line (col + w))
 
-%inline
-emitIdentOrKwLex : LexCtx -> TapeWriter -> Int -> Int -> Bits64 -> Bits64 -> IO TapeWriter
-emitIdentOrKwLex ctx tw p endP sLC eLC = do
-  let blen = endP - p
-  case !(keywordOfBuf ctx.lcSrc p blen) of
-    Just kw => pushTapeTokIO tw (keywordTokTag kw) 0 p blen sLC eLC
-    Nothing => pushTapeTokIO tw TOK_IDENT 0 p blen sLC eLC
+  -- A token that opens a group.
+  openGroup : TokTag -> (aux : Bits32) -> Closer -> ScanPos -> IO LexStep
+  openGroup tag aux closer end = emitSlice tag aux p (end.pos - p)
+    (MkGroupFrame closer (packLC line col) (packLC end.line end.col) :: stk) end
 
-emitOpLex : LexCtx -> TapeWriter -> List GroupFrame -> Int -> Int -> Int -> Bits64 ->
-            IO LexStep
-emitOpLex ctx tw stk p line col sLC = do
-  endP <- scanRunIO isAsciiOp ctx.lcSrc p
-  let endC = col + (endP - p)
-  tw' <- emitValidSymbolLex ctx tw p endP sLC (packLC line endC)
-  advLex tw' stk p endP line endC
+  emitOp : IO LexStep
+  emitOp = do
+    w <- (\end => end - p) <$> scanRunIO isAsciiOp src p
+    emit (maybe TOK_SYMBOL tagOf !(reservedOfBuf src p w)) 0 w
 
--- The integer at `p`, whose digits (each `ok`) start at `digits`.
-emitIntLex : LexCtx -> TapeWriter -> List GroupFrame -> Int -> Int -> Int -> Bits64 ->
-             (ok : Bits8 -> Bool) -> (digits : Int) -> (radix : Bits32) -> IO LexStep
-emitIntLex ctx tw stk p line col sLC ok digits radix = do
-  endP <- scanUnderscoredIO ok ctx.lcSrc digits
-  let endC = col + (endP - p)
-  tw' <- pushTapeTokIO tw TOK_INT radix p (endP - p) sLC (packLC line endC)
-  advLex tw' stk p endP line endC
+  -- A name, or the word it spells where that is reserved.
+  emitWord : (end, endCol : Int) -> IO LexStep
+  emitWord end c =
+    emitTo (maybe TOK_IDENT tagOf !(reservedOfBuf src p (end - p))) 0 (MkScanPos end line c)
 
-%inline
-openStringLex : LexCtx -> TapeWriter -> List GroupFrame -> Int -> Int -> Int -> Bits64 -> Int ->
-                IO LexStep
-openStringLex ctx tw stk p line col sLC k = do
-  let afterH = p + k
-      colH   = col + k
-  case !(tryMultilineBeginIO ctx.lcSrc afterH line colH) of
-    Just (MkScanPos endP endL endC) => do
-      let eLC = packLC endL endC
-      tw' <- pushTapeTokIO tw TOK_STR_BEGIN_MULTI (cast k) p (endP - p) sLC eLC
-      advLex tw' (MkGroupFrame (CloseMultiStr k) sLC eLC :: stk) p endP endL endC
-    Nothing => do
-      True <- pure (afterH < ctx.lcLen) | False => emitOpLex ctx tw stk p line col sLC
-      34 <- byteAtIO ctx.lcSrc afterH | _ => emitOpLex ctx tw stk p line col sLC
-      let endP = afterH + 1
-          endC = colH + 1
-          eLC  = packLC line endC
-      tw' <- pushTapeTokIO tw TOK_STR_BEGIN_SINGLE (cast k) p (endP - p) sLC eLC
-      advLex tw' (MkGroupFrame (CloseSingleStr k) sLC eLC :: stk) p endP line endC
+  emitNamespaced : IO LexStep
+  emitNamespaced = do
+    (end, c, hasDot) <- scanNamespacedIdentIO src p col
+    if hasDot then emitTo TOK_DOT_SEP 0 (MkScanPos end line c) else emitWord end c
 
-%inline
-emitPrefixedIdentLex : LexCtx -> TapeWriter -> List GroupFrame -> Int -> Int -> Int -> Bits64 ->
-                       TokTag -> IO LexStep
-emitPrefixedIdentLex ctx tw stk p line col sLC tag = do
-  isId <- isIdentStartBufIO ctx.lcSrc (p + 1)
-  if isId then do
-    (endP, endC) <- scanIdentFromIO ctx.lcSrc (p + 1) (col + 1)
-    tw' <- pushTapeTokIO tw tag 0 (p + 1) (endP - (p + 1)) sLC (packLC line endC)
-    advLex tw' stk p endP line endC
-   else emitOpLex ctx tw stk p line col sLC
+  -- The name after the byte at `p`, or else an operator.
+  emitPrefixed : TokTag -> IO LexStep
+  emitPrefixed tag = do
+    True <- isIdentStartBufIO src (p + 1) | False => emitOp
+    (end, c) <- scanIdentFromIO src (p + 1) (col + 1)
+    emitSlice tag 0 (p + 1) (end - (p + 1)) stk (MkScanPos end line c)
 
-%inline
-emitNamespacedLex : LexCtx -> TapeWriter -> List GroupFrame -> Int -> Int -> Int -> Bits64 ->
-                    Bool -> IO LexStep
-emitNamespacedLex ctx tw stk p line col sLC checkKw = do
-  (endP, endC, hasDot) <- scanNamespacedIdentIO ctx.lcSrc p col
-  let eLC = packLC line endC
-  tw' <- if hasDot then pushTapeTokIO tw TOK_DOT_SEP 0 p (endP - p) sLC eLC
-         else if checkKw then emitIdentOrKwLex ctx tw p endP sLC eLC
-         else pushTapeTokIO tw TOK_IDENT 0 p (endP - p) sLC eLC
-  advLex tw' stk p endP line endC
+  -- A string that opens with `k` hashes, or else an operator.
+  openString : Int -> IO LexStep
+  openString k = do
+    Nothing <- tryMultilineBeginIO src (p + k) line (col + k)
+      | Just end => openGroup TOK_STR_BEGIN_MULTI (cast k) (ClosesString True k) end
+    34 <- byteAtIO src (p + k) | _ => emitOp
+    openGroup TOK_STR_BEGIN_SINGLE (cast k) (ClosesString False k) (MkScanPos (p + k + 1) line (col + k + 1))
 
-%inline
-emitUnrecLex : TapeWriter -> List GroupFrame -> Int -> Int -> Int -> Bits64 -> Int -> IO LexStep
-emitUnrecLex tw stk p line col sLC w = do
-  tw' <- pushTapeTokIO tw TOK_UNRECOGNISED 0 p w sLC (packLC line (col + 1))
-  advLex tw' stk p (p + w) line (col + 1)
+  -- The digits (each `ok`) of an integer, from `start`.
+  emitInt : (ok : Bits8 -> Bool) -> (start : Int) -> (radix : Bits32) -> IO LexStep
+  emitInt ok start radix = emit TOK_INT radix (!(scanUnderscoredIO ok src start) - p)
 
-dispatchNormalIO : LexCtx -> TapeWriter -> List GroupFrame -> Int -> Int -> Int -> Bits8 ->
-                   IO LexStep
-dispatchNormalIO ctx tw stk p line col b = do
-  let src = ctx.lcSrc
-      len = ctx.lcLen
-      sLC = packLC line col
-  case leadClass b of
-    ClSpace => do
-      MkScanPos nxt l' c' <- swarSkipSpacesIO src p line col 0 True
-      advLex tw stk p nxt l' c'
+  emitNumber : Bits8 -> IO LexStep
+  emitNumber b = do
+    Nothing <- scanDoubleLitIO src p | Just end => emit TOK_DOUBLE 0 (end - p)
+    b1 <- byteAtIO src (p + 1)
+    b2 <- byteAtIO src (p + 2)
+    if b /= 48 then emitInt isAsciiDigit p 10
+      else if b1 == 98 && isBinary b2 then emitInt isBinary (p + 2) 2
+      else if (b1 == 120 || b1 == 88) && isAsciiHex b2 then emitInt isAsciiHex (p + 2) 16
+      else if b1 == 111 && isAsciiOct b2 then emitInt isAsciiOct (p + 2) 8
+      else emitInt isAsciiDigit p 10
+    where
+      isBinary : Bits8 -> Bool
+      isBinary x = x == 48 || x == 49
 
-    ClAlphaLo => do
-      (endP, endC) <- swarScanIdentTailIO src (p + 1) (col + 1) True False True
-      tw' <- emitIdentOrKwLex ctx tw p endP sLC (packLC line endC)
-      advLex tw' stk p endP line endC
-
-    ClAlphaHi => emitNamespacedLex ctx tw stk p line col sLC True
-
-    ClDigit =>
-      case !(scanDoubleLitIO src p) of
-        Just endP => do
-          let endC = col + (endP - p)
-          tw' <- pushTapeTokIO tw TOK_DOUBLE 0 p (endP - p) sLC (packLC line endC)
-          advLex tw' stk p endP line endC
-        Nothing => do
-          -- Past the end of the file a byte reads as 0, which is no digit.
-          b1 <- byteAtIO src (p + 1)
-          b2 <- byteAtIO src (p + 2)
-          if b == 48 && b1 == 98 && (b2 == 48 || b2 == 49)
-            then emitIntLex ctx tw stk p line col sLC (\x => x == 48 || x == 49) (p + 2) 2
-            else if b == 48 && (b1 == 120 || b1 == 88) && isAsciiHex b2
-              then emitIntLex ctx tw stk p line col sLC isAsciiHex (p + 2) 16
-            else if b == 48 && b1 == 111 && isAsciiOct b2
-              then emitIntLex ctx tw stk p line col sLC isAsciiOct (p + 2) 8
-            else emitIntLex ctx tw stk p line col sLC isAsciiDigit p 10
-
-    ClDash =>
-      if p + 1 < len
-        then do
-          b1 <- byteAtIO src (p + 1)
-          if b1 == 45
-            then do
-              extra <- swarCountByteIO src (p + 2) 45
-              let dashEnd = p + 2 + extra
-              isEndBrace <- if dashEnd < len
-                              then do
-                                bd <- byteAtIO src dashEnd
-                                pure (bd == 125)
-                              else pure False
-              if isEndBrace
-                then emitOpLex ctx tw stk p line col sLC
-                else do
-                  (eolP, eolC) <- swarScanToEolIO src dashEnd (col + (dashEnd - p))
-                  advLex tw stk p eolP line eolC
-            else emitOpLex ctx tw stk p line col sLC
-        else emitOpLex ctx tw stk p line col sLC
-
-    ClLBrace =>
-      if p + 1 < len
-        then do
-          b1 <- byteAtIO src (p + 1)
-          if b1 == 45
-            then case !(scanBlockCommentIO src p line col) of
-              Just (MkScanPos endP endL endC) => advLex tw stk p endP endL endC
-              Nothing => openGroupLex tw stk p line col sLC CloseBrace TOK_SYM_BRACE 1
-            else openGroupLex tw stk p line col sLC CloseBrace TOK_SYM_BRACE 1
-        else openGroupLex tw stk p line col sLC CloseBrace TOK_SYM_BRACE 1
-
+  lexNormal : Bits8 -> IO LexStep
+  lexNormal b = case leadClass b of
+    ClSpace => swarSkipSpacesIO src p line col 0 True >>= blank
+    ClLower => do
+      (end, c) <- swarScanIdentTailIO src (p + 1) (col + 1) True False True
+      emitWord end c
+    ClUpper => emitNamespaced
+    ClDigit => emitNumber b
+    ClDash => do
+      dashes <- swarCountByteIO src p 45
+      after <- byteAtIO src (p + dashes)
+      if dashes < 2 || after == 125 then emitOp else do
+        (end, c) <- swarScanToEolIO src (p + dashes) (col + dashes)
+        blank (MkScanPos end line c)
     ClBar => do
-      isDoc <- match3Buf src p 124 124 124
-      if isDoc
-        then do
-          (eolP, eolC) <- swarScanToEolIO src (p + 3) (col + 3)
-          bodyStart <- if p + 3 < eolP
-                         then do
-                           bs <- byteAtIO src (p + 3)
-                           pure (if bs == 32 then p + 4 else p + 3)
-                         else pure (p + 3)
-          tw' <- pushTapeTokIO tw TOK_DOC_COMMENT 0 bodyStart (eolP - bodyStart) sLC (packLC line eolC)
-          advLex tw' stk p eolP line eolC
-        else emitOpLex ctx tw stk p line col sLC
-
-    ClHash => do
-      k <- swarCountByteIO src p 35
-      openStringLex ctx tw stk p line col sLC k
-
-    ClDQuote => openStringLex ctx tw stk p line col sLC 0
-
-    ClSQuote =>
-      case !(scanCharLitIO src p line col) of
-        Just (MkScanPos endP endL endC) => do
-          tw' <- pushTapeTokIO tw TOK_CHAR 0 (p + 1) (endP - (p + 2)) sLC (packLC endL endC)
-          advLex tw' stk p endP endL endC
-        Nothing => emitUnrecLex tw stk p line col sLC 1
-
-    ClDot => do
-      isDP <- match2Buf src p 46 40
-      if isDP then openGroupLex tw stk p line col sLC CloseParen TOK_SYM_DOT_PAREN 2
-        else do
-          isDI <- match3Buf src p 46 91 124
-          if isDI then openGroupLex tw stk p line col sLC CloseIdiom TOK_SYM_DOT_IDIOM 3
-            else emitPrefixedIdentLex ctx tw stk p line col sLC TOK_DOT_IDENT
-
+      True <- match3Buf src p 124 124 124 | False => emitOp
+      (end, c) <- swarScanToEolIO src (p + 3) (col + 3)
+      -- One space after the bars is none of the text.
+      sp <- byteAtIO src (p + 3)
+      let off = if sp == 32 then p + 4 else p + 3
+      emitSlice TOK_DOC_COMMENT 0 off (end - off) stk (MkScanPos end line c)
+    ClString => swarCountByteIO src p 35 >>= openString
+    ClCharLit => do
+      Just end <- scanCharLitIO src p line col | Nothing => emit TOK_UNRECOGNISED 0 1
+      emitSlice TOK_CHAR 0 (p + 1) (end.pos - (p + 2)) stk end
+    ClBracket => do
+      b1 <- byteAtIO src (p + 1)
+      b2 <- byteAtIO src (p + 2)
+      let comment : IO (Maybe ScanPos)
+          comment = if b == 123 && b1 == 45 then scanBlockCommentIO src p line col else pure Nothing
+      Nothing <- comment | Just end => blank end
+      case bracketOf b b1 b2 of
+        Just (opening, w, closer) => openGroup (tagOf opening) 0 closer (MkScanPos (p + w) line (col + w))
+        Nothing => case b of
+          46 => emitPrefixed TOK_DOT_IDENT
+          96 => emit (tagOf SymBackquote) 0 1
+          _  => emitOp
     ClPercent => do
-      isCg <- match3Buf src p 37 99 103
-      if isCg
-        then do
-          MkScanPos endP endL endC <- scanCgDirectiveIO src p line col
-          tw' <- pushTapeTokIO tw TOK_CG_DIRECTIVE 0 p (endP - p) sLC (packLC endL endC)
-          advLex tw' stk p endP endL endC
-        else do
-          isId <- isIdentStartBufIO src (p + 1)
-          if isId
-            then do
-              (endP, endC) <- scanIdentFromIO src (p + 1) (col + 1)
-              let eLC = packLC line endC
-              tw' <- case !(pragmaOfBuf src (p + 1) (endP - (p + 1))) of
-                Just kw => pushTapeTokIO tw TOK_PRAGMA (cast (pragmaTag kw)) p (endP - p) sLC eLC
-                Nothing => pushTapeTokIO tw TOK_UNRECOGNISED 0 p (endP - p) sLC eLC
-              advLex tw' stk p endP line endC
-            else emitOpLex ctx tw stk p line col sLC
-
-    ClQMark => emitPrefixedIdentLex ctx tw stk p line col sLC TOK_HOLE
-
-    ClAt => do
-      isAB <- match2Buf src p 64 123
-      if isAB then openGroupLex tw stk p line col sLC CloseBrace TOK_SYM_AT_BRACE 2
-        else emitOpLex ctx tw stk p line col sLC
-
-    ClBacktick =>
-      if p + 1 < len
-        then do
-          b1 <- byteAtIO src (p + 1)
-          case b1 of
-            40  => openGroupLex tw stk p line col sLC CloseParen   TOK_SYM_QUOTE_PAREN   2
-            123 => openGroupLex tw stk p line col sLC CloseBrace   TOK_SYM_QUOTE_BRACE   2
-            91  => openGroupLex tw stk p line col sLC CloseBracket TOK_SYM_QUOTE_BRACKET 2
-            _   => emitFixedLex tw stk p line col sLC TOK_SYM_BACKQUOTE 1
-        else emitFixedLex tw stk p line col sLC TOK_SYM_BACKQUOTE 1
-
-    ClLBrack =>
-      if p + 1 < len
-        then do
-          b1 <- byteAtIO src (p + 1)
-          case b1 of
-            124 => openGroupLex tw stk p line col sLC CloseIdiom   TOK_SYM_IDIOM        2
-            60  => openGroupLex tw stk p line col sLC CloseBracket TOK_SYM_SNOC_BRACKET 2
-            62  => openGroupLex tw stk p line col sLC CloseBracket TOK_SYM_LIST_BRACKET 2
-            _   => openGroupLex tw stk p line col sLC CloseBracket TOK_SYM_BRACKET      1
-        else openGroupLex tw stk p line col sLC CloseBracket TOK_SYM_BRACKET 1
-
-    ClLParen => openGroupLex tw stk p line col sLC CloseParen TOK_SYM_PAREN 1
-    ClComma  => emitFixedLex tw stk p line col sLC TOK_SYM_COMMA 1
-    ClSemi   => emitFixedLex tw stk p line col sLC TOK_SYM_SEMICOLON 1
-
-    ClUnder =>
-      case !(matchDebugInfoIO src p) of
-        Just (tag, w) => emitFixedLex tw stk p line col sLC tag w
-        Nothing       => emitFixedLex tw stk p line col sLC TOK_SYM_UNDERSCORE 1
-
-    ClOp => emitOpLex ctx tw stk p line col sLC
-
+      False <- match3Buf src p 37 99 103
+        | True => scanCgDirectiveIO src p line col >>= emitTo TOK_CG_DIRECTIVE 0
+      True <- isIdentStartBufIO src (p + 1) | False => emitOp
+      (end, c) <- scanIdentFromIO src (p + 1) (col + 1)
+      let end' = MkScanPos end line c
+      case !(pragmaOfBuf src (p + 1) (end - (p + 1))) of
+        Just kw => emitTo TOK_PRAGMA (cast (pragmaTag kw)) end'
+        Nothing => emitTo TOK_UNRECOGNISED 0 end'
+    ClHole => emitPrefixed TOK_HOLE
+    ClMark r => emit (tagOf r) 0 1
+    ClUnderscore => do
+      Just (tag, w) <- matchDebugInfoIO src p | Nothing => emit (tagOf SymUnderscore) 0 1
+      emit tag 0 w
+    ClOp => emitOp
     ClUtf8 => do
-      nbsp <- isUtf8NbspIO src p b
-      if nbsp
-        then do
-          MkScanPos nxt l' c' <- swarSkipSpacesIO src p line col 0 True
-          advLex tw stk p nxt l' c'
-        else do
-          ab <- isUtf8Above160IO src p b
-          if ab
-            then emitNamespacedLex ctx tw stk p line col sLC False
-            else do
-              w <- utf8ScalarWidthIO src p b
-              emitUnrecLex tw stk p line col sLC w
+      False <- isUtf8NbspIO src p b | True => swarSkipSpacesIO src p line col 0 True >>= blank
+      False <- isUtf8Above160IO src p b | True => emitNamespaced
+      w <- utf8ScalarWidthIO src p b
+      emitTo TOK_UNRECOGNISED 0 (MkScanPos (p + w) line (col + 1))
+    ClOther => emit TOK_UNRECOGNISED 0 1
 
-    ClOther => emitUnrecLex tw stk p line col sLC 1
-
-dispatchStringIO : LexCtx -> TapeWriter -> Bool -> Int -> GroupFrame -> List GroupFrame ->
-                   Int -> Int -> Int -> IO LexStep
-dispatchStringIO ctx tw isMulti k top rest p line col = do
-  let src = ctx.lcSrc
-      len = ctx.lcLen
-      sLC = packLC line col
-  cl0 <- isStringCloserIO src isMulti k p
-  closerHit <- if not cl0 then pure False
-               else if isMulti then pure True
-               else if p + 1 + k < len
-                 then do
-                   bc <- byteAtIO src (p + 1 + k)
-                   pure (bc /= 34)
-                 else pure True
-  if closerHit
-    then do
-      let closerLen = if isMulti then 3 + k else 1 + k
-          endC = col + closerLen
-      tw' <- pushTapeTokIO tw TOK_STR_END 0 p closerLen sLC (packLC line endC)
-      pure (LexMore tw' rest (p + closerLen) line endC)
-    else do
-      isInt <- isStringInterpIO src k p
-      if isInt
-        then do
-          let iLen = 2 + k
-              endC = col + iLen
-              eLC  = packLC line endC
-          tw' <- pushTapeTokIO tw TOK_INTERP_BEGIN 0 p iLen sLC eLC
-          pure (LexMore tw' (MkGroupFrame CloseInterp sLC eLC :: top :: rest) (p + iLen) line endC)
+  -- One step in the string `top`: what closes it, an interpolation, or a piece.
+  lexString : (isMulti : Bool) -> (k : Int) -> (top : GroupFrame) -> (rest : List GroupFrame) -> IO LexStep
+  lexString isMulti k top rest = do
+    let w : Int = (if isMulti then 3 else 1) + k
+    quoted <- isStringCloserIO src isMulti k p
+    after <- byteAtIO src (p + w)
+    if quoted && (isMulti || after /= 34)
+      then emitSlice TOK_STR_END 0 p w rest (MkScanPos (p + w) line (col + w))
+      else if !(isStringInterpIO src k p)
+        then openGroup TOK_INTERP_BEGIN 0 (Closes TOK_INTERP_END 125 0) (MkScanPos (p + 2 + k) line (col + 2 + k))
         else do
-          MkStrScanRes endP endL endC hasEsc <- scanStringPieceIO src isMulti k p line col
-          if endP > p
-            then do
-              let tag = if hasEsc then TOK_STR_ESC else TOK_STR_RAW
-              tw' <- pushTapeTokIO tw tag 0 p (endP - p) sLC (packLC endL endC)
-              pure (LexMore tw' (top :: rest) endP endL endC)
+          MkStrScanRes end l c hasEsc <- scanStringPieceIO src isMulti k p line col
+          if end > p then emitTo (if hasEsc then TOK_STR_ESC else TOK_STR_RAW) 0 (MkScanPos end l c)
             else pure (LexFail (unclosed top))
 
-%inline
-closeGroupLex : TapeWriter -> List GroupFrame -> Int -> Int -> Int -> TokTag -> Int ->
-                IO LexStep
-closeGroupLex tw rest p line col tok w = do
-  let sLC = packLC line col
-      endC = col + w
-  tw' <- pushTapeTokIO tw tok 0 p w sLC (packLC line endC)
-  pure (LexMore tw' rest (p + w) line endC)
-
-lexStep : LexCtx -> TapeWriter -> List GroupFrame -> (p, line, col : Int) -> Bits8 -> IO LexStep
-lexStep ctx tw stk p line col b =
-  case stk of
-    [] => dispatchNormalIO ctx tw [] p line col b
-    (top :: rest) =>
-      case top.kind of
-        CloseSingleStr k => dispatchStringIO ctx tw False k top rest p line col
-        CloseMultiStr  k => dispatchStringIO ctx tw True  k top rest p line col
-        CloseParen =>
-          if b == 41 then closeGroupLex tw rest p line col TOK_SYM_PAREN_CLOSE 1
-            else dispatchNormalIO ctx tw (top :: rest) p line col b
-        CloseBrace =>
-          if b == 125 then closeGroupLex tw rest p line col TOK_SYM_BRACE_CLOSE 1
-            else dispatchNormalIO ctx tw (top :: rest) p line col b
-        CloseBracket =>
-          if b == 93 then closeGroupLex tw rest p line col TOK_SYM_BRACKET_CLOSE 1
-            else dispatchNormalIO ctx tw (top :: rest) p line col b
-        CloseIdiom => do
-          isClose <- match2Buf ctx.lcSrc p 124 93
-          if isClose then closeGroupLex tw rest p line col TOK_SYM_IDIOM_CLOSE 2
-            else dispatchNormalIO ctx tw (top :: rest) p line col b
-        CloseInterp =>
-          if b == 125 then closeGroupLex tw rest p line col TOK_INTERP_END 1
-            else dispatchNormalIO ctx tw (top :: rest) p line col b
+  lexStep : Bits8 -> IO LexStep
+  lexStep b = case stk of
+    [] => lexNormal b
+    top :: rest => case top.closer of
+      ClosesString isMulti k => lexString isMulti k top rest
+      Closes tag b0 b1 => do
+        let w : Int = if b1 == 0 then 1 else 2
+        closing <- if b /= b0 then pure False
+                     else if b1 == 0 then pure True
+                     else (== b1) <$> byteAtIO src (p + 1)
+        if closing then emitSlice tag 0 p w rest (MkScanPos (p + w) line (col + w)) else lexNormal b
 
 -- Every step reads a byte or more, so the bytes left bound the steps.
-lexFrom : (left : Nat) -> LexCtx -> TapeWriter -> List GroupFrame -> (p, line, col : Int) ->
-          IO (Either StopReason TokenTape)
-lexFrom left ctx tw stk p line col = do
-  b <- byteAtIO ctx.lcSrc p
-  if p >= ctx.lcLen || (ctx.lcStopCol && b == 58 && isNil stk)
+lexFrom : (left : Nat) -> (stopOnColon : Bool) -> SourceBuf -> TapeWriter -> List GroupFrame ->
+          (p, line, col : Int) -> IO (Either StopReason TokenTape)
+lexFrom left stopOnColon src tw stk p line col = do
+  b <- byteAtIO src p
+  if p >= sourceLen src || (stopOnColon && b == 58 && isNil stk)
     then case stk of
-      []         => Right <$> freezeTapeWriter tw ctx.lcSrc (packLC line col)
+      []         => Right <$> freezeTapeWriter tw src (packLC line col)
       (top :: _) => pure (Left (unclosed top))
     else case left of
       Z       => pure (Left (NoRuleApply line col))
       S left' =>
-        case !(lexStep ctx tw stk p line col b) of
+        case !(lexStep src tw stk p line col b) of
           LexFail r => pure (Left r)
-          LexMore tw' stk' p' line' col' => lexFrom left' ctx tw' stk' p' line' col'
+          LexMore tw' stk' p' line' col' => lexFrom left' stopOnColon src tw' stk' p' line' col'
 
 ||| Lex a sentinel-padded `SourceBuf` directly into a flat `TokenTape`
 ||| using `Typecomb.Lex.Swar` and 64-bit SWAR vocabulary tables.
@@ -974,7 +872,7 @@ lexSourceBufIO stopOnColon src = do
   let len = sourceLen src
   Just tw0 <- newTapeWriter (if stopOnColon then 0 else prim__shr_Int len 2 + 4)
     | Nothing => pure (Left (NoRuleApply 0 0))
-  lexFrom (cast len) (MkLexCtx src len stopOnColon) tw0 [] 0 0 0
+  lexFrom (cast len) stopOnColon src tw0 [] 0 0 0
 
 ||| The first byte of a file that starts no UTF-8 character. Every later reading
 ||| of the file as text would put U+FFFD in its place.
