@@ -67,16 +67,26 @@ sequenceInputs _ [] = pure False
 bindActArgTy : Lowers (GlobalDef -> List (Term vars) -> LocalEnv vars -> Core (Maybe ClosedTerm))
 bindActArgTy gd args lenv = scrutTypeAt True gd.type args lenv >>= maybe (pure Nothing) extractUnitActionInnerTy
 
-varUseCount : Nat -> Term vars -> Nat
-varUseCount k (Local _ _ idx)        = if ixNat idx == k then 1 else 0
-varUseCount k (App _ f a)            = varUseCount k f + varUseCount k a
-varUseCount k (Bind _ _ (Lam {}) sc) = let n = varUseCount (S k) sc in n + n
-varUseCount k (Bind _ _ b sc)        = maybe 0 (\(_, _, v, _) => varUseCount k v + varUseCount (S k) sc) (letBinder b)
-varUseCount k (TDelay _ _ _ a)       = varUseCount k a
-varUseCount k (TForce _ _ a)         = varUseCount k a
-varUseCount k (As _ _ _ p)           = varUseCount k p
-varUseCount k (Erased _ (Dotted t))  = varUseCount k t
-varUseCount _ _                      = 0
+-- A lambda may run many times, and all that it mentions with it.
+data Mention = Straight | InLambda
+
+-- An erased argument mentions nothing that runs. A library's solved unknown is
+-- a call on its whole scope, and stands in just such an argument.
+mentions : {auto c : Ref Ctxt Defs} -> Nat -> Term vars -> Core (List Mention)
+mentions k (Local _ _ idx) = pure (if ixNat idx == k then [Straight] else [])
+mentions k tm@(App {}) = do
+  let (f, args) = unwindApp tm
+  gone <- case f of
+    Ref _ _ n => maybe NatSet.empty (.eraseArgs) <$> lookupCtxtExact n (!(get Ctxt)).gamma
+    _ => pure NatSet.empty
+  foldlC (\seen, (i, a) => if NatSet.elem i gone then pure seen else (seen ++) <$> mentions k a) !(mentions k f) (zip [0 .. length args] args)
+mentions k (Bind _ _ (Lam {}) sc) = map (const InLambda) <$> mentions (S k) sc
+mentions k (Bind _ _ b sc) = maybe (pure []) (\(_, _, v, _) => [| mentions k v ++ mentions (S k) sc |]) (letBinder b)
+mentions k (TDelay _ _ _ a) = mentions k a
+mentions k (TForce _ _ a) = mentions k a
+mentions k (As _ _ _ p) = mentions k p
+mentions k (Erased _ (Dotted t)) = mentions k t
+mentions _ _ = pure []
 
 -- IO formation is strict. Only a literal continuation can be formed
 -- after the first action, since forming it evaluates no user code.
@@ -142,23 +152,24 @@ captureStaticVal fc lenv val = do
   let (cTm, caps) = abstractRuntimeLocals fc lenv prepVal
   pure (VStaticCap cTm caps)
 
+-- Each use of a function or an action starts anew. A suspension of data runs
+-- once for all of its uses, so it may not move into a lambda.
+runsAfresh : Lowers (LocalEnv vars -> Term vars -> ClosedTerm -> Core Bool)
+runsAfresh lenv val ty = case (formationOrder val, val) of
+  (Fuse {}, _) => pure True
+  (_, TDelay _ (MkDelaying _ ByElaborator) innerTy _) => isUnitStateAction (substStaticEnv lenv innerTy)
+  _ => isUnitStateAction ty
+
 deferBindLet : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> RigCount -> Term vars -> Term vars ->
                Term (x :: rest) -> List (Term (x :: rest)) -> FnBuilder -> LowerM {world} (LocalVal, FnBuilder)
 deferBindLet cb fc lenv rig val ty sc extra b0 =
   if isErased rig || not (isLinear rig || any (NatSet.elem 0 . liveFreeIndicesSet 0) (sc :: extra))
     then bindLetArg cb fc lenv rig val ty (if isNil extra then sc else foldl (App fc) sc extra) b0
     else do
-      synVal <- formedAt ClosureInput (AtCall lenv) val
-      if not synVal || sum (map (varUseCount 0) (sc :: extra)) > 1
-        then bindLocalArg cb fc lenv rig val ty b0
-        else do
-          ioTy <- case formationOrder val of
-            Fuse {} => pure True
-            FormFirst => case val of
-              TDelay _ (MkDelaying _ ByElaborator) innerTy _ => isUnitStateAction (substStaticEnv lenv innerTy)
-              _ => isUnitStateAction (substStaticEnv lenv ty)
-          if ioTy then (\lv => Right (lv, b0)) <$> captureStaticVal fc lenv val
-            else bindLocalArg cb fc lenv rig val ty b0
+      alone <- (\seen => length seen <= 1) . concat <$> traverse (mentions 0) (sc :: extra)
+      if alone && !(formedAt ClosureInput (AtCall lenv) val) && !(runsAfresh lenv val (substStaticEnv lenv ty))
+        then (\lv => Right (lv, b0)) <$> captureStaticVal fc lenv val
+        else bindLocalArg cb fc lenv rig val ty b0
 
 ||| An `%inline` body whose only case splits are 1-constructor `IO`/`PrimIO`
 ||| newtype unwrappings (such as Idris 2's inlined record projections like `runCore`).
@@ -227,12 +238,12 @@ isExecBranchBody (IBTerm tm) = case unwindApp tm of
   _ => pure False
 isExecBranchBody (IBUnwrapIO _ _ _ next) = isExecBranchBody next
 
-inlineUseCount : Nat -> InlineBody vs -> Nat
-inlineUseCount k (IBTerm rhs) = varUseCount k rhs
-inlineUseCount k (IBUnwrapIO slot _ cargs next) =
+inlineMentions : {auto c : Ref Ctxt Defs} -> Nat -> InlineBody vs -> Core (List Mention)
+inlineMentions k (IBTerm rhs) = mentions k rhs
+inlineMentions k (IBUnwrapIO slot _ cargs next) = do
   let n = length cargs
-      fromField = if slot == k then inlineUseCount (minus n 1) next else 0
-  in fromField + inlineUseCount (k + n) next
+  field <- if slot == k then inlineMentions (minus n 1) next else pure []
+  (field ++) <$> inlineMentions (k + n) next
 
 withInlineBody : {0 vs : Scope} -> LocalEnv vs -> InlineBody vs ->
                  ({0 ws : Scope} -> LocalEnv ws -> Term ws -> r) -> Maybe r
@@ -264,9 +275,9 @@ mutual
   inlineFacts fn ib = cachedNameMap (.inlineActions) (\f, s => { inlineActions $= f } s) fn $ do
     update LSt { inlineActions $= NameMap.insert fn strictAction }
     facts <- bodyFacts ib
-    pure $ case facts.firstRun of
-      Just p  => if inlineUseCount p ib == 1 then facts else { firstRun := Nothing } facts
-      Nothing => facts
+    maybe (pure []) (flip inlineMentions ib) facts.firstRun >>= \case
+      [Straight] => pure facts
+      _ => pure ({ firstRun := Nothing } facts)
 
   bodyFacts : Lowers (InlineBody vs -> Core ActionFacts)
   bodyFacts (IBTerm rhs) = actionFacts InBody rhs
@@ -332,34 +343,21 @@ bindInlineArgs cb fc lenv past ib mFirstExec pos (a :: as) b0 = do
       bindL (bindInlineArgs cb fc lenv !(pass aClosed) ib mFirstExec (S pos) as b0) $ \(rest, b1) =>
         ok (VStatic aClosed :: rest, b1)
     else do
-      let uses = inlineUseCount pos ib
-          isFirst = mFirstExec == Just pos && uses == 1
-      deferVal <- if isLinear rig then pure False
-                  else if isFirst then pure True
-                  else if uses <= 1
-                    then if !(formedAt ClosureInput (AtCall lenv) a) then pure True
-                         else if !(isUnitStateAction dom) then (.inertFormation) <$> actionFacts (AtCall lenv) a else pure False
-                    else pure False
+      formed <- formedAt ClosureInput (AtCall lenv) a
+      deferVal <- if isLinear rig then pure False else inlineMentions pos ib >>= \case
+        _ :: _ :: _ => pure False
+        [InLambda] => if formed then runsAfresh lenv a dom else pure False
+        _ => if formed || mFirstExec == Just pos then pure True
+               else if !(isUnitStateAction dom) then (.inertFormation) <$> actionFacts (AtCall lenv) a else pure False
       bindL (if deferVal
                then (\lv => Right (lv, b0)) <$> captureStaticVal fc lenv a
                else bindLocalArg cb fc lenv rig a (weakenClosed lenv dom) b0) $ \(lv, b1) =>
         bindL (bindInlineArgs cb fc lenv !(pass (case lv of VStatic t => t; _ => Erased fc Placeholder)) ib mFirstExec (S pos) as b1) $ \(rest, b2) =>
           ok (lv :: rest, b2)
 
-collectRefFuncs : {0 vs : Scope} -> Term vs -> List Name -> List Name
-collectRefFuncs (Ref _ Func fn) acc        = fn :: acc
-collectRefFuncs (App _ f a) acc            = collectRefFuncs f (collectRefFuncs a acc)
-collectRefFuncs (Bind _ _ (Lam {}) sc) acc = collectRefFuncs sc acc
-collectRefFuncs (Bind _ _ b sc) acc        = maybe acc (\(_, _, val, _) => collectRefFuncs val (collectRefFuncs sc acc)) (letBinder b)
-collectRefFuncs (TDelay _ _ _ inner) acc   = collectRefFuncs inner acc
-collectRefFuncs (TForce _ _ inner) acc     = collectRefFuncs inner acc
-collectRefFuncs (As _ _ _ p) acc           = collectRefFuncs p acc
-collectRefFuncs (Erased _ (Dotted t)) acc  = collectRefFuncs t acc
-collectRefFuncs _ acc                      = acc
-
-inlineBodyRefFuncs : InlineBody vs -> List Name
-inlineBodyRefFuncs (IBTerm tm) = collectRefFuncs tm []
-inlineBodyRefFuncs (IBUnwrapIO _ _ _ next) = inlineBodyRefFuncs next
+inlineRefs : InlineBody vs -> List Name
+inlineRefs (IBTerm tm) = keys (getRefs (UN Underscore) tm)
+inlineRefs (IBUnwrapIO _ _ _ next) = inlineRefs next
 
 isAcyclicInlineVisited : Lowers (List Name -> Name -> Core Bool)
 isAcyclicInlineVisited visited rawN = do
@@ -370,7 +368,7 @@ isAcyclicInlineVisited visited rawN = do
     let PMDef _ pmArgs body = gd.definition | _ => pure True
     True <- pure (!(isInlineOrForward gd) || isNil pmArgs) | False => pure True
     Just ib <- walkTree body extractInlineBody | Nothing => pure True
-    allM (isAcyclicInlineVisited (fullN :: visited)) (inlineBodyRefFuncs ib)
+    allM (isAcyclicInlineVisited (fullN :: visited)) (inlineRefs ib)
 
 matchPureReceiptReturn : Lowers (TokenScope vars -> Term vars -> Core (Maybe (Term vars)))
 matchPureReceiptReturn scope tm = case unwindApp tm of
