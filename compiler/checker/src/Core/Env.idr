@@ -6,9 +6,11 @@ module Core.Env
 import Core.TT
 import Data.DPair
 import Data.List.HasLength as L
+import Data.Maybe
 import Data.Nat
 import Data.SnocList
 import public Libraries.Data.List.SizeOf
+import Libraries.Data.NatSet
 import Libraries.Data.SnocList.SizeOf
 
 %default total
@@ -220,94 +222,69 @@ public export
 Covered : Scoped -> Scoped
 Covered t vars = (kept : Scope ** (Thin kept vars, t kept))
 
--- A local over the one variable it names. One past its scope names none and
--- stays past it: it is numbered from the empty scope, and thinned back.
-coverLocal : FC -> Maybe Bool -> (vars : Scope) -> Ix -> Covered Term vars
-coverLocal fc r [] ix = ([] ** (Refl, Local fc r ix))
-coverLocal fc r (x :: xs) (MkIx i) =
-  if i == 0
-    then ([x] ** (Keep none, Local fc r (MkIx 0)))
-    else let (kept ** (th, tm)) = coverLocal fc r xs (MkIx (i - 1)) in (kept ** (Drop th, tm))
-
-popped : {vars : Scope} -> Covered Term (x :: vars) ->
-         (kept : Scope ** (Thin kept vars, Term (x :: kept)))
-popped (_ ** (Refl, sc)) = (vars ** (Refl, sc))
-popped (kept ** (Drop th, sc)) = (kept ** (th, thin sc (Drop Refl)))
-popped ((_ :: kept) ** (Keep th, sc)) = (kept ** (th, sc))
-
-pairUp : {vars : Scope} -> Covered Term vars -> Covered Term vars ->
-         (kept : Scope ** (Thin kept vars, Term kept, Term kept))
-pairUp (_ ** (tha, a)) (_ ** (thb, b)) =
-  let (u ** (thu, l, r)) = keepBoth tha thb in (u ** (thu, thin a l, thin b r))
-
 public export
 data CoveredAs = AType | AValue
 
-bindUp : {vars : Scope} -> CoveredAs -> FC -> (x : Name) ->
-         (kept : Scope ** (Thin kept vars, Binder (Term kept))) ->
-         Covered Term (x :: vars) -> Covered Term vars
-bindUp AType _ _ (_ ** (_, Let {})) (kept ** (Drop th, sc)) = (kept ** (th, sc))
-bindUp _ fc x (_ ** (thb, b)) covered =
-  let (_ ** (ths, sc)) = popped covered
-      (u ** (thu, l, r)) = keepBoth thb ths
-  in (u ** (thu, Bind fc x (map (\t => thin t l) b) (thin sc (keep r))))
+-- The part of a scope at a set of slots.
+keptBy : NatSet -> (vars : Scope) -> (kept : Scope ** Thin kept vars)
+keptBy slots = go 0
+  where
+    go : Int -> (vs : Scope) -> (kept : Scope ** Thin kept vs)
+    go _ [] = ([] ** Refl)
+    go i (x :: xs) =
+      let (kept ** th) = go (i + 1) xs in
+      if elemInt i slots then (x :: kept ** Keep th) else (kept ** Drop th)
 
-data ArgsIn : Scope -> Type where
-  NoArgs : ArgsIn []
-  More   : Term x -> Thin x u -> Thin xs u -> ArgsIn xs -> ArgsIn u
+slotsIn : Foldable t => t (Term vars) -> NatSet
+slotsIn = foldl (foldDependencies (\_, _ => id) insertInt 0) NatSet.empty
 
-argsIn : ArgsIn u -> Thin u vs -> List (Term vs)
-argsIn NoArgs _ = []
-argsIn (More t l Refl ts) th = thin t (chain l th) :: argsIn ts th
-argsIn (More t l r ts) th = thin t (chain l th) :: argsIn ts (chain r th)
-
+-- The lets whose bodies never read them, dropped from every type: a type
+-- mentions what it is of, and a value's let is run.
 mutual
-  coverPi : {vars : Scope} -> CoveredAs -> PiInfo (Term vars) -> Term vars ->
-            (kept : Scope ** (Thin kept vars, PiInfo (Term kept), Term kept))
-  coverPi how (DefImplicit t) ty =
-    let (k ** (th, t', ty')) = pairUp (cover how t) (cover AType ty) in (k ** (th, DefImplicit t', ty'))
-  coverPi _ p ty = let (k ** (th, ty')) = cover AType ty in (k ** (th, forgetDef p, ty'))
+  dropPi : CoveredAs -> PiInfo (Term vars) -> PiInfo (Term vars)
+  dropPi how (DefImplicit t) = DefImplicit (dropLets how t)
+  dropPi _ p = p
 
-  coverBinder : {vars : Scope} -> CoveredAs -> Binder (Term vars) ->
-                (kept : Scope ** (Thin kept vars, Binder (Term kept)))
-  coverBinder how (Lam fc c p ty) = let (k ** (th, p', ty')) = coverPi how p ty in (k ** (th, Lam fc c p' ty'))
-  coverBinder how (Let fc c val ty) = let (k ** (th, val', ty')) = pairUp (cover how val) (cover AType ty) in (k ** (th, Let fc c val' ty'))
-  coverBinder how (Pi fc c p ty) = let (k ** (th, p', ty')) = coverPi how p ty in (k ** (th, Pi fc c p' ty'))
-  coverBinder how (PVar fc c p ty) = let (k ** (th, p', ty')) = coverPi how p ty in (k ** (th, PVar fc c p' ty'))
-  coverBinder how (PLet fc c val ty) = let (k ** (th, val', ty')) = pairUp (cover how val) (cover AType ty) in (k ** (th, PLet fc c val' ty'))
-  coverBinder _ (PVTy fc c ty) = let (k ** (th, ty')) = cover AType ty in (k ** (th, PVTy fc c ty'))
+  dropBinder : CoveredAs -> Binder (Term vars) -> Binder (Term vars)
+  dropBinder how (Lam fc c p ty) = Lam fc c (dropPi how p) (dropLets AType ty)
+  dropBinder how (Let fc c val ty) = Let fc c (dropLets how val) (dropLets AType ty)
+  dropBinder how (Pi fc c p ty) = Pi fc c (dropPi how p) (dropLets AType ty)
+  dropBinder how (PVar fc c p ty) = PVar fc c (dropPi how p) (dropLets AType ty)
+  dropBinder how (PLet fc c val ty) = PLet fc c (dropLets how val) (dropLets AType ty)
+  dropBinder _ (PVTy fc c ty) = PVTy fc c (dropLets AType ty)
 
-  coverAll : {vars : Scope} -> CoveredAs -> List (Term vars) -> Covered ArgsIn vars
-  coverAll _ [] = ([] ** (none, NoArgs))
-  coverAll how (t :: ts) =
-    let (_ ** (tht, t')) = cover how t
-        (_ ** (thts, ts')) = coverAll how ts
-        (u ** (thu, l, r)) = keepBoth tht thts
-    in (u ** (thu, More t' l r ts'))
+  dropAll : CoveredAs -> List (Term vars) -> List (Term vars)
+  dropAll _ [] = []
+  dropAll how (t :: ts) = dropLets how t :: dropAll how ts
 
-  export
-  cover : {vars : Scope} -> CoveredAs -> Term vars -> Covered Term vars
-  cover _ (Local fc r ix) = coverLocal fc r vars ix
-  cover _ (Ref fc nt n) = ([] ** (none, Ref fc nt n))
-  cover how (Meta fc n i args) =
-    let (k ** (th, spine)) = coverAll how args in (k ** (th, Meta fc n i (argsIn spine Refl)))
-  cover how (Bind fc x b sc) = bindUp how fc x (coverBinder how b) (cover how sc)
-  cover how (App fc f a) = let (k ** (th, f', a')) = pairUp (cover how f) (cover how a) in (k ** (th, App fc f' a'))
-  cover how (As fc s a p) = let (k ** (th, a', p')) = pairUp (cover how a) (cover how p) in (k ** (th, As fc s a' p'))
-  cover how (TDelayed fc r t) = let (k ** (th, t')) = cover how t in (k ** (th, TDelayed fc r t'))
-  cover how (TDelay fc r ty t) = let (k ** (th, ty', t')) = pairUp (cover AType ty) (cover how t) in (k ** (th, TDelay fc r ty' t'))
-  cover how (TForce fc r t) = let (k ** (th, t')) = cover how t in (k ** (th, TForce fc r t'))
-  cover _ (PrimVal fc c) = ([] ** (none, PrimVal fc c))
-  cover _ (Erased fc Placeholder) = ([] ** (none, Erased fc Placeholder))
-  cover _ (Erased fc Impossible) = ([] ** (none, Erased fc Impossible))
-  cover how (Erased fc (Dotted t)) = let (k ** (th, t')) = cover how t in (k ** (th, Erased fc (Dotted t')))
-  cover _ (TType fc u) = ([] ** (none, TType fc u))
+  dropLets : CoveredAs -> Term vars -> Term vars
+  dropLets how (Meta fc n i args) = Meta fc n i (dropAll how args)
+  dropLets how (Bind fc x b sc) =
+    let sc' = dropLets how sc
+        bound = Bind fc x (dropBinder how b) sc'
+    in case (how, b) of
+         (AType, Let {}) => fromMaybe bound (shrink sc' (Drop Refl))
+         _ => bound
+  dropLets how (App fc f a) = App fc (dropLets how f) (dropLets how a)
+  dropLets how (As fc s a p) = As fc s (dropLets how a) (dropLets how p)
+  dropLets how (TDelayed fc r t) = TDelayed fc r (dropLets how t)
+  dropLets how (TDelay fc r ty t) = TDelay fc r (dropLets AType ty) (dropLets how t)
+  dropLets how (TForce fc r t) = TForce fc r (dropLets how t)
+  dropLets how (Erased fc (Dotted t)) = Erased fc (Dotted (dropLets how t))
+  dropLets _ tm = tm
 
 export
-shrinkType : {vars : Scope} -> Term vars -> Thin new vars -> Maybe (Term new)
+cover : {vars : Scope} -> CoveredAs -> Term vars -> Covered Term vars
+cover how t =
+  let t' = dropLets how t
+      (kept ** th) = keptBy (slotsIn [t']) vars
+  in (kept ** (th, scopeTerm (RenShrink th) t'))
+
+export
+shrinkType : Term vars -> Thin new vars -> Maybe (Term new)
 shrinkType ty th = case shrink ty th of
   Just ty' => Just ty'
-  Nothing  => let (_ ** (part, ty')) = cover AType ty in shrink (thin ty' part) th
+  Nothing  => shrink (dropLets AType ty) th
 
 export
 closed : {vars : Scope} -> Env Term vars -> Thin kept vars ->
@@ -315,11 +292,12 @@ closed : {vars : Scope} -> Env Term vars -> Thin kept vars ->
 closed env Refl = (vars ** (Refl, Refl, env))
 closed (_ :: env) (Drop th) =
   let (us ** (u, e, env')) = closed env th in (us ** (Drop u, e, env'))
-closed {vars = x :: _} (b :: env) (Keep th) =
-  let (_ ** (thb, b')) = coverBinder AValue b
+closed {vars = x :: xs} (b :: env) (Keep th) =
+  let b' = dropBinder AValue b
+      (_ ** thb) = keptBy (slotsIn b') xs
       (_ ** (thm, l, r)) = keepBoth th thb
       (us ** (u, e, env')) = closed env thm
-  in (x :: us ** (Keep u, Keep (chain l e), map (\t => thin t (chain r e)) b' :: env'))
+  in (x :: us ** (Keep u, Keep (chain l e), scopeBinder (RenThin (chain r e)) (scopeBinder (RenShrink thb) b') :: env'))
 
 dummyBinder : {0 vars : Scope} -> Binder (Term vars)
 dummyBinder = PVar EmptyFC top Explicit (Erased EmptyFC Placeholder)

@@ -20,7 +20,6 @@ import public Core.TT.Binder
 import public Core.TT.Primitive
 import public Core.TT.Subst
 import public Core.TT.Term
-import public Core.TT.Term.Subst
 import public Core.TT.Var
 
 %default total
@@ -77,17 +76,12 @@ Eq Visibility where
 
 export
 Ord Visibility where
-  compare Private Export = LT
-  compare Private Public = LT
-  compare Export Public = LT
-
-  compare Private Private = EQ
-  compare Export Export = EQ
-  compare Public Public = EQ
-
-  compare Export Private = GT
-  compare Public Private = GT
-  compare Public Export = GT
+  compare = compare `on` rank
+    where
+      rank : Visibility -> Int
+      rank Private = 0
+      rank Export = 1
+      rank Public = 2
 
 public export
 data DataOpt : Type where
@@ -289,19 +283,7 @@ Show PartialReason where
 
 export
 Pretty PartialReason where
-  pretty NotStrictlyPositive = reflow "not strictly positive"
-  pretty (BadCall [n])
-    = reflow "possibly not terminating due to call to" <++> pretty n
-  pretty (BadCall ns)
-    = reflow "possibly not terminating due to calls to" <++> concatWith (surround (comma <+> space)) (pretty <$> ns)
-  pretty (BadPath [_] n)
-    = reflow "possibly not terminating due to call to" <++> pretty n
-  pretty (BadPath init n)
-    = reflow "possibly not terminating due to function" <++> pretty n
-      <++> reflow "being reachable via"
-      <++> concatWith (surround (pretty " -> ")) (pretty <$> map snd init)
-  pretty (RecPath loop)
-    = reflow "possibly not terminating due to recursive path" <++> concatWith (surround (pretty " -> ")) (pretty <$> map snd loop)
+  pretty = byShow
 
 public export
 data Terminating
@@ -317,8 +299,7 @@ Show Terminating where
 
 export
 Pretty Terminating where
-  pretty (NotTerminating p) = pretty p
-  pretty t = reflow (show t)
+  pretty = byShow
 
 public export
 data Covering
@@ -337,12 +318,7 @@ Show Covering where
 
 export
 Pretty Covering where
-  pretty IsCovering = pretty "covering"
-  pretty (MissingCases c) = reflow "not covering all cases"
-  pretty (NonCoveringCall [f])
-     = reflow "not covering due to call to function" <++> pretty f
-  pretty (NonCoveringCall cs)
-     = reflow "not covering due to calls to functions" <++> concatWith (surround (comma <+> space)) (pretty <$> cs)
+  pretty = byShow
 
 -- Totality status of a definition. We separate termination checking from
 -- coverage checking.
@@ -361,10 +337,7 @@ Show Totality where
 
 export
 Pretty Totality where
-  pretty (MkTotality IsTerminating IsCovering) = pretty "total"
-  pretty (MkTotality IsTerminating c) = pretty c
-  pretty (MkTotality t IsCovering) = pretty t
-  pretty (MkTotality t c) = pretty c <+> semi <++> pretty t
+  pretty = byShow
 
 export
 unchecked : Totality
@@ -427,41 +400,6 @@ substNames repls tm = if null repls then tm else fromMaybe tm (mapTermOpt step t
     step : {0 outer : Scope} -> SizeOf outer -> Term (outer ++ vars) -> Maybe (Term (outer ++ vars))
     step outer (Ref _ _ name) = weakenNs outer <$> lookup name repls
     step _ _ = Nothing
-
--- The unresolved heads and the slots a term actually reads. A binder's
--- annotation is outside its own scope, its body one level deeper.
-export
-foldDependencies : (Name -> MetaId -> acc -> acc) -> (Int -> acc -> acc) ->
-                   Int -> acc -> Term vars -> acc
-foldDependencies meta slot = go
-  where
-    go : {0 vs : Scope} -> Int -> acc -> Term vs -> acc
-    args : {0 vs : Scope} -> Int -> acc -> List (Term vs) -> acc
-    args _ ns [] = ns
-    args d ns (x :: xs) = args d (go d ns x) xs
-
-    info : {0 vs : Scope} -> Int -> acc -> PiInfo (Term vs) -> acc
-    info d ns (DefImplicit t) = go d ns t
-    info _ ns _ = ns
-
-    binder : {0 vs : Scope} -> Int -> acc -> Binder (Term vs) -> acc
-    binder d ns (Lam _ _ p t) = go d (info d ns p) t
-    binder d ns (Let _ _ v t) = go d (go d ns v) t
-    binder d ns (Pi _ _ p t) = go d (info d ns p) t
-    binder d ns (PVar _ _ p t) = go d (info d ns p) t
-    binder d ns (PLet _ _ v t) = go d (go d ns v) t
-    binder d ns (PVTy _ _ t) = go d ns t
-
-    go d ns (Local _ _ (MkIx i)) = if i < d then ns else slot (i - d) ns
-    go d ns (Meta _ n i xs) = args d (meta n i ns) xs
-    go d ns (Bind _ _ b sc) = go (d + 1) (binder d ns b) sc
-    go d ns (App _ f a) = go d (go d ns f) a
-    go d ns (As _ _ a t) = go d (go d ns a) t
-    go d ns (TDelayed _ _ t) = go d ns t
-    go d ns (TDelay _ _ t v) = go d (go d ns t) v
-    go d ns (TForce _ _ t) = go d ns t
-    go d ns (Erased _ (Dotted t)) = go d ns t
-    go _ ns _ = ns
 
 export
 foldMetas : (Name -> MetaId -> acc -> acc) -> acc -> Term vars -> acc

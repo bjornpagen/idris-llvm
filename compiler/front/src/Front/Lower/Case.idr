@@ -20,7 +20,6 @@ import Core.TT.Primitive
 import Core.TT.Term
 import Core.TT.Stored
 import Data.DPair
-import Core.TT.Term.Subst
 import Core.Value
 import Data.List
 import Data.List.Elem

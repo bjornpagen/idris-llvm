@@ -15,7 +15,6 @@ import Core.Normalise
 import Core.TT.Binder
 import Core.TT.Primitive
 import Core.TT.Term
-import Core.TT.Term.Subst
 import Core.Value
 import Data.DPair
 import Data.List

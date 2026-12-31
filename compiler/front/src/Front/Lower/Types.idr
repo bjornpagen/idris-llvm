@@ -15,7 +15,6 @@ import Core.Primitives.Names
 import Core.TT
 import Core.TT.Binder
 import Core.TT.Term
-import Core.TT.Term.Subst
 import Core.Value
 import Data.List
 import Data.Maybe

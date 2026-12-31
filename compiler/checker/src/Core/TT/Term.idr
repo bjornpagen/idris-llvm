@@ -83,17 +83,6 @@ Functor WhyErased where
   map _ Impossible = Impossible
   map f (Dotted x) = Dotted (f x)
 
-export
-Foldable WhyErased where
-  foldr c n (Dotted x) = c x n
-  foldr _ n _ = n
-
-export
-Traversable WhyErased where
-  traverse _ Placeholder = pure Placeholder
-  traverse _ Impossible = pure Impossible
-  traverse f (Dotted x) = Dotted <$> f x
-
 ------------------------------------------------------------------------
 -- Core Terms (unboxed `Ix` on `Local`, 0 runtime `Nat`/`IsVar`)
 
@@ -136,6 +125,7 @@ data ScopeMap : Scope -> Scope -> Type where
   RenEmbed    : ScopeMap vars (vars ++ outer)
   RenCompat   : (0 _ : CompatibleVars xs ys) -> ScopeMap xs ys
   RenThin     : Thin xs ys -> ScopeMap xs ys
+  RenShrink   : Thin ys xs -> ScopeMap xs ys
   ReplaceVars : Weaken Term -> SizeOf outer -> SizeOf ds -> Subst Term ds vars ->
                 ScopeMap (outer ++ (ds ++ vars)) (outer ++ vars)
   FillScope   : Weaken Term -> SizeOf outer -> Subst Term ds vars ->
@@ -150,6 +140,7 @@ liftMap (BindNames out ns resolve) = BindNames (suc out) ns resolve
 liftMap RenEmbed = RenEmbed
 liftMap (RenCompat prf) = RenCompat (Ext prf)
 liftMap (RenThin th) = RenThin (Keep th)
+liftMap (RenShrink th) = RenShrink (Keep th)
 liftMap (ReplaceVars w o d env) = ReplaceVars w (suc o) d env
 liftMap (FillScope w o env) = FillScope w (suc o) env
 
@@ -163,6 +154,7 @@ mapLocal (BindNames out ns _) fc r ix = Local fc r (shiftIx out.sizeInt ns.sizeI
 mapLocal RenEmbed fc r ix = Local fc r ix
 mapLocal (RenCompat _) fc r ix = Local fc r ix
 mapLocal (RenThin th) fc r ix = localOf fc r (thinVar (MkVar ix) th)
+mapLocal (RenShrink th) fc r ix = maybe (Local fc r nowhere) (localOf fc r) (shrinkVarIx (MkVar ix) th)
 mapLocal (ReplaceVars {ds} {vars} w o d env) fc r ix =
   case locateVar {outer = ds ++ vars} o (MkVar ix) of
     Left v  => localOf fc r (embed {outer = vars} v)
@@ -257,50 +249,53 @@ thinTerm tm th = scopeTerm (RenThin th) tm
 ------------------------------------------------------------------------
 -- Shrinking
 
-mutual
-  shrinkPiGo : Shrinkable (PiInfo . Term)
-  shrinkPiGo Implicit _ = Just Implicit
-  shrinkPiGo Explicit _ = Just Explicit
-  shrinkPiGo AutoImplicit _ = Just AutoImplicit
-  shrinkPiGo (DefImplicit t) th = DefImplicit <$> shrinkTermGo t th
+-- The unresolved heads and the slots a term actually reads. A binder's
+-- annotation is outside its own scope, its body one level deeper.
+export
+foldDependencies : (Name -> MetaId -> acc -> acc) -> (Int -> acc -> acc) ->
+                   Int -> acc -> Term vars -> acc
+foldDependencies meta slot = go
+  where
+    go : {0 vs : Scope} -> Int -> acc -> Term vs -> acc
+    args : {0 vs : Scope} -> Int -> acc -> List (Term vs) -> acc
+    args _ ns [] = ns
+    args d ns (x :: xs) = args d (go d ns x) xs
 
-  shrinkBinderGo : Shrinkable (Binder . Term)
-  shrinkBinderGo (Lam fc c p ty) th = Just (Lam fc c !(shrinkPiGo p th) !(shrinkTermGo ty th))
-  shrinkBinderGo (Let fc c val ty) th = Just (Let fc c !(shrinkTermGo val th) !(shrinkTermGo ty th))
-  shrinkBinderGo (Pi fc c p ty) th = Just (Pi fc c !(shrinkPiGo p th) !(shrinkTermGo ty th))
-  shrinkBinderGo (PVar fc c p ty) th = Just (PVar fc c !(shrinkPiGo p th) !(shrinkTermGo ty th))
-  shrinkBinderGo (PLet fc c val ty) th = Just (PLet fc c !(shrinkTermGo val th) !(shrinkTermGo ty th))
-  shrinkBinderGo (PVTy fc c ty) th = PVTy fc c <$> shrinkTermGo ty th
+    info : {0 vs : Scope} -> Int -> acc -> PiInfo (Term vs) -> acc
+    info d ns (DefImplicit t) = go d ns t
+    info _ ns _ = ns
 
-  shrinkTermsGo : Shrinkable (List . Term)
-  shrinkTermsGo [] _ = Just []
-  shrinkTermsGo (t :: ts) th = Just (!(shrinkTermGo t th) :: !(shrinkTermsGo ts th))
+    binder : {0 vs : Scope} -> Int -> acc -> Binder (Term vs) -> acc
+    binder d ns (Lam _ _ p t) = go d (info d ns p) t
+    binder d ns (Let _ _ v t) = go d (go d ns v) t
+    binder d ns (Pi _ _ p t) = go d (info d ns p) t
+    binder d ns (PVar _ _ p t) = go d (info d ns p) t
+    binder d ns (PLet _ _ v t) = go d (go d ns v) t
+    binder d ns (PVTy _ _ t) = go d ns t
 
-  shrinkTermGo : Shrinkable Term
-  shrinkTermGo (Local fc r ix) th = localOf fc r <$> shrinkVarIx (MkVar ix) th
-  shrinkTermGo (Ref fc x name) _ = Just (Ref fc x name)
-  shrinkTermGo (Meta fc x y ms) th = Just (Meta fc x y !(shrinkTermsGo ms th))
-  shrinkTermGo (Bind fc x b scope) th =
-    Just (Bind fc x !(shrinkBinderGo b th) !(shrinkTermGo scope (Keep th)))
-  shrinkTermGo (App fc fn arg) th = Just (App fc !(shrinkTermGo fn th) !(shrinkTermGo arg th))
-  shrinkTermGo (As fc s as tm) th = Just (As fc s !(shrinkTermGo as th) !(shrinkTermGo tm th))
-  shrinkTermGo (TDelayed fc x y) th = Just (TDelayed fc x !(shrinkTermGo y th))
-  shrinkTermGo (TDelay fc x t y) th = Just (TDelay fc x !(shrinkTermGo t th) !(shrinkTermGo y th))
-  shrinkTermGo (TForce fc r x) th = Just (TForce fc r !(shrinkTermGo x th))
-  shrinkTermGo (PrimVal fc c) _ = Just (PrimVal fc c)
-  shrinkTermGo (Erased fc Placeholder) _ = Just (Erased fc Placeholder)
-  shrinkTermGo (Erased fc Impossible) _ = Just (Erased fc Impossible)
-  shrinkTermGo (Erased fc (Dotted t)) th = Erased fc . Dotted <$> shrinkTermGo t th
-  shrinkTermGo (TType fc u) _ = Just (TType fc u)
+    go d ns (Local _ _ (MkIx i)) = if i < d then ns else slot (i - d) ns
+    go d ns (Meta _ n i xs) = args d (meta n i ns) xs
+    go d ns (Bind _ _ b sc) = go (d + 1) (binder d ns b) sc
+    go d ns (App _ f a) = go d (go d ns f) a
+    go d ns (As _ _ a t) = go d (go d ns a) t
+    go d ns (TDelayed _ _ t) = go d ns t
+    go d ns (TDelay _ _ t v) = go d (go d ns t) v
+    go d ns (TForce _ _ t) = go d ns t
+    go d ns (Erased _ (Dotted t)) = go d ns t
+    go _ ns _ = ns
+
+-- A term shrinks when the scope keeps each variable it reads.
+shrinkTerm : Shrinkable Term
+shrinkTerm tm Refl = Just tm
+shrinkTerm tm th =
+  if foldDependencies (\_, _ => id) (\i, ok => ok && isJust (shrinkVarIx (MkVar (MkIx i)) th)) 0 True tm
+    then Just (scopeTerm (RenShrink th) tm)
+    else Nothing
 
 export
 shrinkPi : Shrinkable (PiInfo . Term)
-shrinkPi p Refl = Just p
-shrinkPi p th = shrinkPiGo p th
-
-shrinkTerm : Shrinkable Term
-shrinkTerm tm Refl = Just tm
-shrinkTerm tm th = shrinkTermGo tm th
+shrinkPi (DefImplicit t) th = DefImplicit <$> shrinkTerm t th
+shrinkPi p _ = Just (forgetDef p)
 
 public export
 GenWeaken Term where
@@ -319,6 +314,34 @@ IsScoped Term where
   shrink = shrinkTerm
   thin = thinTerm
   compatNs = compatTerm
+
+------------------------------------------------------------------------
+-- Substitution
+
+public export
+SubstEnv : Scope -> Scoped
+SubstEnv = Subst Term
+
+public export %inline
+index : SubstEnv ds vars -> Var ds -> Term vars
+index s v = valueAt (const (Local EmptyFC Nothing nowhere)) v.varIx s
+
+public export
+instantiateAll : SubstEnv ds vars -> Term ds -> Term vars
+instantiateAll s = scopeTerm (FillScope WeakenTerm zero s)
+
+public export
+substTerm : SizeOf outer -> SizeOf dropped -> SubstEnv dropped vars ->
+            Term (outer ++ (dropped ++ vars)) -> Term (outer ++ vars)
+substTerm outer dropped s = scopeTerm (ReplaceVars WeakenTerm outer dropped s)
+
+public export
+substs : SizeOf dropped -> SubstEnv dropped vars -> Term (dropped ++ vars) -> Term vars
+substs dropped s tm = substTerm zero dropped s tm
+
+public export
+subst : Term vars -> Term (Scope.bind vars x) -> Term vars
+subst val tm = substs (suc zero) [val] tm
 
 ------------------------------------------------------------------------
 -- Smart constructors, structural equality, sharing map, and Show
@@ -517,10 +540,8 @@ withPiInfo (DefImplicit t) tm = "{default " ++ show t ++ " " ++ tm ++ "}"
 
 mutual
   showPiInfo : {vars : _} -> PiInfo (Term vars) -> String -> String
-  showPiInfo Explicit tm = "(" ++ tm ++ ")"
-  showPiInfo Implicit tm = "{" ++ tm ++ "}"
-  showPiInfo AutoImplicit tm = "{auto " ++ tm ++ "}"
   showPiInfo (DefImplicit t) tm = "{default " ++ showTerm t ++ " " ++ tm ++ "}"
+  showPiInfo p tm = withPiInfo {t = String} (forgetDef p) tm
 
   showTerms : {vars : _} -> List (Term vars) -> List String
   showTerms [] = []

@@ -27,10 +27,6 @@ public export %inline
 Eq Ix where
   a == b = a.unIx == b.unIx
 
-public export %inline
-Ord Ix where
-  compare a b = compare a.unIx b.unIx
-
 export
 Show Ix where
   show i = show i.unIx
@@ -43,14 +39,6 @@ record Lvl where
 public export %inline
 Eq Lvl where
   a == b = a.unLvl == b.unLvl
-
-public export %inline
-Ord Lvl where
-  compare a b = compare a.unLvl b.unLvl
-
-export
-Show Lvl where
-  show l = show l.unLvl
 
 ||| An index as a natural number; a negative one is above every scope's length.
 public export %inline
@@ -166,11 +154,6 @@ locateVar s (MkVar (MkIx i)) =
 insertVarNames : GenWeakenable Var
 insertVarNames p q (MkVar ix) = MkVar (shiftIx p.sizeInt q.sizeInt ix)
 
-strengthenVar : List.SizeOf.SizeOf inner -> Var (inner ++ vars) -> Maybe (Var vars)
-strengthenVar s v = case locateVar s v of
-  Left _  => Nothing
-  Right w => Just w
-
 compatVar : (0 _ : CompatibleVars xs ys) -> Var xs -> Var ys
 compatVar _ (MkVar ix) = MkVar ix
 
@@ -197,10 +180,6 @@ GenWeaken (Var {a = Name}) where
 export
 WeakenVar : Weaken (Var {a = Name})
 WeakenVar = GenWeakenWeakens
-
-export
-Strengthen (Var {a = Name}) where
-  strengthenNs = strengthenVar
 
 export
 FreelyEmbeddable (Var {a = Name}) where
@@ -271,50 +250,19 @@ shrinkVar (Drop th) (Later p) = shrinkVar th p
 shrinkVar (Keep _) First = Just NVar.first
 shrinkVar (Keep th) (Later p) = NVar.later <$> shrinkVar th p
 
-public export
-shiftNat : (cut, width, i : Nat) -> Nat
-shiftNat Z width i = width + i
-shiftNat (S k) width i = if i < S k then i else width + i
-
-0 locateLT : HasLength k local -> So (idx < k) -> IsVar x idx (local ++ outer) -> IsVar x idx local
-locateLT Z _ First impossible
-locateLT Z _ (Later _) impossible
-locateLT (S _) _ First = First
-locateLT (S h) so (Later v) = Later (locateLT h so v)
-
-0 locateGE : HasLength k local -> So (not (idx < k)) -> IsVar x idx (local ++ outer) -> IsVar x (minus idx k) outer
-locateGE Z _ v = rewrite minusZeroRight idx in v
-locateGE (S h) so (Later v) = locateGE h so v
-
-0 pastCutLen : {w, idx : Nat} -> HasLength k local -> HasLength w ns -> So (not (idx < k)) ->
-               IsVar nm idx (local ++ outer) -> IsVar nm (w + idx) (local ++ (ns ++ outer))
-pastCutLen Z hw _ v = weakenHasLen hw v
-pastCutLen {w} (S hk) hw so (Later {i} v) =
-  rewrite sym (plusSuccRightSucc w i) in Later (pastCutLen hk hw so v)
-
-0 insertHasLen : {k, w, idx : Nat} -> HasLength k local -> HasLength w ns -> IsVar nm idx (local ++ outer) ->
-                 IsVar nm (shiftNat k w idx) (local ++ (ns ++ outer))
-insertHasLen Z hw v = weakenHasLen hw v
-insertHasLen {k = S n} {idx} (S hk) hw v with (idx < S n) proof below
-  _ | True  = embedIsVar (locateLT (S hk) (rewrite below in Oh) v)
-  _ | False = pastCutLen (S hk) hw (rewrite below in Oh) v
-
 export
 insertNVarNames : GenWeakenable (NVar name)
-insertNVarNames (MkSizeOf _ hp) (MkSizeOf _ hq) (MkNVar v) = MkNVar (insertHasLen hp hq v)
-
-strengthenNVar : List.SizeOf.SizeOf inner -> NVar x (inner ++ vars) -> Maybe (NVar x vars)
-strengthenNVar (MkSizeOf _ {sizeNat} hl) (MkNVar {nvarIdx} p) = case choose (nvarIdx < sizeNat) of
-  Left _   => Nothing
-  Right so => Just (MkNVar (locateGE hl so p))
+insertNVarNames (MkSizeOf _ {sizeNat = cut} hp) (MkSizeOf _ hq) (MkNVar v) = go cut hp v
+  where
+    go : {0 inner : Scope} -> (k : Nat) -> {idx : Nat} -> (0 _ : HasLength k inner) ->
+         (0 _ : IsVar name idx (inner ++ outer)) -> NVar name (inner ++ (ns ++ outer))
+    go Z Z v = MkNVar (weakenHasLen hq v)
+    go (S _) {idx = Z} (S _) First = MkNVar First
+    go (S k) {idx = S _} (S h) (Later v) = later (go k h v)
 
 export
 GenWeaken (NVar {a = Name} nm) where
   genWeakenNs = insertNVarNames
-
-export
-Strengthen (NVar {a = Name} nm) where
-  strengthenNs = strengthenNVar
 
 export
 FreelyEmbeddable (NVar {a = Name} nm) where

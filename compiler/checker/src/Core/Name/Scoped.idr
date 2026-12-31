@@ -68,11 +68,6 @@ Weakenable tm = {0 vars, ns : Scope} ->
   SizeOf ns -> tm vars -> tm (ns ++ vars)
 
 public export
-0 Strengthenable : Scoped -> Type
-Strengthenable tm = {0 vars, ns : Scope} ->
-  SizeOf ns -> tm (ns ++ vars) -> Maybe (tm vars)
-
-public export
 0 GenWeakenable : Scoped -> Type
 GenWeakenable tm = {0 outer, ns, local : Scope} ->
   SizeOf local -> SizeOf ns -> tm (local ++ outer) -> tm (local ++ (ns ++ outer))
@@ -106,12 +101,6 @@ public export
 interface GenWeaken (0 tm : Scoped) where
   constructor MkGenWeaken
   genWeakenNs : GenWeakenable tm
-
-public export
-interface Strengthen (0 tm : Scoped) where
-  constructor MkStrengthen
-  -- methods
-  strengthenNs : Strengthenable tm
 
 -- Embedding is free for nameless representations: the outer variables come
 -- after every index already in use, so an implementation rebuilds each node

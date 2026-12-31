@@ -21,7 +21,6 @@ import Core.TT
 import Core.TT.Binder
 import Core.TT.Stored
 import Core.TT.Term
-import Core.TT.Term.Subst
 import Core.TT.Var
 import Data.Buffer
 import Data.DPair

@@ -13,7 +13,6 @@ import Core.TT
 import Core.TT.Binder
 import Core.TT.Primitive
 import Core.TT.Term
-import Core.TT.Term.Subst
 import Data.List
 import Data.Maybe
 import Data.SortedMap

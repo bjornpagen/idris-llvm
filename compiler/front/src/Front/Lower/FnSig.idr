@@ -20,7 +20,6 @@ import Core.TT.Var
 import Core.TT.Primitive
 import Core.TT.Term
 import Core.TT.Subst
-import Core.TT.Term.Subst
 import Data.DPair
 import Data.List
 import Data.Maybe
