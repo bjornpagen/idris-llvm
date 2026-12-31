@@ -83,10 +83,6 @@ isLinear Rig1 = True
 isLinear _ = False
 
 export
-branchZero : Lazy b -> Lazy b -> ZeroOneOmega -> b
-branchZero yes no rig = if isErased rig then yes else no
-
-export
 branchVal : Lazy b -> Lazy b -> ZeroOneOmega -> b
 branchVal yes _ RigW = yes
 branchVal _ no _ = no

@@ -306,10 +306,6 @@ export
 data FileBinding : (0 ctx : Context) -> Type where
   HeldHere : LoadedDef -> FileBinding ctx
 
-export
-fileEntry : FileBinding ctx -> LoadedDef
-fileEntry (HeldHere entry) = entry
-
 lookupUnimportedBinding : Name -> Context -> Core (Maybe (Either GlobalDef LoadedDef))
 lookupUnimportedBinding n ctxt
     = case NameMap.lookup n ctxt.unimportedOverrides of
@@ -1440,15 +1436,6 @@ export
 recordReachedVerdict : {auto c : Ref Ctxt Defs} -> Name -> Terminating -> Core ()
 recordReachedVerdict n tot
     = update Ctxt { gamma->reachedVerdicts $= NameMap.insert n tot }
-
-export
-updateDef : {auto c : Ref Ctxt Defs} ->
-            Name -> (Def -> Maybe Def) -> Core ()
-updateDef n fdef
-    = do defs <- get Ctxt
-         Just (binding, inMain) <- lookupBindingOf (gamma defs) n | Nothing => pure ()
-         whenJust (fdef (definition (either id snd binding))) $ \def' =>
-           writeUpdatedBinding n (mapBinding { definition := def' } binding) inMain
 
 -- The definition `n` names, which there must be.
 export

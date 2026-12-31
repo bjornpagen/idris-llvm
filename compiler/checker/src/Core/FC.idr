@@ -97,14 +97,6 @@ virtualiseFC fc = fc
 ------------------------------------------------------------------------
 -- Smart constructors
 
--- A value parsed from no input is nowhere.
-export
-boundToFC : OriginDesc -> WithBounds t -> FC
-boundToFC mbModIdent b
-    = case b.bounds of
-           Just bs => MkFC mbModIdent (startBounds bs) (endBounds bs)
-           Nothing => EmptyFC
-
 export
 boundToFC' : OriginDesc -> Bounds -> FC
 boundToFC' mbModIdent b = MkFC mbModIdent (startBounds b) (endBounds b)

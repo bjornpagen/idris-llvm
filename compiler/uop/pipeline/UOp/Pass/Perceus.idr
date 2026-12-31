@@ -786,9 +786,15 @@ uniqRefuse place fnName v reason = MkDiag
 standsAt : FnGraph -> Loc
 standsAt fg = fromMaybe (MkLoc (displayFnName fg.fnName) 1 1) (functionPlace fg)
 
--- A shared field spoils the whole owner it is asked of.
-inField : Nat -> UnsupportedDiag -> UnsupportedDiag
-inField i = { refusal.what $= (++ (" field " ++ show i)) }
+-- What a refusal says. The check asks for far more owners than it refuses,
+-- and naming a call can mean a search, so the text is made once one is raised.
+data Refused : Type where
+  AtValue : (at : Loc) -> (caller : String) -> UOpId -> (reason : String) -> Refused
+  AtCall  : (caller : FnGraph) -> (place : Maybe Loc) -> UOpId -> (reason : String) -> (callee : FnId) -> Refused
+  -- A shared field spoils the whole owner it is asked of.
+  InField : Nat -> Refused -> Refused
+  -- The control flow is not one the check can follow.
+  Unresolved : (at : Loc) -> (what : String) -> Refused
 
 uniqTrackedNonSumTy : Ty -> Bool
 uniqTrackedNonSumTy TStr = True; uniqTrackedNonSumTy TBig = True; uniqTrackedNonSumTy TBuffer = True
@@ -975,12 +981,12 @@ both = bothAt (S maxGrantDepth)
 -- blame when that is not enough; a call that a pass made blames no one.
 record Supply where
   constructor From
-  blame : Maybe UnsupportedDiag
+  blame : Maybe Refused
   grant : Maybe Grant
 
 record Claims where
   constructor Links
-  needed : SM.SortedMap Need UnsupportedDiag
+  needed : SM.SortedMap Need Refused
   proved : SM.SortedMap Port (List Supply)
 
 noClaims : Claims
@@ -1042,8 +1048,6 @@ record UniqEnv (0 ds : Declarations) where
   body       : CheckedBody PhPostMemory ds
   params     : FnId -> List BlockArg
   isExported : FnId -> Bool
-  callName   : FnId -> String
-  asker      : FnId -> Maybe UnsupportedDiag
   place      : Loc
   fuel       : Nat
 
@@ -1063,41 +1067,35 @@ ownsField env u = case bodyDef env.body u of
   Nothing => True
   Just d => cellField env.layouts (defTy d) && not (maybe False uniqAtom (bodyNode env.body u))
 
-requireOwner : Path -> UniqEnv ds -> UOpId -> UnsupportedDiag -> UniqState ->
-               Either UnsupportedDiag UniqState
+requireOwner : Path -> UniqEnv ds -> UOpId -> Refused -> UniqState ->
+               Either Refused UniqState
 requireOwner path env u why st = case uniqAvailable env st u of
   Nothing => Left why
   Just grant => do
-    Right deps <- pure (resolvePathAt (S maxGrantDepth) grant path) | Left i => Left (inField i why)
+    Right deps <- pure (resolvePathAt (S maxGrantDepth) grant path) | Left i => Left (InField i why)
     Right ({ claims->needed $= \m => foldl (\a, f => SM.insert f why a) m deps } st)
 
 uniqConsumeTracked : UniqEnv ds -> List UOpId -> UniqState -> UniqState
 uniqConsumeTracked env us st =
   foldl (\acc, u => if uniqTrackedVal env.body u then uniqRevoke env.fuel u acc else acc) st us
 
-callRefusal : String -> Loc -> UOpId -> String -> String -> UnsupportedDiag
-callRefusal caller place u reason callee = uniqRefuse place caller u (reason ++ " in call to " ++ callee)
-
 notOwned : String
 notOwned = "argument is not exclusively owned, a copy may survive"
 
 uniqCheckCall : UniqEnv ds -> UOpId -> FnId -> Maybe Loc -> List UOpId -> UniqState ->
-                Either UnsupportedDiag UniqState
+                Either Refused UniqState
 uniqCheckCall env callId callee place args envΓ =
   let modes = env.params callee
       shared = sharedOperands env.fuel envΓ.parentOf (filter (uniqTrackedVal env.body) args) in
   go shared modes args envΓ
   where
-    -- No one wrote this call, so the source call inside it that asked is named.
-    refuse : UOpId -> String -> UnsupportedDiag
-    refuse u reason =
-      let here = callRefusal env.fnName (fromMaybe env.place place) u reason (env.callName callee) in
-      if isJust place then here else fromMaybe here (env.asker callee)
+    refuse : UOpId -> String -> Refused
+    refuse u reason = AtCall (checkedGraph env.body) place u reason callee
 
     supply : UOpId -> Maybe Grant -> List Supply
     supply u owner = [From (place $> refuse u notOwned) owner]
 
-    go : (UOpId -> Bool) -> List BlockArg -> List UOpId -> UniqState -> Either UnsupportedDiag UniqState
+    go : (UOpId -> Bool) -> List BlockArg -> List UOpId -> UniqState -> Either Refused UniqState
     go shared (MkBlockArg a _ Unique :: ms) (u :: us) s = do
       _ <- when (shared u) $ Left (refuse callId "aliased operands passed to Unique parameter")
       let exported = env.isExported callee
@@ -1116,7 +1114,7 @@ uniqCheckCall env callId callee place args envΓ =
     go _ [] [] s = Right s
     go _ _ _ _ = Left (refuse callId "ownership arity changed")
 
-uniqStep : UniqEnv ds -> UOpNode -> UniqState -> Either UnsupportedDiag UniqState
+uniqStep : UniqEnv ds -> UOpNode -> UniqState -> Either Refused UniqState
 uniqStep env nd envΓ =
   let buildFields : (UOpId -> Bool) -> Nat -> List UOpId -> List (Nat, Maybe Grant)
       buildFields _ _ [] = []
@@ -1190,7 +1188,7 @@ uniqStep env nd envΓ =
     InstReset mode => case nd.src of
       x :: _ => do
         paid <- if SS.contains x envΓ.fromUnique
-                  then requireOwner (Shallow []) env x (uniqRefuse env.place env.fnName x "Unique value was shared before reset") envΓ
+                  then requireOwner (Shallow []) env x (AtValue env.place env.fnName x "Unique value was shared before reset") envΓ
                   else Right envΓ
         -- ReleaseFields gives back the sole cell or a null token.
         -- The latter allocates on reuse. Fields still need their own credits.
@@ -1217,7 +1215,7 @@ flushPending env st =
 -- released. The retained paths must form a cut: retaining both an ancestor
 -- and its child leaves two live routes to the child. Until the release,
 -- no observer may use any of the provisional credits.
-uniqWalk : UniqEnv ds -> UniqState -> List UOpId -> Either UnsupportedDiag UniqState
+uniqWalk : UniqEnv ds -> UniqState -> List UOpId -> Either Refused UniqState
 uniqWalk env st0 = walk st0.pending ({ pending := SS.empty } st0)
   where
     independent : UOpId -> Bool
@@ -1257,7 +1255,7 @@ uniqWalk env st0 = walk st0.pending ({ pending := SS.empty } st0)
           Nothing => s
           Just p => { parentOf $= SM.delete u, childrenOf $= SM.updateExisting (filter (/= u)) p } s
 
-    walk : SS.SortedSet UOpId -> UniqState -> List UOpId -> Either UnsupportedDiag UniqState
+    walk : SS.SortedSet UOpId -> UniqState -> List UOpId -> Either Refused UniqState
     walk pending st [] = Right ({ pending := pending } st)
     walk pending st (u :: rest) = do
       Just n <- pure (bodyNode env.body u) | Nothing => walk pending st rest
@@ -1310,10 +1308,9 @@ meetExits x y = CheckedExits (mergeClaims x.requires y.requires) (both x.result 
 exitWith : Claims -> Maybe Grant -> Exits
 exitWith c result = CheckedExits c result SM.empty
 
-uniqCheckRgn : Nat -> UniqEnv ds -> RegionId -> UniqState -> Either UnsupportedDiag Exits
-uniqCheckRgn Z env rid _ = Left (MkDiag (MkRefusal RefUniqueness
-  (displayFnName env.fnName ++ " region " ++ show rid ++ " revisited during uniqueness check")
-  "use a tail call for recursive control flow") env.place)
+uniqCheckRgn : Nat -> UniqEnv ds -> RegionId -> UniqState -> Either Refused Exits
+uniqCheckRgn Z env rid _ =
+  Left (Unresolved env.place (displayFnName env.fnName ++ " region " ++ show rid ++ " revisited during uniqueness check"))
 uniqCheckRgn (S k) env rid envΓ0 = case bodyRegion env.body rid of
   Nothing => Right (exitWith envΓ0.claims Nothing)
   Just r => do
@@ -1348,11 +1345,11 @@ uniqCheckRgn (S k) env rid envΓ0 = case bodyRegion env.body rid of
                 tracked = filter (uniqTrackedVal env.body) term.src
                 shared = sharedOperands env.fuel s0.parentOf tracked
             _ <- when (any (\(a, u) => a.argMode == Unique && shared u) pairs) $
-              Left (uniqRefuse env.place env.fnName term.nodeId "aliased operands jumped to Unique join parameter")
-            let checkUnique : UniqState -> (BlockArg, UOpId) -> Either UnsupportedDiag UniqState
+              Left (AtValue env.place env.fnName term.nodeId "aliased operands jumped to Unique join parameter")
+            let checkUnique : UniqState -> (BlockArg, UOpId) -> Either Refused UniqState
                 checkUnique s (a, u) =
                   if a.argMode == Unique && uniqTrackedTy a.argTy
-                    then requireOwner (Shallow []) env u (uniqRefuse env.place env.fnName u "non-exclusive argument jumped to Unique join parameter") s
+                    then requireOwner (Shallow []) env u (AtValue env.place env.fnName u "non-exclusive argument jumped to Unique join parameter") s
                     else Right s
             paid <- foldlM checkUnique s0 pairs
             let sRevoked = foldl (\s, (a, u) => case a.argMode of
@@ -1381,7 +1378,7 @@ uniqCheckRgn (S k) env rid envΓ0 = case bodyRegion env.body rid of
   where
     -- A loop's back edge returns to its own label. What one round gives up,
     -- the next starts without, so the header keeps what every round keeps.
-    around : Nat -> RegionId -> UniqState -> Either UnsupportedDiag Exits
+    around : Nat -> RegionId -> UniqState -> Either Refused Exits
     around rounds label entry = do
       child <- uniqCheckRgn k env label entry
       let Just back = SM.lookup label child.incoming | Nothing => Right child
@@ -1392,17 +1389,16 @@ uniqCheckRgn (S k) env rid envΓ0 = case bodyRegion env.body rid of
         S more => around more label ({ excl := held } entry)
         Z      => { incoming $= SM.delete label } <$> uniqCheckRgn k env label ({ excl := SM.empty } entry)
 
-uniqCheckFn : LayoutTable -> (FnId -> Bool) -> (FnId -> Maybe UnsupportedDiag) -> (lp : LinkedProof PhPostMemory imports m) ->
-              CheckedBody PhPostMemory (linkedDeclarations lp) -> Either UnsupportedDiag Claims
-uniqCheckFn layouts exported asker lp cb = do
+uniqCheckFn : LayoutTable -> (FnId -> Bool) -> (lp : LinkedProof PhPostMemory imports m) ->
+              CheckedBody PhPostMemory (linkedDeclarations lp) -> Either Refused Claims
+uniqCheckFn layouts exported lp cb = do
   let fg = checkedGraph cb
   _ <- traverse_ (\r => traverse_ (\a =>
     if a.argMode == Unique && uniqTrackedNonSumTy a.argTy
-      then Left (uniqRefuse (standsAt fg) fg.fnName a.argId "Unique parameter must be a sum type, not a tracked non-sum value")
+      then Left (AtValue (standsAt fg) fg.fnName a.argId "Unique parameter must be a sum type, not a tracked non-sum value")
       else Right ()) r.args) fg.regions
-  let name = \fn => maybe (show fn) (ownershipSubject . (.fnName) . checkedGraph) (linkedBody lp fn)
-      params = \fn => fromMaybe [] (linkedBody lp fn >>= (.rootArgs) . checkedGraph)
-      env = MkUniqEnv fg.fnName layouts cb params exported name asker (standsAt fg) (S (bodyNodeCount cb + bodyRegionCount cb))
+  let params = \fn => fromMaybe [] (linkedBody lp fn >>= (.rootArgs) . checkedGraph)
+      env = MkUniqEnv fg.fnName layouts cb params exported (standsAt fg) (S (bodyNodeCount cb + bodyRegionCount cb))
       seed : UniqState -> BlockArg -> UniqState
       seed st (MkBlockArg u (TSum _) Owned) = { excl $= SM.insert u (promised (fg.fnId, Just u)) } st
       seed st (MkBlockArg u (TSum _) Unique) =
@@ -1414,8 +1410,7 @@ uniqCheckFn layouts exported asker lp cb = do
   nested <- traverse (\r => uniqCheckRgn (S (length fg.regions)) env r.rgnId emptyUniqState)
                      (filter (isIsolatedKind . (.kind)) fg.regions)
   _ <- when (any (isJust . SM.leftMost . (.incoming)) (root :: nested)) $
-    Left (MkDiag (MkRefusal RefUniqueness (displayFnName fg.fnName ++ " has an unresolved ownership transfer")
-                                          "use a tail call for recursive control flow") (standsAt fg))
+    Left (Unresolved (standsAt fg) (displayFnName fg.fnName ++ " has an unresolved ownership transfer"))
   let claims = foldl (\acc, x => mergeClaims acc x.requires) root.requires nested
   Right ({ proved $= SM.insert (fg.fnId, Nothing) [From Nothing root.result] } claims)
 
@@ -1423,17 +1418,17 @@ uniqCheckFn layouts exported asker lp cb = do
 -- branch. Check the union of those obligations once per demanded (port, path).
 -- A private `Unique` formal with zero reachable call sites is dead code whose
 -- declared contract is vacuously satisfied; uncalled `Owned` formals still fail.
-checkClaims : SS.SortedSet Port -> Claims -> Either UnsupportedDiag ()
+checkClaims : SS.SortedSet Port -> Claims -> Either Refused ()
 checkClaims uniquePorts c = visit (256 * (length (SM.keys c.proved) + length (SM.keys c.needed) + 1)) SS.empty c.needed
   where
-    pay : Path -> UnsupportedDiag -> Supply -> Either UnsupportedDiag (List (Need, UnsupportedDiag))
+    pay : Path -> Refused -> Supply -> Either Refused (List (Need, Refused))
     pay path asked (From blame owner) = do
       let why = fromMaybe asked blame
       Just grant <- pure owner | Nothing => Left why
-      Right deps <- pure (resolvePathAt (S maxGrantDepth) grant path) | Left i => Left (inField i why)
+      Right deps <- pure (resolvePathAt (S maxGrantDepth) grant path) | Left i => Left (InField i why)
       Right (map (, why) (Prelude.toList deps))
 
-    visit : Nat -> Premises -> SM.SortedMap Need UnsupportedDiag -> Either UnsupportedDiag ()
+    visit : Nat -> Premises -> SM.SortedMap Need Refused -> Either Refused ()
     visit Z _ pending = maybe (Right ()) (Left . snd) (SM.leftMost pending)
     visit (S k) seen pending = case SM.pop pending of
       Nothing => Right ()
@@ -1446,6 +1441,9 @@ checkClaims uniquePorts c = visit (256 * (length (SM.keys c.proved) + length (SM
           deps <- concat <$> traverse (pay path why) (reverse supplies)
           let visited = SS.insert key seen
           visit k visited (foldl (\m, (f, asked) => if SS.contains f visited then m else SM.insert f asked m) more deps)
+
+callRefusal : Loc -> FnGraph -> UOpId -> String -> String -> UnsupportedDiag
+callRefusal at caller u reason callee = uniqRefuse at caller.fnName u (reason ++ " in call to " ++ callee)
 
 -- The first source call that promises a sole owner, in `fns` or in what only
 -- passes reach from them: a force runs a suspension, which makes the call.
@@ -1470,7 +1468,19 @@ promisedWithin lp (S k) seen (fn :: rest) =
         _ => Nothing
       target <- map checkedGraph (linkedBody lp callee)
       (_, u) <- find ((== Unique) . (.argMode) . fst) (zip (fromMaybe [] target.rootArgs) nd.src)
-      Just (map (\at => callRefusal fg.fnName at u notOwned (ownershipSubject target.fnName)) place)
+      Just (map (\at => callRefusal at fg u notOwned (ownershipSubject target.fnName)) place)
+
+tell : LinkedProof PhPostMemory imports m -> (calls : Nat) -> Refused -> UnsupportedDiag
+tell lp calls why = case why of
+  AtValue at caller u reason => uniqRefuse at caller u reason
+  InField i whole => { refusal.what $= (++ (" field " ++ show i)) } (tell lp calls whole)
+  Unresolved at what => MkDiag (MkRefusal RefUniqueness what "use a tail call for recursive control flow") at
+  AtCall fg place u reason callee =>
+    let name = maybe (show callee) (ownershipSubject . (.fnName) . checkedGraph) (linkedBody lp callee) in
+    case place of
+      Just at => callRefusal at fg u reason name
+      -- No one wrote this call, so the source call inside it that asked is named.
+      Nothing => fromMaybe (callRefusal (standsAt fg) fg u reason name) (promisedWithin lp calls SS.empty [callee])
 
 ||| Verify exclusive ownership for every `Unique` parameter, call site, and reset
 ||| using a forward, branch-scoped analysis over the module's regions.
@@ -1490,5 +1500,6 @@ checkUniquenessPromises layouts m lp =
                  _ => s) acc (fromMaybe [] fg.rootArgs)) SS.empty m.fns
         bodies = linkedBodies lp
         calls = foldl (\n, fg => n + length fg.nodes) 1 m.fns
-    in do all <- traverse (uniqCheckFn layouts isExp (promisedWithin lp calls SS.empty . pure) lp) bodies
-          checkClaims uniquePorts (foldl mergeClaims noClaims all)
+    in mapFst (tell lp calls) (do
+         all <- traverse (uniqCheckFn layouts isExp lp) bodies
+         checkClaims uniquePorts (foldl mergeClaims noClaims all))

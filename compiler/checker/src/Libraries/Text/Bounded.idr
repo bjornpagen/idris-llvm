@@ -116,9 +116,3 @@ Traversable WithBounds where
   traverse f (Irrelevant v) = Irrelevant <$> f v
   traverse f (Relevant v bd) = (\ v => Relevant v bd) <$> f v
 
-||| The value of the second, at the bounds both together cover.
-export
-mergeBounds : WithBounds ty -> WithBounds ty' -> WithBounds ty'
-mergeBounds (Irrelevant _) b2 = b2
-mergeBounds (Relevant _ bd) (Irrelevant v) = Relevant v bd
-mergeBounds (Relevant _ bd1) (Relevant v bd2) = Relevant v (union bd1 bd2)
