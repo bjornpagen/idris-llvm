@@ -111,13 +111,6 @@ undotted : NF vars -> NF vars
 undotted (NErased _ (Dotted tm)) = undotted tm
 undotted tm = tm
 
-isHoleMetaEntry : MetaEntry -> Bool
-isHoleMetaEntry e = isUnsolvedMeta e && case e.kind of
-  MetaInfer    => True
-  MetaImplicit => True
-  MetaGoal     => True
-  _            => False
-
 -- The solution a use of an unknown runs: an erased use runs none.
 runs : RigCount -> MetaEntry -> Maybe ClosedTerm
 runs rig entry = if isErased rig then Nothing else metaSolutionTerm entry
@@ -231,7 +224,7 @@ mutual
     Just entry <- lookupMeta i
       | Nothing => scanArgs (setOpUse TakesNone op) envΓ var args
     let mty = entry.type
-    if isHoleMetaEntry entry
+    if isUnsolvedMeta entry
        then case op of
          ProbeHoles => case mty of
            Bind _ _ (Pi {}) _ => fst <$> scanHoleType ProbeHoles envΓ var mty args
@@ -448,15 +441,17 @@ delayResult : {vars : Scope} -> {auto c : Ref Ctxt Defs} ->
 delayResult CountUses _ _ _ _ = pure ()
 delayResult InferType fc r envΓ gty = gnf envΓ . TDelayed fc r <$> getTerm gty
 
-forceMetaResult : {vars : Scope} ->
-                  (m : CheckMode out obs) -> (need : Reading result) ->
-                  FC -> LazyReason -> RigCount -> out vars -> Usage vars ->
-                  Core (out vars, result vars, Usage vars, obs)
-forceMetaResult OpenElab need fc r rig valOut u =
-  if isErased rig
-     then pure (TForce fc r valOut, observed need (gErased fc), u, ())
-     else throw (GenericMsg fc "Not a delayed type")
-forceMetaResult (FinalAdmit _) _ fc _ _ _ _ = throw (GenericMsg fc "Not a delayed type")
+-- A force of what no delayed type is known for.
+forceStuck : {vars : Scope} -> {auto c : Ref Ctxt Defs} ->
+             (m : CheckMode out obs) -> (need : Reading result) ->
+             FC -> LazyReason -> RigCount -> Env Term vars -> NF vars -> out vars -> Usage vars ->
+             Core (out vars, result vars, Usage vars, obs)
+forceStuck OpenElab need fc r Rig0 _ (NApp _ (NMeta {}) _) valOut u =
+  pure (TForce fc r valOut, observed need (gErased fc), u, ())
+forceStuck (FinalAdmit _) _ fc _ _ envΓ ty@(NApp {}) _ _ = do
+  defs <- get Ctxt
+  throw (NotFunctionType fc envΓ !(quoteCleared defs envΓ ty))
+forceStuck _ _ fc _ _ _ _ _ _ = throw (GenericMsg fc "Not a delayed type")
 
 mutual
   checkSpineArg : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
@@ -603,7 +598,7 @@ mutual
     case runs rig entry of
       Just fn => synthCore OpenElab need rig envΓ (expandMeta fc fn args)
       Nothing =>
-        if isHoleMetaEntry entry || isErased rig
+        if isUnsolvedMeta entry || isErased rig
            then do args' <- traverse (erasedArg envΓ) args
                    ignore $ applyPiArgs fc defs envΓ !(nfClosed defs envΓ entry.type) args'
                    pure (Meta fc n idx args', observed need (GlueClosed envΓ args' entry.type), [], ())
@@ -619,7 +614,7 @@ mutual
         (uses, extra) <- checkCore (FinalAdmit (IntMap.insert idx () visiting)) Z rig envΓ (expandMeta fc fn args) res
         pure ((), observed need res, uses, obs ++ extra)
       Nothing => do
-        let argRig = if isHoleMetaEntry entry then erased else rig
+        let argRig = if isUnsolvedMeta entry then erased else rig
         (_, res, uses, obs) <- elimSpine m need argRig envΓ fc (GlueClosed envΓ [] entry.type) (map (fc,) args)
         pure ((), res, uses, obs)
   synthCore m need rig envΓ (Bind fc x b sc) = do
@@ -669,8 +664,7 @@ mutual
            then pure (outForce m fc r valOut,
                       observed need (glueBack envΓ narg), u, obs)
            else throw (GenericMsg fc "Incompatible lazy reason in force")
-      NApp _ (NMeta {}) _ => forceMetaResult m need fc r rig valOut u
-      _ => throw (GenericMsg fc "Not a delayed type")
+      ty => forceStuck m need fc r rig envΓ ty valOut u
   synthCore m need _ envΓ tm@(PrimVal fc c) = pure (outTerm m tm, observed need (gnf envΓ (primValType fc c)), [], noObs m)
   synthCore m need _ _ tm@(TType fc _) = pure (outTerm m tm, observed need (gType fc (MN (known Ktop) 0)), [], noObs m)
   synthCore OpenElab need _ _ tm@(Erased fc _) = pure (tm, observed need (gErased fc), [], ())
@@ -744,7 +738,7 @@ mutual
           scNF <- applyScope defs psc (freshLvlClosure x lfc envΓ (MkLvl (lengthInt envΓ)))
           scTm <- liftNbE (quoteClearedAtNbE {bound = [x]} defs envΓ 1 (partsShareLets scNF))
           pure (pq, dObs, bEnv, gnf bEnv scTm)
-        other => throw (CantConvert lfc (gamma defs) envΓ (Bind fc x (Lam lfc q info dom) sc) !(quoteCleared defs envΓ other))
+        other => throw (NotFunctionType lfc envΓ !(quoteCleared defs envΓ other))
     (scUses, scObs) <- checkCore m innerAmb bodyRig bodyEnv sc bodyExp
     let (usedIn, usedOut) = closeScope scUses
     unless (affine && isErased usedIn) $ ignore $ checkUseMode m fc x pq bodyRig usedIn Var.first bodyEnv scUses [] sc affine
@@ -855,7 +849,7 @@ mutual
     (Meta _ _ i args, []) => do
       Just entry <- lookupMeta i | Nothing => pure Nothing
       let Nothing = runs rig entry | Just _ => pure Nothing
-      writtenCodomain (if isHoleMetaEntry entry then erased else rig) envΓ Subst.empty entry.type args
+      writtenCodomain (if isUnsolvedMeta entry then erased else rig) envΓ Subst.empty entry.type args
     (Bind fc x b@(Pi _ q _ dom) sc, []) => do
       let ty = TType fc (MN (known Ktop) 0)
       True <- hasWrittenType (rig |*| q) envΓ dom ty | False => pure Nothing
@@ -933,18 +927,19 @@ linearCheck fc rig envΓ tm = do
 
 ||| Bidirectional QTT acceptance check of a closed candidate solution against
 ||| its declared type and multiplicity. Read-only: mutates neither Ctxt nor UST.
-||| A spine whose head has an open metavariable for its type says neither what
-||| its arguments are nor how often it uses them, so the solution is then
-||| neither admitted nor refused: all of it is to be checked again.
+||| A type an open metavariable holds up says neither what its values are given
+||| nor how often they use it, so a solution that is applied, abstracted or
+||| forced at one is neither admitted nor refused: all of it is to be checked
+||| again.
 export
 checkSolutionQTT : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
                    FC -> RigCount -> (ambient : Nat) ->
                    (rhs : ClosedTerm) -> (expectedTy : ClosedTerm) ->
                    Core (List TypeObligation)
 checkSolutionQTT fc rig ambient rhs expectedTy
-    = catch (snd <$> checkCore (FinalAdmit IntMap.empty) ambient rig Env.empty rhs (gnf Env.empty expectedTy)) $ \err =>
-        case err of
-             NotFunctionType hfc _ ty => case getFn ty of
-                  Meta {} => pure [UnknownHead hfc]
-                  _ => throw err
-             _ => throw err
+    = catch (snd <$> checkCore (FinalAdmit IntMap.empty) ambient rig Env.empty rhs (gnf Env.empty expectedTy)) $ \err => do
+        let NotFunctionType hfc envΓ ty = err | _ => throw err
+        defs <- get Ctxt
+        stuck@(NApp {}) <- nf defs envΓ ty | _ => throw err
+        True <- hasOpenMeta defs stuck | False => throw err
+        pure [UnknownHead hfc]

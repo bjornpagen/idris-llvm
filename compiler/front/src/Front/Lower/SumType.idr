@@ -990,11 +990,11 @@ mutual
       field p False dom rest = case !(normaliseHead dom) of
         TType _ _ => if isNonErasedBound bindMap p
           then map (TUnit ::) <$> force rest
-          else failE (refuse RefDependentField fc ("constructor " ++ show ctorName ++ " stores a non-erased Type field")
+          else failE (refuse RefDependentField (pickCallFc !(get LSt) fc (getLoc dom)) ("constructor " ++ show ctorName ++ " stores a non-erased Type field")
                       "mark type fields as quantity 0 or hoist them to data type parameters")
         ndom => case !(representationAt fc ndom) of
           Left (ErrDiag (MkDiag (MkRefusal RefPolymorphism what _) _)) =>
-            failE (refuse RefDependentField fc ("dependent field in constructor " ++ show ctorName ++ ": " ++ what)
+            failE (refuse RefDependentField (pickCallFc !(get LSt) fc (getLoc dom)) ("dependent field in constructor " ++ show ctorName ++ ": " ++ what)
                      "make the field type depend only on uniform data type parameters")
           Left e    => failE e
           Right rep => map (physical rep ::) <$> force rest

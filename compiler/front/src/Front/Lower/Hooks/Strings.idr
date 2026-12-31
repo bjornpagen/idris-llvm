@@ -401,24 +401,19 @@ rank1AxisBound rawS = do
   let True = (classifyDataCon !(toFullNames dn), classifyDataCon !(toFullNames ln)) == (Just DCSnoc, Just DCLin) | False => pure Nothing
   Just <$> closedNatBound nTm
 
-extractIndex1 : {auto c : Ref Ctxt Defs} -> Term vars -> Core (Maybe (Either (Term vars) (Term vars)))
-extractIndex1 tm = case unwindApp tm of
-  (Ref _ (DataCon _ _) dn, [i0, _, _]) =>
-    pure (toMaybe (isExactStdName ["Core", "Array"] "Idx1" !(toFullNames dn)) (Left i0))
-  (Ref _ Func fn, args) => do
-    full <- toFullNames fn
-    if isExactStdName ["Core", "Array"] "idx1" full
-      then pure (case reverse args of j :: _ => Just (Right j); [] => Nothing)
-      else case reverse args of
-        valTm :: qTm :: _ => do
-          pureQ <- case qTm of
-            Local {} => pure True
-            Ref _ Func qn => isExactStdName ["Index", "Core", "Array"] "Lin" <$> toFullNames qn
-            Ref _ (DataCon _ _) qn => (\f => isExactStdName ["Index", "Core", "Array"] "Lin" f || isExactStdName ["Core", "Array"] "Idx0" f) <$> toFullNames qn
-            _ => pure False
-          pure (toMaybe (pureQ && isExactStdName ["Index", "Core", "Array"] ":<" full) (Right valTm))
-        _ => pure Nothing
-  _ => pure Nothing
+extractIndex1 : {auto c : Ref Ctxt Defs} -> Term vars -> Core (Maybe (Term vars))
+extractIndex1 tm = do
+  let (Ref _ _ fn, args) = unwindApp tm | _ => pure Nothing
+      position :: rest = reverse args | _ => pure Nothing
+  full <- toFullNames fn
+  let False = isExactStdName ["Core", "Array"] "idx1" full | True => pure (Just position)
+      True = isExactStdName ["Index", "Core", "Array"] ":<" full | False => pure Nothing
+      outer :: _ = rest | _ => pure Nothing
+  one <- case outer of
+    Local {} => pure True
+    Ref _ (DataCon _ _) qn => isExactStdName ["Index", "Core", "Array"] "Lin" <$> toFullNames qn
+    _ => pure False
+  pure (toMaybe one position)
 
 arrayElement : Nat -> LowerM (Maybe Ty)
 arrayElement arrSid = bindL (lookupSumInfo arrSid) $ \info =>
@@ -435,7 +430,7 @@ ensureIdx1DFn loc arrSid jTy elTy =
         (tg, b1) <- emitTag loc arrP b0
         (stoA, b2) <- switchArmE b1 $ \ba => do
           (sl, ba1) <- emitField loc cSto 1 arrP ba
-          (off, ba2) <- if jTy == ti64 then Right (jP, ba1) else emitFinToI64 loc jP jTy ba1
+          (off, ba2) <- emitFinToI64 loc jP jTy ba1
           (v, ba3) <- emitArrayAccess loc sl off ReadSlot ba2
           Right (YieldValue v, ba3)
         (empA, b3) <- switchArmE b2 (\bb => Right (CrashAt CrashPremiseFalse loc, bb))
@@ -480,11 +475,9 @@ tryLowerNatDecEq : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> Dec
 tryLowerNatDecEq cb fc FastArrIdx1D _ [aTm, sTm, arrTm, idxTm] lenv expTy b0 = do
   let sCl = substStaticEnv lenv sTm; aCl = substStaticEnv lenv aTm
   traceIndex fc "axis" sCl
-  Just idxRes <- extractIndex1 idxTm | Nothing => ok Nothing
+  Just jTm <- extractIndex1 idxTm | Nothing => ok Nothing
   Just mAxisBound <- rank1AxisBound sCl | Nothing => ok Nothing
-  let (jTm, jTy) = case idxRes of
-        Left i0Tm   => (i0Tm, ti64)
-        Right finTm => (finTm, maybe TBig finTyForBound mAxisBound)
+  let jTy = maybe TBig finTyForBound mAxisBound
   bindL (lowerTypeTerm fc aCl) $ \elTy => if elTy /= expTy then ok Nothing
     else bindL (ensureNamedSum fc ["Array", "Core"] "Array" [sCl, aCl]) $ \arrSid =>
          bindM (arrayElement arrSid) $ \elTy' => if elTy' /= elTy then ok Nothing

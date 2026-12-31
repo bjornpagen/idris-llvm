@@ -445,8 +445,9 @@ findUniqueBindableNames fc arg env used t
                     -- do not warn about holes: `?a` is not actually
                     -- getting shadowed as it will not become a
                     -- toplevel declaration
-                    ns <- filterM (\n => isNothing <$> coreLift (lookupGoal defs.metas n))
-                                  (map (\(n, _, _) => n) ns)
+                    let ns = flip List.mapMaybe ns $ \(n, _, d) => case definition d of
+                               Hole => Nothing
+                               _ => Just n
                     pure $ MkPair n <$> fromList ns
             whenJust (fromList ns) $ recordWarning . ShadowingGlobalDefs fc
        pure assoc

@@ -51,9 +51,10 @@ rememberForget (Cons x xs) =
   trans (consReplace (forgetLen xs) x (remember (forget xs)))
         (cong (Cons x) (rememberForget xs))
 
-0 forgetRemember : (ys : List a) -> forget (remember ys) = ys
-forgetRemember [] = Refl
-forgetRemember (x :: xs) = cong (x ::) (forgetRemember xs)
+0 forgetRemember : (ys : List a) -> (0 len : length ys = n) ->
+                   forget (replace {p = Packet a} len (remember ys)) = ys
+forgetRemember [] Refl = Refl
+forgetRemember (x :: xs) Refl = cong (x ::) (forgetRemember xs Refl)
 
 public export
 record PacketRep (a : Type) (n : Nat) where
@@ -61,7 +62,8 @@ record PacketRep (a : Type) (n : Nat) where
   toRep    : Packet a n -> List a
   fromRep  : (xs : List a) -> Packet a (length xs)
   0 fromTo : (xs : Packet a n) -> length (toRep xs) = n
-  0 toFrom : (ys : List a) -> toRep (fromRep ys) = ys
+  0 toFrom : (ys : List a) -> (0 len : length ys = n) ->
+             toRep (replace {p = Packet a} len (fromRep ys)) = ys
 
 export
 packetRep : (0 a : Type) -> (0 n : Nat) -> PacketRep a n

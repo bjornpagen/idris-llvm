@@ -21,7 +21,8 @@ export CARGO_NET_OFFLINE=true
 project="$PWD" work=$(mktemp -d)
 export CARGO_TARGET_DIR="$work/cargo"
 cargo build --locked --offline
-cli="$CARGO_TARGET_DIR/debug/rust2idris" stock="$toolchain/idris2/bin/idris2"
+export PATH="$CARGO_TARGET_DIR/debug:$PATH"
+stock="$toolchain/idris2/bin/idris2"
 ```
 
 ## `RustImports.toml`
@@ -49,8 +50,8 @@ without generating; `verify` checks published artifacts and runtime profile.
 ```sh
 hosted=$(selected_run "$root/build/hosted" current)
 export IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_HOSTED="$hosted" IDRIS_LLVM_RUNTIME_DIR="$hosted/runtime"
-"$cli" generate --host both --manifest "$project/examples/wake/project/RustImports.toml" --out "$work/wake"
-"$cli" verify --out "$work/wake"
+rust2idris generate --host both --manifest "$project/examples/wake/project/RustImports.toml" --out "$work/wake"
+rust2idris verify --out "$work/wake"
 mkdir "$work/client" && cp "$project/examples/wake/Main.idr" "$work/client/" && cd "$work/client"
 sh "$work/wake/upstream/with-package.sh" "$stock" --cg chez --total -Werror -p rust-timers -o wake-host Main.idr
 sh "$work/wake/upstream/with-package.sh" build/exec/wake-host

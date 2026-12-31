@@ -62,12 +62,12 @@ data Outer : (free, ext : Scope) -> Type where
 public export
 data AskedOf = OfTheRun | OfEvaluation Evaluation
 
-||| A reference a run asked whether to run: a global name; a global name
+||| A reference a run asked whether to run: a global name; or a global name
 ||| applied to exactly one `Integer` constant, which is a closed natural's
 ||| literal wherever the name makes the naturals of integers, whatever the
-||| evaluation; or an unknown, by its index.
+||| evaluation.
 public export
-data Asked = AName Name | ALiteral Name Integer | AnUnknown Int
+data Asked = AName Name | ALiteral Name Integer
 
 ||| Which primitives an evaluation's table computes (`Run.primitiveTable`):
 ||| `believe_me` alone, those every backend computes alike, or every one.
@@ -76,12 +76,14 @@ data TableKind = CoercionsOnly | SharedOnly | EveryPrimitive
 
 ||| A question a run stopped at, to which its source, its definitions or its
 ||| evaluation said no: whether a reference runs (one absent, hidden, not
-||| run, not yet defined or an unsolved unknown); whether a `let`-bound
+||| run or not yet defined); whether an unknown's solution is put in, by the
+||| unknown's place in the store, which is no name's; whether a `let`-bound
 ||| local unfolds; whether an as pattern is removed; whether the table
 ||| computes the primitive applied to constants.
 public export
 data Wait : Type where
   OnRef        : Asked -> Wait
+  OnUnknown    : Int -> Wait
   OnLocalLet   : Wait
   OnAsPattern  : Wait
   OnPrimitives : TableKind -> Wait
@@ -200,13 +202,14 @@ mutual
   ||| Strictly DAG-acyclic memoization cell for `VGlue`:
   ||| - `Unforced`: 2-field first-order data (0 heap lambda-closure alloc;
   |||   never points back to its own `IORef`, so 0 mutable cycles).
-  ||| - `Forced`: cached single-step unfolded `NF`, stamped with `(key : Int)`
-  |||   (`evalKey`) and `(epoch : Int)` (`MetaStore.epoch`) so mode switches,
-  |||   solves, definitions and rollbacks never read stale WHNFs.
+  ||| - `Forced`: cached single-step unfolded `NF`, stamped with all its step
+  |||   depended on beside the cell itself: `(key : Int)` (`evalKey`), `(epoch
+  |||   : Int)` (`MetaStore.epoch`) and the namespaces it was read from
+  |||   (`current`, `nested`), which decide what private and export names unfold.
   public export
   data GlueCache : Scoped where
     Unforced : Evaluation -> Env Term vars -> GlueCache vars
-    Forced   : (key : Int) -> (epoch : Int) ->
+    Forced   : (key : Int) -> (epoch : Int) -> (current : Namespace) -> (nested : List Namespace) ->
                Evaluation -> Env Term vars -> NF vars -> GlueCache vars
 
   -- Values themselves. 'Closure' is an unevaluated thunk, which means
@@ -256,7 +259,7 @@ freshLvlClosure binder fc env lvl = MkNFClosure defaultOpts env (freshLvlNF bind
 public export
 origOfCache : GlueCache vars -> (Evaluation, Env Term vars)
 origOfCache (Unforced ev env) = (ev, env)
-origOfCache (Forced _ _ ev env _) = (ev, env)
+origOfCache (Forced _ _ _ _ ev env _) = (ev, env)
 
 namespace LocalEnv
   public export
@@ -341,7 +344,6 @@ termMetas : IntMap () -> Term vs -> IntMap ()
 termMetas = foldMetas (\_, i => IntMap.insert i ())
 
 askedSeed : Maybe (Name -> Maybe Int) -> NfSeeds -> Asked -> NfSeeds
-askedSeed _ acc (AnUnknown i) = { metaIds $= IntMap.insert i () } acc
 askedSeed Nothing acc _ = acc
 askedSeed (Just resolveDef) acc (AName n) =
   maybe acc (\i => { defIds $= IntMap.insert i () } acc) (resolveDef n)
@@ -393,6 +395,8 @@ mutual
     closListMetas mres (seen, { metaIds $= IntMap.insert i () } acc) args
   headMetas mres (seen, acc) (NRef (StuckOn (Waiting _ (OnRef a))) _) =
     (seen, askedSeed mres acc a)
+  headMetas _ (seen, acc) (NRef (StuckOn (Waiting _ (OnUnknown i))) _) =
+    (seen, { metaIds $= IntMap.insert i () } acc)
   headMetas _ st _ = st
 
   unfoldHeadMetas : Maybe (Name -> Maybe Int) -> (IntMap (), NfSeeds) -> UnfoldHead vs -> (IntMap (), NfSeeds)

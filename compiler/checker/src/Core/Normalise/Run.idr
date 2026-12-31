@@ -107,28 +107,27 @@ keepsApplied InlinesForTotalityEveryHole = True
 keepsApplied InlinesForTotalityRelevantHoles = True
 keepsApplied _ = False
 
-solvesEveryHole : Asked -> Bool
-solvesEveryHole (AnUnknown _) = True
-solvesEveryHole _ = False
-
-solvesRelevantHole : Asked -> RigCount -> Bool
-solvesRelevantHole (AnUnknown _) rigd = not (isErased rigd)
-solvesRelevantHole _ _ = False
-
 ||| Whether an evaluation runs a pattern-matching definition it unfolds:
-||| every one, or, running only some, one that always reduces, a hole's
-||| solution its hole solving admits, or one it inlines for the totality
-||| check.
+||| every one, or, running only some, one that always reduces or one it
+||| inlines for the totality check.
 public export
-runsDefinition : Running -> (alwaysReduces : Bool) -> Asked ->
-                 RigCount -> List DefFlag -> Bool
-runsDefinition RunsAllPrimitives _ _ _ _ = True
-runsDefinition RunsSharedPrimitives _ _ _ _ = True
-runsDefinition RunsSharingLets _ _ _ _ = True
-runsDefinition InlinesForTotalityEveryHole always a _ flags = always || solvesEveryHole a || elem TCInline flags
-runsDefinition InlinesForTotalityRelevantHoles always a rigd flags = always || solvesRelevantHole a rigd || elem TCInline flags
-runsDefinition ReducesOnlyEveryHole always a _ _ = always || solvesEveryHole a
-runsDefinition ReducesOnlyRelevantHoles always a rigd _ = always || solvesRelevantHole a rigd
+runsDefinition : Running -> (alwaysReduces : Bool) -> List DefFlag -> Bool
+runsDefinition RunsAllPrimitives _ _ = True
+runsDefinition RunsSharedPrimitives _ _ = True
+runsDefinition RunsSharingLets _ _ = True
+runsDefinition InlinesForTotalityEveryHole always flags = always || elem TCInline flags
+runsDefinition InlinesForTotalityRelevantHoles always flags = always || elem TCInline flags
+runsDefinition ReducesOnlyEveryHole always _ = always
+runsDefinition ReducesOnlyRelevantHoles always _ = always
+
+||| Whether an evaluation puts in an unknown's solution: every one, or, of
+||| the evaluations for relevant holes, one that always reduces or whose
+||| unknown is not erased.
+public export
+runsSolution : Running -> MetaEntry -> Bool
+runsSolution InlinesForTotalityRelevantHoles entry = entry.transparent || not (isErased entry.rig)
+runsSolution ReducesOnlyRelevantHoles entry = entry.transparent || not (isErased entry.rig)
+runsSolution _ _ = True
 
 ||| Whether the definitions of a namespace a definition is in are ones the
 ||| evaluation may unfold from the context's namespaces.
@@ -416,7 +415,7 @@ metaUnfolds : Defs -> Evaluation -> LookupScope -> MetaEntry -> Bool
 metaUnfolds defs opts scope entry = not (isUnsolvedMeta entry) &&
   case seenIn defs scope of
     ReturnsReducing => entry.transparent
-    ReturnsEvery => runsDefinition opts.running entry.transparent (AnUnknown 0) entry.rig []
+    ReturnsEvery => runsSolution opts.running entry
 
 ||| A closed natural of the Prelude's `Nat` held as its count, the natural
 ||| a function that makes the natural of an `Integer` makes of i, as a
@@ -766,7 +765,6 @@ public export
 askedName : Asked -> Name
 askedName (AName n) = n
 askedName (ALiteral n _) = n
-askedName (AnUnknown i) = Resolved i
 
 public export
 stuckTop : FC -> Name -> Blocker -> Stack free -> NF free
@@ -808,7 +806,7 @@ public export
 defDecision : Evaluation -> Asked -> GlobalDef -> Decided
 defDecision ev a res = case definition res of
   PMDef info args body =>
-    if runsDefinition ev.running (alwaysReduce info) a (multiplicity res) (flags res)
+    if runsDefinition ev.running (alwaysReduce info) (flags res)
        then Walks (flags res) args body
        else waits a
   Builtin op => Computes op
@@ -838,9 +836,9 @@ localBlocker _ lvl env = case getBinderTailAt (lvlToIx (lengthInt env) lvl) env 
 public export
 blockerOf : Env Term free -> NF free -> Blocker
 blockerOf _ (NApp _ (NRef (StuckOn (Waiting a w)) _) _) = Waiting a w
-blockerOf _ (NApp _ (NMeta _ i _) _) = Waiting OfTheRun (OnRef (AnUnknown i))
+blockerOf _ (NApp _ (NMeta _ i _) _) = Waiting OfTheRun (OnUnknown i)
 blockerOf _ (VGlue _ (UHTopVar n) sp _) = Waiting OfTheRun (OnRef (askedTop n sp))
-blockerOf _ (VGlue _ (UHSolved _ i _) _ _) = Waiting OfTheRun (OnRef (AnUnknown i))
+blockerOf _ (VGlue _ (UHSolved _ i _) _ _) = Waiting OfTheRun (OnUnknown i)
 blockerOf env (NApp _ (NLocal mrig lvl _) _) = localBlocker mrig lvl env
 blockerOf env (NForce _ _ v _) = blockerOf env v
 blockerOf _ (NAs {}) = Waiting OfTheRun OnAsPattern

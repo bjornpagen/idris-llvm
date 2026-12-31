@@ -44,9 +44,7 @@ record Question where
 -- reported as itself.
 referred : {auto c : Ref Ctxt Defs} -> GlobalDef -> Core (Maybe (List Name))
 referred def = case (definition def, refersToM def) of
-  (None, _) => do
-    goal <- coreLift (lookupGoal (metas !(get Ctxt)) def.fullname)
-    pure ([] <$ goal)
+  (None, _) => pure Nothing
   (_, Just refs) => pure (Just (map fst refs))
   (TCon _ _ _ _ _ cons _, _) => traverseOpt (\cs => concat <$> traverse named cs) cons
   (PMDef _ _ body, _) => Just . keys <$> treeRefs (UN Underscore) !(treeOf body)

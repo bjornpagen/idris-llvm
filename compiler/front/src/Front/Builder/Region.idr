@@ -139,6 +139,9 @@ record FnBuilder where
   current         : OpenRegion
   parents         : Parents
   origins         : List (UOpId, Origin)
+  -- Where a value of a type that holds others is made. A node says nothing of
+  -- its place, so equal nodes stay shared.
+  made            : List (Ty, Loc)
 
 -- What the next node to be emitted will be called.
 nextId : FnBuilder -> UOpId
@@ -174,7 +177,7 @@ initFnBuilder : FnInfo -> (List UOpId, FnBuilder)
 initFnBuilder info =
   let (rid, rgns) = allot emptyBound
       (root, next) = openRegion rid info.retTy info.paramTys emptyBound SortedMap.empty SortedMap.empty
-  in (map argId root.args, MkFnBuilder info next rgns [] [] root AtRoot [])
+  in (map argId root.args, MkFnBuilder info next rgns [] [] root AtRoot [] [])
 
 binding : FnBuilder -> UOpId -> Maybe LocalDef
 binding b uid = SortedMap.lookup uid b.current.bindings
@@ -364,8 +367,19 @@ finishSubRegion term = do
   (Arm, rid, b) <- close term | _ => Left (ErrBinding "expected switch arm")
   pure (rid, b)
 
-completeBody : RegionEnd -> Either RegionError (FnGraph, Sites)
-completeBody (exit, b) = do
+public export
+record BuiltBody where
+  constructor MkBuiltBody
+  bodyGraph : FnGraph
+  bodySites : Sites
+  bodyMade  : List (Ty, Loc)
+
+export bodyInfo : BuiltBody -> FnInfo
+bodyInfo b = let g = b.bodyGraph in MkFnInfo g.fnId g.fnName g.params g.retTy
+
+export
+finishRoot : RegionEnd -> Either RegionError BuiltBody
+finishRoot (exit, b) = do
   AtRoot <- pure b.parents | InSub {} => Left (ErrFinishWithOpenSub b.current.rgnId)
   nd <- terminal exit b
   let root = b.current
@@ -373,20 +387,7 @@ completeBody (exit, b) = do
       graph = MkFnGraph b.self.fnId b.self.mangledName root.result root.rgnId
                 (reverse (nd :: b.nodesRev)) (sealed :: reverse b.finishedRgnsRev)
       sites = foldl (\acc, (u, site) => (graph.fnId, u, site) :: acc) [] b.origins
-  Right (graph, sites)
-
-public export
-record BuiltBody where
-  constructor MkBuiltBody
-  bodyGraph : FnGraph
-  bodySites : Sites
-
-export bodyInfo : BuiltBody -> FnInfo
-bodyInfo b = let g = b.bodyGraph in MkFnInfo g.fnId g.fnName g.params g.retTy
-
-export
-finishRoot : RegionEnd -> Either RegionError BuiltBody
-finishRoot end = uncurry MkBuiltBody <$> completeBody end
+  Right (MkBuiltBody graph sites b.made)
 
 define : UOpNode -> OpenRegion -> FnBuilder -> (UOpId, FnBuilder)
 define nd scope b =
@@ -410,14 +411,18 @@ emitStmt ins ty srcs b =
   let nd = bindNode (nextId b) ty b.current.rgnId srcs ins
   in define nd ({ stepsRev $= (nd.nodeId ::), stepCount $= S } b.current) b
 
+-- A value of a type that can hold others, and the place it is made.
+emitHolder : Loc -> Binding (UOpId, FnBuilder)
+emitHolder loc ins ty srcs b = emitStmt ins ty srcs ({ made $= ((ty, loc) ::) } b)
+
 export
 finishBody : Loc -> RegionEnd -> Either FrontErr (UOpId, FnBuilder)
 finishBody loc end = do
   (body, rid, b) <- atSite loc (close end)
   case body of
     Arm => Left (badOperand loc "expected a binding body")
-    LambdaBody h caps => Right (emitStmt (InstLambda h.closId rid) (TClosure h.closId) caps b)
-    MemoBody ty caps => Right (emitStmt (InstMemoDelay False rid) (TMemo ty) caps b)
+    LambdaBody h caps => Right (emitHolder loc (InstLambda h.closId rid) (TClosure h.closId) caps b)
+    MemoBody ty caps => Right (emitHolder loc (InstMemoDelay False rid) (TMemo ty) caps b)
     ArrayBody extent => Right (emitStmt (InstArrayBuild 1 rid) (TIOArray (snd end).current.result) [extent] b)
 
 -- The initializer is evaluated once outside the array body. Repeating a
@@ -727,8 +732,8 @@ emitCon loc ci fields b = do
   when ci.isImpossible $ Left (badOperand loc ("impossible constructor " ++ show ci.ctorName))
   atSite loc (checkOperands b fields ci.fieldTys (show ci.ctorName))
   Right $ case fields of
-    [] => emitConst (CAtom ci.ctorSum ci.ctorId) b
-    _  => emitStmt (InstCon ci.ctorSum ci.ctorId FreshCell) (TSum ci.ctorSum) fields b
+    [] => emitConst (CAtom ci.ctorSum ci.ctorId) ({ made $= ((TSum ci.ctorSum, loc) ::) } b)
+    _  => emitHolder loc (InstCon ci.ctorSum ci.ctorId FreshCell) (TSum ci.ctorSum) fields b
 
 export
 emitCall : Loc -> FnInfo -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)

@@ -20,16 +20,18 @@ fromBoxedList (x :: xs) = BCons x (fromBoxedList xs)
 boxedLen BNil = Refl
 boxedLen (BCons _ xs) = cong S (boxedLen xs)
 
-0 boxedRT : (ys : List a) -> toBoxedList (fromBoxedList ys) = ys
-boxedRT [] = Refl
-boxedRT (x :: xs) = cong (x ::) (boxedRT xs)
+0 boxedRT : (ys : List a) -> (0 len : length ys = n) ->
+            toBoxedList (replace {p = Boxed a} len (fromBoxedList ys)) = ys
+boxedRT [] Refl = Refl
+boxedRT (x :: xs) Refl = cong (x ::) (boxedRT xs Refl)
 
 record BoxedRep (a : Type) (n : Nat) where
   constructor MkBoxedRep
   toRep    : Boxed a n -> List a
   fromRep  : (xs : List a) -> Boxed a (length xs)
   0 fromTo : (xs : Boxed a n) -> length (toRep xs) = n
-  0 toFrom : (ys : List a) -> toRep (fromRep ys) = ys
+  0 toFrom : (ys : List a) -> (0 len : length ys = n) ->
+             toRep (replace {p = Boxed a} len (fromRep ys)) = ys
 
 private
 repOne : (0 a : Type) -> (0 n : Nat) -> BoxedRep a n

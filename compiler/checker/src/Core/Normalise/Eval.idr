@@ -118,6 +118,9 @@ blockerRead defs ev scope b@(Waiting a w) _ = case w of
   OnRef r => do
     Withheld b' <- refDecision defs asked scope r | _ => pure Nothing
     pure (Just (rebase a b'))
+  OnUnknown i => do
+    entry <- readMetaNbE defs.metas i
+    pure (if maybe False (metaUnfolds defs asked scope) entry then Nothing else Just b)
   OnLocalLet => pure (if not (runsAll asked.running) then Just b else Nothing)
   OnAsPattern => pure (case asked.asPatterns of { KeepsAs => Just b; RemovesAs => Nothing })
   OnPrimitives k => pure (if sameTable (tableOf asked) k then Just b else Nothing)
@@ -434,7 +437,8 @@ applyScopeGlued scope defs (Sharing val sc) arg =
   applyScopeGlued scope defs sc (MkSharedClosure arg val)
 
 -- The cell's answer is one step of the call at its own evaluation, under the
--- scope asked, in the epoch no unknown has been solved or given up since. It
+-- scope asked, from the namespaces it was read in, in the epoch no unknown has
+-- been solved or given up since. It
 -- may have stopped on a definition not made yet, so it is read again as any
 -- value held is (`blockerRead`), and never handed out as it was kept.
 forceStep defs scope (VGlue loc hd sp cell) = do
@@ -445,12 +449,13 @@ forceStep defs scope (VGlue loc hd sp cell) = do
       run : NbE (Maybe (NF free))
       run = do
         Just v <- unfoldHead defs ev scope env loc hd sp | Nothing => pure Nothing
-        unlessFailed (writeIORef cell (Forced key epoch ev env v))
+        unlessFailed (writeIORef cell (Forced key epoch defs.currentNS defs.nestedNS ev env v))
         pure (Just v)
   case held of
-    Forced k e _ _ v => if k == key && e == epoch
-                           then Just <$> applyToStackGlued defs ev scope env v []
-                           else run
+    Forced k e current nested _ _ v =>
+      if k == key && e == epoch && current == defs.currentNS && nested == defs.nestedNS
+         then Just <$> applyToStackGlued defs ev scope env v []
+         else run
     Unforced _ _ => run
 forceStep _ _ _ = pure Nothing
 
@@ -534,7 +539,7 @@ holeView defs env cl v = case v of
           Solved rhs _ = entry.state
             | Unsolved => pure (if isElaborationHoleEntry entry || isOpenWrittenGoal entry
                                      then OpenHole else WithheldHole)
-      if runsDefinition ev.running entry.transparent (AnUnknown i) entry.rig []
+      if runsSolution ev.running entry
          then HoleSolution <$> (evalGluedAt defs ev ReturnsReducing env Leaf LocalEnv.empty rhs
                                             (foldr (\c, rest => (EmptyFC, c) :: rest) stk margs)
                                   >>= forceWHNF defs ReturnsReducing)

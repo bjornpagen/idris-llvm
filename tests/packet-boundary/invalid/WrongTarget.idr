@@ -20,16 +20,18 @@ fromBadList (x :: xs) = BCons x (fromBadList xs)
 badLen BNil = Refl
 badLen (BCons _ xs) = cong S (badLen xs)
 
-0 badRT : (ys : List a) -> toBadList (fromBadList ys) = ys
-badRT [] = Refl
-badRT (x :: xs) = cong (x ::) (badRT xs)
+0 badRT : (ys : List a) -> (0 len : length ys = n) ->
+          toBadList (replace {p = BadTag a} len (fromBadList ys)) = ys
+badRT [] Refl = Refl
+badRT (x :: xs) Refl = cong (x ::) (badRT xs Refl)
 
 record BadTagRep (a : Type) (n : Nat) where
   constructor MkBadTagRep
   toRep    : BadTag a n -> List a
   fromRep  : (xs : List a) -> BadTag a (length xs)
   0 fromTo : (xs : BadTag a n) -> length (toRep xs) = n
-  0 toFrom : (ys : List a) -> toRep (fromRep ys) = ys
+  0 toFrom : (ys : List a) -> (0 len : length ys = n) ->
+             toRep (replace {p = BadTag a} len (fromRep ys)) = ys
 
 public export
 badRep : (0 a : Type) -> (0 n : Nat) -> BadTagRep a n

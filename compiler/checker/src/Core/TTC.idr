@@ -694,7 +694,9 @@ readCounted get
 ||| and a universe's name as the reader resolves them, a binder's as it is.
 writeNode : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> (own : Nat) ->
             NodeOf Nat -> Core ()
-writeNode gam own (SLocal l idx) = do tag 0; writeIsLet l; putNatural (ixNat idx)
+writeNode gam own (SLocal l idx) = do
+  when (idx.unIx < 0) $ throw (InternalError "a saved term names a variable out of its scope")
+  tag 0; writeIsLet l; putNatural (ixNat idx)
 writeNode gam own (SRef nt n) = do tag 1; toBuf nt; writeFull gam n
 writeNode gam own (SBind x bnd sc) = do tag 3; toBuf x; writeSBinderOf (writeChild own) Nothing bnd; writeChild own sc
 writeNode gam own (SApp f a) = do tag 4; writeChild own f; writeChild own a
@@ -1096,6 +1098,7 @@ frozenDefinition gam mult n (PMDef pi args body)
                                   Nothing => tag 0
                                   Just cs' => do tag 1; writeCounted writeClausePos cs'
 frozenDefinition gam _ _ None = pure (pure (tag 0))
+frozenDefinition gam _ _ Hole = pure (pure (tag 6))
 frozenDefinition gam _ _ (ExternDef a) = pure (pure (do tag 2; toBuf a))
 frozenDefinition gam _ _ (ForeignDef a cs) = pure (pure (do tag 3; toBuf a; toBuf cs))
 -- The checker defines every primitive itself (`addPrimitives`), so no file holds one.
@@ -1133,6 +1136,7 @@ readDefinition r a
            3 => [| ForeignDef fromBuf fromBuf |]
            4 => [| DCon fromBuf fromBuf fromBuf |]
            5 => [| TCon fromBuf fromBuf fromBuf fromBuf (readCounted (refName r)) fromBuf fromBuf |]
+           6 => pure Hole
            11 => UniverseLevel <$> fromBuf
            _ => corrupt "Def"
 

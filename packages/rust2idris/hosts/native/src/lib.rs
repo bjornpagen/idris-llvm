@@ -228,10 +228,10 @@ pub fn build_native_artifacts(
         cargo_target.join(&contract.target.rust_triple).join("release").join(&archive_name);
     let staged_archive = native_dir.join(&archive_name);
     let bc_path = bc_dir.join(format!("{}.bc", top));
-    compose(&tools.llvm_bin, &built_archive, &staged_archive, &bc_path, &top)?;
+    let helpers = compose(&tools.llvm_bin, &built_archive, &staged_archive, &bc_path, &top)?;
     let leaves: Vec<_> = contract.leaves().collect();
     let (mut stack_facts, reactor) =
-        frames::inspect(&tools.llvm_bin, &bc_path, &cargo_target, &contract.target, &leaves)?;
+        frames::inspect(&tools.llvm_bin, &bc_path, &cargo_target, &contract.target, &leaves, &helpers)?;
 
     let mut wrappers = report.exports()?;
     let descriptors: Vec<NativeDescriptor> = leaves
@@ -302,7 +302,7 @@ fn compose(
     archive: &Path,
     bc: &Path,
     stem: &str,
-) -> Result<(), Refusal> {
+) -> Result<Vec<String>, Refusal> {
     let io_fail = RefusalReason::BuildFailed.io("hosts/native", "check staging permissions and LLVM tool paths");
     let call = |cmd: &mut Command| -> Result<Vec<u8>, Refusal> {
         Ok(run_checked(
@@ -335,7 +335,7 @@ fn compose(
     // runtime handler and no import owns a panic implementation.
     let names = call(Command::new(llvm.join("llvm-nm")).args(["-j", "--defined-only"]).arg(&unit))?;
     let mut opt = Command::new(llvm.join("opt"));
-    opt.args(["--module-summary", "-passes=forceattrs,forceattrs,always-inline,globaldce,verify"]);
+    opt.args(["-S", "-passes=forceattrs,forceattrs,always-inline,globaldce,verify"]);
     for name in String::from_utf8_lossy(&names).lines() {
         let name =
             name.strip_prefix("__R").map(|s| format!("_R{s}")).unwrap_or_else(|| name.into());
@@ -347,7 +347,25 @@ fn compose(
                 .arg(format!("--force-attribute={name}:alwaysinline"));
         }
     }
-    call(opt.arg(unit).arg("-o").arg(bc))?;
+    let text = call(opt.arg(&unit).args(["-o", "-"]))?;
+
+    // ThinLTO renames a local function when it copies a caller of it into
+    // another module. A hidden one keeps the name its frame is recorded under.
+    let mut helpers = Vec::new();
+    let mut module = String::new();
+    for line in String::from_utf8_lossy(&text).lines() {
+        if let Some(rest) = line.strip_prefix("define internal ") {
+            let name = rest.split_once('@').and_then(|(_, s)| s.split_once('('));
+            helpers.extend(name.map(|(s, _)| s.to_owned()));
+            module.push_str("define hidden ");
+            module.push_str(rest);
+        } else {
+            module.push_str(line);
+        }
+        module.push('\n');
+    }
+    std::fs::write(&unit, module).map_err(&io_fail)?;
+    call(Command::new(llvm.join("opt")).args(["--module-summary", "-passes=verify"]).arg(&unit).arg("-o").arg(bc))?;
     call(Command::new(ar).arg("rcsD").arg(archive).arg(bc))?;
-    Ok(())
+    Ok(helpers)
 }

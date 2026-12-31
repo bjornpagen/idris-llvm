@@ -861,6 +861,18 @@ record Grant where
   promises : Premises
   fields   : Maybe (List (Nat, Maybe Grant))
 
+mutual
+  sameGrant : Grant -> Grant -> Bool
+  sameGrant (Owns d ps Nothing) (Owns e qs Nothing) = d == e && ps == qs
+  sameGrant (Owns d ps (Just fs)) (Owns e qs (Just gs)) = d == e && ps == qs && sameFields fs gs
+  sameGrant _ _ = False
+
+  sameFields : List (Nat, Maybe Grant) -> List (Nat, Maybe Grant) -> Bool
+  sameFields [] [] = True
+  sameFields ((i, Nothing) :: fs) ((j, Nothing) :: gs) = i == j && sameFields fs gs
+  sameFields ((i, Just a) :: fs) ((j, Just b) :: gs) = i == j && sameGrant a b && sameFields fs gs
+  sameFields _ _ = False
+
 entire : Premises -> Grant
 entire deps = Owns deps SS.empty Nothing
 
@@ -1346,10 +1358,21 @@ uniqCheckRgn (S k) env rid envΓ0 = case bodyRegion env.body rid of
     -- an enclosing label. Process each continuation once, after all uses.
     foldlM (\acc, (_, label) => case SM.lookup label acc.incoming of
       Nothing => Right acc
-      Just entry => do
-        child <- uniqCheckRgn k env label entry
-        Right (meetExits ({ incoming $= SM.delete label } acc) child))
+      Just entry => meetExits ({ incoming $= SM.delete label } acc) <$> around env.fuel label entry)
       exits (reverse r.decls)
+  where
+    -- A loop's back edge returns to its own label. What one round gives up,
+    -- the next starts without, so the header keeps what every round keeps.
+    around : Nat -> RegionId -> UniqState -> Either UniquenessRefusal Exits
+    around rounds label entry = do
+      child <- uniqCheckRgn k env label entry
+      let Just back = SM.lookup label child.incoming | Nothing => Right child
+          held = (meetEntries entry back).excl
+          False = all (\(u, a) => maybe False (sameGrant a) (SM.lookup u held)) (SM.toList entry.excl)
+            | True => Right ({ incoming $= SM.delete label } child)
+      case rounds of
+        S more => around more label ({ excl := held } entry)
+        Z      => { incoming $= SM.delete label } <$> uniqCheckRgn k env label ({ excl := SM.empty } entry)
 
 uniqCheckFn : LayoutTable -> (FnId -> Bool) -> (lp : LinkedProof PhPostMemory imports m) ->
               CheckedBody PhPostMemory (linkedDeclarations lp) -> Either UniquenessRefusal Claims

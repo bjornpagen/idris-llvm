@@ -348,8 +348,8 @@ mutual
                               "foreign C/Scheme declarations are not supported; use pure Idris or supported runtime primitives")
       lowerDef _ _ key _ (ExternDef _) = rejectSpec key (refuse RefForeign fc ("extern declaration " ++ show fullN ++ " is forbidden")
                               "external host declarations are not supported")
-      lowerDef _ _ key _ None = rejectSpec key (refuse RefElaboration fc ("unsolved hole or missing definition " ++ show fullN)
-                              "fill all program holes and define every declared name before compilation")
+      lowerDef _ _ key _ Hole = rejectSpec key (refuse RefElaboration fc ("unsolved hole " ++ show fullN)
+                              "fill all program holes before compilation")
       lowerDef _ _ key _ _ = rejectSpec key (refuse RefUnsupported fc ("cannot compile non-function definition " ++ show fullN)
                               "ensure called definitions have executable pattern-matching bodies")
 
@@ -495,8 +495,8 @@ leafResult TBuffer = True
 leafResult t = not (isManagedTy t)
 
 ||| Reject any reference cycle crossing a mutable cell (`IORef` / `IOArray`).
-checkMutableCycles : {0 w : CheckedWorld} -> Entry w -> FC -> IntMap SumInfo -> List FnGraph -> Either FrontErr ()
-checkMutableCycles entry fc sumInfos fns = do
+checkMutableCycles : {0 w : CheckedWorld} -> Entry w -> (madeAt : List Ty -> Loc) -> IntMap SumInfo -> List FnGraph -> Either FrontErr ()
+checkMutableCycles entry madeAt sumInfos fns = do
   let origin = case entry of Program => Just SortedMap.empty; Library {} => Nothing
   caps <- foldlM collectFn (MkCaptures empty origin) fns
   -- No type is a part of itself, so every cycle passes a sum or an environment.
@@ -598,9 +598,28 @@ checkMutableCycles entry fc sumInfos fns = do
         if not (isCell t) then Right (seen, clear) else
           case findPath cc t (Seen.insert t clear) t [] of
             Left clear => Right (seen, clear)
-            Right path => Left (refuse RefCycle fc
+            Right path => Left (refuseAt RefCycle (madeAt path)
               ("reference cycle through mutable cell involving " ++ joinBy " -> " (map describe path))
               "break the mutable reference cycle so counted memory can reclaim all cells")
+
+||| The first place in the program's own source that makes a value of one of
+||| these types: a type is no place, and a library that makes one serves the
+||| program. A program that makes none itself is named by its entry.
+firstMade : SortedSet ModuleIdent -> FC -> List BuiltBody -> List Ty -> Loc
+firstMade userMods entry bodies tys = fromMaybe (fcToLoc entry) (foldl inBody Nothing bodies)
+  where
+    files : List String
+    files = map (\m => (fcToLoc (MkFC (PhysicalIdrSrc m) (0, 0) (0, 0))).file) (Prelude.toList userMods)
+
+    place : Loc -> (String, Nat, Nat)
+    place l = (l.file, l.line, l.col)
+
+    earlier : Maybe Loc -> (Ty, Loc) -> Maybe Loc
+    earlier best (ty, loc) =
+      if elem ty tys && elem loc.file files && maybe True (\b => place loc < place b) best then Just loc else best
+
+    inBody : Maybe Loc -> BuiltBody -> Maybe Loc
+    inBody best body = foldl earlier best body.bodyMade
 
 -- A definition may bind fewer arguments on its left side than its
 -- signature declares. Apply the remaining argument groups inside the
@@ -685,7 +704,7 @@ lowerModule inputs world entry path providers = do
           let bodies = worker :: (support ++ forget wrappers)
               allFns = assembled bodies
           when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] checking mutable cycles")
-          case checkMutableCycles entry mainDef.location finSums allFns of
+          case checkMutableCycles entry (firstMade stFin.userModSet mainDef.location bodies) finSums allFns of
             Left err => failE err
             Right () =>
               pure (admitTranslation inputs.leaves world (execution inputs) (entryImage entry) path owner localRoot

@@ -1890,15 +1890,15 @@ getNS : {auto c : Ref Ctxt Defs} ->
         Core Namespace
 getNS = currentNS <$> get Ctxt
 
--- Resolve after loading all definitions. A later import can fill a hole,
--- and an unrelated namespace can use the same spelling.
+-- Resolve after loading all definitions: a site gives only the spelling, which
+-- an unrelated namespace can use too.
 export
 externalHole : Defs -> Core (Maybe (Ident, FC))
 externalHole defs = firstOpen defs.externalHoleSites
   where
     openAt : FC -> (Name, Int, GlobalDef) -> Bool
     openAt fc (_, _, gd) = case gd.definition of
-      None => gd.location == fc
+      Hole => gd.location == fc
       _ => False
 
     firstOpen : List (Ident, FC) -> Core (Maybe (Ident, FC))

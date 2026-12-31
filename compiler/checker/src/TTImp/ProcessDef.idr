@@ -681,14 +681,6 @@ isAlias lhs
        args <- traverse (isExplicit >=> bitraverse pure isIBindVar) apps
        pure (hd, args)
 
--- Whether a name's clauses may still be given. A goal the source leaves open
--- is declared as a claim is, but its definition is the unknown's.
-awaitsClauses : {auto c : Ref Ctxt Defs} -> GlobalDef -> Core Bool
-awaitsClauses def
-  = do let None = definition def
-         | _ => pure False
-       isNothing <$> coreLift (lookupGoal (metas !(get Ctxt)) def.fullname)
-
 lookupOrAddAlias : {vars : _} ->
                    {auto c : Ref Ctxt Defs} ->
                    {auto u : Ref UST UState} ->
@@ -711,8 +703,8 @@ lookupOrAddAlias eopts nest env fc n [cl@(PatClause _ lhs _)]
                 decls <- for kept $ \ (cand, vis, weight) => do
                     Just gdef <- lookupCtxtExact cand (gamma defs)
                       | Nothing => pure Nothing -- should be impossible
-                    True <- awaitsClauses gdef
-                      | False => pure Nothing
+                    let None = definition gdef
+                      | _ => pure Nothing
                     pure (Just (cand, vis, weight))
                 pure $ showSimilarNames (currentNS defs) n $ catMaybes decls
           | (_ :: _) => throw (NoDeclaration fc n)
@@ -747,8 +739,8 @@ processDef opts nest env fc n_in cs_in
        defs <- get Ctxt
        Just gdef <- lookupOrAddAlias opts nest env fc n cs_in
          | Nothing => throw (NoDeclaration fc n)
-       True <- awaitsClauses gdef
-            | False => throw (AlreadyDefined fc n)
+       let None = definition gdef
+            | _ => throw (AlreadyDefined fc n)
        let ty = gdef.type
        let mult = if isErased (multiplicity gdef)
                      then erased

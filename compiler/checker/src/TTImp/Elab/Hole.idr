@@ -41,6 +41,6 @@ checkHole rig _ _ env fc n_in expected = do
   (_, metaval) <- newMeta fc rig env' nm ty MetaGoal True
   -- The goal is declared at once: what follows may refer to it, and no other
   -- definition may take its name.
-  ignore $ addDef nm (newDef fc nm rig Scope.empty (abstractEnvTypePruned fc env' ty) (specified Public) None)
+  ignore $ addDef nm (newDef fc nm rig Scope.empty (abstractEnvTypePruned fc env' ty) (specified Public) Hole)
   saveHole nm
   pure (metaval, fromMaybe (gnf env ty) expected)

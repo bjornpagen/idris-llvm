@@ -13,6 +13,7 @@ import Core.Value
 
 showDefType : Def -> String
 showDefType None = "undefined"
+showDefType Hole = "hole"
 showDefType (PMDef {}) = "function"
 showDefType (ExternDef {}) = "external function"
 showDefType (ForeignDef {}) = "foreign function"

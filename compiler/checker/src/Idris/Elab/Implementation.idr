@@ -165,9 +165,6 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
                    -- If the definition is filled in, it wasn't a forward declaration
                    let None = definition gdef
                      | _ => throw (AlreadyDefined vfc impName)
-                   -- nor is a goal the source wrote
-                   Nothing <- coreLift (lookupGoal defs.metas impName)
-                     | _ => throw (AlreadyDefined vfc impName)
                    (ty,_) <- elabTerm tidx InType [] nest env
                                       (IBindHere vfc (PI erased) impTy)
                                       (Just (gType vfc u))

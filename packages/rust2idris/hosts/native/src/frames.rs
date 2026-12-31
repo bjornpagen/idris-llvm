@@ -51,11 +51,11 @@ fn run(cmd: &mut Command) -> Result<std::process::Output, Refusal> {
     run_checked(cmd, RefusalReason::AbiMismatch, "native inspection failed", &at, GUIDANCE)
 }
 
-fn symbols(llvm: &Path, unit: &Path, prefix: &str, exports: &Exports) -> Result<bool, Refusal> {
+fn symbols(llvm: &Path, unit: &Path, prefix: &str, defined: &BTreeSet<&str>) -> Result<bool, Refusal> {
     let out = run(Command::new(llvm.join("llvm-nm"))
         .args(["--extern-only", "-f", "posix"])
         .arg(unit))?;
-    let mut expected = exports.clone();
+    let mut expected = defined.clone();
     let mut reactor = false;
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let mut fields = line.split_ascii_whitespace();
@@ -63,12 +63,12 @@ fn symbols(llvm: &Path, unit: &Path, prefix: &str, exports: &Exports) -> Result<
             fields.next().and_then(|s| s.strip_prefix(prefix)),
             fields.next(),
         ) {
-            (Some(s), Some("T")) if expected.remove(s).is_some() => (),
+            (Some(s), Some("T")) if expected.remove(s) => (),
             (Some(s), Some("U")) if external(s) => reactor |= s.starts_with("idris_rt_reactor_"),
             _ => return reject("unregistered native symbol", line),
         }
     }
-    if let Some((name, _)) = expected.first_key_value() {
+    if let Some(name) = expected.first() {
         return reject("missing native entry", name);
     }
     Ok(reactor)
@@ -191,11 +191,13 @@ pub(super) fn inspect(
     temp: &Path,
     target: &TargetProfile,
     leaves: &[Leaf],
+    helpers: &[String],
 ) -> Result<(Frames, bool), Refusal> {
     let exports: Exports = leaves
         .iter()
         .map(|leaf| (leaf.symbol.as_str(), leaf.entry))
         .collect();
+    let defined = exports.keys().copied().chain(helpers.iter().map(String::as_str)).collect();
     let layout = || target.data_layout.split('-');
     let prefix = if layout().any(|part| part == "m:o") {
         "_"
@@ -206,7 +208,7 @@ pub(super) fn inspect(
         .find_map(|s| s.strip_prefix('S')?.parse::<u64>().ok())
         .ok_or_else(|| Refusal::new("unknown native stack alignment", &target.data_layout, RefusalReason::AbiMismatch, GUIDANCE))?
         / 8;
-    let reactor = symbols(llvm, bc, prefix, &exports)?;
+    let reactor = symbols(llvm, bc, prefix, &defined)?;
     let cpu = if target.is_wasm64() {
         target.runtime.as_ref().map_or("generic", |r| r.cpu.as_str())
     } else {
@@ -271,7 +273,7 @@ pub(super) fn inspect(
     graph(&String::from_utf8_lossy(&dag.stderr), &frames, &exports)?;
     let object = temp.join("import.o");
     llc("-filetype=obj", &object)?;
-    if reactor != symbols(llvm, &object, prefix, &exports)? {
+    if reactor != symbols(llvm, &object, prefix, &defined)? {
         return reject("reactor references changed during code generation", &target.llvm_target);
     }
     Ok((frames, reactor))

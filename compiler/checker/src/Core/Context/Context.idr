@@ -141,7 +141,8 @@ data Body : Scoped where
 
 public export
 data Def : Type where
-    None : Def -- Not yet defined
+    None : Def -- Declared, and still to be defined
+    Hole : Def -- A goal the source leaves open: nothing may define it
     PMDef : (pminfo : PMDefInfo) ->
             (args : Scope) ->
             Body args ->
@@ -178,6 +179,7 @@ data Def : Type where
 
 defNameType : Def -> Maybe NameType
 defNameType None = Nothing
+defNameType Hole = Just Func
 defNameType (PMDef {}) = Just Func
 defNameType (ExternDef {}) = Just Func
 defNameType (ForeignDef {}) = Just Func
@@ -192,6 +194,7 @@ showRoot = show
 export
 Show Def where
   show None = "undefined"
+  show Hole = "Hole"
   show (PMDef _ args body)
       = unlines [ show args ++ ";"
                 , "Compile time tree: " ++ showBody body

@@ -79,9 +79,9 @@ data TypeObligation : Type where
   ||| again once that type is known.
   UnknownHead : FC -> TypeObligation
 
-||| A committed solution whose check waits for open metavariables. The queue
-||| is emptied before the declaration ends, and a solution still undecided
-||| then is refused.
+||| A committed solution of which nothing is checked yet, since the type of one
+||| of its heads is open. The queue is emptied before the declaration ends, and
+||| a solution still undecided then is refused.
 public export
 record PendingQtt where
   constructor MkPendingQtt
@@ -89,8 +89,6 @@ record PendingQtt where
   metaId      : MetaId
   ambient     : Nat
   rhs         : ClosedTerm
-  checkedTy   : ClosedTerm
-  obligations : List TypeObligation
 
 public export
 data DelayReason
@@ -868,6 +866,7 @@ settled before err = do
     go defs (InCon n err) = InCon n <$> go defs err
     go defs (InLHS fc n err) = InLHS fc n <$> go defs err
     go defs (InRHS fc n err) = InRHS fc n <$> go defs err
+    go defs (AllFailed errs) = AllFailed <$> traverse (\(n, err) => (n,) <$> go defs err) errs
     go _ err = pure err
 
 ||| Runs a trial and puts the state back as it was before it, however the
@@ -971,16 +970,6 @@ takePendingQttAfter base = do
       let (nowRev, keep) = partition (\p => p.metaId >= base) ps
       put UST ({ pendingQtt := keep } ust)
       pure (reverse nowRev)
-
-export
-takeAllPendingQtt : {auto u : Ref UST UState} -> Core (List PendingQtt)
-takeAllPendingQtt = do
-  ust <- get UST
-  case ust.pendingQtt of
-    [] => pure []
-    ps => do
-      put UST ({ pendingQtt := [] } ust)
-      pure (reverse ps)
 
 export
 clearAllPendingQtt : {auto u : Ref UST UState} -> Core ()

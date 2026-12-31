@@ -10,11 +10,13 @@ import public Core.Binary.Prims
 import Core.BuildKey
 import Core.Case.CaseTree
 import Core.Context.Log
+import Core.Coverage
 import Core.Env
 import Core.Normalise
 import public Core.Identity
 import Core.Options
 import Core.TTC
+import Core.Termination.References
 import Core.UnifyState
 import Hash.KT128.Raw
 import Idris.Syntax.Pragmas
@@ -279,63 +281,141 @@ moduleFile files idents found
          update Files @{files} { images $= insert m.number file }
          pure body
 
--- An unknown is this session's own, numbered by it, so a file holds none:
--- its solution stands in its place, and an open one is a declaration of its
--- name and type, with no definition (`None`), named where the unknown stood.
+-- An unknown is this session's own, numbered by it, so a file holds none. A
+-- term no larger than its use stands in its place: its solution, where that
+-- is one name, variable or constant under the binders of its environment, and
+-- otherwise the name of a definition the file gives once, whose body the
+-- solution is. A solution used twice by the next, and so on, would double
+-- with each if it were copied. An open unknown is a goal (`Hole`) of its name
+-- and type.
 
-||| What a save has made of an unknown it met.
-data Settled = BeingFilled | Filled ClosedTerm | LeftOpen MetaEntry
+||| What stands for an unknown in the file, once it is known.
+data Settled = BeingFilled | StoodForBy ClosedTerm
+
+record Filling where
+  constructor MkFilling
+  settled : IntMap Settled
+  -- What the file declares for unknowns, by name.
+  declared : NameMap GlobalDef
+  -- Those of them whose types may still name unknowns.
+  unwritten : List GlobalDef
 
 data Unknowns : Type where
 
-||| A term with every solved unknown's solution in its place.
+||| Whether a solution can stand in every place its unknown does: it is one
+||| node, under the binders of the unknown's environment, so putting it there
+||| keeps at most one of the arguments and copies none.
+isAtom : (ambient : Nat) -> Term vs -> Bool
+isAtom (S k) (Bind _ _ (Lam {}) sc) = isAtom k sc
+isAtom _ (Local {}) = True
+isAtom _ (Ref {}) = True
+isAtom _ (PrimVal {}) = True
+isAtom _ (TType {}) = True
+isAtom _ (Erased _ (Dotted _)) = False
+isAtom _ (Erased {}) = True
+isAtom _ _ = False
+
+||| A term with what stands for each settled unknown in its place.
 withSolutions : IntMap Settled -> Term vs -> Term vs
 withSolutions known tm = fromMaybe tm (mapTermOpt solution tm)
   where
     solution : {0 outer : Scope} -> SizeOf outer -> Term (outer ++ vs) -> Maybe (Term (outer ++ vs))
     solution _ (Meta fc _ i args) = case lookup i known of
-      Just (Filled soln) => Just (expandMeta fc soln (map (withSolutions known) args))
+      Just (StoodForBy soln) => Just (expandMeta fc soln (map (withSolutions known) args))
       _ => Nothing
     -- A name its clause has bound names nothing outside the clause.
     solution _ (As _ _ (Meta _ (PV _ _) _ _) p) = Just (withSolutions known p)
     solution _ _ = Nothing
 
-mutual
-  filled : {auto c : Ref Ctxt Defs} -> {auto k : Ref Unknowns (IntMap Settled)} -> Term vs -> Core (Term vs)
-  filled tm = case foldMetas (\_, i, is => i :: is) (the (List MetaId) []) tm of
-    [] => pure tm
-    is => do
-      traverse_ settle is
-      pure (withSolutions !(get Unknowns) tm)
+||| The verdicts of a solution's definition, which no check has met: those of
+||| what it uses outside an assertion. It calls itself through none of them,
+||| as no solution names its own unknown.
+solutionTotality : {auto c : Ref Ctxt Defs} -> NameMap GlobalDef -> GlobalDef -> Core Totality
+solutionTotality declared d = do
+  used <- mapMaybeM (\n => maybe (lookupReached n) (pure . Just) (lookup n declared)) (unasserted d)
+  let verdicts = map (\u => (u.fullname, asPromised u)) used
+  inBlocks <- traverse (getNonCoveringRefs d.location . fullname) (filter (caseFn . fullname) used)
+  pure (MkTotality (ending verdicts) (covered (mapMaybe uncovered verdicts ++ concat inBlocks)))
+  where
+    uncovered : (Name, Totality) -> Maybe Name
+    uncovered (_, MkTotality _ IsCovering) = Nothing
+    uncovered (n, _) = Just n
 
-  settle : {auto c : Ref Ctxt Defs} -> {auto k : Ref Unknowns (IntMap Settled)} -> MetaId -> Core ()
-  settle i = do
-    Nothing <- lookup i <$> get Unknowns
-      | Just BeingFilled => throw (InternalError "an unknown's solution names the unknown")
-      | Just _ => pure ()
-    Just entry <- lookupMeta i
-      | Nothing => throw (InternalError "a saved term names an unknown never made")
-    case metaSolutionTerm entry of
-      Nothing => update Unknowns (insert i (LeftOpen entry))
-      Just soln => do
-        update Unknowns (insert i BeingFilled)
-        soln <- filled soln
-        update Unknowns (insert i (Filled soln))
+    covered : List Name -> Covering
+    covered [] = IsCovering
+    covered ns = NonCoveringCall ns
+
+    endless : (Name, Totality) -> Maybe Name
+    endless (n, MkTotality (NotTerminating _) _) = Just n
+    endless _ = Nothing
+
+    unjudged : (Name, Totality) -> Bool
+    unjudged (_, MkTotality Unchecked _) = True
+    unjudged _ = False
+
+    ending : List (Name, Totality) -> Terminating
+    ending verdicts = case mapMaybe endless verdicts of
+      [] => if any unjudged verdicts then Unchecked else IsTerminating
+      ns => NotTerminating (BadCall ns)
+
+parameters {auto c : Ref Ctxt Defs} {auto u : Ref UST UState} {auto k : Ref Unknowns Filling} (aTotal : Name)
+  mutual
+    filled : Term vs -> Core (Term vs)
+    filled tm = case foldMetas (\_, i, is => i :: is) (the (List MetaId) []) tm of
+      [] => pure tm
+      is => do
+        traverse_ settle is
+        pure (withSolutions (settled !(get Unknowns)) tm)
+
+    settle : MetaId -> Core ()
+    settle i = do
+      Nothing <- lookup i . settled <$> get Unknowns
+        | Just BeingFilled => throw (InternalError "an unknown's solution names the unknown")
+        | Just _ => pure ()
+      Just entry <- lookupMeta i
+        | Nothing => throw (InternalError "a saved term names an unknown never made")
+      let Just soln = metaSolutionTerm entry
+        | Nothing => case entry.kind of
+            MetaGuess {} => throw (InternalError ("Cannot serialize unresolved Guess for " ++ show entry.name))
+            _ => declare entry entry.name Hole
+      note BeingFilled
+      soln <- filled soln
+      if isAtom entry.ambient soln then note (StoodForBy soln) else do
+        -- A pattern's variable names its unknown in each clause that has it.
+        name <- case entry.name of
+          NS _ (MN {}) => pure entry.name
+          n => genMVName n
+        declare entry name (PMDef (MkPMDefInfo entry.transparent) Scope.empty (LiveBody (STerm 0 soln) []))
+      where
+        note : Settled -> Core ()
+        note s = update Unknowns { settled $= insert i s }
+
+        declare : MetaEntry -> Name -> Def -> Core ()
+        declare e name def = do
+          known <- declared <$> get Unknowns
+          let d = newDef e.loc name e.rig Scope.empty e.type (specified Public) def
+          d <- case def of
+            PMDef _ _ (LiveBody tree _) => do
+              let d = { refersToM := Just (NameMap.toList (CaseTree.addRefs aTotal empty tree)) } d
+              pure ({ totality := !(solutionTotality known d) } d)
+            _ => pure d
+          update Unknowns { declared $= insert name d, unwritten $= (d ::) }
+          note (StoodForBy (Ref e.loc Func name))
 
 ||| A definition as its file holds it. What it refers to is taken again from
 ||| its filled tree, since an unknown may be solved after its tree is made; of
 ||| the clauses, only a case block's are written (`frozenClauses`), and an
 ||| unknown only another's hold is not the file's.
-filledDef : {auto c : Ref Ctxt Defs} -> {auto k : Ref Unknowns (IntMap Settled)} ->
+filledDef : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> {auto k : Ref Unknowns Filling} ->
             (aTotal : Name) -> GlobalDef -> Core GlobalDef
 filledDef atotal d = do
-  type <- filled d.type
+  type <- filled atotal d.type
   covers <- case d.totality.isCovering of
-    MissingCases ts => MissingCases <$> traverse filled ts
+    MissingCases ts => MissingCases <$> traverse (filled atotal) ts
     covers => pure covers
   let d = { type := type, totality.isCovering := covers } d
   let PMDef info args body = d.definition | _ => pure d
-  tree <- traverseTerms @{Applicative.CORE} pure filled !(treeOf body)
+  tree <- traverseTerms @{Applicative.CORE} pure (filled atotal) !(treeOf body)
   let refs = NameMap.toList (CaseTree.addRefs atotal empty tree)
   body <- case body of
     PendingCase _ cs => PendingCase tree <$> traverse filledClause cs
@@ -345,52 +425,46 @@ filledDef atotal d = do
   where
     filledEnv : {0 vs : Scope} -> Env Term vs -> Core (Env Term vs)
     filledEnv [] = pure Env.empty
-    filledEnv (b :: env) = pure (!(Prelude.traverse @{%search} @{Applicative.CORE} filled b) :: !(filledEnv env))
+    filledEnv (b :: env) = pure (!(Prelude.traverse @{%search} @{Applicative.CORE} (filled atotal) b) :: !(filledEnv env))
 
     filledClause : Clause -> Core Clause
     filledClause (MkClause env lhs rhs unified)
-      = [| MkClause (filledEnv env) (filled lhs) (filled rhs) (pure unified) |]
+      = [| MkClause (filledEnv env) (filled atotal lhs) (filled atotal rhs) (pure unified) |]
 
 -- Only the module's own definitions are saved: a name an import made stays
 -- the import's, though a save asks for it.
-getSaveDefs : {auto c : Ref Ctxt Defs} -> {auto sp : Spelling} -> BinCursor -> Name -> Core (List SavedDef)
+getSaveDefs : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> {auto sp : Spelling} ->
+              BinCursor -> Name -> Core (List SavedDef)
 getSaveDefs scratch atotal = do
   defs <- get Ctxt
   let gam = defs.gamma
-  k <- newRef Unknowns IntMap.empty
+  k <- newRef Unknowns (MkFilling empty empty [])
   own <- catMaybes <$> traverse (ownDef gam) (keys defs.toSave)
   -- A reader refuses the source's goals by these, so each is saved, whether
   -- or not a saved term still names it.
   written <- values <$> coreLift (readIORef defs.metas.goals)
-  traverse_ settle (filter (isLocalMeta defs.metas) written)
-  goals <- openGoals (foldl (\ns, d => insert d.fullname () ns) empty own)
-  save gam (sortBy (\a, b => contentOrder a.fullname b.fullname) (own ++ goals)) []
+  traverse_ (settle atotal) (filter (isLocalMeta defs.metas) written)
+  -- A goal's declaration is the module's own where the context has it.
+  let mine = foldl (\ns, d => insert d.fullname () ns) (the (NameMap ()) empty) own
+  added <- filter (\d => isNothing (lookup d.fullname mine)) <$> declarations
+  save gam (sortBy (\a, b => contentOrder a.fullname b.fullname) (own ++ added)) []
   where
-    ownDef : {auto k : Ref Unknowns (IntMap Settled)} -> Context -> Name -> Core (Maybe GlobalDef)
+    ownDef : {auto k : Ref Unknowns Filling} -> Context -> Name -> Core (Maybe GlobalDef)
     ownDef gam n = do
       Just (Left d) <- lookupBinding n gam | _ => pure Nothing
       case d.definition of
         Builtin _ => pure Nothing
         _ => Just <$> filledDef atotal d
 
-    goalDef : {auto k : Ref Unknowns (IntMap Settled)} -> MetaEntry -> Core GlobalDef
-    goalDef e = case e.kind of
-      MetaGuess {} => throw (InternalError ("Cannot serialize unresolved Guess for " ++ show e.name))
-      _ => pure (newDef e.loc e.name e.rig Scope.empty !(filled e.type) (specified Public) None)
-
-    -- The type of an open unknown can name another.
-    openGoals : {auto k : Ref Unknowns (IntMap Settled)} -> NameMap () -> Core (List GlobalDef)
-    openGoals declared = do
-      known <- get Unknowns
-      case mapMaybe undeclared (values known) of
-        [] => pure []
-        new => do
-          goals <- traverse goalDef new
-          (goals ++) <$> openGoals (foldl (\ns, d => insert d.fullname () ns) declared goals)
-      where
-        undeclared : Settled -> Maybe MetaEntry
-        undeclared (LeftOpen e) = if isJust (lookup e.name declared) then Nothing else Just e
-        undeclared _ = Nothing
+    -- What the file declares for unknowns: the type of one can name others.
+    declarations : {auto k : Ref Unknowns Filling} -> Core (List GlobalDef)
+    declarations = do
+      d :: rest <- unwritten <$> get Unknowns
+        | [] => values . declared <$> get Unknowns
+      update Unknowns { unwritten := rest }
+      type <- filled atotal d.type
+      update Unknowns { declared $= insert d.fullname ({ type := type } d) }
+      declarations
 
     save : Context -> List GlobalDef -> List SavedDef -> Core (List SavedDef)
     save _ [] acc = pure acc
@@ -438,7 +512,6 @@ encodeTTCWithKey : (HasNames extra, TTC extra) =>
 encodeTTCWithKey extradata bkey depDigs hadWarnings
     = traceCore "checker.ttc.encode" "checker" [] $ do
          defs <- get Ctxt
-         ust <- get UST
          sp <- initSpelling
          scratch <- initBinaryS 65536
          atotal <- resolved defs.gamma (NS builtinNS (knownUN Kassert_total))
@@ -455,7 +528,7 @@ encodeTTCWithKey extradata bkey depDigs hadWarnings
                               (imported defs)
                               (pragmaUses defs)
                               (sourceSpelling defs)
-                              (nextName ust)
+                              (nextName !(get UST))
                               (currentNS defs)
                               (nestedNS defs)
                               (pairnames (options defs))
@@ -613,7 +686,7 @@ data ImportStep = FirstImport | NewAlias | VisibilityOnly
 
 -- The context and the import share one settled image per numbered module.
 -- Only the very same coded row can be retained without asking isDefined:
--- a definition would stay, and even a hole would be replaced by itself.
+-- a definition would stay, and even a declaration would be replaced by itself.
 -- The range distinguishes duplicate names within that image.
 sameRow : ImportStep -> ContextEntry -> ContextEntry -> Bool
 sameRow NewAlias (Coded (MkFileOrigin m k _ _) n b) (Coded (MkFileOrigin m' k' _ _) n' b') =

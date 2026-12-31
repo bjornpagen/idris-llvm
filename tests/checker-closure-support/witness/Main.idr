@@ -7,6 +7,8 @@ import Core.Case.CaseTree
 import Core.Context
 import Core.Env
 import Core.LinearCheck
+import Core.Meta.Frontier
+import Core.Meta.Store
 import Core.Normalise
 import Core.Normalise.Convert
 import Core.Normalise.Eval
@@ -19,7 +21,6 @@ import Data.Maybe
 import Libraries.Data.IntMap
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
-import Libraries.Data.VarSet
 import Libraries.Data.WithDefault
 import System
 import TTImp.Elab.Check
@@ -44,13 +45,13 @@ iLit : {0 vs : Scope} -> Int -> Term vs
 iLit = PrimVal EmptyFC . I
 
 v0 : {0 x : Name} -> {0 vs : Scope} -> Term (x :: vs)
-v0 = Local EmptyFC Nothing 0 First
+v0 = Local EmptyFC Nothing (MkIx 0)
 
 v1 : {0 x, y : Name} -> {0 vs : Scope} -> Term (x :: y :: vs)
-v1 = Local EmptyFC Nothing 1 (Later First)
+v1 = Local EmptyFC Nothing (MkIx 1)
 
 v2 : {0 x, y, z : Name} -> {0 vs : Scope} -> Term (x :: y :: z :: vs)
-v2 = Local EmptyFC Nothing 2 (Later (Later First))
+v2 = Local EmptyFC Nothing (MkIx 2)
 
 piT : {0 vs : Scope} -> (x : Name) -> RigCount -> Term vs -> Term (x :: vs) -> Term vs
 piT x q dom sc = Bind EmptyFC x (Pi EmptyFC q Explicit dom) sc
@@ -85,12 +86,12 @@ constIntDef n rhs = mkDef n intTy (PMDef defaultPI [] (LiveBody (STerm 0 rhs) []
 covering
 meta0 : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
         Name -> ClosedTerm -> Core (Int, ClosedTerm)
-meta0 n ty = newMeta EmptyFC top Env.empty n ty (Hole 0 Inference) True
+meta0 n ty = newMeta EmptyFC top Env.empty n ty MetaInfer True
 
 covering
 metaE : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
         RigCount -> Env Term vars -> Name -> Term vars -> Core (Int, Term vars)
-metaE r env n ty = newMeta EmptyFC r env n ty (Hole (Core.Env.length env) Inference) True
+metaE r env n ty = newMeta EmptyFC r env n ty MetaInfer True
 
 closed : ClosedTerm -> ClosedClosure
 closed = MkClosure Leaf defaultOpts EmptyL Env.empty
@@ -115,6 +116,10 @@ require : String -> Bool -> Core ()
 require label True = pure ()
 require label False = throw (InternalError label)
 
+||| What a refusal must leave alone: an unknown of the store, or a definition.
+||| The two are numbered apart.
+data Watched = Unknown MetaId | Defined Int
+
 record SolverSnap where
   constructor MkSolverSnap
   holeIds     : List Int
@@ -123,7 +128,8 @@ record SolverSnap where
   noSolveIds  : List Int
   solvedCnt   : Int
   frontierIds : List Int
-  entries     : List (Int, Maybe (String, String, List Nat))
+  pendingIds  : List Int
+  entries     : List (Maybe (List String))
 
 Eq SolverSnap where
   a == b = a.holeIds == b.holeIds
@@ -132,11 +138,12 @@ Eq SolverSnap where
         && a.noSolveIds == b.noSolveIds
         && a.solvedCnt == b.solvedCnt
         && a.frontierIds == b.frontierIds
+        && a.pendingIds == b.pendingIds
         && a.entries == b.entries
 
 covering
 snapshotSolver : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-                 List Int -> Core SolverSnap
+                 List Watched -> Core SolverSnap
 snapshotSolver ids = do
   ust <- get UST
   defs <- get Ctxt
@@ -147,17 +154,34 @@ snapshotSolver ids = do
           (sort (IntMap.keys ust.constraints))
           (sort (noSolveKeys ust))
           ust.solvedCount
-          (sort (IntMap.keys defs.frontiers))
+          (sort (IntMap.keys defs.frontiers.cached))
+          (map (.metaId) ust.pendingQtt)
           ents)
   where
-    snapEntry : Defs -> Int -> Core (Int, Maybe (String, String, List Nat))
-    snapEntry defs i = do
-      mg <- lookupCtxtExact (Resolved i) (gamma defs)
-      pure (i, map (\g => (show g.type, show g.definition, NatSet.toList g.eraseArgs)) mg)
+    kindOf : MetaKind -> String
+    kindOf MetaInfer = "infer"
+    kindOf MetaImplicit = "implicit"
+    kindOf MetaGoal = "goal"
+    kindOf MetaImpBind = "bound"
+    kindOf (MetaSearch rig def) = "search " ++ show rig ++ " " ++ show def
+    kindOf (MetaGuess tm cs deps) = "guess " ++ show tm ++ " " ++ show cs ++ " " ++ show deps
+    kindOf MetaDelayed = "delayed"
+
+    stateOf : MetaState -> String
+    stateOf Unsolved = "unsolved"
+    stateOf (Solved rhs deps) = "solved " ++ show rhs ++ " " ++ show deps
+
+    snapEntry : Defs -> Watched -> Core (Maybe (List String))
+    snapEntry defs (Unknown i) =
+      map (\e => [ show e.rig, show e.type, show e.ambient, show e.invertible
+                 , show e.transparent, kindOf e.kind, stateOf e.state ]) <$> lookupMeta i
+    snapEntry defs (Defined i) =
+      map (\g => [show g.type, show g.definition, show (NatSet.toList g.eraseArgs)])
+        <$> lookupCtxtExact (Resolved i) defs.gamma
 
 covering
 assertUnchanged : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-                  String -> List Int -> (Core a -> Core Bool) -> Core a -> Core ()
+                  String -> List Watched -> (Core a -> Core Bool) -> Core a -> Core ()
 assertUnchanged label ids check act = do
   before <- snapshotSolver ids
   ok <- check act
@@ -167,12 +191,12 @@ assertUnchanged label ids check act = do
 
 covering
 refused : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-          String -> List Int -> Core Bool -> Core ()
+          String -> List Watched -> Core Bool -> Core ()
 refused label ids = assertUnchanged label ids (map not)
 
 covering
 throws : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-         String -> List Int -> Core a -> Core ()
+         String -> List Watched -> Core a -> Core ()
 throws label ids = assertUnchanged label ids (\act => catch (ignore act *> pure False) (\_ => pure True))
 
 covering
@@ -222,7 +246,7 @@ worlds = do
   withWorldMeta "worldHole" strTy $ \hid2, htm2 => do
     require "world2 numeric ID did not match world1" (hid2 == idW1)
     require "world2 String hole not open" !(isCurrentHole hid2)
-    refused "20a Int into world2 String hole" [hid2] (solveIfUndefined Env.empty htm2 (iLit 3))
+    refused "20a Int into world2 String hole" [Unknown hid2] (solveIfUndefined Env.empty htm2 (iLit 3))
     require "world2 String hole closed on refusal" !(isCurrentHole hid2)
   -- 20b. World 2b: equal type Int vs Int stays open until solved locally.
   withWorldMeta "worldHole" intTy $ \hid2b, htm2b => do
@@ -254,13 +278,11 @@ witnessWorldAndMut : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> Id
 witnessWorldAndMut stem = do
   worlds
   -- 21. Single-writer admitAndCommit reads live Ctxt on every write, so
-  -- in-place addDef mutations are caught immediately without epoch tokens.
+  -- in-place type and definition changes are caught immediately without epoch tokens.
   -- 21a. Mutate target type Int -> String in place.
   (tgtId, tgtTm) <- meta0 (MN stem 70) intTy
-  Just tgtOrig <- lookupCtxtExact (Resolved tgtId) (gamma !(get Ctxt))
-    | Nothing => throw (InternalError "21a missing target def")
-  ignore $ addDef (Resolved tgtId) ({ type := strTy } tgtOrig)
-  refused "21a mutated target type" [tgtId] (solveIfUndefined Env.empty tgtTm (iLit 13))
+  reviseMetaTyCtxt tgtId strTy
+  refused "21a mutated target type" [Unknown tgtId] (solveIfUndefined Env.empty tgtTm (iLit 13))
   -- 21b. Equal target h : Int, dependency dep : Int -> String.
   depNm <- intern "witnessMutDep"
   let depRef : Name = nm depNm
@@ -269,24 +291,24 @@ witnessWorldAndMut stem = do
   depIdx <- addDef depRef depIntDef
   (hdId, hdTm) <- meta0 (MN stem 71) intTy
   ignore $ addDef depRef depStrDef
-  refused "21b mutated dep Int->String" [hdId, depIdx] (solveIfUndefined Env.empty hdTm (fnRef depRef))
+  refused "21b mutated dep Int->String" [Unknown hdId, Defined depIdx] (solveIfUndefined Env.empty hdTm (fnRef depRef))
   -- 21c. Type alias aliasTy = Int -> String.
   aliasNm <- intern "witnessMutAlias"
   let aliasRef : Name = nm aliasNm
       mkAliasDef : ClosedTerm -> GlobalDef
       mkAliasDef rhsTy = mkDef aliasRef (TType EmptyFC (MN stem 72))
-                           (PMDef (MkPMDefInfo NotHole True) [] (LiveBody (STerm 0 rhsTy) []))
+                           (PMDef (MkPMDefInfo True) [] (LiveBody (STerm 0 rhsTy) []))
   aliasIdx <- addDef aliasRef (mkAliasDef intTy)
   (haId, haTm) <- meta0 (MN stem 73) (fnRef aliasRef)
   ignore $ addDef aliasRef (mkAliasDef strTy)
-  refused "21c mutated aliasTy Int->String" [haId, aliasIdx] (solveIfUndefined Env.empty haTm (iLit 4))
+  refused "21c mutated aliasTy Int->String" [Unknown haId, Defined aliasIdx] (solveIfUndefined Env.empty haTm (iLit 4))
   -- 21d. Deferred obligation (?A : Type, ?h : ?A): fixing ?A := Int and mutating dep Int->String refuses ?h := dep.
   ignore $ addDef depRef depIntDef
   (aDepId, aDepTm) <- meta0 (MN stem 74) (TType EmptyFC (MN stem 75))
   (hDepId, hDepTm) <- meta0 (MN stem 76) aDepTm
   require "21d ?A := Int failed" !(solveIfUndefined Env.empty aDepTm intTy)
   ignore $ addDef depRef depStrDef
-  refused "21d mutated dep under ?A := Int" [aDepId, hDepId, depIdx]
+  refused "21d mutated dep under ?A := Int" [Unknown aDepId, Unknown hDepId, Defined depIdx]
     (solveIfUndefined Env.empty hDepTm (fnRef depRef))
   require "21d ?h closed on refusal" !(isCurrentHole hDepId)
   -- 21e. Positive control: restore dep : Int and discharge fresh polymorphic obligation atomically.
@@ -358,18 +380,18 @@ witnessStratAndQtt stem boolNm gName bx linBoolToInt = do
   -- 17. Polymorphic obligation rollback & conflict refusal (?A : Type, ?h : ?A).
   (aTyId, aTyTm) <- meta0 (MN stem 60) (TType EmptyFC (MN stem 61))
   (hPolyId, hPolyTm) <- meta0 (MN stem 62) aTyTm
-  snapPolyBefore <- snapshotSolver [aTyId, hPolyId]
+  snapPolyBefore <- snapshotSolver [Unknown aTyId, Unknown hPolyId]
   trialPoly <- speculate [] $ do
     require "17 h := 3 on h : ?A should succeed" !(solveIfUndefined Env.empty hPolyTm (iLit 3))
     require "17 ?A still open inside trial" (not !(isCurrentHole aTyId))
     require "17 ?h still open inside trial" (not !(isCurrentHole hPolyId))
   Gave () _ <- pure trialPoly
     | Threw err => throw err
-  require "17 speculate rollback mutated solver state" (snapPolyBefore == !(snapshotSolver [aTyId, hPolyId]))
+  require "17 speculate rollback mutated solver state" (snapPolyBefore == !(snapshotSolver [Unknown aTyId, Unknown hPolyId]))
   require "17 aTyId not open after rollback" !(isCurrentHole aTyId)
   require "17 hPolyId not open after rollback" !(isCurrentHole hPolyId)
   require "17 A := String failed" !(solveIfUndefined Env.empty aTyTm strTy)
-  refused "17 conflicting h := 3 under A := String" [aTyId, hPolyId]
+  refused "17 conflicting h := 3 under A := String" [Unknown aTyId, Unknown hPolyId]
     (solveIfUndefined Env.empty hPolyTm (iLit 3))
   require "17 hPolyId closed on conflict refusal" !(isCurrentHole hPolyId)
 
@@ -390,13 +412,13 @@ witnessStratAndQtt stem boolNm gName bx linBoolToInt = do
         lamT bx linear (tyRef boolNm) (app (fnRef (nm gName)) (Meta EmptyFC (MN stem 66) hLiveId [v0]))
       appErasedLetHole : ClosedTerm =
         lamT bx linear (tyRef boolNm) (letT (MN stem 67) erased (Meta EmptyFC (MN stem 66) hLiveId [v0]) intTy (iLit 0))
-  throws "19 checkSolutionQTT mention via Rig0 hole formal" [hZeroId]
+  throws "19 checkSolutionQTT mention via Rig0 hole formal" [Unknown hZeroId]
     (checkSolutionQTT EmptyFC linear 0 appZeroHole linBoolToInt)
-  throws "19 linearCheck mention via Rig0 hole formal" [hZeroId]
+  throws "19 linearCheck mention via Rig0 hole formal" [Unknown hZeroId]
     (linearCheck EmptyFC linear Env.empty appZeroHole)
-  throws "19 mention inside Rig0 call argument" [hLiveId]
+  throws "19 mention inside Rig0 call argument" [Unknown hLiveId]
     (checkSolutionQTT EmptyFC linear 0 appErasedCallHole linBoolToInt)
-  throws "19 mention inside Rig0 let binding" [hLiveId]
+  throws "19 mention inside Rig0 let binding" [Unknown hLiveId]
     (checkSolutionQTT EmptyFC linear 0 appErasedLetHole linBoolToInt)
   ignore $ checkSolutionQTT EmptyFC linear 0 appLiveHole linBoolToInt
 
@@ -499,8 +521,8 @@ witnessAppLinear stem boolNm pairNm mkPairNm trueNm bx linBoolToPair = do
       letDupAmb : Term [uName, wName] = lamT bx linear wBoolTy (wMkPair v2 v2)
       letGoodExp : Term [uName, wName] = lamT bx linear wBoolTy (wMkPair v0 wTrue)
   (hLetId, hLetTm) <- metaE linear letAmbEnv (MN stem 97) expLinLamTy
-  refused "25 omitted let before dropped explicit linear lambda" [hLetId] (solveIfUndefined letAmbEnv hLetTm letDropExp)
-  refused "25 omitted let with duplicated ambient world" [hLetId] (solveIfUndefined letAmbEnv hLetTm letDupAmb)
+  refused "25 omitted let before dropped explicit linear lambda" [Unknown hLetId] (solveIfUndefined letAmbEnv hLetTm letDropExp)
+  refused "25 omitted let with duplicated ambient world" [Unknown hLetId] (solveIfUndefined letAmbEnv hLetTm letDupAmb)
   require "25 omitted let before consumed explicit linear lambda rejected" !(solveIfUndefined letAmbEnv hLetTm letGoodExp)
 
   -- 26. Solved-hole revisions preserve creation capture count and reject drops/duplicates.
@@ -512,11 +534,13 @@ witnessAppLinear stem boolNm pairNm mkPairNm trueNm bx linBoolToPair = do
       revDup : Term [wName] = lamT bx linear wBoolTy (wMkPair v1 v1)
   (hRevId, hRevTm) <- metaE linear revEnv (MN stem 98) expRevTy
   require "26 initial solve failed" !(solveIfUndefined revEnv hRevTm revGood1)
-  refused "26 revision drops explicit linear arg" [hRevId] (updateSolution revEnv hRevTm revDrop)
-  refused "26 revision duplicates ambient world" [hRevId] (updateSolution revEnv hRevTm revDup)
+  refused "26 revision drops explicit linear arg" [Unknown hRevId] (updateSolution revEnv hRevTm revDrop)
+  refused "26 revision duplicates ambient world" [Unknown hRevId] (updateSolution revEnv hRevTm revDup)
   require "26 valid revision rejected" !(updateSolution revEnv hRevTm revGood2)
-  Just (PMDef (MkPMDefInfo (SolvedHole 1) _) _ _) <- lookupDefExact (Resolved hRevId) (gamma !(get Ctxt))
-    | _ => throw (InternalError "26 revision did not preserve creation capture count 1")
+  Just rev <- lookupMeta hRevId
+    | Nothing => throw (InternalError "26 missing revised unknown")
+  require "26 revision left the unknown open" (not (isUnsolvedMeta rev))
+  require "26 revision did not preserve creation capture count 1" (rev.ambient == 1)
 
   witnessAliasStrat stem
 
@@ -531,7 +555,7 @@ assertGuarded label i depth tm = do
   ust <- get UST
   require (label ++ ": missing from noSolve") (isNoSolve i ust)
   require (label ++ ": unexpected noSolve depth") (noSolveDepth i ust == depth)
-  refused (label ++ ": solveIfUndefined") [i] (solveIfUndefined Env.empty tm (iLit 7))
+  refused (label ++ ": solveIfUndefined") [Unknown i] (solveIfUndefined Env.empty tm (iLit 7))
 
 covering
 parkGuessOn : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
@@ -549,14 +573,14 @@ parkGuessOn label nm targetId = do
 covering
 withLinDelay : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
                (linName : Name) ->
-               ({auto dl : Ref DLY DelayedElabs} -> {auto e : Ref EST (EState [linName])} ->
+               ({auto dl : Ref DLY DelayedElabs} -> {auto e : Ref EST EState} ->
                 Env Term [linName] -> Var [linName] -> Core a) ->
                Core a
 withLinDelay linName k = do
   let linEnv : Env Term [linName] = Lam EmptyFC linear Explicit intTy :: Env.empty
-      linVar : Var [linName] = MkVar First
+      linVar : Var [linName] = Var.first
   dl <- newRef DLY (the DelayedElabs [])
-  e <- newRef EST (initEStateSub 0 linEnv Refl)
+  e <- newRef EST (initEStateSub 0 linEnv linEnv Refl)
   k {dl = dl} {e = e} linEnv linVar
 
 covering
@@ -568,13 +592,13 @@ takeDelays = do
 
 covering
 expectRetryFails : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-                   {auto dl : Ref DLY DelayedElabs} -> {auto e : Ref EST (EState vars)} ->
+                   {auto dl : Ref DLY DelayedElabs} -> {auto e : Ref EST EState} ->
                    String -> Core ()
 expectRetryFails label = do
   ds <- takeDelays
   threw <- catch (retryDelayed inTerm ds *> pure False) (\_ => pure True)
   require (label ++ ": failing retryDelayed succeeded") threw
-  require (label ++ ": leaked EST.linearUsed") (VarSet.isEmpty (linearUsed !(get EST)))
+  require (label ++ ": leaked EST.linearUsed") (not (any id (usedBinders !(get EST))))
   require (label ++ ": leaked noSolve") (null (noSolveKeys !(get UST)))
 
 -- 28a-b. Nested success, nested failure, disjoint guard, ghost id, and outer throw.
@@ -652,7 +676,7 @@ witnessNoSolveDelayed stem = do
           threwIn <- catch (withNoSolve mId (throw {a = ()} (GenericMsg EmptyFC "nested-in-retry")) *> pure False) (\_ => pure True)
           require "28c1 nested throw not observed" threwIn
           assertGuarded "28c1 after nested throw m" mId 1 mTm
-          update EST { linearUsed $= VarSet.insert linVar }
+          update EST (markUsed linVar)
           throw (UndefinedName EmptyFC (MN stem 112))
       require "28c1 m leaked after delayElab" (null (noSolveKeys !(get UST)))
       expectRetryFails "28c1"
@@ -660,7 +684,7 @@ witnessNoSolveDelayed stem = do
       withNoSolve mId $
         ignore $ delayElab EmptyFC linear linEnv (Just (gnf linEnv intTy)) Ambiguity $ \_, _ => do
           assertGuarded "28c2 captured m" mId 1 mTm
-          update EST { linearUsed $= VarSet.insert linVar }
+          update EST (markUsed linVar)
           pure (app (iLit 1) (iLit 2), gnf linEnv intTy)
       require "28c2 m leaked after delayElab" (null (noSolveKeys !(get UST)))
       expectRetryFails "28c2"
@@ -680,7 +704,7 @@ witnessNoSolveDelayed stem = do
             assertGuarded "28d retry nested keeps n" nId 1 nTm
           assertGuarded "28d retry after nested m" mId 1 mTm
           assertGuarded "28d retry after nested n" nId 1 nTm
-          update EST { linearUsed $= VarSet.insert linVar }
+          update EST (markUsed linVar)
           pure (v0, gnf linEnv intTy)
         | _ => throw (InternalError "28d delayElab did not return Meta")
         pure hid
@@ -689,11 +713,11 @@ witnessNoSolveDelayed stem = do
       withNoSolve nId $ do
         retryDelayed inTerm ds
         require "28d delayed hole still open" (not !(isCurrentHole dId))
-        require "28d lost EST.linearUsed" (VarSet.elem linVar (linearUsed !(get EST)))
+        require "28d lost EST.linearUsed" (usedBinders !(get EST) == [True])
         require "28d captured m leaked" (not (isNoSolve mId !(get UST)))
         assertGuarded "28d outer n preserved after retryDelayed" nId 1 nTm
         require "28d outer n guess woken prematurely" (isNothing (nextReady Nothing (guesses !(get UST))))
-        eEmpty <- newRef EST (initEStateSub 0 Env.empty Refl)
+        eEmpty <- newRef EST (initEStateSub 0 Env.empty Env.empty Refl)
         runDelays (const True) $
           ignore $ delayElab {e = eEmpty} EmptyFC top Env.empty (Just (gnf Env.empty intTy)) CaseBlock $ \_, _ => do
             assertGuarded "28d runDelays keeps n" nId 1 nTm
@@ -704,12 +728,12 @@ witnessNoSolveDelayed stem = do
       require "28d outer n guess not woken on exit" (map fst (nextReady Nothing (guesses !(get UST))) == Just g3Id)
 
       -- 28e. Multi-item rollback: d1 succeeds mutating EST, d2 throws fatally -> d1's EST undone.
-      put EST (initEStateSub 0 linEnv Refl)
+      put EST (initEStateSub 0 linEnv linEnv Refl)
       put DLY (the DelayedElabs [])
       ignore $ delayElab EmptyFC linear linEnv (Just (gnf linEnv intTy)) Ambiguity $ \_, _ =>
         throw (UndefinedName EmptyFC (MN stem 123))
       ignore $ delayElab EmptyFC linear linEnv (Just (gnf linEnv intTy)) Ambiguity $ \_, _ => do
-        update EST { linearUsed $= VarSet.insert linVar }
+        update EST (markUsed linVar)
         pure (v0, gnf linEnv intTy)
       expectRetryFails "28e"
 
@@ -722,7 +746,7 @@ witnessNoSolveDischargeSoundness stem = inFreshWorld $ do
   (xId, xTm) <- meta0 (MN stem 132) tySort
   (hId, hTm) <- meta0 (MN stem 133) xTm
   withNoSolve xId $ do
-    refused "28f1 solveIfUndefined h while x guarded" [xId, hId] (solveIfUndefined Env.empty hTm (iLit 42))
+    refused "28f1 solveIfUndefined h while x guarded" [Unknown xId, Unknown hId] (solveIfUndefined Env.empty hTm (iLit 42))
     require "28f1 x or h closed while x guarded" (!(isCurrentHole xId) && !(isCurrentHole hId))
   require "28f1 solveIfUndefined h failed after x guard exited" !(solveIfUndefined Env.empty hTm (iLit 42))
   require "28f1 h or x still open after legal solve" (not !(isCurrentHole hId) && not !(isCurrentHole xId))
@@ -760,12 +784,12 @@ exercise = do
       read = MkClosure Leaf defaultOpts locs Env.empty v1
       skip = MkClosure Leaf defaultOpts locs Env.empty (iLit 1)
       zero = closed (iLit 0)
-      binder = Lam EmptyFC top (DefImplicit (Local EmptyFC Nothing 1 (Later First))) intTy
-      fn = MkClosure Leaf defaultOpts locs Env.empty (Bind EmptyFC (UN Underscore) binder (Local EmptyFC Nothing 0 First))
+      binder = Lam EmptyFC top (DefImplicit (Local EmptyFC Nothing (MkIx 1))) intTy
+      fn = MkClosure Leaf defaultOpts locs Env.empty (Bind EmptyFC (UN Underscore) binder (Local EmptyFC Nothing (MkIx 0)))
       scope = Evaluating {x = UN Underscore} Leaf defaultOpts Env.empty locs v2 []
       lam = NBind EmptyFC (UN Underscore) (Lam EmptyFC top Explicit (closed intTy)) scope
-  require "default or bound variable misclassified" (IntMap.keys (closureMetas Nothing IntMap.empty fn) == [live])
-  require "scope binder shifted the wrong slot" (IntMap.keys (nfMetas Nothing IntMap.empty lam) == [live])
+  require "default or bound variable misclassified" (IntMap.keys (closureMetas IntMap.empty fn) == [live])
+  require "scope binder shifted the wrong slot" (IntMap.keys (nfSeeds Nothing emptyNfSeeds lam).metaIds == [live])
 
   z <- evalClosure defs (call f zero)
   a <- evalClosure defs (call f skip)
@@ -775,15 +799,16 @@ exercise = do
 
   stuck <- evalClosure defs (call g read)
   let held = MkReadClosure unused defaultOpts Env.empty stuck
-  require "read lost a side" (sort (IntMap.keys (closureMetas Nothing IntMap.empty held)) == sort [dead, live])
-  require "wrong wait set" (sort (IntMap.keys (nfMetas (Just defs.gamma) IntMap.empty stuck)) == sort [headId, live])
+  require "read lost a side" (sort (IntMap.keys (closureMetas IntMap.empty held)) == sort [dead, live])
+  let waits = nfSeeds (Just (\n => getNameID n defs.gamma)) emptyNfSeeds stuck
+  require "wrong wait set" (IntMap.keys waits.metaIds == [live] && IntMap.keys waits.defIds == [headId])
   cid <- addConstraint (MkConstraint EmptyFC False Env.empty stuck (NPrimVal EmptyFC (I 0)))
   Meta _ _ guess _ <- newConstant EmptyFC top Env.empty (iLit 1) intTy (One cid)
     | _ => throw (InternalError "missing guess")
   solveConstraints inTerm Normal
-  setInvertible EmptyFC (Resolved dead)
+  setInvertible EmptyFC dead
   require "unused hole woke the guess" (isNothing (nextReady Nothing (guesses !(get UST))))
-  setInvertible EmptyFC (Resolved live)
+  setInvertible EmptyFC live
   require "live hole failed to wake the guess" (map fst (nextReady Nothing (guesses !(get UST))) == Just guess)
 
   require "self-assignment discharged a hole" (not !(solveIfUndefined Env.empty d d) && !(isCurrentHole dead))
@@ -791,16 +816,16 @@ exercise = do
   require "cycle through another solution" (not !(solveIfUndefined Env.empty l d) && !(isCurrentHole live))
   require "hole could not be solved after refusal" !(solveIfUndefined Env.empty l (iLit 0))
   require "fill replaced a solution" (not !(solveIfUndefined Env.empty d (iLit 0)))
-  update Ctxt { frontiers $= IntMap.insert dead [] }
+  update Ctxt { frontiers $= cacheFrontier dead IntMap.empty }
   require "cached frontier hid a cycle" (not !(updateSolution Env.empty l d))
-  Just (PMDef _ _ (LiveBody (STerm _ (PrimVal _ (I 0))) _)) <- lookupDefExact (Resolved live) (gamma !(get Ctxt))
+  Just (PrimVal _ (I 0)) <- (metaSolutionTerm =<<) <$> lookupMeta live
     | _ => throw (InternalError "refusal changed the prior solution")
   require "independent replacement rejected" !(updateSolution Env.empty d (iLit 0))
 
   -- 1. Fresh Int hole assigned App (I 3) (I 4): refused unchanged, then legal I 7 succeeds.
   let app34 : ClosedTerm = app (iLit 3) (iLit 4)
   (hBad, hBadTm) <- meta0 (MN stem 2) intTy
-  refused "App (I 3) (I 4) into Int hole" [hBad] (solveIfUndefined Env.empty hBadTm app34)
+  refused "App (I 3) (I 4) into Int hole" [Unknown hBad] (solveIfUndefined Env.empty hBadTm app34)
   require "legal fill failed after App (I 3) (I 4) refusal" !(solveIfUndefined Env.empty hBadTm (iLit 7))
 
   -- 2. Erased wrong domain & erased variable used linearly.
@@ -815,32 +840,32 @@ exercise = do
   let badDomBody : ClosedTerm = lamT xName erased intTy (app (fnRef (nm fName)) (PrimVal EmptyFC (Str "bad")))
       badUseBody : ClosedTerm = lamT xName erased intTy v0
       goodErBody : ClosedTerm = lamT xName erased intTy (iLit 9)
-  refused "erased wrong domain in lambda" [hEr] (solveIfUndefined Env.empty hErTm badDomBody)
-  refused "erased variable used in body" [hEr] (solveIfUndefined Env.empty hErTm badUseBody)
+  refused "erased wrong domain in lambda" [Unknown hEr] (solveIfUndefined Env.empty hErTm badDomBody)
+  refused "erased variable used in body" [Unknown hEr] (solveIfUndefined Env.empty hErTm badUseBody)
   (hErCall, hErCallTm) <- meta0 (MN stem 5) intTy
-  refused "erased call argument App (I 3) (I 4)" [hErCall] (solveIfUndefined Env.empty hErCallTm (app (fnRef (nm gName)) app34))
+  refused "erased call argument App (I 3) (I 4)" [Unknown hErCall] (solveIfUndefined Env.empty hErCallTm (app (fnRef (nm gName)) app34))
   require "legal erased lambda rejected" !(solveIfUndefined Env.empty hErTm goodErBody)
 
   -- 3. m := m on argVar-style hole (noCycles = False) MUST still be refused.
-  (mSelf, mSelfTm) <- newMetaLets EmptyFC top Env.empty (MN stem 6) intTy (Hole 0 Inference) False True
-  refused "self-cycle on argVar hole" [mSelf] (solveIfUndefined Env.empty mSelfTm mSelfTm)
+  (mSelf, mSelfTm) <- newMetaLets EmptyFC top Env.empty (MN stem 6) intTy MetaInfer False True
+  refused "self-cycle on argVar hole" [Unknown mSelf] (solveIfUndefined Env.empty mSelfTm mSelfTm)
   require "mSelf hole missing after refusal" !(isCurrentHole mSelf)
   require "legal fill failed after m := m refusal" !(solveIfUndefined Env.empty mSelfTm (iLit 5))
 
   -- 4. a := b, b := 0, replace b with a (argVar noCycles = False) refused; valid replacement succeeds.
-  (aId, aTm) <- newMetaLets EmptyFC top Env.empty (MN stem 7) intTy (Hole 0 Inference) False True
-  (bId, bTm) <- newMetaLets EmptyFC top Env.empty (MN stem 8) intTy (Hole 0 Inference) False True
+  (aId, aTm) <- newMetaLets EmptyFC top Env.empty (MN stem 7) intTy MetaInfer False True
+  (bId, bTm) <- newMetaLets EmptyFC top Env.empty (MN stem 8) intTy MetaInfer False True
   require "a := b rejected" !(solveIfUndefined Env.empty aTm bTm)
   require "b := 0 rejected" !(solveIfUndefined Env.empty bTm (iLit 0))
-  refused "replace b with a mutual cycle" [aId, bId] (updateSolution Env.empty bTm aTm)
+  refused "replace b with a mutual cycle" [Unknown aId, Unknown bId] (updateSolution Env.empty bTm aTm)
   require "valid replacement b := 1 rejected" !(updateSolution Env.empty bTm (iLit 1))
 
   -- 5. Mutual cycle (p := q, q := p), guarded refusal, and acyclic commit.
   (pId, pTm) <- meta0 (MN stem 9) intTy
   (qId, qTm) <- meta0 (MN stem 10) intTy
-  withNoSolve pId $ refused "5 guarded p commit" [pId] (solveIfUndefined Env.empty pTm (iLit 2))
+  withNoSolve pId $ refused "5 guarded p commit" [Unknown pId] (solveIfUndefined Env.empty pTm (iLit 2))
   require "5 p := q rejected" !(solveIfUndefined Env.empty pTm qTm)
-  refused "5 mutual cycle q := p" [pId, qId] (solveIfUndefined Env.empty qTm pTm)
+  refused "5 mutual cycle q := p" [Unknown pId, Unknown qId] (solveIfUndefined Env.empty qTm pTm)
   require "5 q := 3 failed" !(solveIfUndefined Env.empty qTm (iLit 3))
   require "5 pId still open after solve" (not !(isCurrentHole pId))
   require "5 qId still open after solve" (not !(isCurrentHole qId))
@@ -853,8 +878,8 @@ exercise = do
       cl2 : Clause = MkClause pEnv (app (fnRef cName) v0) (iLit 0) noneUnified
       pBody : Body [xName] = PendingCase (STerm 0 v0) [cl1, cl2]
   cIdx <- addDef cName (mkDef cName cTy (PMDef defaultPI [xName] pBody))
-  throws "PendingCase incompatible branch usage at RigW" [cIdx] (linearCheck EmptyFC top Env.empty (fnRef (Resolved cIdx)))
-  throws "PendingCase incompatible branch usage at Rig1" [cIdx] (linearCheck EmptyFC linear Env.empty (fnRef (Resolved cIdx)))
+  throws "PendingCase incompatible branch usage at RigW" [Defined cIdx] (linearCheck EmptyFC top Env.empty (fnRef (Resolved cIdx)))
+  throws "PendingCase incompatible branch usage at Rig1" [Defined cIdx] (linearCheck EmptyFC linear Env.empty (fnRef (Resolved cIdx)))
 
   -- 7. Delayed crash checked without executing crash; incompatible force rejected.
   crashNm <- intern "witnessCrash"
@@ -871,7 +896,7 @@ exercise = do
       mkPi4 (S k) acc = mkPi4 k (piT (MN stem (cast (20 + k))) top intTy (weaken acc))
   (w4Id, _) <- meta0 (MN stem 25) (mkPi4 4 intTy)
   ignore $ checkSolutionQTT EmptyFC linear 0 (Meta EmptyFC (MN stem 25) w4Id [iLit 1, iLit 2, iLit 3, iLit 4]) intTy
-  throws "width 5 on 4-Pi meta" [w4Id] (checkSolutionQTT EmptyFC linear 0 (Meta EmptyFC (MN stem 25) w4Id [iLit 1, iLit 2, iLit 3, iLit 4, iLit 5]) intTy)
+  throws "width 5 on 4-Pi meta" [Unknown w4Id] (checkSolutionQTT EmptyFC linear 0 (Meta EmptyFC (MN stem 25) w4Id [iLit 1, iLit 2, iLit 3, iLit 4, iLit 5]) intTy)
 
   -- 9. Genuine Boolean swap: linear swap accepted; linear duplication refused.
   boolNm <- intern "WitnessBool"
@@ -890,7 +915,7 @@ exercise = do
   ignore $ addDef (nm pairNm) (mkDef (nm pairNm) (TType EmptyFC (MN stem 35)) (TCon 0 NatSet.empty NatSet.empty defaultFlags [] Nothing Nothing))
   ignore $ addDef (nm mkPairNm) (mkDef (nm mkPairNm) swapTy (DCon 0 2 Nothing))
   (swId, swTm) <- metaE linear Env.empty (MN stem 36) swapTy
-  refused "linear Boolean duplicate rejected" [swId] (solveIfUndefined Env.empty swTm swapDup)
+  refused "linear Boolean duplicate rejected" [Unknown swId] (solveIfUndefined Env.empty swTm swapDup)
   require "genuine linear Boolean swap rejected" !(solveIfUndefined Env.empty swTm swapGood)
   (swpId, _) <- metaE linear Env.empty (MN stem 37) swapTy
   let permEnv : Env Term [by, bx] = Lam EmptyFC linear Explicit (tyRef boolNm) :: Lam EmptyFC linear Explicit (tyRef boolNm) :: Env.empty
@@ -914,16 +939,16 @@ exercise = do
   (h1Id, h1Tm) <- metaE linear sibEnv (MN stem 40) (tyRef boolNm)
   (h2Id, h2Tm) <- metaE linear sibEnv (MN stem 41) (tyRef boolNm)
   ignore $ linearCheck EmptyFC linear sibEnv (app2 mkPairFn h1Tm h2Tm)
-  Just gH1 <- lookupCtxtExact (Resolved h1Id) (gamma !(get Ctxt))
+  Just gH1 <- lookupMeta h1Id
     | Nothing => throw (InternalError "missing h1")
-  Just gH2 <- lookupCtxtExact (Resolved h2Id) (gamma !(get Ctxt))
+  Just gH2 <- lookupMeta h2Id
     | Nothing => throw (InternalError "missing h2")
   case (gH1.type, gH2.type) of
        (Bind _ _ (Pi _ q1 _ _) _, Bind _ _ (Pi _ q2 _ _) _) =>
          require "sibling holes both claimed TakesUse on one linear var" (isLinear q1 && isErased q2)
        _ => throw (InternalError "unexpected sibling hole types")
 
-  -- 12. Ambient linear env binder (`Hole 1 Inference`): affine OK, double-use & erased-use refused.
+  -- 12. Ambient linear env binder (one captured variable): affine OK, double-use & erased-use refused.
   let linBoolToInt : ClosedTerm = piT bx linear (tyRef boolNm) intTy
       linBoolToPair : ClosedTerm = piT bx linear (tyRef boolNm) (tyRef pairNm)
       ambUnused : ClosedTerm = lamT bx linear (tyRef boolNm) (iLit 42)

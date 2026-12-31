@@ -504,6 +504,11 @@ renamedIx p x =
 rigidityOf : Env Term vars -> Lvl -> Rigidity
 rigidityOf env x = rigidityAt (MkVar (lvlToIx (lengthInt env) x)) env
 
+isPatternVariable : Env Term vars -> Lvl -> Bool
+isPatternVariable env x = case getBinderTailAt (lvlToIx (lengthInt env) x) env of
+  Just (MkBinderTail _ _ (PVar {}) _) => True
+  _ => False
+
 Pruning : Type
 Pruning = List Bool
 
@@ -581,25 +586,19 @@ readSpineLocal defs bound env cl = case cl of
     asLocal (NApp _ (NLocal _ lvl _) []) = below lvl
     asLocal _ = Nothing
 
-||| Inverts the arguments of a metavariable that are all variables. One given
-||| twice is no binder a solution may name, since either could be meant; the
-||| mask, where there is one, says which arguments those are.
+||| Inverts the arguments of a metavariable that are all distinct variables:
+||| of one given twice, either could be meant.
 invertSpine : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} ->
               Defs -> Env Term vars -> (cod : Int) -> List (Closure vars) ->
-              Core (Maybe (PartialRenaming, Maybe Pruning))
-invertSpine defs env cod = go 0 IntMap.empty NatSet.empty []
+              Core (Maybe PartialRenaming)
+invertSpine defs env cod = go 0 IntMap.empty
   where
-    go : Int -> IntMap Int -> NatSet -> List Int -> List (Closure vars) ->
-         Core (Maybe (PartialRenaming, Maybe Pruning))
-    go dom ren twice seen [] = pure $ Just
-      ( MkPRen dom cod cod ren Nothing False False AtTop
-      , if NatSet.isEmpty twice then Nothing
-           else Just (reverse (map (\x => not (NatSet.elemInt x twice)) seen)))
-    go dom ren twice seen (cl :: cls) = do
+    go : Int -> IntMap Int -> List (Closure vars) -> Core (Maybe PartialRenaming)
+    go dom ren [] = pure (Just (MkPRen dom cod cod ren Nothing False False AtTop))
+    go dom ren (cl :: cls) = do
       Just (MkLvl x) <- readSpineLocal defs cod env cl | Nothing => pure Nothing
-      if isJust (IntMap.lookup x ren) || NatSet.elemInt x twice
-         then go (dom + 1) (IntMap.delete x ren) (NatSet.insertInt x twice) (x :: seen) cls
-         else go (dom + 1) (IntMap.insert x dom ren) twice (x :: seen) cls
+      let Nothing = IntMap.lookup x ren | Just _ => pure Nothing
+      go (dom + 1) (IntMap.insert x dom ren) cls
 
 ||| What solving a metavariable came to. Of one that is not applied to distinct
 ||| variables, or cannot be solved here at all, it says if it is invertible.
@@ -673,7 +672,9 @@ parameters {auto c : Ref Ctxt Defs} {auto u : Ref UST UState}
     -- solution of it can use the variable. That holds only where nothing it
     -- stands under may discard it, and where every argument is a variable that
     -- stands for no value, since on a value its solution might compute the
-    -- variable away.
+    -- variable away. Only a clause's pattern variables are dropped, which no
+    -- metavariable made outside the clause can depend on; one over a type's
+    -- own binders may still be bound as an implicit argument.
     renameMeta : {0 inVars, outVars : Scope} ->
                  Defs -> Env Term inVars -> PartialRenaming ->
                  FC -> Name -> MetaId -> List (Closure inVars) -> Stack inVars ->
@@ -689,10 +690,12 @@ parameters {auto c : Ref Ctxt Defs} {auto u : Ref UST UState}
       named mid
       applyStackWithFC (Meta fc n mid margs') <$> renameStack defs env loose stk
       where
+        -- Whether an argument is kept; no answer where it may not be dropped.
         keeps : Lvl -> Maybe Bool
-        keeps x = case rigidityOf env x of
-          Rigid => Just (isJust (renamedIx pren x))
-          Defined => Nothing
+        keeps x = case (rigidityOf env x, renamedIx pren x) of
+          (Defined, _) => Nothing
+          (Rigid, Just _) => Just True
+          (Rigid, Nothing) => False <$ guard (isPatternVariable env x)
 
         pruned : RenameErr -> Renamed (Maybe a)
         pruned Escapes = do
@@ -749,7 +752,7 @@ parameters {auto c : Ref Ctxt Defs} {auto u : Ref UST UState}
     renameNF : {0 inVars, outVars : Scope} ->
                Defs -> Env Term inVars -> PartialRenaming -> NF inVars -> Renamed (Term outVars)
     renameNF defs env pren nf0 =
-      inCore (liftNbE (forceNone defs defaultOpts ReturnsReducing env nf0)) >>= \case
+      inCore (liftNbE (forceNone defs defaultOpts ReturnsEvery env nf0)) >>= \case
         v@(VGlue fc hd stk _) => do
           Nothing <- inCore (liftNbE (forceStep defs ReturnsReducing v))
             | Just stepped => renameNF defs env pren stepped
@@ -962,18 +965,12 @@ parameters {auto c : Ref Ctxt Defs} {auto u : Ref UST UState}
       Just entry <- lookupMeta mref | Nothing => pure (NotAPattern False)
       let True = isAssignableMeta defs.metas mref entry && isUnsolvedMeta entry
         | False => pure (NotAPattern False)
-      Just (pren, twice) <- invertSpine defs env lvl (margs ++ margs')
+      Just pren <- invertSpine defs env lvl (margs ++ margs')
         | Nothing => pure (NotAPattern entry.invertible)
       dots <- isJust . openDots <$> get UST
-      -- The type of a solution that names no variable given twice has to do
-      -- without them as well.
-      True <- maybe (pure True) (\mask => isJust <$> pruneTy defs dots mask entry.type) twice
-        | False => pure (NotAPattern entry.invertible)
       let (reaching, steps) = revDirectClosure defs.frontiers mref
           arity = cast pren.dom
           num = length margs
-          -- One given a variable twice may still be inverted.
-          unsolved = if isJust twice then NotAPattern entry.invertible else Blocked
       when (steps > 0) $ countWork { cycleBackWalks $= (+ steps) }
       solution <- wrapAbstracted arity !(abstractedBy defs arity entry.type) Env.empty $ \_ => do
         Right (deps, tm) <- (renameNF defs env ({ occurs := Just (mref, reaching), dots := dots
@@ -987,17 +984,17 @@ parameters {auto c : Ref Ctxt Defs} {auto u : Ref UST UState}
         Left Cyclic => do
           (_ ** (env', tm, _)) <- writtenUnder lbs env tmnf tmnf
           throw (CyclicMeta loc env' mname tm)
-        Left MayCycle => pure unsolved
+        Left MayCycle => pure Blocked
         found => if noSolve
-          then pure (if umode mode == InLHS && isNothing twice then Answered success else unsolved)
+          then pure (if umode mode == InLHS then Answered success else Blocked)
           else case found of
-            Left _ => pure unsolved
+            Left _ => pure Blocked
             Right (sol, deps, alias) => do
               when (isPatName entry.name) $ do
                 (_ ** (env', tm, _)) <- writtenUnder lbs env tmnf tmnf
                 rejectPattern mfc env' entry tm
               Admitted <- admitAndCommitWith mfc mref (FromHole (min num entry.ambient)) sol (Just deps) alias
-                | Rejected _ => pure unsolved
+                | Rejected _ => pure Blocked
               pure (Answered solvedHole)
 
     unifyHole : {vars : Scope} -> LazyBinders vars -> Int -> Sides -> UnifyInfo ->
@@ -1016,67 +1013,38 @@ parameters {auto c : Ref Ctxt Defs} {auto u : Ref UST UState}
           NotAPattern True => unifyHoleApp lbs lvl sides mode loc env mname mref margs margs' tmnf
           NotAPattern False => convertOrPostpone lbs lvl sides mode loc env hole tmnf
 
-    -- One metavariable applied to two lists of variables that stand for no
-    -- value: its solution uses none of the arguments that differ.
-    intersectHoles : {vars : Scope} -> LazyBinders vars -> Int -> UnifyInfo -> FC -> Env Term vars ->
-                     FC -> Name -> MetaId -> MetaEntry ->
-                     List (Closure vars) -> List (FC, Closure vars) ->
-                     FC -> List (Closure vars) -> List (FC, Closure vars) ->
-                     Core UnifyResult
-    intersectHoles lbs lvl mode loc env xfc mname mid entry xargs xargs' yfc yargs yargs' =
-      if entry.invertible || umode mode == InSearch
-         then unifyArgsL lbs lvl mode loc env (xargs ++ map snd xargs') (yargs ++ map snd yargs')
-         else do
-           let True = isNil xargs' && isNil yargs' && umode mode == InTerm | False => blocked
-           Just mask <- agreeing !(get Ctxt) xargs yargs | Nothing => blocked
-           if all id mask then pure success else do
-             True <- pruneMeta mask mid | False => blocked
-             pure solvedHole
-      where
-        blocked : Core UnifyResult
-        blocked = convertOrPostpone lbs lvl InOrder mode loc env
-                    (NApp xfc (NMeta mname mid xargs) xargs') (NApp yfc (NMeta mname mid yargs) yargs')
-
-        agreeing : Defs -> List (Closure vars) -> List (Closure vars) -> Core (Maybe Pruning)
-        agreeing _ [] [] = pure (Just [])
-        agreeing defs (x :: xs) (y :: ys) = do
-          Just (MkLvl i) <- readSpineLocal defs lvl env x | Nothing => pure Nothing
-          Just (MkLvl j) <- readSpineLocal defs lvl env y | Nothing => pure Nothing
-          case (rigidityOf env (MkLvl i), rigidityOf env (MkLvl j)) of
-            (Rigid, Rigid) => map ((i == j) ::) <$> agreeing defs xs ys
-            _ => pure Nothing
-        agreeing _ _ _ = pure Nothing
-
-    -- Of two metavariables the one applied to more is solved, or the other
-    -- where that one cannot be.
+    -- Of two metavariables the one applied to more variables is solved, or
+    -- waits. Solving the other in its place would lose what a later equation
+    -- says of it: `?x a = ?y a a` with `?x := \a => ?y a a` leaves `?x a = a`
+    -- saying of `?y` only what it is where its arguments are one.
     flexFlexHoles : {vars : Scope} -> LazyBinders vars -> Int -> UnifyInfo -> FC -> Env Term vars ->
                     FC -> Name -> MetaId -> List (Closure vars) -> List (FC, Closure vars) ->
                     FC -> Name -> MetaId -> List (Closure vars) -> List (FC, Closure vars) ->
                     Core UnifyResult
     flexFlexHoles lbs lvl mode loc env xfc xn xi xargs xargs' yfc yn yi yargs yargs' = do
-      let x = NApp xfc (NMeta xn xi xargs) xargs'
-          y = NApp yfc (NMeta yn yi yargs) yargs'
-          solveX = unifyHole lbs lvl InOrder mode loc env xfc xn xi xargs (map snd xargs') y
-          solveY = unifyHole lbs lvl Swapped mode loc env yfc yn yi yargs (map snd yargs') x
-      if umode mode == InMatch then (if isPatName xn then solveY else solveX) else do
-        True <- solvable xn xi | False => solveY
-        True <- solvable yn yi | False => solveX
-        if length xargs + length xargs' >= length yargs + length yargs'
-           then solveHole lbs lvl mode loc env xfc xn xi xargs (map snd xargs') y `orBy` solveY
-           else solveHole lbs lvl mode loc env yfc yn yi yargs (map snd yargs') x `orBy` solveX
+      preferX <- if umode mode == InMatch then pure True else do
+        True <- solvable xi | False => pure False
+        case compare !(variablesIn xargs) !(variablesIn yargs) of
+          GT => pure True
+          EQ => if length xargs' <= length yargs' then pure True else not <$> solvable yi
+          LT => not <$> solvable yi
+      if preferX && not (isPatName xn)
+         then unifyHole lbs lvl InOrder mode loc env xfc xn xi xargs (map snd xargs')
+                        (NApp yfc (NMeta yn yi yargs) yargs')
+         else unifyHole lbs lvl Swapped mode loc env yfc yn yi yargs (map snd yargs')
+                        (NApp xfc (NMeta xn xi xargs) xargs')
       where
-        solvable : Name -> MetaId -> Core Bool
-        solvable n i = do
+        solvable : MetaId -> Core Bool
+        solvable i = do
           defs <- get Ctxt
           Just entry <- lookupMeta i | Nothing => pure False
-          pure (isAssignableMeta defs.metas i entry && isUnsolvedMeta entry
-                && not (isNoSolve i !(get UST)) && not (isPatName n))
+          pure (isAssignableMeta defs.metas i entry && isUnsolvedMeta entry && not (isNoSolve i !(get UST)))
 
-        orBy : Core HoleAttempt -> Core UnifyResult -> Core UnifyResult
-        orBy first second = speculate [] first >>= \case
-          Threw err => throw err
-          Gave (Answered res) end => adopt [] end *> pure res
-          _ => second
+        variablesIn : List (Closure vars) -> Core Nat
+        variablesIn args = do
+          defs <- get Ctxt
+          vs <- Core.traverse (evalClosure defs) args
+          pure (count (\case NApp _ (NLocal {}) _ => True; _ => False) vs)
 
     ------------------------------------------------------------------------
     -- Unification by structure. `lvl` is the next level no value names yet.
@@ -1131,7 +1099,8 @@ parameters {auto c : Ref Ctxt Defs} {auto u : Ref UST UState}
            defs <- get Ctxt
            Just entry <- lookupMeta xi | Nothing => throw (UndefinedName loc xn)
            if isAssignableMeta defs.metas xi entry && isUnsolvedMeta entry
-              then intersectHoles lbs lvl mode loc env xfc xn xi entry xargs xargs' yfc yargs yargs'
+                && (entry.invertible || umode mode == InSearch)
+              then unifyArgsL lbs lvl mode loc env (xargs ++ map snd xargs') (yargs ++ map snd yargs')
               else convertOrPostpone lbs lvl InOrder mode loc env
                      (NApp xfc (NMeta xn xi xargs) xargs') (NApp yfc (NMeta yn yi yargs) yargs')
          else flexFlexHoles lbs lvl mode loc env xfc xn xi xargs xargs' yfc yn yi yargs yargs'
@@ -1388,9 +1357,11 @@ parameters {auto c : Ref Ctxt Defs} {auto u : Ref UST UState}
       pure (if found.isCyclic then Nothing else Just found.revClosure)
 
     -- Writes a solution that is well typed, uses its variables as often as the
-    -- metavariable may, and does not reach the metavariable. Where that waits
-    -- for open metavariables the solution is written and its check queued;
-    -- the queue is emptied before the declaration ends.
+    -- metavariable may, and does not reach the metavariable. What the check
+    -- leaves to convert is unified here, so that a choice sees at once that
+    -- this solution is ill typed, and the unknowns in its type are solved.
+    -- Only where a head's type is open is the solution written and its check
+    -- queued; the queue is emptied before the declaration ends.
     admitAndCommitWith : FC -> MetaId -> SolutionKind -> ClosedTerm ->
                          Maybe (IntMap ()) -> Maybe MetaId -> Core AdmitResult
     admitAndCommitWith loc mref kind rhs knownDeps aliasCand = do
@@ -1409,11 +1380,9 @@ parameters {auto c : Ref Ctxt Defs} {auto u : Ref UST UState}
       Right obs <- catch (Right <$> ticketQTT loc (ambient entry) rhs entry) (pure . Left)
         | Left err => pure (Rejected (describeError err))
       if isNil obs then commitWrite entry reaching *> pure Admitted
-        else if any isUnknownHead obs || (inferred && isNothing ust.openDots && not (isLinear entry.rig)
-                                          && not (hasLinearPi entry.type))
-        then do
+        else if any isUnknownHead obs then do
           commitWrite entry reaching
-          enqueuePendingQtt (MkPendingQtt loc mref (ambient entry) rhs entry.type obs)
+          enqueuePendingQtt (MkPendingQtt loc mref (ambient entry) rhs)
           pure Admitted
         else map (either (Rejected . describeError) (const Admitted)) $ transact $ do
           dischargeObs obs
@@ -1830,29 +1799,36 @@ solveConstraintsAfter : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
                         Int -> UnifyInfo -> (smode : SolveMode) -> Core ()
 solveConstraintsAfter start = solveConstraintsFrom (Just (start - 1))
 
-verifyDrainedEntry : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> PendingQtt -> Core ()
-verifyDrainedEntry p = do
-  dischargeObs p.obligations
+-- Checks a written solution again. Nothing had been learnt of one whose head's
+-- type was open, so all it leaves to convert is new. Answers whether that
+-- type is known by now.
+recheck : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> PendingQtt -> Core Bool
+recheck p = do
   Just now <- lookupMeta p.metaId
     | Nothing => throw (GenericMsg p.loc "Solved metavariable vanished before its check")
-  Just _ <- acyclic p.metaId (fromList (map (, ()) (directDepsOf now))) True
-    | Nothing => throw (GenericMsg p.loc "Cyclic metavariable solution")
-  when (now.type /= p.checkedTy || any isUnknownHead p.obligations) $ do
-    [] <- ticketQTT p.loc p.ambient p.rhs now
-      | _ => throw (GenericMsg p.loc "Unresolved type in a solution")
-    pure ()
+  obs <- ticketQTT p.loc p.ambient p.rhs now
+  if any isUnknownHead obs then pure False else dischargeObs obs *> pure True
 
+||| Checks every queued solution of a metavariable made since `base`. Checking
+||| one may give the type another waits for, or queue more; when a round does
+||| neither, what is left stays undecided and is refused.
 export
-drainPendingQttAfter : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> Int -> Core ()
+drainPendingQttAfter : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> (base : MetaId) -> Core ()
 drainPendingQttAfter base = do
   batch <- takePendingQttAfter base
-  unless (isNil batch) $ traverse_ verifyDrainedEntry batch *> drainPendingQttAfter base
+  before <- solvedCount <$> get UST
+  waiting <- filterM (\p => not <$> recheck p) batch
+  after <- solvedCount <$> get UST
+  case waiting of
+    [] => unless (isNil batch) $ drainPendingQttAfter base
+    p :: _ => do
+      when (after == before) $ throw (GenericMsg p.loc "Unresolved type in a solution")
+      traverse_ enqueuePendingQtt waiting
+      drainPendingQttAfter base
 
 export
 drainAllPendingQtt : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> Core ()
-drainAllPendingQtt = do
-  batch <- takeAllPendingQtt
-  unless (isNil batch) $ traverse_ verifyDrainedEntry batch *> drainAllPendingQtt
+drainAllPendingQtt = drainPendingQttAfter 0
 
 export
 giveUpConstraints : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> Core ()

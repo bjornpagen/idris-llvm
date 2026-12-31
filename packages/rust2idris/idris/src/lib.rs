@@ -75,7 +75,7 @@ pub fn generate_runtime_package(
             } else {
                 "%extern".to_owned()
             };
-            let _ = writeln!(s, "{decl} {prim} : {sig}PrimIO {ret}\n");
+            let _ = writeln!(s, "{decl}\n{prim} : {sig}PrimIO {ret}\n");
         }
         owner::emit(s, contract);
     })
@@ -445,7 +445,8 @@ fn emit_public_op(out: &mut String, op: &VerifiedOperation) {
         && op.params.iter().any(|p| {
             matches!(p, ParamContract::Scalar { ty: ScalarTy::Usize, .. } | ParamContract::SharedStr { .. })
         });
-    let result_type = {
+    // A constructor's owner reaches only its body, so it has no result type.
+    let result_type = || {
         let value = public_result_type(&op.returns);
         if wrap_input { format!("(Either BoundaryError {value})") } else { value }
     };
@@ -457,11 +458,11 @@ fn emit_public_op(out: &mut String, op: &VerifiedOperation) {
         let value = if fallible { "(Either String a)" } else { "a" };
         (format!("with{}", capitalize(&op.as_name)), format!("IO (Either BoundaryError {value})"))
     } else if let Some(handle) = borrowed_handle {
-        sig_args.push(format!("(1 next : {result_type} -> (1 h : {handle} r) -> IO (Closed r a))"));
+        sig_args.push(format!("(1 next : {} -> (1 h : {handle} r) -> IO (Closed r a))", result_type()));
         pat_args.push("next".to_owned());
         (op.as_name.clone(), "IO (Closed r a)".to_owned())
     } else {
-        (op.as_name.clone(), format!("IO {result_type}"))
+        (op.as_name.clone(), format!("IO {}", result_type()))
     };
     let prefix_implicits = if implicits.is_empty() { String::new() } else { format!("{} -> ", implicits.join(" -> ")) };
     let arg_part = if sig_args.is_empty() { String::new() } else { format!("{} -> ", sig_args.join(" -> ")) };
@@ -473,7 +474,8 @@ fn emit_public_op(out: &mut String, op: &VerifiedOperation) {
     let mut indent = if let Some(handle) = borrowed_handle {
         let _ = writeln!(
             out,
-            "{name} {full_pat} = io_bind run (\\ans => next ans (Mk{handle} hptr))\n  where\n    run : IO {result_type}\n    run = do"
+            "{name} {full_pat} = io_bind run (\\ans => next ans (Mk{handle} hptr))\n  where\n    run : IO {}\n    run = do",
+            result_type()
         );
         String::from("      ")
     } else {
