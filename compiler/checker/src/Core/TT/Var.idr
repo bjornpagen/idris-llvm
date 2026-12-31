@@ -56,6 +56,11 @@ export
 Show Lvl where
   show l = show l.unLvl
 
+||| An index as a natural number; a negative one is above every scope's length.
+public export %inline
+ixNat : Ix -> Nat
+ixNat ix = cast (cast {from = Int, to = Bits64} ix.unIx)
+
 ||| Convert a de Bruijn level `0 .. depth - 1` to a de Bruijn index at `depth`.
 public export %inline
 lvlToIx : (depth : Int) -> Lvl -> Ix
@@ -81,7 +86,7 @@ record Var {0 a : Type} (vars : List a) where
 
 public export %inline
 varIdx : Var vars -> Nat
-varIdx v = cast (cast {from = Int, to = Bits64} v.varIx.unIx)
+varIdx v = ixNat v.varIx
 
 namespace Var
   public export %inline
@@ -95,7 +100,7 @@ namespace Var
   public export %inline
   uncons : Var (n :: ns) -> Either () (Var ns)
   uncons (MkVar (MkIx i)) =
-    if i <= 0 then Left () else Right (MkVar (MkIx (i - 1)))
+    if i == 0 then Left () else Right (MkVar (MkIx (i - 1)))
 
 export %inline
 mkVarChiply : SnocList.SizeOf.SizeOf inner -> Var (inner <>> nm :: outer)
@@ -128,7 +133,7 @@ export
 nameAt : (vars : List a) -> a -> Var vars -> a
 nameAt [] def _ = def
 nameAt (x :: xs) def (MkVar (MkIx i)) =
-  if i <= 0 then x else nameAt xs def (MkVar (MkIx (i - 1)))
+  if i == 0 then x else nameAt xs def (MkVar (MkIx (i - 1)))
 
 export
 scopeNameAt : {vars : Scope} -> Var vars -> Name
@@ -166,15 +171,15 @@ thinVar : Var xs -> Thin xs ys -> Var ys
 thinVar v Refl = v
 thinVar v (Drop th) = Var.later (thinVar v th)
 thinVar (MkVar (MkIx i)) (Keep th) =
-  if i <= 0 then Var.first else Var.later (thinVar (MkVar (MkIx (i - 1))) th)
+  if i == 0 then Var.first else Var.later (thinVar (MkVar (MkIx (i - 1))) th)
 
 export
 shrinkVarIx : Var xs -> Thin ys xs -> Maybe (Var ys)
 shrinkVarIx v Refl = Just v
 shrinkVarIx (MkVar (MkIx i)) (Drop th) =
-  if i <= 0 then Nothing else shrinkVarIx (MkVar (MkIx (i - 1))) th
+  if i == 0 then Nothing else shrinkVarIx (MkVar (MkIx (i - 1))) th
 shrinkVarIx (MkVar (MkIx i)) (Keep th) =
-  if i <= 0 then Just Var.first else Var.later <$> shrinkVarIx (MkVar (MkIx (i - 1))) th
+  if i == 0 then Just Var.first else Var.later <$> shrinkVarIx (MkVar (MkIx (i - 1))) th
 
 export
 GenWeaken (Var {a = Name}) where

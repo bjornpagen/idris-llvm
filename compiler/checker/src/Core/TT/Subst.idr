@@ -4,7 +4,6 @@ module Core.TT.Subst
 
 import Core.Name.Scoped
 import Core.TT.Var
-import Libraries.Data.List.SizeOf
 
 %default total
 
@@ -23,33 +22,9 @@ mapSubst : {0 tm : Scoped} -> {0 ds, vars1, vars2 : Scope} ->
 mapSubst _ [] = []
 mapSubst f (t :: s) = f t :: mapSubst f s
 
-||| Unboxed `Int` indexed lookup in a substitution spine (`O(ix)`, total).
+||| What an index into `ds ++ vars` stands for: a value of the substitution,
+||| or, past its end, what `past` makes of the variable of `vars` there.
 public export
-lookupIx : Ix -> Subst tm ds vars -> Maybe (tm vars)
-lookupIx _ [] = Nothing
-lookupIx (MkIx i) (t :: s) =
-  if i < 0 then Nothing
-  else if i == 0 then Just t
-  else lookupIx (MkIx (i - 1)) s
-
-namespace Var
-  public export %inline
-  lookup : Subst tm ds vars -> Var ds -> Maybe (tm vars)
-  lookup s v = lookupIx v.varIx s
-
-public export
-findDropOpt : (Var vars -> tm vars) -> SizeOf dropped ->
-              Var (dropped ++ vars) -> Subst tm dropped vars -> Maybe (tm vars)
-findDropOpt k dropped var s = case locateVar dropped var of
-  Left dv  => Var.lookup s dv
-  Right rv => Just (k rv)
-
-public export
-findOpt : Weaken tm =>
-          (forall vs. Var vs -> tm vs) ->
-          SizeOf outer -> SizeOf dropped ->
-          Var (outer ++ (dropped ++ vars)) ->
-          Subst tm dropped vars -> Maybe (tm (outer ++ vars))
-findOpt k outer dropped var s = case locateVar outer var of
-  Left ov  => Just (k (embed ov))
-  Right rv => weakenNs outer <$> findDropOpt k dropped rv s
+valueAt : (past : Var vars -> tm vars) -> Ix -> Subst tm ds vars -> tm vars
+valueAt past ix [] = past (MkVar ix)
+valueAt past (MkIx i) (t :: s) = if i == 0 then t else valueAt past (MkIx (i - 1)) s

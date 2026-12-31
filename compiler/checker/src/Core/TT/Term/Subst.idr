@@ -2,6 +2,7 @@
 -- Copyright (c) 2020, 2026 Edwin Brady, Bjorn Pagen
 module Core.TT.Term.Subst
 
+import Core.FC
 import Core.Name.Scoped
 import Core.TT.Subst
 import Core.TT.Term
@@ -16,7 +17,7 @@ SubstEnv = Subst Term
 
 public export %inline
 index : SubstEnv ds vars -> Var ds -> Term vars
-index = SubstTerm.index
+index s v = valueAt (localOf EmptyFC Nothing) v.varIx s
 
 public export
 instantiateAll : SubstEnv ds vars -> Term ds -> Term vars

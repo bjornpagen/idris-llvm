@@ -249,7 +249,7 @@ hashNode n = cast (prim__and_Bits64 (fmixNode64 (hashNodeRaw n)) 0x0FFFFFFFFFFFF
 -- local; a location beside its own, which a binder has; or a child, in a
 -- scope so many variables deeper.
 data Held : Type -> Type where
-  AVar : Nat -> Held c
+  AVar : Ix -> Held c
   ALoc : Held c
   AChild : (deeper : Nat) -> c -> Held c
 
@@ -263,7 +263,7 @@ binderHeld (BLetLike _ _ v ty) hs = AChild 0 v :: AChild 0 ty :: hs
 binderHeld (BPVTy _ ty) hs = AChild 0 ty :: hs
 
 heldBy : NodeOf c -> List (Held c)
-heldBy (SLocal _ (MkIx i)) = [AVar (cast (cast {from = Int, to = Bits64} i))]
+heldBy (SLocal _ ix) = [AVar ix]
 heldBy (SMeta _ _ cs) = map (AChild 0) cs
 heldBy (SBind _ b sc) = ALoc :: binderHeld b [AChild 1 sc]
 heldBy (SApp f x) = [AChild 0 f, AChild 0 x]
@@ -290,7 +290,7 @@ mutual
 
   data AllLaid : List (Held Stored) -> (slots, bound : Nat) -> Type where
     LNil : AllLaid [] 0 b
-    LVar : LT i b -> AllLaid hs m b -> AllLaid (AVar i :: hs) m b
+    LVar : LT (ixNat ix) b -> AllLaid hs m b -> AllLaid (AVar ix :: hs) m b
     LLoc : AllLaid hs m b -> AllLaid (ALoc :: hs) (S m) b
     LChild : Laid c k e -> LTE e (d + b) -> AllLaid hs m b -> AllLaid (AChild d c :: hs) (k + m) b
 
@@ -400,7 +400,7 @@ whole : (nd : NodeOf Stored) -> Sum (heldBy nd) -> Linked
 whole nd (MkSum m b laid) = MkLinked (Link nd) (S m) b (IsLaid laid)
 
 linked : NodeOf Linked -> Linked
-linked (SLocal l ix@(MkIx i)) = let idx : Nat = cast (cast {from = Int, to = Bits64} i) in whole (SLocal l ix) (MkSum 0 (S idx) (LVar reflexive LNil))
+linked (SLocal l ix) = whole (SLocal l ix) (MkSum 0 (S (ixNat ix)) (LVar reflexive LNil))
 linked (SRef nt n) = whole (SRef nt n) nothing
 linked (SMeta n i cs) = whole (SMeta n i (map stored cs)) (children cs)
 linked (SBind x bnd sc)
@@ -620,10 +620,7 @@ ownSlot fits = let fits' = replace {p = \k => LTE k l} (sym (plusSuccRightSucc a
                    (transitive (LTESucc (lteAddRight at)) fits', fits')
 
 -- What was found of a list's first part, and of the rest.
-0 firstVar : AllLaid (AVar i :: hs) cnt b -> LT i b
-firstVar (LVar below _) = below
-
-0 afterVar : AllLaid (AVar i :: hs) cnt b -> AllLaid hs cnt b
+0 afterVar : AllLaid (AVar ix :: hs) cnt b -> AllLaid hs cnt b
 afterVar (LVar _ hs) = hs
 
 0 afterLoc : AllLaid (ALoc :: hs) cnt b -> (k ** (AllLaid hs k b, cnt = S k))

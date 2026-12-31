@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: BSD-3-Clause AND MIT
 -- Copyright (c) 2020, 2021, 2026 Edwin Brady, András Kovács, Bjorn Pagen
 ||| Core terms with unboxed `Int` de Bruijn indices (`Ix`) and O(1) zero-copy
-||| `embedTerm` / `compatTerm` / `compatSame` short-circuits.
+||| `embedTerm` / `compatTerm` short-circuits.
 module Core.TT.Term
 
 import Algebra
@@ -14,10 +14,10 @@ import public Core.TT.Subst
 import Core.TT.Var
 import Data.Fin
 import Data.List
+import Data.List.HasLength
 import Data.Maybe
 import Data.Nat
 import Data.SnocList
-import Decidable.Equality
 import Libraries.Data.List.SizeOf
 import Libraries.Data.SnocList.SizeOf as Snoc
 import Linear.Notation
@@ -132,11 +132,6 @@ public export %inline
 localOf : FC -> Maybe Bool -> Var vars -> Term vars
 localOf fc r v = Local fc r v.varIx
 
-namespace SubstTerm
-  public export %inline
-  index : Subst Term ds vars -> Var ds -> Term vars
-  index s v = fromMaybe (Erased EmptyFC Impossible) (Core.TT.Subst.Var.lookup s v)
-
 ------------------------------------------------------------------------
 -- Scope transformations (`O(1)` unboxed `Int` index arithmetic)
 
@@ -163,6 +158,9 @@ liftMap (RenThin th) = RenThin (Keep th)
 liftMap (ReplaceVars w o d env) = ReplaceVars w (suc o) d env
 liftMap (FillScope w o env) = FillScope w (suc o) env
 
+-- No default value stands in for an index past its scope: it stays a local,
+-- which the linearity check refuses, where an erased term would convert with
+-- anything.
 public export
 mapLocal : ScopeMap xs ys -> FC -> Maybe Bool -> Ix -> Term ys
 mapLocal (RenInsert out ns) fc r ix = Local fc r (shiftIx out.sizeInt ns.sizeInt ix)
@@ -170,12 +168,16 @@ mapLocal (BindNames out ns _) fc r ix = Local fc r (shiftIx out.sizeInt ns.sizeI
 mapLocal RenEmbed fc r ix = Local fc r ix
 mapLocal (RenCompat _) fc r ix = Local fc r ix
 mapLocal (RenThin th) fc r ix = localOf fc r (thinVar (MkVar ix) th)
-mapLocal (ReplaceVars w o d env) fc r ix =
-  fromMaybe (Erased fc Impossible) (findOpt @{w} (localOf fc r) o d (MkVar ix) env)
+mapLocal (ReplaceVars {ds} {vars} w o d env) fc r ix =
+  case locateVar {outer = ds ++ vars} o (MkVar ix) of
+    Left v  => localOf fc r (embed {outer = vars} v)
+    Right v => weakenNs @{w} o $ case locateVar {outer = vars} d v of
+      Left bound => valueAt (localOf fc r) bound.varIx env
+      Right rest => localOf fc r rest
 mapLocal (FillScope {ds} {vars} w o env) fc r ix =
   case locateVar {outer = ds} o (MkVar ix) of
     Left v  => localOf fc r (embed {outer = vars} v)
-    Right v => maybe (Erased fc Impossible) (weakenNs @{w} o) (Core.TT.Subst.Var.lookup env v)
+    Right v => weakenNs @{w} o (valueAt (localOf fc r) v.varIx env)
 
 mutual
   public export
@@ -231,11 +233,6 @@ insertNames : GenWeakenable Term
 insertNames _ (MkSizeOf _ {sizeNat = Z} hq) tm = rewrite hasLengthZ hq in tm
 insertNames out s@(MkSizeOf _ {sizeNat = S _} _) tm = scopeTerm (RenInsert out s) tm
 
--- Closed embedding (`[] ++ outer = outer` definitionally).
-public export %inline
-embedClosed : ClosedTerm -> Term outer
-embedClosed = embedTerm
-
 public export
 embedTerm : Term vars -> Term (vars ++ outer)
 embedTerm (Ref fc nt n) = Ref fc nt n
@@ -245,6 +242,11 @@ embedTerm (Erased fc Impossible) = Erased fc Impossible
 embedTerm (TType fc u) = TType fc u
 embedTerm (Local fc r ix) = Local fc r ix
 embedTerm tm = scopeTerm RenEmbed tm
+
+-- Closed embedding (`[] ++ outer = outer` definitionally).
+public export %inline
+embedClosed : ClosedTerm -> Term outer
+embedClosed = embedTerm
 
 -- O(1) zero-copy on `Pre` (`xs = ys` definitionally) and leaf atoms.
 export
@@ -257,14 +259,6 @@ compatTerm _ (Erased fc Impossible) = Erased fc Impossible
 compatTerm _ (TType fc u) = TType fc u
 compatTerm _ (Local fc r ix) = Local fc r ix
 compatTerm prf tm = scopeTerm (RenCompat prf) tm
-
-||| O(1) zero-copy single-binder rename whenever `m == n` (`decEq` witness);
-||| covers >99% of `inEnv`, `inEnvDropLets`, and `checkLambda` binder openings.
-export %inline
-compatSame : {m, n : Name} -> Term (m :: xs) -> Term (n :: xs)
-compatSame {m} {n} tm = case nameEq m n of
-  Just Refl => tm
-  Nothing   => compatTerm (Ext Pre) tm
 
 thinTerm : Thinnable Term
 thinTerm tm Refl = tm
@@ -311,12 +305,9 @@ liftProjection (Rebind n image dots) = Rebind (suc n) image dots
 
 projectVar : Projection xs ys -> Var xs -> Maybe (Var ys)
 projectVar (Select th) v = shrinkVarIx v th
-projectVar (Rebind {k} {xs} {ys} n image _) v =
-  if n.sizeInt == 0
-    then ixFin k v.varIx >>= index1 image
-    else case locateVar {outer = xs} n v of
-           Left localVar => Just (embed {outer = ys} localVar)
-           Right outerV  => (weakenNs n <$>) (ixFin k outerV.varIx >>= index1 image)
+projectVar (Rebind {k} {xs} {ys} n image _) v = case locateVar {outer = xs} n v of
+  Left localVar => Just (embed {outer = ys} localVar)
+  Right outerV  => weakenNs n <$> (ixFin k outerV.varIx >>= index1 image)
 
 0 Project : Scoped -> Type
 Project tm = {0 xs, ys : Scope} -> tm xs -> Projection xs ys -> Maybe (tm ys)

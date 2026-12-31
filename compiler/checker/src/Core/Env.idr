@@ -1,16 +1,14 @@
 -- SPDX-License-Identifier: BSD-3-Clause
 -- Copyright (c) 2020, 2026 Edwin Brady, Bjorn Pagen
-||| Local typing environments with unboxed `Int` binder indexing and O(1)-body
-||| `decEq` fast paths on `inEnv` / `inEnvDropLets` (eliminating quadratic
-||| `O(d * |tm|)` `compat` AST copies).
+||| Local typing environments with unboxed `Int` binder indexing.
 module Core.Env
 
 import Core.TT
+import Data.DPair
 import Data.List
 import Data.List.HasLength as L
 import Data.Nat
 import Data.SnocList
-import Decidable.Equality
 import public Libraries.Data.List.SizeOf
 import Libraries.Data.SnocList.SizeOf
 
@@ -99,7 +97,7 @@ export
 getBinderTailAt : {0 vars : Scope} -> Ix -> Env tm vars -> Maybe (BinderTail tm vars)
 getBinderTailAt _ [] = Nothing
 getBinderTailAt (MkIx i) ((::) {x} b bs) =
-  if i <= 0
+  if i == 0
     then Just (MkBinderTail {pref = [x]} Refl (suc zero) b Var.first)
     else map (\(MkBinderTail {pref} eq sh b' v) =>
                 MkBinderTail {pref = x :: pref} (cong (x ::) eq) (suc sh) b' (Var.later v))
@@ -120,19 +118,19 @@ export
 getBinderLoc : {0 vars : Scope} -> Var vars -> Env tm vars -> FC
 getBinderLoc _ [] = EmptyFC
 getBinderLoc (MkVar (MkIx i)) (b :: bs) =
-  if i <= 0 then binderLoc b else getBinderLoc (MkVar (MkIx (i - 1))) bs
+  if i == 0 then binderLoc b else getBinderLoc (MkVar (MkIx (i - 1))) bs
 
 export
 rigidityAt : {0 vars : Scope} -> Var vars -> Env tm vars -> Rigidity
 rigidityAt _ [] = Rigid
 rigidityAt (MkVar (MkIx i)) (b :: bs) =
-  if i <= 0 then rigidity b else rigidityAt (MkVar (MkIx (i - 1))) bs
+  if i == 0 then rigidity b else rigidityAt (MkVar (MkIx (i - 1))) bs
 
 export
 multiplicityAt : {0 vars : Scope} -> Var vars -> Env tm vars -> RigCount
-multiplicityAt _ [] = top
+multiplicityAt _ [] = erased
 multiplicityAt (MkVar (MkIx i)) (b :: bs) =
-  if i <= 0 then multiplicity b else multiplicityAt (MkVar (MkIx (i - 1))) bs
+  if i == 0 then multiplicity b else multiplicityAt (MkVar (MkIx (i - 1))) bs
 
 asPi : FC -> Binder (Term vars) -> Binder (Term vars)
 asPi _ b@(Pi {}) = b
@@ -174,27 +172,19 @@ openType n env ty = go zero n env ty
     go sz (S k) env (Bind _ x b@(Pi {}) sc) = go {own = x :: own} (suc sz) k (b :: env) sc
     go sz _ env tm = (own ** (sz, env, tm))
 
-||| Zero-copy `O(d)` header peel when binder names match (`decEq x y = Yes Refl`),
-||| and single-pass `CompatibleVars` fallback (eliminates quadratic `compat` copies).
+||| A type `abstractFullEnvType` closed over an environment, read in it: every
+||| binder is peeled first, so the body is renamed once.
 export
-inEnv : {vars : _} -> Env Term vars -> ClosedTerm -> Maybe (Term vars)
+inEnv : Env Term vars -> ClosedTerm -> Maybe (Term vars)
 inEnv env0 ty0 = do
-  (inner ** (cv, body)) <- peel env0 ty0
+  Evidence _ (cv, body) <- peel env0 ty0
   pure (compatTerm cv body)
   where
-    extCompat : {x, y : Name} -> {xs, ys : Scope} ->
-                CompatibleVars xs ys -> CompatibleVars (y :: xs) (x :: ys)
-    extCompat Pre = case decEq y x of
-      Yes Refl => Pre
-      No _     => Ext Pre
-    extCompat cv = Ext cv
-
-    peel : {vs : Scope} -> Env Term vs -> ClosedTerm ->
-           Maybe (inner : Scope ** (CompatibleVars inner vs, Term inner))
-    peel [] ty = Just ([] ** (Pre, ty))
-    peel {vs = x :: _} (_ :: env) ty = do
-      (inner ** (cv, Bind _ y _ sc)) <- peel env ty | _ => Nothing
-      pure ((y :: inner) ** (extCompat {x} {y} cv, sc))
+    peel : Env Term vs -> ClosedTerm -> Maybe (Exists (\inner => (CompatibleVars inner vs, Term inner)))
+    peel [] ty = Just (Evidence [] (Pre, ty))
+    peel (_ :: env) ty = do
+      Evidence _ (cv, Bind _ _ _ sc) <- peel env ty | _ => Nothing
+      pure (Evidence _ (Ext cv, sc))
 
 export
 inEnvDropLets : {vars : _} -> Env Term vars -> ClosedTerm -> Maybe (Term vars)
@@ -203,13 +193,13 @@ inEnvDropLets {vars = x :: _} (Let _ c val tyB :: env) ty =
   case inEnvDropLets env ty of
     Just t@(Bind _ y (Let _ c' val' tyB') sc) =>
       if c == c' && val == val' && tyB == tyB'
-        then Just (compatSame {m = y} {n = x} sc)
+        then Just (compat {m = y} {n = x} sc)
         else Just (weaken t)
     Just t  => Just (weaken t)
     Nothing => Nothing
 inEnvDropLets {vars = x :: _} (_ :: env) ty =
   case inEnvDropLets env ty of
-    Just (Bind _ y _ sc) => Just (compatSame {m = y} {n = x} sc)
+    Just (Bind _ y _ sc) => Just (compat {m = y} {n = x} sc)
     _ => Nothing
 
 export
@@ -231,13 +221,14 @@ public export
 Covered : Scoped -> Scoped
 Covered t vars = (kept : Scope ** (Thin kept vars, t kept))
 
-onlyAt : (vars : Scope) -> Ix -> (x : Name ** Thin [x] vars)
-onlyAt [] _ = (UN Underscore ** none)
-onlyAt [x] _ = (x ** Keep none)
-onlyAt (x :: y :: ys) (MkIx i) =
-  if i <= 0
-    then (x ** Keep none)
-    else let (z ** th) = onlyAt (y :: ys) (MkIx (i - 1)) in (z ** Drop th)
+-- A local over the one variable it names. One past its scope names none and
+-- stays past it: it is numbered from the empty scope, and thinned back.
+coverLocal : FC -> Maybe Bool -> (vars : Scope) -> Ix -> Covered Term vars
+coverLocal fc r [] ix = ([] ** (Refl, Local fc r ix))
+coverLocal fc r (x :: xs) (MkIx i) =
+  if i == 0
+    then ([x] ** (Keep none, Local fc r (MkIx 0)))
+    else let (kept ** (th, tm)) = coverLocal fc r xs (MkIx (i - 1)) in (kept ** (Drop th, tm))
 
 popped : {vars : Scope} -> Covered Term (x :: vars) ->
          (kept : Scope ** (Thin kept vars, Term (x :: kept)))
@@ -297,8 +288,7 @@ mutual
 
   export
   cover : {vars : Scope} -> CoveredAs -> Term vars -> Covered Term vars
-  cover _ (Local fc r ix) =
-    let (x ** th) = onlyAt vars ix in ([x] ** (th, Local fc r (MkIx 0)))
+  cover _ (Local fc r ix) = coverLocal fc r vars ix
   cover _ (Ref fc nt n) = ([] ** (none, Ref fc nt n))
   cover how (Meta fc n i args) =
     let (k ** (th, spine)) = coverAll how args in (k ** (th, Meta fc n i (argsIn spine Refl)))
