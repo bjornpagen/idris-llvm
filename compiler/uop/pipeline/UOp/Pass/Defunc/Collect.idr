@@ -151,7 +151,7 @@ record Class where
 -- of family `c` is where an instruction without a rule here puts the closures
 -- it takes, and where it finds the ones it gives.
 arrivals : UIRModule -> List ResolvedFamily -> Slots (ResolvedFamily, Slots LambdaSite) -> STMap FnId s (List LambdaSite) ->
-           ST s (List (Applied, List Nat))
+           ST s (List (Applied, SM.SortedMap Nat ()))
 arrivals m families famArr bySource = do
   next <- newSTVec {a = List Nat} 128
   seeds <- newSTVec {a = (Nat, Nat)} 64
@@ -289,7 +289,7 @@ arrivals m families famArr bySource = do
       forEachST row.next (`come` k)
       forEachST row.applied (\a => whenJustST (slotAt a.fn.closId famArr >>= slotAt k . snd) (`land` a)))
     pure True
-  mapListST (\a => map ((a,) . maybe [] (SM.keys . lambdas)) (class a.fn.number >>= readIdTable classes)) applied
+  mapListST (\a => map ((a,) . maybe SM.empty lambdas) (class a.fn.number >>= readIdTable classes)) applied
 
 -- One lambda is called directly, some of a family through a worker of their
 -- own, and a family that arrives whole through its shared dispatcher.
@@ -299,7 +299,8 @@ partitionDispatches m families bySource = do
   let famArr = slotsOf (map (\f => (f, slotsOf f.sites)) families)
   supply <- newSTRef m.nextFn
   full <- newSTBitSet (max 1 (length families))
-  narrowed <- newSTIdTable (length families) (the (SM.SortedMap (List Nat) FnId) SM.empty)
+  let none = (Z, the (SM.SortedMap (List Nat) FnId) SM.empty)
+  narrowed <- newSTIdTable (length families) none
   workers <- newSTVec 16
   edits <- newSTIdTable m.nextFn (the (List (UOpId, Application)) [])
   let dispatch : ResolvedFamily -> Slots LambdaSite -> List Nat -> ST s Application
@@ -307,17 +308,15 @@ partitionDispatches m families bySource = do
         [MkLambdaSite _ _ _ _ _ _ lifted _ []] => pure (WithoutEnvironment lifted)
         sites => map WithEnvironment $
           ifST (length ks == slotCount byCtor) (setBitST full fam.closId >> pure fam.dispatcher) $ do
-            known <- readIdTableOr narrowed fam.closId SM.empty
-            case SM.lookup ks known of
-              Just fn => pure fn
-              Nothing => do
-                fn <- allotST supply
-                writeIdTable narrowed fam.closId (SM.insert ks fn known)
-                ignore (pushSTVec workers (NarrowClosure, MkResolvedFamily fam.closId fam.sumId fn
-                  (narrowDispatchNameFor fam.closId (length (SM.keys known))) fam.sig sites))
-                pure fn
+            (ordinal, known) <- readIdTableOr narrowed fam.closId none
+            Nothing <- pure (SM.lookup ks known) | Just fn => pure fn
+            fn <- allotST supply
+            writeIdTable narrowed fam.closId (S ordinal, SM.insert ks fn known)
+            ignore (pushSTVec workers (NarrowClosure, MkResolvedFamily fam.closId fam.sumId fn
+              (narrowDispatchNameFor fam.closId ordinal) fam.sig sites))
+            pure fn
   forEachST !(arrivals m families famArr bySource) (\(a, ks) => whenJustST (slotAt a.fn.closId famArr) (\(fam, byCtor) => do
-    to <- dispatch fam byCtor ks
+    to <- dispatch fam byCtor (SM.keys ks)
     modifyIdTable edits a.caller ((a.node, to) ::)))
   rewritten <- mapListST (\fg => do
     es <- map (fromMaybe []) (readIdTable edits fg.fnId)

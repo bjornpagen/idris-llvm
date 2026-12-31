@@ -954,95 +954,90 @@ data UnsizedCellST : (0 s : Type) -> Type where
 export
 computeUnsizedCtors : (table : LayoutTable) -> (m : UIRModule) -> UnsizedCtors table m
 computeUnsizedCtors table m = MkUnsizedCtors table $ runST (\s => do
-  unsized <- newSTArray {s} table.sumCount (the (Maybe (UnsizedCellST s)) Nothing)
+  rows <- newSTArray {s} table.sumCount (the (Maybe (UnsizedCellST s), Maybe (Nat, KeyIndex Nat)) (Nothing, Nothing))
   depsRef <- newSTRef (the (List (Nat, Maybe Nat, Nat, Nat)) [])
   anyMarkedRef <- newSTRef False
-  let findCtorOf : Nat -> Nat -> Maybe CtorLayout
-      findCtorOf sid cid = findSum sid table >>= findCtor cid
+  let size : Nat -> Nat -> Maybe Nat
+      size sid cid = do
+        cl <- findSum sid table >>= findCtor cid
+        guard (not (ctorIsAtom cl))
+        pure (ctorTotalBytes cl)
       markRaw : Nat -> ST s ()
       markRaw sid = whenJustST (sumPosition sid table) (\(Element sl ok) =>
-        writeSTArray unsized sl {ok} (Just RawCell) >> writeSTRef anyMarkedRef True)
+        writeSTArray rows sl {ok} (Just RawCell, Nothing) >> writeSTRef anyMarkedRef True)
       markCtor : Nat -> Nat -> ST s ()
       markCtor sid cid = whenJustST (sumPosition sid table) (\(Element sl ok) => do
-        case !(readSTArray unsized sl {ok}) of
+        (status, index) <- readSTArray rows sl {ok}
+        case status of
           Just RawCell => pure ()
           Just (ReusedCell cs) => unlessST !(containsST cs cid) (insertST cs cid () >> writeSTRef anyMarkedRef True)
           Nothing => do
             cs <- newSTNatMap (the Nat 4)
             insertST cs cid ()
-            writeSTArray unsized sl {ok} (Just (ReusedCell cs))
+            writeSTArray rows sl {ok} (Just (ReusedCell cs), index)
             writeSTRef anyMarkedRef True)
-  forEachST m.fns (\fg =>
-    whenST (any (\nd => nd.op == OpReuse || nd.op == OpAlloc) fg.nodes) $ do
+  forEachST m.fns (\fg => do
+    uses <- foldListST (\acc, nd => case nd.instr of
+      InstReuse sid cid plan => pure $ if keepsTag plan then acc else (sid, cid, nd.src) :: acc
+      InstAlloc _ => case nd.ty of
+        TSum sid => markRaw sid >> pure acc
+        _ => pure acc
+      _ => pure acc) [] fg.nodes
+    unlessST (null uses) $ do
       defs <- definitionTableST fg
-      forEachST fg.nodes (\nd => case nd.instr of
-        InstReuse sid cid plan =>
-          unlessST (keepsTag plan) $ case nd.src of
-            tok :: _ => do
-              let dstBytes = do
-                    cl <- findCtorOf sid cid
-                    if ctorIsAtom cl then Nothing else Just (ctorTotalBytes cl)
-              orig <- case !(lookupST defs tok) of
-                Just (Result rst) => case (rst.instr, rst.src) of
-                  (InstReset ReleaseFields, src :: _) => do
-                    mSrc <- lookupST defs src
-                    pure $ case map defTy mSrc of
-                      Just (TSum srcSid) => map (\b => [(srcSid, the (Maybe Nat) Nothing, b)]) (findSum srcSid table >>= (.uniformCellBytes))
-                      _ => Nothing
-                  (InstReset (TakeFields srcSid srcCid), _) =>
-                    pure $ do
-                      cl <- findCtorOf srcSid srcCid
-                      if ctorIsAtom cl then Nothing else Just [(srcSid, Just srcCid, ctorTotalBytes cl)]
-                  _ => pure Nothing
-                _ => pure Nothing
-              case orig of
-                Just srcs@(_ :: _) =>
-                  if isJust dstBytes && all (\(_, _, b) => Just b == dstBytes) srcs
-                    then forEachST srcs (\(srcSid, mSrcCid, _) =>
-                           unlessST (srcSid == sid && mSrcCid == Just cid) (modifySTRef depsRef ((srcSid, mSrcCid, sid, cid) ::)))
-                    else markCtor sid cid
-                _ => markCtor sid cid
-            [] => markCtor sid cid
-        InstAlloc _ => case nd.ty of TSum sid => markRaw sid; _ => pure ()
-        _ => pure ()))
+      let origin : UOpId -> ST s (Maybe (Nat, Maybe Nat, Nat))
+          origin tok = do
+            Just (Result rst) <- lookupST defs tok | _ => pure Nothing
+            case viewNode rst of
+              (_, x :: _, InstReset ReleaseFields) => do
+                Just d <- lookupST defs x | _ => pure Nothing
+                let TSum sid = defTy d | _ => pure Nothing
+                pure (map (\b => (sid, Nothing, b)) (findSum sid table >>= (.uniformCellBytes)))
+              (_, _, InstReset (TakeFields sid cid)) => pure (map (\b => (sid, Just cid, b)) (size sid cid))
+              _ => pure Nothing
+      forEachST uses (\(sid, cid, args) => do
+        let tok :: _ = args | _ => markCtor sid cid
+        Just (srcSid, tag, bytes) <- origin tok | Nothing => markCtor sid cid
+        True <- pure (size sid cid == Just bytes) | False => markCtor sid cid
+        unlessST (srcSid == sid && tag == Just cid) (modifySTRef depsRef ((srcSid, tag, sid, cid) ::))))
   whenST !(readSTRef anyMarkedRef) $ do
     deps <- readSTRef depsRef
-    offArr <- newSTArray {s} table.sumCount (the Nat 0)
-    totalCtors <- foldListST (\off, si => do
-      whenJustST (sumPosition si.sumId table) (\(Element sl ok) => writeSTArray offArr sl {ok} off)
-      pure (off + length si.ctors)) 0 table.sums
-    let findCtorIdx : Nat -> Nat -> List CtorLayout -> Maybe Nat
-        findCtorIdx _ _ [] = Nothing
-        findCtorIdx i cid (c :: cs) = if c.ctorId == cid then Just i else findCtorIdx (S i) cid cs
-        nodeKey : Nat -> Maybe Nat -> ST s (List Nat)
-        nodeKey sid mCid = case (sumPosition sid table, findSum sid table) of
-          (Just (Element sl ok), Just si) => do
-            off <- readSTArray offArr sl {ok}
-            pure $ case mCid of
-              Nothing  => case length si.ctors of Z => []; S k => map (off +) [0 .. k]
-              Just cid => maybe [] (\i => [off + i]) (findCtorIdx 0 cid si.ctors)
-          _ => pure []
-    adj <- newSTIdTable {s} totalCtors (the (List (Nat, Nat, Nat)) [])
-    forEachST deps (\(srcSid, mSrcCid, dstSid, dstCid) => do
-      us <- nodeKey srcSid mSrcCid; vs <- nodeKey dstSid (Just dstCid)
-      forEachST us (\u => forEachST vs (\v => modifyIdTable adj u ((v, dstSid, dstCid) ::))))
+    -- A uniform reset observes the first tainted tag of its sum.
+    extent <- foldListST (\off, (sid, tag, _, _) => do
+      Just _ <- pure tag | Nothing => pure off
+      Just (Element sl ok) <- pure (sumPosition sid table) | Nothing => pure off
+      (status, Nothing) <- readSTArray rows sl {ok} | _ => pure off
+      Just si <- pure (findSum sid table) | Nothing => pure off
+      writeSTArray rows sl {ok} (status, Just (off, ranks CtorLayout.ctorId si.ctors))
+      pure (off + length si.ctors)) table.sumCount deps
+    let node : Nat -> Maybe Nat -> ST s (Maybe Nat)
+        node sid Nothing = pure (sumSlot sid table)
+        node sid (Just cid) = do
+          Just (Element sl ok) <- pure (sumPosition sid table) | Nothing => pure Nothing
+          (_, Just (off, idx)) <- readSTArray rows sl {ok} | _ => pure Nothing
+          pure (map (off +) (lookupKey cid idx))
+    adj <- newSTIdTable {s} extent (the (List (Nat, Nat)) [])
+    forEachST deps (\(srcSid, tag, sid, cid) => do
+      Just u <- node srcSid tag | Nothing => pure ()
+      modifyIdTable adj u ((sid, cid) ::))
     wlSeeds <- newSTVec 16
-    forEachST table.sums (\si => whenJustST (sumPosition si.sumId table) (\(Element sl ok) =>
-      case !(readSTArray unsized sl {ok}) of
-        Nothing => pure ()
-        Just RawCell => nodeKey si.sumId Nothing >>= flip forEachST (\u => ignore (pushSTVec wlSeeds u))
-        Just (ReusedCell cs) => forEachST !(toListNatMap cs) (\(cid, _) =>
-          nodeKey si.sumId (Just cid) >>= flip forEachST (\u => ignore (pushSTVec wlSeeds u)))))
+    forEachST table.sums (\si => whenJustST (sumPosition si.sumId table) (\(Element sl ok) => do
+      (Just bad, _) <- readSTArray rows sl {ok} | _ => pure ()
+      ignore (pushSTVec wlSeeds sl)
+      tags <- case bad of RawCell => pure (map ctorId si.ctors); ReusedCell cs => map (map fst) (toListNatMap cs)
+      forEachST tags (\cid => whenJustST !(node si.sumId (Just cid)) (\v => ignore (pushSTVec wlSeeds v)))))
     seeds <- toListSTVec wlSeeds
-    case !(visitOnceCheckedST totalCtors seeds (\u => do
+    case !(visitOnceCheckedST extent seeds (\u => do
       es <- readIdTableOr adj u []
-      forEachST es (\(_, dstSid, dstCid) => markCtor dstSid dstCid)
-      pure (map fst es))) of
+      foldListST (\stack, (sid, cid) => do
+        markCtor sid cid
+        let rest = maybe stack (:: stack) (sumSlot sid table)
+        pure (maybe rest (:: rest) !(node sid (Just cid)))) [] es)) of
       Left _  => forEachST table.sums (markRaw . (.sumId))
       Right _ => pure ()
   foldListST (\acc, si => case sumPosition si.sumId table of
     Nothing => pure acc
-    Just (Element sl ok) => case !(readSTArray unsized sl {ok}) of
+    Just (Element sl ok) => case fst !(readSTArray rows sl {ok}) of
       Nothing => pure acc
       Just RawCell => pure ((si.sumId, RawSumUnsized) :: acc)
       Just (ReusedCell cm) => map (\cs => (si.sumId, ReusedCtorIds (map fst cs)) :: acc) (toListNatMap cm)) [] table.sums)

@@ -28,6 +28,7 @@ import UOp.Pass.Layout
 import UOp.Pass.STTables
 import public UOp.Pass.Tail.Loop
 import UOp.TargetProofs
+import UOp.Arena.Builder
 
 %hide Prelude.(>>)
 %hide UOp.Id.Numbered.fromInteger
@@ -282,11 +283,10 @@ record SccMember (0 table : LayoutTable) where
 
 record ContRec (0 table : LayoutTable) where
   constructor MkContRec
-  tag          : Nat
-  retTy        : Ty
+  -- Save sites name a continuation across the SCC. A frame selects an arm of one dispatcher.
+  serial, tag  : Nat
   frame        : FrameLayout table 0
   0 fits       : Encoded frame tag
-  contName     : String
   resume       : FnId
   original     : FnId
   callId       : UOpId
@@ -318,7 +318,7 @@ record ReturnGroup (0 table : LayoutTable) (0 s : Type) where
   retLayout : FrameLayout table 0
   0 retFits : Encoded retLayout 0
   callers : STRef s (List (SccMember table))
-  resumes : STRef s (List (ContRec table, FnGraph))
+  resumes : STVec s (ContRec table, FnGraph)
 
 data FrameSlot : (0 table : LayoutTable) -> (0 sigs : Callees) -> Type where
   Original  : (g : FnGraph ** CallCredits table sigs g) -> FrameSlot table sigs
@@ -344,18 +344,19 @@ allocLabelST labels stem = do
   writeSTRef labels (SS.insert nm used)
   pure nm
 
+Ord Ty where compare = cmpTy
+
 ensureResultST : Nat -> STRef s (Bound Functions) -> STRef s (SS.SortedSet String) -> (layouts : LayoutTable) ->
-                 STVec s (ReturnGroup layouts s) -> Ty -> ST s (Maybe (ReturnGroup layouts s))
-ensureResultST sccId next labels layouts vec ty = do
-  rows <- toListSTVec vec
-  case find (\r => r.retTy == ty) rows of
-    Just r => pure (Just r)
-    Nothing => do
-      let layout = fst (packCapMetas [MkCapMeta (fst (allot emptyBound)) ty (if requiresCredit layouts ty then Held 1 else Plain) noSlotOrigin (frameSizeAlign layouts ty) Refl] 0)
-      Just ok <- pure (encodeFrame layout 0) | Nothing => pure Nothing
-      nm <- allocLabelST labels ("__idr_ret_s" ++ show sccId ++ "_r" ++ show (length rows))
-      let row = Returns !(allotST next) nm ty layout ok !(newSTRef []) !(newSTRef [])
-      ignore (pushSTVec vec row); pure (Just row)
+                 STRef s (Nat, List (ReturnGroup layouts s), SM.SortedMap Ty (ReturnGroup layouts s)) -> Ty -> ST s (Maybe (ReturnGroup layouts s))
+ensureResultST sccId next labels layouts results ty = do
+  (rank, rows, index) <- readSTRef results
+  let Nothing = SM.lookup ty index | found => pure found
+  let layout = fst (packCapMetas [MkCapMeta (fst (allot emptyBound)) ty (if requiresCredit layouts ty then Held 1 else Plain) noSlotOrigin (frameSizeAlign layouts ty) Refl] 0)
+  Just ok <- pure (encodeFrame layout 0) | Nothing => pure Nothing
+  nm <- allocLabelST labels ("__idr_ret_s" ++ show sccId ++ "_r" ++ show rank)
+  let row = Returns !(allotST next) nm ty layout ok !(newSTRef []) !(newSTVec 4)
+  writeSTRef results (S rank, row :: rows, SM.insert ty row index)
+  pure (Just row)
 
 -- 1. Entry wrapper, bounded native trampoline, and bounded native worker
 
@@ -498,7 +499,7 @@ buildRetDispatcherST : {0 sigs : Callees} -> (table : LayoutTable) -> STRef s (S
                        STVec s (Activation table) -> ST s (Either FrameError (Fragment table))
 buildRetDispatcherST tbl labels group fns arms evidence = do
   let retTy = group.retTy
-  conts <- map reverse (readSTRef group.resumes)
+  conts <- toListSTVec group.resumes
   dfgArena <- newEmptyFnArenaST group.dispatcher group.name TUnit
   arg <- freshArgST dfgArena retTy Owned
   let vVal = arg.argId
@@ -541,14 +542,14 @@ buildRetDispatcherST tbl labels group fns arms evidence = do
     pop <- emitFrameOpST dfgArena rArm TUnit FramePop bytes []
     let contArgs = loaded ++ [vVal]
     Right target <- ifST (canInline cr) (tryInlinePureContST rArm contArgs body dfgArena) (pure (Right Nothing))
-      | Left err => pure (Left (BrokenFrame cr.contName err))
+      | Left err => pure (Left (BrokenFrame body.fnName err))
     (exit, action) <- case target of
       Just t => deleteST fns cr.resume >> pure (t, Inlined)
       Nothing => map (\t => (t, Continue cr.resume)) (appendFreshTermST dfgArena rArm contArgs (InstTailCall cr.resume Nothing))
     putRegionST dfgArena (MkRegionNode rArm (Just rootId) RgnSwitchArm [] [] (loaded ++ [pop]) exit)
     pinList <- readSTRef pins
     unlessST (null pinList) (modifySTRef restored ((exit, pinList) ::))
-    insertST arms cr.tag (group.dispatcher, rArm, action, loaded)
+    insertST arms cr.serial (group.dispatcher, rArm, action, loaded)
     pure (Right (cast cr.tag, rArm))) conts | Left err => pure (Left err)
 
   rDef <- allotST dfgArena.nextRgn
@@ -641,12 +642,9 @@ record SplitScratch (0 s : Type) where
   outerDirty  : STVec s RegionId
   scopes      : STMap RegionId s RegionId
   scopesDirty : STVec s RegionId
-  reachSeen   : STSet RegionId s
-  reachDirty  : STVec s RegionId
-  reachWork   : STVec s RegionId
-  remSeen     : STSet RegionId s
-  remDirty    : STVec s RegionId
-  remWork     : STVec s RegionId
+  walkSeen    : STSet RegionId s
+  walkDirty   : STVec s RegionId
+  walkWork    : STVec s RegionId
   nodeRef     : STRef s (NodeScratch s)
 
 newSplitScratchST : STFnArena s -> List UOpNode -> Nat -> ST s (SplitScratch s)
@@ -661,7 +659,6 @@ newSplitScratchST arena nodes splitCount = do
     <$> newSTBitSet rCap <*> newSTVec 16
     <*> newSTBitSet rCap <*> newSTVec 16
     <*> newSTTable rCap <*> newSTVec 16
-    <*> newSTBitSet rCap <*> newSTVec 16 <*> newSTVec 16
     <*> newSTBitSet rCap <*> newSTVec 16 <*> newSTVec 16
     <*> pure nodeRef
 
@@ -680,10 +677,8 @@ resetSplitScratchST sc ns = do
   nSc <- lenSTVec sc.scopesDirty
   forRangeST 0 nSc (\idx => whenJustST !(readSTVec sc.scopesDirty idx) (deleteST sc.scopes))
   clearSTVec sc.scopesDirty
-  clearDirtyBitsST sc.reachSeen sc.reachDirty
-  clearSTVec sc.reachWork
-  clearDirtyBitsST sc.remSeen sc.remDirty
-  clearSTVec sc.remWork
+  clearDirtyBitsST sc.walkSeen sc.walkDirty
+  clearSTVec sc.walkWork
   clearDirtyBitsST ns.prior ns.priorDirty
   clearDirtyBitsST ns.localDefs ns.localDirty
   clearSTVec ns.localWork
@@ -843,20 +838,71 @@ slotOriginST layouts arena region v ty = do
       savedNd = mNode >>= \n => if n.op == OpReset || n.op == OpField then Just n else Nothing
   pure (MkSlotOrigin tagVal proj tagOfVal savedNd)
 
+-- Follow jumps into outer joins when copying the continuation.
+reachableSuffixST : SplitScratch s -> STFnArena s -> RegionNode -> RegionNode -> ST s (List RegionNode)
+reachableSuffixST sc arena rn after = do
+  putRegionST arena after
+  found <- newSTVec 16
+  let push : RegionId -> ST s ()
+      push k = whenST (within sc.rCap k) $
+        whenST !(markBitDirtyST sc.walkSeen sc.walkDirty k) (ignore (pushSTVec sc.walkWork k))
+  push rn.rgnId
+  _ <- whileFuelST (S sc.rCap.size) $ do
+    Just rid <- popSTVec sc.walkWork | Nothing => pure False
+    whenJustST !(lookupRegionST arena rid) (\cur => do
+      whenST (rid /= rn.rgnId) $ do
+        ignore (pushSTVec found cur)
+        ignore (markBitDirtyST sc.inside sc.insideDirty rid)
+      forEachST (reverse (map snd cur.decls)) push
+      forEachST (cur.term :: reverse cur.stmts) (\nid =>
+        whenJustST !(lookupNodeST arena nid) (\nd => forEachST (reverse (nodeRefRegions nd)) push)))
+    pure True
+  putRegionST arena rn
+  toListSTVec found
+
+-- Reuse the walk storage, deleting only lexical children. Outer joins stay in the caller.
+removeOwnedST : SplitScratch s -> STFnArena s -> RegionNode -> RegionNode -> ST s (Maybe RegionId)
+removeOwnedST sc arena rn after = do
+  clearDirtyBitsST sc.walkSeen sc.walkDirty
+  clearSTVec sc.walkWork
+  badRemRef <- newSTRef (the (Maybe RegionId) Nothing)
+  let addRem : RegionId -> ST s ()
+      addRem cr =
+        ifST (cr.raw >= sc.rCap.limit)
+          (writeSTRef badRemRef (Just cr))
+          (whenST !(markBitDirtyST sc.walkSeen sc.walkDirty cr) (ignore (pushSTVec sc.walkWork cr)))
+      pushOwned : List (Nat, RegionId) -> List UOpId -> ST s ()
+      pushOwned ds qs = do
+        forEachST ds (\(_, cr) => addRem cr)
+        forEachST qs (\v =>
+          whenJustST !(lookupNodeST arena v) (\nd =>
+            forEachST (childRegionsOfNode nd) addRem))
+  pushOwned rn.decls (after.term :: after.stmts)
+  _ <- whileFuelST (S sc.rCap.size) $ do
+    Nothing <- readSTRef badRemRef | Just _ => pure False
+    Just rid <- popSTVec sc.walkWork | Nothing => pure False
+    whenJustST !(lookupRegionST arena rid) (\r => pushOwned r.decls (r.term :: r.stmts))
+    deleteRegionST arena rid
+    uids <- lookupNatMapOr sc.nodesByRgn rid []
+    forEachST uids (\nid => whenJustST !(lookupNodeST arena nid) (\n =>
+      whenST (n.home == rid) (deleteNodeST arena nid)))
+    deleteST sc.nodesByRgn rid
+    pure True
+  Nothing <- readSTRef badRemRef | lost => pure lost
+  ifST (!(lenSTVec sc.walkWork) > 0) (pure (Just rn.rgnId)) (pure Nothing)
+
 splitAllST : {0 sigs : Callees} -> Nat -> STRef s Nat -> STRef s (Bound Functions) -> STRef s (SS.SortedSet String) -> (layouts : LayoutTable) ->
              (members : SM.SortedMap FnId (SccMember layouts)) ->
              (source : FnGraph) -> CallCredits layouts sigs source -> SplitReads layouts source ->
-             STFnArena s -> SplitScratch s -> STVec s (ReturnGroup layouts s) -> STMap FnId s (FrameSlot layouts sigs) ->
+             STFnArena s -> SplitScratch s -> SM.SortedMap Ty (ReturnGroup layouts s) -> STMap FnId s (FrameSlot layouts sigs) ->
              STRef s (List (FnId, FrameRole)) -> FrameRole -> FnId -> STVec s (FnId, SaveSite layouts) ->
              List (UOpId, (UOpId, List UOpId)) -> List (SaveSite layouts) ->
              (sites : List UOpId) -> ST s (Either FrameError (Fragment layouts))
 splitAllST _ _ _ _ _ members _ _ _ arena _ _ _ _ _ framedId made via saves [] = do
   workerFg <- freezeFnArenaST arena
-  case checkNoCycleCalls members workerFg of
-    Left e   => pure (Left e)
-    Right () => do
-      forEachST saves (\sv => ignore (pushSTVec made (framedId, sv)))
-      pure (Right (Built workerFg (map savePin saves) via))
+  let Right () = checkNoCycleCalls members workerFg | Left e => pure (Left e)
+  forEachST saves (\sv => ignore (pushSTVec made (framedId, sv)))
+  pure (Right (Built workerFg (map savePin saves) via))
 splitAllST scc counter next labels layouts members source credit reads arena sc groups fns roles common framedId made via saves (u :: us) = do
   let broken : VerifyError -> ST s (Either FrameError (Fragment layouts))
       broken = pure . Left . BrokenFrame arena.fnName
@@ -871,31 +917,7 @@ splitAllST scc counter next labels layouts members source credit reads arena sc 
   size <- readSTRef arena.nextNode
   ns <- ensureNodeScratchST sc size
 
-  -- Number reachable suffix including outer joins reached by jumps using reusable scratch.
-  putRegionST arena after
-  clearSTVec sc.reachWork
-  foundVec <- newSTVec 16
-  whenST (within sc.rCap rn.rgnId) $
-    whenST !(markBitDirtyST sc.reachSeen sc.reachDirty rn.rgnId) (ignore (pushSTVec sc.reachWork rn.rgnId))
-  _ <- whileFuelST (S sc.rCap.size) $ do
-    Just rid <- popSTVec sc.reachWork | Nothing => pure False
-    whenJustST !(lookupRegionST arena rid) (\cur => do
-      whenST (rid /= rn.rgnId) $ do
-        ignore (pushSTVec foundVec rid)
-        ignore (markBitDirtyST sc.inside sc.insideDirty rid)
-      forEachST (reverse (map snd cur.decls)) (\k =>
-        whenST (within sc.rCap k) $
-          whenST !(markBitDirtyST sc.reachSeen sc.reachDirty k) (ignore (pushSTVec sc.reachWork k)))
-      forEachST (cur.term :: reverse cur.stmts) (\nid =>
-        whenJustST !(lookupNodeST arena nid) (\nd =>
-          forEachST (reverse (nodeRefRegions nd)) (\k =>
-            whenST (within sc.rCap k) $
-              whenST !(markBitDirtyST sc.reachSeen sc.reachDirty k) (ignore (pushSTVec sc.reachWork k))))))
-    pure True
-  putRegionST arena rn
-  foundIds <- toListSTVec foundVec
-  regions <- map reverse (foldListST (\acc, rid => map (maybe acc (:: acc)) (lookupRegionST arena rid)) [] foundIds)
-
+  regions <- reachableSuffixST sc arena rn after
   parents <- newSTRef (the (List RegionNode) [])
   let setScope : RegionId -> RegionId -> ST s ()
       setScope k v = do
@@ -939,7 +961,8 @@ splitAllST scc counter next labels layouts members source credit reads arena sc 
         insertST ns.users v (nd.nodeId :: fromMaybe [] prev))
   forEachST (u :: after.term :: after.stmts) addLocal
   forEachST regions (\r => forEachST r.params addLocal)
-  forEachST (rn.rgnId :: foundIds) (\rid => do
+  forEachST (rn :: regions) (\r => do
+    let rid = r.rgnId
     inSub <- testBitST sc.inside rid
     uids <- lookupNatMapOr sc.nodesByRgn rid []
     forEachST uids (\nid => whenJustST !(lookupNodeST arena nid) (\n =>
@@ -1023,11 +1046,13 @@ splitAllST scc counter next labels layouts members source credit reads arena sc 
     pure (Right (MkCapMeta v t role orig (frameSizeAlign layouts t) Refl))) kept
     | Left err => pure (Left err)
   let (frame, unitCaps) = packCapMetas (partitionByAlign (\m => m.capSA.align) rawMetas) 0
-  tag <- readSTRef counter
-  let nextTag = S tag
+  serial <- map S (readSTRef counter)
+  contName <- allocLabelST labels ("__idr_cont_s" ++ show scc ++ "_k" ++ show serial)
+  let Just target = SM.lookup call.ty groups
+    | Nothing => pure (Left (UnpaidFrame contName (ErrUnverifiedCredit site CFInvalidFrameRoute)))
+  nextTag <- map S (lenSTVec target.resumes)
   let Just fits = encodeFrame frame nextTag
     | Nothing => pure (Left (FrameTooWide arena.fnName))
-  contName <- allocLabelST labels ("__idr_cont_s" ++ show scc ++ "_k" ++ show nextTag)
   resume <- allotST next
   dest <- newEmptyFnArenaST resume contName TUnit
   names <- newSTNatMap size
@@ -1061,7 +1086,7 @@ splitAllST scc counter next labels layouts members source credit reads arena sc 
         whenJustST !(lookupNodeST arena v) (\nd => whenST (nd.op /= OpConst) (ignore (pushSTVec tailVec nd)))))
   tailNodes <- toListSTVec tailVec
   let body = prelude ++ tailNodes
-      recordAt = MkContRec nextTag call.ty frame fits contName resume source.fnId site destPairs
+      recordAt = MkContRec serial nextTag frame fits resume source.fnId site destPairs
 
   -- Relocate suffix and clone outer multi-pred RgnJoins + their save sites.
   forEachST regions (\r => do
@@ -1085,63 +1110,30 @@ splitAllST scc counter next labels layouts members source credit reads arena sc 
   putRegionST dest (appendRegion start suffix)
   forEachST children (putRegionST dest)
   resumed <- freezeFnArenaST dest
-  case checkNoCycleCalls members resumed of
-    Left e => pure (Left e)
-    Right () => do
-      let contFrag = Built resumed (map savePin copied) aliases
-      allGroups <- toListSTVec groups
-      let Just target = find (\g => g.retTy == recordAt.retTy) allGroups
-        | Nothing => pure (Left (UnpaidFrame recordAt.contName (ErrUnverifiedCredit recordAt.callId CFInvalidFrameRoute)))
-      modifySTRef target.resumes ((recordAt, resumed) ::)
-      install fns contFrag
-      forEachST copied (\sv => ignore (pushSTVec made (resume, sv)))
-      unlessST (resume == framedId) (modifySTRef roles ((resume, common) ::))
-      writeSTRef counter nextTag
+  let Right () = checkNoCycleCalls members resumed | Left e => pure (Left e)
+  ignore (pushSTVec target.resumes (recordAt, resumed))
+  install fns (Built resumed (map savePin copied) aliases)
+  forEachST copied (\sv => ignore (pushSTVec made (resume, sv)))
+  unlessST (resume == framedId) (modifySTRef roles ((resume, common) ::))
+  writeSTRef counter serial
 
-      -- Remove only owned regions; outer joins reached by jumps stay in the caller.
-      clearSTVec sc.remWork
-      badRemRef <- newSTRef (the (Maybe RegionId) Nothing)
-      let addRem : RegionId -> ST s ()
-          addRem cr =
-            ifST (cr.raw >= sc.rCap.limit)
-              (writeSTRef badRemRef (Just cr))
-              (whenST !(markBitDirtyST sc.remSeen sc.remDirty cr) (ignore (pushSTVec sc.remWork cr)))
-          pushOwned : List (Nat, RegionId) -> List UOpId -> ST s ()
-          pushOwned ds qs = do
-            forEachST ds (\(_, cr) => addRem cr)
-            forEachST qs (\v =>
-              whenJustST !(lookupNodeST arena v) (\nd =>
-                forEachST (childRegionsOfNode nd) addRem))
-      pushOwned rn.decls (after.term :: after.stmts)
-      _ <- whileFuelST (S sc.rCap.size) $ do
-        Nothing <- readSTRef badRemRef | Just _ => pure False
-        Just rid <- popSTVec sc.remWork | Nothing => pure False
-        whenJustST !(lookupRegionST arena rid) (\r => pushOwned r.decls (r.term :: r.stmts))
-        deleteRegionST arena rid
-        uids <- lookupNatMapOr sc.nodesByRgn rid []
-        forEachST uids (\nid => whenJustST !(lookupNodeST arena nid) (\n =>
-          whenST (n.home == rid) (deleteNodeST arena nid)))
-        deleteST sc.nodesByRgn rid
-        pure True
-      Nothing <- readSTRef badRemRef | Just bad => broken (ErrMissingRegion bad)
-      whenST (!(lenSTVec sc.remWork) > 0) (writeSTRef badRemRef (Just rn.rgnId))
-      Nothing <- readSTRef badRemRef | Just bad => broken (ErrMissingRegion bad)
-      fpId <- emitFrameOpST arena rn.rgnId (TInt W64 Signed) FramePush (frameBytes frame) []
-      storeIds <- mapListST (\slot =>
-        emitFrameOpST arena rn.rgnId TUnit FrameFieldStore slot.offset [fpId, slot.source]) frame.saved
-      tagC <- emitConstI64ST arena rn.rgnId (cast nextTag)
-      tagSt <- emitFrameOpST arena rn.rgnId TUnit FrameFieldStore frame.tagOff [fpId, tagC]
-      tailArgs <- withLoopInitST arena rn.rgnId callee.loopInit call.src
-      tcId <- appendFreshTermST arena rn.rgnId tailArgs (InstTailCall callee.framed Nothing)
-      let saved = MkSaveSite tcId (map (.source) frame.saved) recordAt storeIds
-      putRegionST arena ({ decls := [], stmts := before.stmts ++ (fpId :: storeIds ++ [tagSt]), term := tcId } rn)
-      forEachST localDefsNodes (\n =>
-        unlessST !(testBitST sc.inside n.home) (deleteNodeST arena n.nodeId))
-      let addedIds = fpId :: tagC :: tagSt :: tcId :: storeIds ++ (if isJust callee.loopInit then take 1 tailArgs else [])
-      forEachST addedIds (\nid => consNatMap sc.nodesByRgn rn.rgnId nid)
-      keptSaves <- filterListST (containsST arena.nodeMap . (.terminal)) saves
-      resetSplitScratchST sc ns
-      splitAllST scc counter next labels layouts members source credit reads arena sc groups fns roles common framedId made via (saved :: keptSaves) us
+  Nothing <- removeOwnedST sc arena rn after | Just bad => broken (ErrMissingRegion bad)
+  fpId <- emitFrameOpST arena rn.rgnId (TInt W64 Signed) FramePush (frameBytes frame) []
+  storeIds <- mapListST (\slot =>
+    emitFrameOpST arena rn.rgnId TUnit FrameFieldStore slot.offset [fpId, slot.source]) frame.saved
+  tagC <- emitConstI64ST arena rn.rgnId (cast nextTag)
+  tagSt <- emitFrameOpST arena rn.rgnId TUnit FrameFieldStore frame.tagOff [fpId, tagC]
+  tailArgs <- withLoopInitST arena rn.rgnId callee.loopInit call.src
+  tcId <- appendFreshTermST arena rn.rgnId tailArgs (InstTailCall callee.framed Nothing)
+  let saved = MkSaveSite tcId (map (.source) frame.saved) recordAt storeIds
+  putRegionST arena ({ decls := [], stmts := before.stmts ++ (fpId :: storeIds ++ [tagSt]), term := tcId } rn)
+  forEachST localDefsNodes (\n =>
+    unlessST !(testBitST sc.inside n.home) (deleteNodeST arena n.nodeId))
+  let addedIds = fpId :: tagC :: tagSt :: tcId :: storeIds ++ (if isJust callee.loopInit then take 1 tailArgs else [])
+  forEachST addedIds (\nid => consNatMap sc.nodesByRgn rn.rgnId nid)
+  keptSaves <- filterListST (containsST arena.nodeMap . (.terminal)) saves
+  resetSplitScratchST sc ns
+  splitAllST scc counter next labels layouts members source credit reads arena sc groups fns roles common framedId made via (saved :: keptSaves) us
 
 nativeEntriesST : {0 sigs : Callees} -> STRef s (Bound Functions) -> List (g : FnGraph ** CallCredits table sigs g) ->
                   ST s (SM.SortedMap FnId (FnId, Nat))
@@ -1166,7 +1158,7 @@ lowerCyclicSccST : {0 sigs : Callees} -> Nat -> (layouts : LayoutTable) ->
                    STRef s (List (FnId, FrameRole)) -> STVec s (Activation layouts) ->
                    ST s (Either FrameError Nat)
 lowerCyclicSccST sccId layouts cycle next labels fns roles evidence = do
-  results <- newSTVec 4
+  results <- newSTRef (the Nat 0, [], SM.empty)
   native <- nativeEntriesST next cycle
   Right members <- mapCheckedST (\paid@(fg ** _) => do
     framed <- allotST next
@@ -1182,6 +1174,7 @@ lowerCyclicSccST sccId layouts cycle next labels fns roles evidence = do
     pure (Right (mem, frPeeled, paid))) cycle | Left err => pure (Left err)
   let memMap = SM.fromList (map (\(mem, _, _) => (mem.self, mem)) members)
       common = if allList (\(mem, _, _) => isJust mem.fast) members then Shadowed else Shared
+  (_, rows, groups) <- readSTRef results
   made <- newSTVec 4
   counter <- newSTRef (the Nat 0)
   Right _ <- visitST (\(mem, fr, (source ** credit)) => do
@@ -1194,17 +1187,16 @@ lowerCyclicSccST sccId layouts cycle next labels fns roles evidence = do
       sites => do
         sc <- newSplitScratchST arena worker.nodes (length sites)
         splitAllST sccId counter next labels layouts memMap source credit (prepareSplit layouts source)
-                   arena sc results fns roles common mem.framed made [] [] sites
+                   arena sc groups fns roles common mem.framed made [] [] sites
       | Left err => pure (Left err)
     install fns wFrag
     pure (Right ())) members | Left err => pure (Left err)
   count <- readSTRef counter
   arms <- newSTNatMap (S count)
-  rows <- toListSTVec results
   Right _ <- visitST (\group => do
     Right disp <- buildRetDispatcherST layouts labels group fns arms evidence | Left err => pure (Left err)
     modifySTRef roles ((group.dispatcher, common) ::)
-    map Right (install fns disp)) rows | Left err => pure (Left err)
+    map Right (install fns disp)) (reverse rows) | Left err => pure (Left err)
   Right _ <- visitST (\(mem, _, (source ** _)) => do
     let Just own = mem.fast | Nothing => pure (Right ())
     fastName <- allocLabelST labels (mem.name ++ "__fast")
@@ -1212,7 +1204,7 @@ lowerCyclicSccST sccId layouts cycle next labels fns roles evidence = do
       | Nothing => pure (Left (BrokenFrame mem.name (ErrMissingRegion source.root)))
     map Right (install fns (plain fw))) members | Left err => pure (Left err)
   Right _ <- visitST (\(ownerFn, sv) => do
-    Just (disp, armRgn, action, reads) <- lookupST arms sv.cont.tag
+    Just (disp, armRgn, action, reads) <- lookupST arms sv.cont.serial
       | Nothing => pure (Left (UnpaidFrame (show ownerFn) (ErrUnverifiedCredit sv.terminal CFInvalidFrameRoute)))
     ignore (pushSTVec evidence (Activated ownerFn sv.terminal sv.cont.original sv.cont.callId sv.cont.tag
                                           sv.cont.frame sv.cont.fits disp armRgn action sv.stores reads

@@ -31,8 +31,8 @@ import UOp.Pass.Tail.Trmc
 %hide Prelude.(>>)
 %default total
 
--- Each occurrence keeps its formal alive until its exact receiving slot
--- disappears. A forwarding cycle with no initial deletion stays intact.
+-- A forwarded formal is needed only if its receiving slot is needed.
+-- Start from observable uses so an unused cycle can disappear as a unit.
 record Formals (0 ds : Demands) where
   constructor FormalSpan
   first, arity : Nat
@@ -77,10 +77,10 @@ omitSlot b ps with (omissible b) proof permit
 
 projections : VisitedView Nat s -> Nat -> (xs : List BlockArg) -> ST s (Projection (length xs) xs)
 projections _ _ [] = pure Rest
-projections dead i (x :: xs) = do
-  more <- projections dead (S i) xs
-  if !(memberVisited dead i) then pure (omitSlot x more)
-    else pure (case more of Rest => Rest; _ => Save more)
+projections live i (x :: xs) = do
+  more <- projections live (S i) xs
+  if !(memberVisited live i) then pure (case more of Rest => Rest; _ => Save more)
+    else pure (omitSlot x more)
 
 record CallMask where
   constructor MaskFor
@@ -118,7 +118,7 @@ requiredActuals f = case mapMaybe seed f.nodes of
     seed : UOpNode -> Maybe UOpId
     seed n = if floatingRecipe n && isNothing (discardInputs n) then Just n.nodeId else Nothing
 
-usesOf : FnFacts (Maybe (Formals d)) -> STIdTable Nat s Nat -> STNatMap s (List Nat) -> FnGraph -> ST s ()
+usesOf : FnFacts (Maybe (Formals d)) -> STBitSet s -> STNatMap s (List Nat) -> FnGraph -> ST s ()
 usesOf formals uses callers f = do
   let mRoot = factAt formals f.fnId
       dstOf : UOpNode -> Maybe Nat
@@ -134,7 +134,7 @@ usesOf formals uses callers f = do
         ids <- newSTNatMap (definitionCapacity f)
         _ <- foldListST (\k, a => do
           insertST ids a.argId k
-          unlessST (omissible a) (modifyIdTable uses k S)
+          unlessST (omissible a) (setBitST uses k)
           pure (S k)) root.first root.args
         pure (Just ids)
     mRequired <- ifST hasTargetCall (map Just (requiredActuals f)) (pure Nothing)
@@ -142,10 +142,10 @@ usesOf formals uses callers f = do
       let dst = if hasTargetCall then dstOf n else Nothing
       whenST (isJust mIds || isJust dst) $ do
         _ <- foldListST (\pos, u => do
-          whenJustST pos (\j => whenJustST mRequired (\req => whenST !(req u) (modifyIdTable uses j S)))
-          whenJustST mIds (\ids => whenJustST !(lookupST ids u) $ \k => do
-            modifyIdTable uses k S
-            whenJustST pos (\j => consNatMap callers j k))
+          whenJustST pos (\j => whenJustST mRequired (\req => whenST !(req u) (setBitST uses j)))
+          whenJustST mIds (\ids => whenJustST !(lookupST ids u) $ \k => case pos of
+            Nothing => setBitST uses k
+            Just j => consNatMap callers j k)
           pure (map S pos)) dst n.src
         pure ()
 
@@ -154,29 +154,20 @@ projectFormals demands =
   let m = demandProgram demands
       (rows, count) = indexFormals demands
   in if null rows then pure Nothing else do
-    uses <- newSTIdTable count Z
+    uses <- newSTBitSet count
     callers <- newSTNatMap count
     forEachST m.fns (usesOf (factsFrom Nothing m.nextFn (map (map Just) rows)) uses callers)
-    deadSeeds <- newSTVec 16
-    forRangeST 0 count (\k => do
-      Just 0 <- readIdTable uses k | _ => pure ()
-      ignore (pushSTVec deadSeeds k))
-    seeds <- toListSTVec deadSeeds
-    Right dead <- visitOnceCheckedST count seeds (\j => do
-      edges <- lookupNatMapOr callers j []
-      nexts <- newSTVec 4
-      forEachST edges $ \k => do
-        Just (S n) <- readIdTable uses k | _ => pure ()
-        writeIdTable uses k n
-        whenST (n == 0) (ignore (pushSTVec nexts k))
-      toListSTVec nexts) | Left _ => pure Nothing
-    masks <- foldListST (collect dead) [] rows
+    roots <- newSTRef []
+    forEachBitST uses (\k => modifySTRef roots (k ::))
+    Right live <- visitOnceCheckedST count !(readSTRef roots) (\j => lookupNatMapOr callers j [])
+      | Left _ => pure Nothing
+    masks <- foldListST (collect live) [] rows
     pure (if null masks then Nothing else Just (map (projectCalls (factsFrom Nothing m.nextFn masks)) m.fns))
   where
     collect : VisitedView Nat s -> List (FnId, Maybe CallMask) -> (FnId, Formals demands) ->
               ST s (List (FnId, Maybe CallMask))
-    collect dead masks (fn, slot) = do
-      ps <- projections dead slot.first slot.args
+    collect live masks (fn, slot) = do
+      ps <- projections live slot.first slot.args
       pure $ case ps of
         Rest => masks
         _ => (fn, Just (MaskFor slot.arity slot.args (replace {p=(\k => Projection k slot.args)} (sym slot.width) ps))) :: masks

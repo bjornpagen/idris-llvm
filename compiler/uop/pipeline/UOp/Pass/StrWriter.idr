@@ -236,6 +236,153 @@ tryLowerTailAcc appends writer label rootR fg = runST (\s => do
 -- stored in reverse so extending either end shares the existing pieces.
 data WriterFact = BeforeCall | AroundCall (List UOpId) (List UOpId)
 
+earlier : STMap UOpId s WriterFact -> STMap UOpId s BlockArg -> UOpId -> ST s (Maybe Bool)
+earlier ready args u = do
+  Just fact <- lookupST ready u | Nothing => map (map (\a => a.argMode /= Unique && not (isStrictlyLinearTy a.argTy))) (lookupST args u)
+  pure (Just (case fact of BeforeCall => True; AroundCall _ _ => False))
+
+-- A string is managed. Its only floating producer is a literal, so
+-- no scalar recipe traversal is needed for an append's operands.
+pieceReady : STFnArena s -> STMap UOpId s WriterFact -> STMap UOpId s BlockArg -> UOpId -> ST s Bool
+pieceReady g ready args u = do
+  Nothing <- earlier ready args u | Just ok => pure ok
+  Just n <- lookupNodeST g u | Nothing => pure False
+  pure (case n.instr of InstConst (CStr _) => True; _ => False)
+
+-- A second occurrence, even through an intermediate append, is
+-- never available before the recursive result.
+surround : STMap UOpId s WriterFact -> (UOpId -> ST s Bool) ->
+           List UOpId -> List UOpId -> ST s (Maybe WriterFact)
+surround _ _ _ [] = pure Nothing
+surround ready available pre (u :: us) = do
+  Just (AroundCall xs rev) <- lookupST ready u
+    | _ => do True <- available u | False => pure Nothing
+              surround ready available (u :: pre) us
+  True <- allListST available us | False => pure Nothing
+  pure (Just (AroundCall (reverseOnto xs pre) (reverseOnto rev us)))
+
+-- Erase only invariant, non-exclusive environment arguments. An
+-- apparent last use at a Unique call can be exactly what forbids it.
+carried : List BlockArg -> UOpNode -> List UOpId -> Bool
+carried _ _ [] = True
+carried params call unused =
+  let forwarded = zip params call.src
+      stable = Data.SortedSet.fromList (map snd (filter (\(p, u) => p.argMode /= Unique && p.argId == u) forwarded))
+      exclusive = Data.SortedSet.fromList (map snd (filter ((== Unique) . argMode . fst) forwarded))
+  in allList (\u => contains u stable && not (contains u exclusive)) unused
+
+pieces : List BlockArg -> UOpNode -> UOpNode -> TextLeaf -> Maybe (List UOpId)
+pieces _ _ n AppendText = Just n.src
+pieces params call n (Project order dropped) = do
+  let inputs = slotsOf n.src
+  unused <- traverse (flip slotAt inputs) dropped
+  let True = carried params call unused | False => Nothing
+  traverse (flip slotAt inputs) order
+pieces _ _ _ _ = Nothing
+
+putResultST : STFnArena s -> RegionNode -> UOpId -> List UOpId -> UOpId -> ST s Bool
+putResultST g rn bP extra u = do
+  out <- appendFreshStmtST g TBuilder rn.rgnId [bP, u] (InstExtCall (BuiltinCall SymStrPutS))
+  putNodeST g (mkTermNode rn.term rn.rgnId [out] InstReturn).node
+  putRegionST g ({ stmts := rn.stmts ++ extra ++ [out] } rn) $> True
+
+data WriterWalk : Type -> Type where
+  Visiting : (FnId -> ST s Bool) -> FnFacts TextLeaf -> FnId -> List BlockArg -> Nat ->
+             STFnArena s -> Bound Definitions -> STMap UOpId s BlockArg -> STIdTable UOpId s Nat ->
+             STSet RegionId s -> STMap UOpId s WriterFact -> STRef s Bool -> UOpId -> WriterWalk s
+
+walkWriterST : WriterWalk s -> Nat -> Maybe RegionId -> Maybe UOpNode -> RegionId -> ST s Bool
+walkWriterST _ Z _ _ _ = pure False
+walkWriterST state@(Visiting separate leaves writer params arity g nCap args uses visited ready anyRecRef bP)
+             (S fuel) parent incoming rid = do
+  False <- testBitST visited rid | True => pure False
+  setBitST visited rid
+  Just rn <- lookupRegionST g rid | Nothing => pure False
+  let True = rn.parent == parent | False => pure False
+      available = pieceReady g ready args
+  forEachST rn.args (\a => insertST args a.argId a)
+  let Right items = orderedSpine rn | Left _ => pure False
+      enter = walkWriterST state fuel (Just rid)
+      scan : Maybe UOpNode -> List UOpId -> List SpineItem -> ST s (Maybe (List UOpId, Maybe UOpNode))
+      scan pending kept [] = pure (Just (reverse kept, pending))
+      scan Nothing kept (Declare j :: us) = do
+        True <- enter Nothing j | False => pure Nothing
+        scan Nothing kept us
+      scan (Just _) _ (Declare _ :: _) = pure Nothing
+      scan pending kept (Execute u :: us) = do
+        Just nd <- lookupNodeST g u | Nothing => pure Nothing
+        case pending of
+          Nothing => ifST (calls OpCall g.fnId nd)
+            (do True <- pure (length nd.src == arity) | False => pure Nothing
+                insertST ready u (AroundCall [] [])
+                scan (Just nd) kept us)
+            (insertST ready u BeforeCall >> scan Nothing (u :: kept) us)
+          Just call => case pieceOp leaves nd of
+            ForwardText => do
+              True <- allListST available nd.src | False => pure Nothing
+              insertST ready u BeforeCall
+              scan pending (u :: kept) us
+            leaf => do
+              Just parts <- pure (pieces params call nd leaf) | Nothing => pure Nothing
+              Just fact <- surround ready available [] parts | Nothing => pure Nothing
+              insertST ready u fact
+              scan pending kept us
+  Just (kept, pending) <- scan incoming [] items | Nothing => pure False
+  Just tn <- lookupNodeST g rn.term | Nothing => pure False
+  ok <- case (tn.instr, pending) of
+    (InstSwitch arms def, _) => do
+      True <- case pending of
+        Nothing => pure True
+        Just call => readyValuesST g.nodeMap args nCap (earlier ready args)
+                       (tn.src ++ if call.home == rid then call.src else [])
+        | False => pure False
+      putRegionST g ({ stmts := kept } rn)
+      allListST (enter pending) (switchTargets arms def)
+    (InstJump _, Nothing) => pure True
+    (InstCrash _ _, Nothing) => pure True
+    (InstTailCall cn place, Nothing) =>
+      ifST (cn == g.fnId)
+        (ifST (length tn.src /= arity) (pure False) (putNodeST g (retargetCall tn writer (bP :: tn.src)) >> pure True))
+        (do True <- separate cn | False => pure False
+            cId <- appendFreshStmtST g TStr rid tn.src (InstCall cn place)
+            putResultST g rn bP [cId] cId)
+    (InstReturn, Nothing) => do
+      let [retV] = tn.src | _ => pure False
+      Just n <- lookupNodeST g retV | Nothing => putResultST g rn bP [] retV
+      False <- pure (n.instr == InstConst (CStr ""))
+        | True => putNodeST g (mkTermNode rn.term rid [bP] InstReturn).node $> True
+      True <- pure (null rn.decls && strConcat n && n.home == rid) | False => putResultST g rn bP [] retV
+      Just 1 <- readIdTable uses retV | _ => putResultST g rn bP [] retV
+      pieces <- filterNonEmptyST g.nodeMap n.src
+      (out, ids) <- emitStrPutChainST g rid bP pieces (Just retV)
+      whenST (null ids) (putNodeST g (mkUnitTombstoneNode retV rid) >> putNodeST g (mkTermNode rn.term rid [out] InstReturn).node)
+      putRegionST g !(expandStmtsST (\u => pure (if u == retV then ids else [u])) rn)
+      pure True
+    (_, Just call) => do
+      Just (AroundCall xs rev) <- case (tn.instr, tn.src) of
+        (InstReturn, [retV]) => lookupST ready retV
+        (InstTailCall fn _, _) => case factAt leaves fn of
+          ForwardText => surround ready available [] tn.src
+          leaf => maybe (pure Nothing) (surround ready available []) (pieces params call tn leaf)
+        _ => pure Nothing
+        | _ => pure False
+      pre <- filterNonEmptyST g.nodeMap xs
+      post <- filterNonEmptyST g.nodeMap (reverse rev)
+      unlessST (null pre && null post) (writeSTRef anyRecRef True)
+      (bIn, puts) <- emitStrPutChainST g rid bP pre Nothing
+      tail <- ifST (null post)
+        (putNodeST g (mkTermNode rn.term rid (bIn :: call.src) (InstTailCall writer Nothing)).node $> [])
+        (do child <- appendFreshStmtST g TBuilder rid (bIn :: call.src) (InstCall writer Nothing)
+            (out, ids) <- emitStrPutChainST g rid child post Nothing
+            putNodeST g (mkTermNode rn.term rid [out] InstReturn).node
+            pure (child :: ids))
+      putRegionST g ({ stmts := kept ++ puts ++ tail } rn)
+      pure True
+    _ => pure False
+  forEachST rn.stmts (deleteST ready)
+  forEachST rn.args (deleteST args . argId)
+  pure ok
+
 tryLowerSelfRec : {0 s : Type} -> (FnId -> ST s Bool) -> FnFacts TextLeaf ->
                   FnId -> String -> RegionNode -> Nat -> FnGraph -> ST s (Maybe (FnGraph, FnGraph))
 tryLowerSelfRec {s} separate leaves writer label rootR arity fg0 = do
@@ -243,162 +390,14 @@ tryLowerSelfRec {s} separate leaves writer label rootR arity fg0 = do
   uses <- countNodeUsesTableST nCap fg0.nodes
   bParam <- allotST g.nextNode; args <- newSTTable nCap
   visited <- newSTBitSet rgnCap; ready <- newSTNatMap nCap; anyRecRef <- newSTRef False
-  True <- walk (S rgnCap.size) args uses visited ready anyRecRef g bParam nCap Nothing Nothing fg0.root | False => pure Nothing
+  let state = Visiting separate leaves writer rootR.args arity g nCap args uses visited ready anyRecRef bParam
+  True <- walkWriterST state (S rgnCap.size) Nothing Nothing fg0.root | False => pure Nothing
   True <- readSTRef anyRecRef | False => pure Nothing
   True <- allListST (\rn => testBitST visited rn.rgnId) fg0.regions | False => pure Nothing
   Just root <- lookupRegionST g fg0.root | Nothing => pure Nothing
   putRegionST g ({ args $= (MkBlockArg bParam TBuilder Owned ::) } root)
   out <- freezeFnArenaST g
   pure (Just (buildWrapper fg0 rootR.args writer Nothing, { fnId := writer, fnName := label, retTy := TBuilder } out))
-  where
-    earlier : STMap UOpId s WriterFact -> STMap UOpId s BlockArg -> UOpId -> ST s (Maybe Bool)
-    earlier ready args u = do
-      Just fact <- lookupST ready u | Nothing => map (map (\a => a.argMode /= Unique && not (isStrictlyLinearTy a.argTy))) (lookupST args u)
-      pure (Just (case fact of BeforeCall => True; AroundCall _ _ => False))
-
-    -- A string is managed. Its only floating producer is a literal, so
-    -- no scalar recipe traversal is needed for an append's operands.
-    pieceReady : STFnArena s -> STMap UOpId s WriterFact -> STMap UOpId s BlockArg -> UOpId -> ST s Bool
-    pieceReady g ready args u = do
-      Nothing <- earlier ready args u | Just ok => pure ok
-      Just n <- lookupNodeST g u | Nothing => pure False
-      pure (case n.instr of InstConst (CStr _) => True; _ => False)
-
-    -- A second occurrence, even through an intermediate append, is
-    -- never available before the recursive result.
-    surround : STMap UOpId s WriterFact -> (UOpId -> ST s Bool) ->
-               List UOpId -> List UOpId -> ST s (Maybe WriterFact)
-    surround _ _ _ [] = pure Nothing
-    surround ready available pre (u :: us) = do
-      Just (AroundCall xs rev) <- lookupST ready u
-        | _ => do True <- available u | False => pure Nothing
-                  surround ready available (u :: pre) us
-      True <- allListST available us | False => pure Nothing
-      pure (Just (AroundCall (reverseOnto xs pre) (reverseOnto rev us)))
-
-    -- Erase only invariant, non-exclusive environment arguments. An
-    -- apparent last use at a Unique call can be exactly what forbids it.
-    carried : UOpNode -> List UOpId -> Bool
-    carried _ [] = True
-    carried call unused =
-      let forwarded = zip rootR.args call.src
-          ownSlot = \(p, u) => p.argMode /= Unique && p.argId == u
-          stable = Data.SortedSet.fromList (map snd (filter ownSlot forwarded))
-          exclusive = Data.SortedSet.fromList (map snd (filter ((== Unique) . argMode . fst) forwarded))
-      in allList (\u => contains u stable && not (contains u exclusive)) unused
-
-    pieces : UOpNode -> UOpNode -> TextLeaf -> Maybe (List UOpId)
-    pieces call n leaf = case leaf of
-      AppendText => Just n.src
-      Project order dropped => do
-        let inputs = slotsOf n.src
-        unused <- traverse (flip slotAt inputs) dropped
-        let True = carried call unused | False => Nothing
-        traverse (flip slotAt inputs) order
-      _ => Nothing
-
-    scan : STFnArena s -> STMap UOpId s WriterFact -> (UOpId -> ST s Bool) -> (RegionId -> ST s Bool) ->
-           Maybe UOpNode -> List UOpId -> List SpineItem -> ST s (Maybe (List UOpId, Maybe UOpNode))
-    scan _ _ _ _ pending kept [] = pure (Just (reverse kept, pending))
-    scan g ready available enter Nothing kept (Declare j :: us) = do
-      True <- enter j | False => pure Nothing
-      scan g ready available enter Nothing kept us
-    scan _ _ _ _ (Just _) _ (Declare _ :: _) = pure Nothing
-    scan g ready available enter pending kept (Execute u :: us) = do
-      Just nd <- lookupNodeST g u | Nothing => pure Nothing
-      case pending of
-        Nothing => ifST (calls OpCall fg0.fnId nd)
-          (do True <- pure (length nd.src == arity) | False => pure Nothing
-              insertST ready u (AroundCall [] [])
-              scan g ready available enter (Just nd) kept us)
-          (insertST ready u BeforeCall >> scan g ready available enter Nothing (u :: kept) us)
-        Just call => case pieceOp leaves nd of
-          ForwardText => do
-            True <- allListST available nd.src | False => pure Nothing
-            insertST ready u BeforeCall
-            scan g ready available enter pending (u :: kept) us
-          leaf => do
-            Just parts <- pure (pieces call nd leaf) | Nothing => pure Nothing
-            Just fact <- surround ready available [] parts | Nothing => pure Nothing
-            insertST ready u fact
-            scan g ready available enter pending kept us
-
-    walk : Nat -> STMap UOpId s BlockArg -> STIdTable UOpId s Nat -> STSet RegionId s ->
-           STMap UOpId s WriterFact -> STRef s Bool -> STFnArena s -> UOpId -> Bound Definitions ->
-           Maybe RegionId -> Maybe UOpNode -> RegionId -> ST s Bool
-    walk Z _ _ _ _ _ _ _ _ _ _ _ = pure False
-    walk (S fuel) args uses visited ready anyRecRef g bP nCap parent incoming rid = do
-      False <- testBitST visited rid | True => pure False
-      setBitST visited rid
-      Just rn <- lookupRegionST g rid | Nothing => pure False
-      let True = rn.parent == parent | False => pure False
-          available = pieceReady g ready args
-      forEachST rn.args (\a => insertST args a.argId a)
-      let Right items = orderedSpine rn | Left _ => pure False
-          enter = walk fuel args uses visited ready anyRecRef g bP nCap (Just rid)
-      Just (kept, pending) <- scan g ready available (enter Nothing) incoming [] items | Nothing => pure False
-      Just tn <- lookupNodeST g rn.term | Nothing => pure False
-      let oldSt = rn.stmts
-          termId = rn.term
-          putResult : List UOpId -> UOpId -> ST s Bool
-          putResult extra u = do
-            out <- appendFreshStmtST g TBuilder rid [bP, u] (InstExtCall (BuiltinCall SymStrPutS))
-            putNodeST g (mkTermNode termId rid [out] InstReturn).node
-            putRegionST g ({ stmts := oldSt ++ extra ++ [out] } rn)
-            pure True
-      ok <- case (tn.instr, pending) of
-        (InstSwitch arms def, _) => do
-          True <- case pending of
-            Nothing => pure True
-            Just call => readyValuesST g.nodeMap args nCap (earlier ready args)
-                           (tn.src ++ if call.home == rid then call.src else [])
-            | False => pure False
-          putRegionST g ({ stmts := kept } rn)
-          allListST (enter pending) (switchTargets arms def)
-        (InstJump _, Nothing) => pure True
-        (InstCrash _ _, Nothing) => pure True
-        (InstTailCall cn place, Nothing) =>
-          ifST (cn == fg0.fnId)
-            (ifST (length tn.src /= arity) (pure False) (putNodeST g (retargetCall tn writer (bP :: tn.src)) >> pure True))
-            (do True <- separate cn | False => pure False
-                cId <- appendFreshStmtST g TStr rid tn.src (InstCall cn place)
-                putResult [cId] cId)
-        (InstReturn, Nothing) => do
-          let [retV] = tn.src | _ => pure False
-          Just n <- lookupNodeST g retV | Nothing => putResult [] retV
-          False <- pure (n.instr == InstConst (CStr ""))
-            | True => putNodeST g (mkTermNode termId rid [bP] InstReturn).node $> True
-          True <- pure (null rn.decls && strConcat n && n.home == rid) | False => putResult [] retV
-          Just 1 <- readIdTable uses retV | _ => putResult [] retV
-          pieces <- filterNonEmptyST g.nodeMap n.src
-          (out, ids) <- emitStrPutChainST g rid bP pieces (Just retV)
-          whenST (null ids) (putNodeST g (mkUnitTombstoneNode retV rid) >> putNodeST g (mkTermNode termId rid [out] InstReturn).node)
-          putRegionST g !(expandStmtsST (\u => pure (if u == retV then ids else [u])) rn)
-          pure True
-        (_, Just call) => do
-          Just (AroundCall xs rev) <- case (tn.instr, tn.src) of
-            (InstReturn, [retV]) => lookupST ready retV
-            (InstTailCall fn _, _) => case factAt leaves fn of
-              ForwardText => surround ready available [] tn.src
-              leaf => maybe (pure Nothing) (surround ready available []) (pieces call tn leaf)
-            _ => pure Nothing
-            | _ => pure False
-          pre <- filterNonEmptyST g.nodeMap xs
-          post <- filterNonEmptyST g.nodeMap (reverse rev)
-          unlessST (null pre && null post) (writeSTRef anyRecRef True)
-          (bIn, puts) <- emitStrPutChainST g rid bP pre Nothing
-          tail <- ifST (null post)
-            (putNodeST g (mkTermNode termId rid (bIn :: call.src) (InstTailCall writer Nothing)).node $> [])
-            (do child <- appendFreshStmtST g TBuilder rid (bIn :: call.src) (InstCall writer Nothing)
-                (out, ids) <- emitStrPutChainST g rid child post Nothing
-                putNodeST g (mkTermNode termId rid [out] InstReturn).node
-                pure (child :: ids))
-          putRegionST g ({ stmts := kept ++ puts ++ tail } rn)
-          pure True
-        _ => pure False
-      forEachST oldSt (deleteST ready)
-      forEachST rn.args (deleteST args . argId)
-      pure ok
 
 public export
 data Written : (0 input : UIRModule) -> Type where
