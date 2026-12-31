@@ -346,8 +346,38 @@ buildSource tracer product inputs paths path = do
   True <- changeDir cwd | False => throwE (NoPlace OutputDirectory)
   runModuleTraced tracer inputs paths source
 
+-- The build plan consumes only source and dependency declarations. Repeated
+-- fields have their last value, just as when building the package.
+manifestJson : String -> List DescField -> String
+manifestJson name fields =
+  let entries = mapMaybe field (reverse fields) ++ [("modules", "[]"), ("depends", "[]")]
+      parts = ("name", quote name) :: nubBy (\a,b => fst a == fst b) entries
+  in "{" ++ joinBy "," (map (\(key,val) => quote key ++ ":" ++ val) parts) ++ "}"
+  where
+    quote : String -> String
+    quote s = "\"" ++ escapeJson s ++ "\""
+    dependency : Depends -> String
+    dependency (MkDepends pkg b) = "{" ++ quote pkg ++ ":{\"lowerInclusive\":" ++ bool b.lowerInclusive
+      ++ ",\"lowerBound\":" ++ quote (maybe "*" show b.lowerBound) ++ ",\"upperInclusive\":" ++ bool b.upperInclusive
+      ++ ",\"upperBound\":" ++ quote (maybe "*" show b.upperBound) ++ "}}"
+      where
+        bool : Bool -> String
+        bool v = if v then "true" else "false"
+    field : DescField -> Maybe (String, String)
+    field (PVersion _ v) = Just ("version", quote (show v))
+    field (PSourceDir _ src) = Just ("sourcedir", quote src)
+    field (PDepends deps) = Just ("depends", "[" ++ joinBy "," (map dependency deps) ++ "]")
+    field (PModules ms) = Just ("modules", "[" ++ joinBy "," (map (quote . joinBy "." . forget . snd) ms) ++ "]")
+    field (PMainMod _ m) = Just ("main", quote (joinBy "." (forget m)))
+    field (PExecutable exe) = Just ("executable", quote exe)
+    field _ = Nothing
+
 perform : CliAction -> Build ()
 perform (ActQuery q tid) = runQuery q tid
+perform (ActManifest file) = do
+  Right (name, fields) <- liftIO (parsePkgFileIO file)
+    | Left err => throwE (CheckerFailed (ExitFailure 1) (packageError err))
+  putStrLn (manifestJson name fields)
 perform (ActPackage opts cmd cli) = completeTrace cli $ \tracer => do
   cfg <- liftIO (resolvePkgPaths False opts)
   inputs <- loadInputs cli cfg

@@ -3,7 +3,6 @@
 module Contracts.Upstream
 
 import Contracts.Process
-import Data.List1
 import Data.Maybe
 import Data.String
 import Platform
@@ -12,58 +11,24 @@ import System.File
 
 %default total
 
-data Check = Accept | Quiet String | Reject (List1 String) | Twice String | SameCause | Execute
 data Native = Direct | Reload | Fold | Reads
 export
 data Probe
-  = Stock String Nat (List1 (String, Check))
-  | LLVM String Native String
+  = LLVM String Native String
   | SnmallocSource (List (String, String -> Bool)) String
   | SnmallocTid String
   | DarwinStackClash String
   | SimdutfConstexpr String
-  | ChezWrap String String
-  | LauncherExec String
-  | IdrisCheckHashes
-  | IdrisInlineArgs String
   | SnmallocArmYield
 
--- The directory is the public filter. Each entry names its input, oracle
--- and limit explicitly. No shell stdout can turn a broken tool into a pass.
+-- The directory is the public filter. Each probe checks a pinned native tool.
 export
 probe : String -> Maybe Probe
 probe name = lookup name (map (\(k,p) => ("upstream-" ++ k, p)) cases)
   where
-    stock : Nat -> String -> Nat -> List1 (String, Check) -> (String, Probe)
-    stock n k seconds checks = (k, Stock ("upstream/" ++ show n ++ "-" ++ k) seconds checks)
     cases : List (String, Probe)
     cases =
-      [ stock 117 "case-scrutinee-postponed-constraints" 30
-          (("Bind",Accept) ::: [("Literal",Reject ("Can't infer type for case scrutinee" ::: []))])
-      , stock 108 "case-split-pattern-fragment" 30 (("Update",Accept) ::: [("Hint",Accept),("Default",Accept)])
-      , stock 105 "case-tree-fallthrough-copies" 20 (("Fallthrough",Accept) ::: [])
-      , stock 118 "clause-metavariable-pruning" 30 (("Tuple",Accept) ::: [("Scrutinee",Accept),
-          ("Escape",Reject ("Can't solve constraint between: Vect n Nat and ?b" ::: []))])
-      , stock 110 "coverage-erased-index-first" 30 (("Marker",Accept) ::: [("Contracts",Accept),("CaseBlock",Accept)])
-      , stock 111 "coverage-nested-empty-type" 30 (("CaseBlock",Accept) ::: [("Clause",Accept),("Joint",Accept),
-          ("Missing",Reject ("below (S _) _" ::: ["upToOne (MkHead Nothing (_ :: _)) _"]))])
-      , stock 104 "coverage-repeated-split" 30 (("Covering",Accept) ::: [])
-      , stock 107 "delayed-case-expected-type" 30 (("Lambda",Execute) ::: [])
-      , stock 109 "delayed-retry-doubling" 20 (("Retry",Reject ("Mismatch between: v Nat and Type -> Type" ::: [])) ::: [])
-      , stock 112 "do-local-definition-scope" 30 (("Local",Accept) ::: [("Shadow",Quiet "shadowing"),
-          ("Bound",Twice "Mismatch between: S ?len and n")])
-      , stock 96 "effectful-argument-inline" 30 (("Bug",Execute) ::: [("Eager",Execute)])
-      , stock 131 "idris-eta-expansion-repeats-arguments" 30 (("Partial",Execute) ::: [])
-      , ("idris-list-foldmap-left", Stock "tests/prelude-concat-copies-each-piece-once" 30 (("Main",Execute) ::: []))
-      , stock 151 "idris-toplevel-value-reevaluated" 30 (("Value",Execute) ::: [])
-      , stock 114 "let-delayed-elaborator-dropped" 30 (("Let",Accept) ::: [("NoneFits",SameCause)])
-      , stock 116 "record-update-variable-type" 30 (("Catchall",Accept) ::: [("Change",Accept)])
-      , stock 115 "size-change-as-pattern-doubling" 30 (("Binds",Accept) ::: [("Machine",Accept)])
-      , stock 106 "size-change-call-paths" 20 (("Paths",Accept) ::: [])
-      , stock 128 "termination-closure" 20 (("Reach",Accept) ::: [])
-      , stock 113 "type-implicit-binding-order" 30 (("Matched",Accept) ::: [("Generalised",Accept),
-          ("Unmatched",Reject ("Can't solve constraint between: rev as and ?xs ++ ?ys" ::: []))])
-      , ("aarch64-callee-pop-reserved-area",LLVM "157-aarch64-callee-pop-reserved-area/callee-pop-reserved-area.ll"
+      [ ("aarch64-callee-pop-reserved-area",LLVM "157-aarch64-callee-pop-reserved-area/callee-pop-reserved-area.ll"
           Direct "the caller's slot holds what it stored")
       , ("aarch64-sibcall-callee-pop",LLVM "30-aarch64-sibcall-callee-pop/stack-args-sibcall.ll"
           Direct "the stack pointer is where the caller left it")
@@ -94,44 +59,9 @@ probe name = lookup name (map (\(k,p) => ("upstream-" ++ k, p)) cases)
       , ("snmalloc-debug-thread-identity", SnmallocTid "snmalloc assertions use the supplied thread identity")
       , ("darwin-stack-clash", DarwinStackClash "arm64-apple-macosx14.0: a 64 KiB frame is probed a page at a time")
       , ("simdutf-constexpr-implementation", SimdutfConstexpr "constant: compiles, made at no startup, and called directly")
-      , ("chez-int-wrap-fixnum", ChezWrap "upstream/120-chez-int-wrap-fixnum"
-          "Wrap: every result at every width is the one the unpatched support gives")
-      , ("idris-launcher-exec", LauncherExec "Pid: the program is the process its caller started")
-      , ("idris-check-hashes", IdrisCheckHashes)
-      , ("idris-inline-duplicates-arguments", IdrisInlineArgs "upstream/127-idris-inline-duplicates-arguments")
       , ("snmalloc-arm-yield-intrinsic", SnmallocArmYield) ]
 
-observe : Check -> Int -> String -> Maybe String
-observe Accept 0 _ = Just "accepted\n"
-observe (Quiet needle) 0 out = if isInfixOf needle out then Nothing else Just "accepted\n"
-observe (Reject messages) 1 out = if all (\s => isInfixOf s out) messages then Just "exit 1\n" else Nothing
-observe (Twice s) 1 out = if count (isInfixOf s) (lines out) == 2 then Just "exit 1\n" else Nothing
-observe SameCause 1 out = do
-  let rows = filter (isPrefixOf "Error: ") (lines out)
-  [x] <- pure (causes "inLet" rows) | _ => Nothing
-  [y] <- pure (causes "onRight" rows) | _ => Nothing
-  if x == y && x /= "" then Just "exit 1\n" else Nothing
-  where
-    causes : String -> List String -> List String
-    causes n xs = let pat = " right hand side of " ++ n ++ ". " in
-      nub (mapMaybe (\s => if isInfixOf pat s then Just (snd $ break (== '.') s) else Nothing) xs)
-observe Execute 0 out = Just ("exit 0\n" ++ unlines (map ("  | " ++) (lines out)))
-observe _ _ _ = Nothing
-
 %default covering
-
-stockCases : Budget -> String -> String -> List String -> List (String, Check) -> IO (Either Outcome String)
-stockCases _ _ _ _ [] = pure (Right "")
-stockCases budget dir tmp argv ((name, rule) :: rest) = do
-  let file = name ++ ".idr"
-      flags = case rule of Execute => ["--exec","main"]; _ => ["--check"]
-  Right () <- copyFile (dir ++ "/" ++ file) (tmp ++ "/" ++ file) | Left _ => pure (Left (Failed file))
-  Right r <- invoke budget name tmp "/dev/null" (tmp ++ "/out") (tmp ++ "/err") (argv ++ flags ++ [file])
-    | Left e => pure (Left e)
-  out <- (++) <$> text r.output <*> text r.errors
-  let Just seen = observe rule r.status out
-        | Nothing => pure (Left (Failed (name ++ " exit " ++ show r.status ++ " " ++ out)))
-  map (map ((name ++ ": " ++ seen) ++)) (stockCases budget dir tmp argv rest)
 
 -- Use the attribute group attached to @reads, never one on a neighbour.
 readOnly : String -> Bool
@@ -175,98 +105,6 @@ runOk budget label tmp cmd = do
   0 <- pure r.status | n => pure (Left (Failed (label ++ " exit " ++ show n ++ " " ++ !(diagnostic r))))
   Right <$> text r.output
 
-idrisEnv : String -> IO (List String)
-idrisEnv tc = do
-  path <- fromMaybe "" <$> getEnv "PATH"
-  let chez = tc ++ "/chez/bin"
-  pure $ ["env"] ++ concatMap (\s => ["-u", "IDRIS2_" ++ s]) ["PREFIX", "PATH", "PACKAGE_PATH", "DATA", "LIBS"]
-      ++ ["PATH=" ++ chez ++ ":" ++ path, "CHEZ=" ++ chez ++ "/scheme", tc ++ "/idris2/bin/idris2"]
-
-runChezProbe : Budget -> String -> String -> String -> String -> IO (Either Outcome String)
-runChezProbe budget tc dir tmp mode = do
-  argv <- idrisEnv tc
-  case mode of
-    "wrap" => do
-      Right () <- copyFile (dir ++ "/Wrap.idr") (tmp ++ "/Wrap.idr") | Left _ => pure (Left (Failed "Wrap.idr"))
-      Right out <- runOk budget "Wrap.idr" tmp (argv ++ ["--exec", "main", "Wrap.idr"]) | Left e => pure (Left e)
-      want <- text (dir ++ "/Wrap.out")
-      pure (if out == want then Right "" else Left (Failed ("Wrap mismatch: " ++ out)))
-    _ => do
-      Right () <- copyFile (dir ++ "/Pid.idr") (tmp ++ "/Pid.idr") | Left _ => pure (Left (Failed "Pid.idr"))
-      Right _ <- runOk budget "Pid.idr" tmp (argv ++ ["-o", "idris2", "Pid.idr"]) | Left e => pure (Left e)
-      let boot = tmp ++ "/build/exec/bootstrap"
-      Right _ <- runOk budget "cp bootstrap" tmp ["cp", tc ++ "/idris2/bin/idris2", boot] | Left e => pure (Left e)
-      let checkLauncher : String -> IO (Either Outcome ())
-          checkLauncher launcher = do
-            Right out <- runOk budget launcher tmp ["sh", "-c", "echo \"$$\"; exec \"$1\"", "sh", launcher]
-              | Left e => pure (Left e)
-            case lines out of
-              [p1, p2] => if p1 == p2 && isJust (parsePositive {a=Nat} p1)
-                            then pure (Right ())
-                            else pure (Left (Failed ("Pid mismatch for " ++ launcher ++ ": " ++ out)))
-              _ => pure (Left (Failed ("Pid mismatch for " ++ launcher ++ ": " ++ out)))
-      Right () <- checkLauncher boot | Left e => pure (Left e)
-      map (map (const "")) (checkLauncher (tmp ++ "/build/exec/idris2"))
-
--- The compiled form of each definition `:di` shows, and of one it breaks off.
-compiled : List String -> (List (List String), List String)
-compiled ls =
-  let (body, rest) = break (isPrefixOf "Refers to:") (dropWhile (not . isPrefixOf "Compiled:") ls)
-  in if null rest then ([], body) else mapFst (body ::) (compiled rest)
-
-runCheckHashes : Budget -> String -> String -> IO (Either Outcome String)
-runCheckHashes budget tc tmp = do
-  argv <- idrisEnv tc
-  let builtOf : String -> String
-      builtOf out =
-        let pick : String -> Maybe String
-            pick l = case words l of
-              (_ :: "Building" :: m :: _) => Just m
-              _ => Nothing
-        in "[" ++ unwords (mapMaybe pick (lines out)) ++ "]"
-      step : (String, String) -> IO (Either Outcome String)
-      step (what, edit) = do
-        Right _ <- runOk budget what tmp ["sh", "-c", edit] | Left e => pure (Left e)
-        Right r <- invoke budget what tmp "/dev/null" (tmp ++ "/ch.out") (tmp ++ "/ch.err") (argv ++ ["-Xcheck-hashes", "--check", "Main.idr"])
-          | Left e => pure (Left e)
-        out <- (++) <$> text r.output <*> text r.errors
-        pure $ if r.status == 0 then Right (what ++ ": " ++ builtOf out ++ "\n")
-          else if isInfixOf "check-hashes disabled" out then Left (Failed "still reproduces: -Xcheck-hashes is refused")
-          else Left (Failed (what ++ " exit " ++ show r.status ++ " " ++ out))
-  map concat . sequence <$> traverse step
-    [ ("first build", "echo 'module A\nexport\na : Nat\na = 1' > A.idr; echo 'module B\nimport A\nexport\nb : Nat\nb = a + 1' > B.idr; echo 'module Main\nimport B\nmain : IO ()\nmain = printLn b' > Main.idr")
-    , ("every source newer, its content unchanged", "sleep 1 && touch A.idr B.idr Main.idr")
-    , ("an exported body changed in A", "sleep 1; echo 'module A\nexport\na : Nat\na = 3' > A.idr")
-    , ("an export added to A", "sleep 1; echo 'export\na2 : Nat\na2 = 2' >> A.idr") ]
-
-runInlineArgs : Budget -> String -> String -> String -> IO (Either Outcome String)
-runInlineArgs budget tc dir tmp = do
-  argv <- idrisEnv tc
-  let repl : String -> String -> String -> IO (Either Outcome String)
-      repl label file cmds = do
-        Right () <- copyFile (dir ++ "/" ++ file) (tmp ++ "/" ++ file) | Left _ => pure (Left (Failed file))
-        Right () <- writeFile (tmp ++ "/in") cmds | Left err => pure (Left (Failed (show err)))
-        Right r <- invoke budget label tmp (tmp ++ "/in") (tmp ++ "/il.out") (tmp ++ "/il.err")
-                     (argv ++ ["--no-banner", "--no-color", file]) | Left e => pure (Left e)
-        case r.status of
-          0 => Right <$> text r.output
-          _ => pure (Left (Failed (label ++ " exit " ++ show r.status ++ " " ++ !(diagnostic r))))
-  Right nOut <- repl "Nested.idr" "Nested.idr" ":di Nested.cmp2\n:di Nested.cmp3\n:di Nested.cmp4\n:q\n"
-    | Left e => pure (Left e)
-  let nestedMsg = case map (sum . map (S . length)) (fst (compiled (lines nOut))) of
-        [s1, s2, s3] => if s3 + 2 * s1 <= 3 * s2
-                          then "Nested: kept: the compiled size grows by a bounded step from depth 2 to 4"
-                          else "Nested: still reproduces: the compiled size grows by a factor at each depth"
-        xs => "Nested: the reproducer compiles " ++ show (length xs) ++ " definitions, not 3"
-  Right pOut <- repl "Projected.idr" "Projected.idr" ":di Projected.main\n:q\n"
-    | Left e => pure (Left e)
-  let (whole, broken) = compiled (lines pOut)
-      matches = length (filter (isInfixOf "case ") (concat whole ++ broken))
-      projMsg = if matches == 0
-                  then "Projected: kept: main projects each method from its shared implementation"
-                  else "Projected: still reproduces: main matches on a shared implementation " ++ show matches ++ " times"
-  pure (Right (unlines [nestedMsg, projMsg]))
-
 runSnmallocArmYield : Budget -> String -> String -> IO (Either Outcome String)
 runSnmallocArmYield budget tc tmp = do
   let bin = tc ++ "/llvm/bin/"
@@ -306,9 +144,6 @@ verify root limit dir tmp test = do
   let bounded = \n => { seconds := min n limit.seconds } limit
       bin = tc ++ "/llvm/bin/"
   actual <- case test of
-    Stock src n cases => do
-      argv <- idrisEnv tc
-      stockCases (bounded n) (root ++ "/" ++ src) tmp argv (forget cases)
     LLVM src mode msg => map (map (const (msg ++ "\n"))) (native (bounded 30) tc (root ++ "/upstream/" ++ src) tmp mode)
     SnmallocSource checks msg => do
       let base = tc ++ "/snmalloc/src/src/snmalloc/"
@@ -350,10 +185,6 @@ verify root limit dir tmp test = do
       pure $ if hasCtor then Left (Failed "constant made at startup (llvm.global_ctors)")
              else if hasDirect then Right (msg ++ "\n")
              else Left (Failed "count_utf8 call is not direct")
-    ChezWrap src msg => map (map (const (msg ++ "\n"))) (runChezProbe (bounded 30) tc (root ++ "/" ++ src) tmp "wrap")
-    LauncherExec msg => map (map (const (msg ++ "\n"))) (runChezProbe (bounded 30) tc (root ++ "/upstream/136-idris-launcher-exec") tmp "pid")
-    IdrisCheckHashes => runCheckHashes (bounded 30) tc tmp
-    IdrisInlineArgs src => runInlineArgs (bounded 30) tc (root ++ "/" ++ src) tmp
     SnmallocArmYield => runSnmallocArmYield (bounded 30) tc tmp
   Right output <- pure actual | Left e => pure e
   expected <- text (dir ++ "/expected")

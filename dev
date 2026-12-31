@@ -13,15 +13,13 @@ esac
 . tools/toolchain.sh
 : "${timeout_cmd:?$timeout_missing}"
 export IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_TIMEOUT="$timeout_cmd" IDRIS_LLVM_NCPU="$ncpu"
-export PATH="$root/.toolchain/chez/bin:$PATH" CHEZ="$root/.toolchain/chez/bin/scheme"
-unset IDRIS2_PREFIX IDRIS2_PACKAGE_PATH IDRIS2_PATH IDRIS2_DATA IDRIS2_LIBS DESTDIR
+unset IDRIS2_PREFIX IDRIS2_PACKAGE_PATH IDRIS2_PATH IDRIS2_DATA IDRIS2_LIBS DESTDIR IDRIS_LLVM_COMPILER IDRIS_LLVM_PREFIX
 
 # Narrower targets must not replace the compiler with a partial package tree.
 store=$root/build/hosted
 case "${1-}" in
-  compiler|build|test|wasm-test) product=current ;;
+  compiler|build) product=current ;;
   contractions|devices) product=devices ;;
-  uop-check) product=proofs ;;
   *) product= ;;
 esac
 published() {
@@ -40,6 +38,7 @@ trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 export IDRIS_LLVM_SHA256="$sha256_tool"
 if [ -n "$product" ] || [ "${1-}" = self ]; then
+  export PATH="$root/.toolchain/chez/bin:$PATH" CHEZ="$root/.toolchain/chez/bin/scheme"
   mkdir -p "$work/hosted"
   export IDRIS_LLVM_HOSTED="$work/hosted"
   export IDRIS_LLVM_RUNTIME_DIR="$work/hosted/runtime"
@@ -49,14 +48,32 @@ elif [ -n "${IDRIS_LLVM_HOSTED:-}" ]; then
   export IDRIS_LLVM_RUNTIME_DIR="${IDRIS_LLVM_RUNTIME_DIR:-$IDRIS_LLVM_HOSTED/runtime}"
 fi
 
-# A rebuild of the compiler always starts from the checked-out Idris source.
-# Other commands can use the tool installed with the last verified compiler.
+# A stale native driver must never reroute a test through the bootstrap compiler.
 dev_sources "$root" "$work/src"
 if [ "${1-}" != self ] && native=$(selected_run "$root/build/self" native)/stage3 &&
     native_ready && [ -x "$release/client/dev" ] && [ -s "$release/client/dev" ] &&
     diff -rq "$work/src" "$release/src/dev" >/dev/null 2>&1; then
   export IDRIS_LLVM_TOOL="$release/client/dev"
+  if [ -z "$product" ]; then
+    export IDRIS_LLVM_COMPILER="$native/$compiler" IDRIS_LLVM_PREFIX="$native/prefix"
+  fi
+  case "${1-}" in
+    test|wasm-test|contracts|uop-check|check-archive|verify-prefix)
+      xargs -0 "$sha256_tool" -z -- < "$release/paths" > "$work/live"
+      (cd "$release/source" && xargs -0 "$sha256_tool" -z -- < "$release/paths") > "$work/staged"
+      cmp -s "$work/live" "$work/staged" ||
+        { echo 'Compiler inputs changed. Run ./dev self first.' >&2; exit 1; }
+      # The proof package installs into the test's private copy of the prefix.
+      export IDRIS_LLVM_HOSTED="$work/hosted" IDRIS_LLVM_RUNTIME_DIR="$work/hosted/runtime"
+      export IDRIS_LLVM_COMPILER="$work/hosted/exec/idris-llvm" IDRIS_LLVM_PREFIX="$work/hosted/prefix"
+      mkdir -p "$work/hosted/exec"
+      cp "$native/$compiler" "$IDRIS_LLVM_COMPILER"
+      cp -R "$native/prefix" "$release/build/dev/runtime" "$work/hosted/"
+      ;;
+  esac
 else
+  [ -n "$product" ] || [ "${1-}" = self ] ||
+    { echo 'No matching native driver. Run ./dev self first.' >&2; exit 1; }
   stock="$root/.toolchain/idris2/bin/idris2"
   [ -x "$stock" ] || { echo 'Run ./dev bootstrap first.' >&2; exit 1; }
   export IDRIS_LLVM_TOOL="$work/src/dev"

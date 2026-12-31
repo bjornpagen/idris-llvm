@@ -97,7 +97,7 @@ simdjson_ready() {
   [ "$(stamp_field "$simdjson_prefix" installed)" = "$installed" ]
 }
 
-# The pinned Chez Scheme: Idris 2 runs on it, and so does bench/'s baseline.
+# Pinned Scheme for the bootstrap compiler.
 chez_prefix=$toolchain/chez
 # Idris 2 and its libraries, built from third_party/Idris2 on that Chez.
 idris_prefix=$toolchain/idris2
@@ -177,6 +177,8 @@ cmake=$toolchain/cmake/bin/cmake
 # The hosted compiler seeds the build. Applications use the last
 # complete self-host, including its own prefix and Rust archives.
 runtime_inputs="libidris_rt.a libidris_rt_checked.a idris_rt.thin.o idris_rt.r2i reactor-stack rust-target wasm64-unknown-unknown/libidris_rt.a wasm64-unknown-unknown/idris_rt.r2i runtime-manifest.sha256"
+# Native tests use the platform facts, compiler flags and link checks from the same runtime build.
+runtime_inputs="$runtime_inputs page-size symbol-prefix libidris_rt.a.c-flags libidris_rt_checked.a.c-flags idris_rt_link_check_release idris_rt_link_check_checked"
 
 compiler_plan() {
   { read -r compiler compiler_main compiler_packages && ! read -r extra; } < "$1/plan" &&

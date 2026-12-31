@@ -288,7 +288,7 @@ mutual
   -- call stands. A constructor asks as much, and so does a type of a parameter
   -- it uses only positively.
   asksNoMore : {auto c : Ref Ctxt Defs} -> {auto asked : Ref Asking Answers} ->
-               Defs -> Name -> Nat -> Core Bool
+               {default empty trail : SortedMap Name Nat} -> Defs -> Name -> Nat -> Core Bool
   asksNoMore defs n_in i
       = do n <- getFullName n_in
            known <- (.gamma.asksAsMuch) <$> get Ctxt
@@ -310,21 +310,22 @@ mutual
           if not (NatSet.elem i params) then pure False
             else if !(usesPositively n i) then pure True else forNow
         Just (TCon {}) => forNow
-        Just (PMDef _ args body) => walkTree body $ \leaf, tree =>
-          if i < length args then inTree defs leaf (== i) tree else do
-              -- `f x = g a` gives an argument past its own to `g`.
-              let STerm _ x = tree | _ => pure False
-              tm <- leafTerm leaf x
-              let (Ref _ _ g, given) = getFnArgs tm | _ => pure False
-              asksNoMore defs g (length given + minus i (length args))
+        Just (PMDef _ args body) => do
+          -- A call returning a function can pass its next argument on forever
+          -- at successively longer types. Only the current path witnesses this.
+          let own = length args
+          if maybe False (< i) (lookup n trail) then pure False else
+            walkTree body $ \leaf => inTree defs leaf (== i) (toMaybe (i >= own) (insert n i trail, minus i own))
         Just None => forNow
         _ => pure False
 
   -- The same of the variables `mine` in what a match goes on to. Matching past
-  -- a Delay forces it, and an arrow taken apart gives its left side.
+  -- a Delay forces it, and an arrow taken apart gives its left side. Or of the
+  -- argument that is `past` the function's own: `f x = g a` gives it to `g`.
   inTree : {vs : _} -> {auto c : Ref Ctxt Defs} -> {auto asked : Ref Asking Answers} ->
-           {0 t : Scoped} -> Defs -> Leaves t -> (mine : Nat -> Bool) -> CaseTree' t vs -> Core Bool
-  inTree {vs} defs leaf mine (Case idx _ _ alts) = allM inAlt alts
+           {0 t : Scoped} -> Defs -> Leaves t -> (mine : Nat -> Bool) -> (past : Maybe (SortedMap Name Nat, Nat)) ->
+           CaseTree' t vs -> Core Bool
+  inTree {vs} defs leaf mine past (Case idx _ _ alts) = allM inAlt alts
     where
       binding : Nat -> Bool -> Nat -> Bool
       binding k new j = if j < k then new else mine (minus j k)
@@ -332,15 +333,17 @@ mutual
       inAlt : CaseAlt' t vs -> Core Bool
       inAlt (ConCase n _ args sc)
           = if mine idx && n == knownUN KArrow then pure False
-               else inTree defs leaf (binding (length args) (mine idx)) sc
-      inAlt (DelayCase _ _ sc) = if mine idx then pure False else inTree defs leaf (binding 2 False) sc
-      inAlt (ConstCase _ sc) = inTree defs leaf mine sc
-      inAlt (DefaultCase sc) = inTree defs leaf mine sc
-  inTree {vs} defs leaf mine (STerm _ x) = do
+               else inTree defs leaf (binding (length args) (mine idx)) past sc
+      inAlt (DelayCase _ _ sc) = if mine idx then pure False else inTree defs leaf (binding 2 False) past sc
+      inAlt (ConstCase _ sc) = inTree defs leaf mine past sc
+      inAlt (DefaultCase sc) = inTree defs leaf mine past sc
+  inTree {vs} defs leaf mine past (STerm _ x) = do
     let tm = Builtin.replace {p = Term} (appendNilRightNeutral vs) !(leafTerm leaf x)
     rhs <- normaliseOpts tcOnly defs (mkEnv (getLoc tm) vs) tm
-    inTerm defs mine (Just 0) (delazy rhs)
-  inTree _ _ _ _ = pure True
+    let Just (trail, k) = past | Nothing => inTerm defs mine (Just 0) (delazy rhs)
+    let (Ref _ _ g, given) = getFnArgs (delazy rhs) | _ => pure False
+    asksNoMore {trail} defs g (length given + k)
+  inTree _ _ _ _ _ = pure True
 
   -- The same in a term. `over` is how many of the Delays around it no Force has
   -- used up: that much less is asked of it. Nothing where any amount may be.
@@ -718,15 +721,11 @@ mutual
              SnocList SCCall -> Core (SnocList SCCall)
   argCalls defs env inner g pats cn args found = walk 0 args found
     where
-      isFunc : NameType -> Bool
-      isFunc Func = True
-      isFunc _ = False
-
       walk : Nat -> List (Term vars) -> SnocList SCCall -> Core (SnocList SCCall)
       walk _ [] acc = pure acc
       walk i (arg :: rest) acc = do
         next <- if g == Unguarded then findSC defs env inner Unguarded pats arg acc
-                else if not (mentions {picked = isFunc} inner arg) then pure acc
+                else if not (mentions {picked = \case { Func => True; _ => False }} inner arg) then pure acc
                 else do asked <- newRef Asking (MkAnswers empty True)
                         stands <- asksNoMore defs cn i
                         found <- get Asking

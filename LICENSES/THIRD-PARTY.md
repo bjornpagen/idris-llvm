@@ -17,7 +17,7 @@ whenever a third-party dependency changes.
 | Idris 2 (`third_party/Idris2`, unmodified pin; derived code in `compiler/checker/`) | host bootstrap and `compiler/checker/` base | BSD-3-Clause | `third_party/Idris2/LICENSE`, `compiler/checker/LICENSE` |
 | AndrasKovacs/elaboration-zoo | pruning and glued-evaluation algorithms adapted in `compiler/checker/` | BSD-3-Clause | `compiler/checker/LICENSE`, `LICENSES/BSD-3-Clause.txt` |
 | AndrasKovacs/smalltt | flat metavariable store, glued conversion, and unification adapted in `compiler/checker/` | MIT | `LICENSES/MIT.txt`, `compiler/checker/LICENSE` |
-| Chez Scheme (pinned toolchain) | host side only: runs Idris 2 and the test runner | Apache-2.0 | the pin's tree under `.toolchain/` |
+| Chez Scheme (pinned toolchain) | runs Idris 2 during bootstrap | Apache-2.0 | the pin's tree under `.toolchain/` |
 
 **Every component reaching a shipped binary is 100% permissive.**
 Both native and freestanding Wasm64 `Integer` / `Nat` arbitrary-precision

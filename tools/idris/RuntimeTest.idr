@@ -10,6 +10,7 @@ import Data.List
 import Data.List1
 import Data.Maybe
 import Data.String
+import Native
 import Platform
 import System
 import System.Directory
@@ -192,8 +193,7 @@ buildReactorRlib budget env tmp extra = do
 
 runRuntimeShard : Budget -> Env -> String -> IO Bool
 runRuntimeShard budget env tmp = do
-  let idris2 = env.tc ++ "/idris2/bin/idris2"
-      cxx = env.tc ++ "/runtimes"
+  let cxx = env.tc ++ "/runtimes"
       cxxSite = cxx ++ "/include/" ++ env.triple ++ "/c++/v1"
       abiSrc = tmp ++ "/abi.c"
       b60 = Limit env.timer (min 60 budget.seconds)
@@ -203,7 +203,7 @@ runRuntimeShard budget env tmp = do
               then pure (cxx ++ "/lib/" ++ env.triple)
               else pure (cxx ++ "/lib")
   True <- runChecked b60 "PartitionProof.idr" tmp tmp
-    [idris2, "--source-dir", env.dir, "--build-dir", tmp ++ "/ttc", "--total", "--check", env.dir ++ "/PartitionProof.idr"]
+    [env.compiler, "--prefix", env.packages, "--source-dir", env.dir, "--total", "--check", env.dir ++ "/PartitionProof.idr"]
     | False => pure False
   putStrLn "shard-partition-proof: ok"
   writeStr abiSrc "#include \"rust/shard/Pull.h\"\n_Static_assert(sizeof(IdrisRtShardMsg) == 32, \"message ABI\");\n"
@@ -414,42 +414,31 @@ runRustImports : Budget -> Env -> String -> IO Bool
 runRustImports budget env tmp = do
   Right rustc <- projectRustc env | Left err => fail err
   path <- fromMaybe "" <$> getEnv "PATH"
-  let target = env.root ++ "/build/dev/rust2idris/target"
-      examples = env.root ++ "/packages/rust2idris/examples/"
-      wake = tmp ++ "/wake"
-      countdown = tmp ++ "/countdown"
-      hosted = ["sh", wake ++ "/upstream/with-package.sh"]
+  let target = rust2IdrisTarget env.root
+      wake = env.root ++ "/packages/rust2idris/examples/wake/"
       tools : List String -> List String
       tools = (["env", "RUSTC=" ++ rustc, "RUSTUP_HOME=" ++ env.tc ++ "/rustup", "CARGO_HOME=" ++ env.tc ++ "/cargo",
                 "CARGO_NET_OFFLINE=true", "CARGO_TARGET_DIR=" ++ target, "LLVM_BIN=" ++ env.llvmBin,
                 "IDRIS_LLVM_RUNTIME_DIR=" ++ env.runtimeDir,
-                "PATH=" ++ target ++ "/release:" ++ env.tc ++ "/chez/bin:" ++ path] ++)
+                "PATH=" ++ target ++ "/release:" ++ path] ++)
       step : String -> List String -> IO Bool
       step label args = runChecked budget label tmp tmp (tools args)
-      generate : String -> String -> String -> IO Bool
-      generate host manifest out =
-        step ("generate " ++ manifest) ["rust2idris", "generate", "--host", host, "--manifest", examples ++ manifest, "--out", out]
-      native : String -> String -> IO Bool
-      native imports source = step ("compile " ++ source)
-        [env.compiler, "--prefix", env.packages, "--tool-processes=1", "--rust-package", imports,
-         "--total", "--checked", examples ++ source, "-o", imports ++ ".prog"]
-      answer : List String -> IO Bool
-      answer args = do
-        Right r <- runStep budget "run the imports" tmp tmp (tools args) | Left e => fail e
+      example : String -> String -> IO Bool
+      example manifest source = do
+        let imports = tmp ++ "/" ++ manifest
+            program = imports ++ ".prog"
+        True <- step ("generate " ++ manifest)
+          ["rust2idris", "generate", "--host", "native", "--manifest", wake ++ "project/" ++ manifest ++ ".toml", "--out", imports]
+          | False => pure False
+        True <- step ("compile " ++ source)
+          [env.compiler, "--prefix", env.packages, "--tool-processes=1", "--rust-package", imports,
+           "--total", "--checked", wake ++ source, "-o", program]
+          | False => pure False
+        Right r <- runStep budget "run the imports" tmp tmp (tools [program]) | Left e => fail e
         putStr !(text r.output)
         if r.status == 0 then pure True else fail ("the imports exit " ++ show r.status ++ ": " ++ !(diagnostic r))
-  True <- generate "both" "wake/project/RustImports.toml" wake | False => pure False
-  True <- step "compile for Chez" ["cp", examples ++ "wake/Main.idr", tmp] | False => pure False
-  True <- step "compile for Chez" (hosted ++ [env.tc ++ "/idris2/bin/idris2", "--cg", "chez", "--total", "-Werror",
-                                             "-p", "rust-timers", "-o", "wake-host", "Main.idr"]) | False => pure False
-  True <- answer (hosted ++ [tmp ++ "/build/exec/wake-host"]) | False => pure False
-  True <- native wake "wake/Main.idr" | False => pure False
-  True <- answer [wake ++ ".prog"] | False => pure False
-  True <- generate "native" "wake/project/Countdown.toml" countdown | False => pure False
-  True <- native countdown "wake/countdown/Main.idr" | False => pure False
-  True <- answer [countdown ++ ".prog"] | False => pure False
-  True <- generate "chez" "search/project/Finder.toml" (tmp ++ "/finder") | False => pure False
-  putStrLn "handles generated" $> True
+  True <- example "RustImports" "Main.idr" | False => pure False
+  example "Countdown" "countdown/Main.idr"
 
 runRuntimeLimbs : Budget -> Env -> String -> IO Bool
 runRuntimeLimbs budget env tmp = do

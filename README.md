@@ -134,26 +134,14 @@ Read the report even if the command exits successfully. For bootstrap, install G
 
 ```sh
 ./dev bootstrap
-./dev build
-```
-
-[Bootstrap](tools/bootstrap.sh) builds the [pinned toolchain](toolchain.lock.json) under `.toolchain/` (LLVM 24 with `clang;lld` only, Chez Scheme, stock Idris 2, `snmalloc`, `simdutf`, `simdjson`, and pinned nightly Rust) without touching global compilers or shell configs. The second command builds the Chez-hosted compiler, runtime, and packages.
-
-To run the `dot` example above using the hosted build:
-
-```sh
-root=$(pwd -P)
-host="$root/build/hosted/$(cat "$root/build/hosted/current.run")"
-PATH="$root/.toolchain/chez/bin:$PATH" \
-  IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_RUNTIME_DIR="$host/runtime" \
-  "$host/exec/idris-llvm" --prefix "$host/prefix" --tool-processes=1 Main.idr -o dot
-./dot
-```
-
-### Self-host the compiler
-
-```sh
 ./dev self
+```
+
+[Bootstrap](tools/bootstrap.sh) builds the [pinned toolchain](toolchain.lock.json) under `.toolchain/` without touching global compilers or shell configs. `./dev self` builds the seed with stock Idris 2 on Chez, then publishes the verified native compiler. The tests and benchmarks use that native release. Run `./dev self` again after changing the compiler or development driver.
+
+Run the `dot` example above with the published compiler.
+
+```sh
 tools/compile.sh --tool-processes=1 Main.idr dot
 ./build/exec/dot
 ```

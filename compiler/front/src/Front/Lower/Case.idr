@@ -117,16 +117,20 @@ pushExtraArgs fc env body (v :: rest) k =
     (App fc (weaken body) (Local fc Nothing (MkIx 0))) rest k
 
 shellHeadCtor : {auto c : Ref Ctxt Defs} -> Maybe ClosedTerm -> Core (Maybe Name)
-shellHeadCtor Nothing = pure Nothing
-shellHeadCtor (Just sh) = case fst (unwindApp sh) of
-  Ref _ (DataCon _ _) dn => Just <$> toFullNames dn
-  _                      => pure Nothing
+shellHeadCtor sh = case getFn <$> sh of
+  Just (Ref _ (DataCon _ _) dn) => Just <$> toFullNames dn
+  _ => pure Nothing
 
-shellInnerPred : Maybe ClosedTerm -> Maybe ClosedTerm
-shellInnerPred Nothing = Nothing
-shellInnerPred (Just sh) = case reverse (snd (unwindApp sh)) of
-  (a :: _) => case fst (unwindApp a) of Ref _ (DataCon _ _) _ => Just a; _ => Nothing
-  []       => Nothing
+-- Project the constructor evidence already retained for a dependent call.
+-- The positions are those of the source constructor, including erased slots.
+refineFields : Maybe ClosedTerm -> Name -> List LocalVal -> List LocalVal
+refineFields sh cn vs = case unwindApp <$> sh of
+  Just (Ref _ (DataCon _ _) n, args) => if n == cn && length args == length vs then zipWith field args vs else vs
+  _ => vs
+  where
+    field : ClosedTerm -> LocalVal -> LocalVal
+    field arg v@(VRuntime u t) = case getFn arg of Ref _ (DataCon _ _) _ => VRefined u t arg; _ => v
+    field _ v = v
 
 isAbsentVal : LocalVal -> Bool
 isAbsentVal VErased = True
@@ -361,11 +365,9 @@ mutual
   lowerZeroSucc cb onLeaf fc leaf lenv mScrutIdx scrutUid predTy mShell scrutTyTerm alts tgt
                 isZCon isSCon mkPred runSwitch = do
     (zDead, sDead) <- zeroSuccDead mShell isZCon isSCon
+    let arm = \isZero, dead, b => if dead then emitPremiseCrash fc b else go isZero alts b
     runSwitch (arm True zDead) (arm False sDead)
     where
-      mDef : Maybe (CaseTree' t vars)
-      mDef = findDefault alts
-
       enterCtor : Name -> (cargs : Scope) -> CaseTree' t (Scope.addInner vars cargs) ->
                   Bool -> Maybe ClosedTerm -> List LocalVal -> FnBuilder -> Core (Either FrontErr RegionEnd)
       enterCtor fullC cargs sc doRefine mRef vals bx =
@@ -375,16 +377,16 @@ mutual
                            (Just sIdx, Just sh) => setLocalVal sIdx (VRefined scrutUid TBig sh) baseEnv
                            _ => baseEnv
               env1 <- if isJust mRef then refineFromEqWitnesses fc env0 else pure env0
-              bindL (bindCaseVars fc fullC cargs vs env1) $ \env' =>
+              bindL (bindCaseVars fc fullC cargs (refineFields mShell fullC vs) env1) $ \env' =>
                 lowerTreeWith cb onLeaf fc leaf env' sc tgt b1
         in if not doRefine then finish lenv vals bx
            else bindL (refineEnvForCtor fc lenv scrutTyTerm fullC vals bx) $ \case
              Nothing => emitPremiseCrash fc bx
              Just (refEnv, vals', _, _, b') => finish refEnv vals' b'
 
-      go : Bool -> Maybe ClosedTerm -> List (CaseAlt' t vars) -> FnBuilder -> Core (Either FrontErr RegionEnd)
-      go _ _ [] b = lowerMaybeDefault cb onLeaf fc leaf lenv mDef tgt b
-      go isZero mInnerSh (ConCase cn ctag cargs sc :: rs) b = do
+      go : Bool -> List (CaseAlt' t vars) -> FnBuilder -> Core (Either FrontErr RegionEnd)
+      go _ [] b = lowerMaybeDefault cb onLeaf fc leaf lenv (findDefault alts) tgt b
+      go isZero (ConCase cn ctag cargs sc :: rs) b = do
         fullC <- toFullNames cn
         let dc = classifyDataCon fullC
         if isZero && (isZCon dc || ctag == 0)
@@ -392,13 +394,9 @@ mutual
                enterCtor fullC cargs sc (dc /= Just DCZ) zShell (replicate (length cargs) VErased) b
           else if not isZero && (isSCon dc || ctag == 1)
             then bindL (pure (mkPred b)) $ \(predU, ba) =>
-                   let predV = maybe (VRuntime predU predTy) (VRefined predU predTy) mInnerSh in
-                   enterCtor fullC cargs sc (dc /= Just DCS) Nothing (replicate (minus (length cargs) 1) VErased ++ [predV]) ba
-            else go isZero mInnerSh rs b
-      go isZero mInnerSh (_ :: rs) b = go isZero mInnerSh rs b
-
-      arm : Bool -> Bool -> FnBuilder -> Core (Either FrontErr RegionEnd)
-      arm isZero isDead b = if isDead then emitPremiseCrash fc b else go isZero (shellInnerPred mShell) alts b
+                   enterCtor fullC cargs sc (dc /= Just DCS) Nothing (replicate (minus (length cargs) 1) VErased ++ [VRuntime predU predTy]) ba
+            else go isZero rs b
+      go isZero (_ :: rs) b = go isZero rs b
 
   lowerNatCase : {0 world : CheckedWorld} -> {0 t : Scoped} ->
                  LowerCallbacks world -> LeafLower world t -> FC -> Leaves t ->
@@ -517,7 +515,7 @@ mutual
                   refEnv1  = maybe refEnv (\sIdx => setLocalVal sIdx (VRefined scrutUid scrutTy ctorTerm) refEnv) mScrutIdx
               False <- selectorConflict mScrutIdx refEnv1 | True => emitPremiseCrash fc bb'
               refEnv2 <- refineFromEqWitnesses fc refEnv1
-              bindL (bindCaseVars fc srcName cargs fVals' refEnv2) $ \innerEnv => do
+              bindL (bindCaseVars fc srcName cargs (refineFields mShell srcName fVals') refEnv2) $ \innerEnv => do
                 finalEnv <- linkCtorIndices fc (length fVals') links mCTy innerEnv
                 lowerTreeWith cb onLeaf fc leaf finalEnv sc tgt bb'
 

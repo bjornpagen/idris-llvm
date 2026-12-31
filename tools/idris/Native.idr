@@ -4,7 +4,6 @@ module Native
 
 import Data.List
 import Data.List1
-import Data.Maybe
 import Data.String
 import Platform
 import Archive
@@ -40,17 +39,21 @@ parentOf p = case break (== '/') (reverse (unpack p)) of
   (_, '/' :: rev) => let d = pack (reverse rev) in if d == "" then "/" else d
   _ => "."
 
+-- Cargo intermediates belong to the checkout, outside installed Idris packages.
+export
+rust2IdrisTarget : String -> String
+rust2IdrisTarget root = root ++ "/build/dev/rust2idris/target"
+
 export
 buildRust2Idris : String -> String -> Command -> IO String
 buildRust2Idris root timer command = do
-  devPrefix <- fromMaybe (root ++ "/build/dev") <$> getEnv "IDRIS_LLVM_PREFIX"
   (path, 0) <- System.Escaped.run [timer, "30", "sh", "-c",
                  "root=$1; . \"$root/tools/toolchain.sh\" && project_rustc", "rust2idris", root]
     | _ => die "pinned Rust compiler missing or stale; run ./dev bootstrap rust"
   let rustc = trim path
       cargo = parentOf rustc ++ "/cargo"
       cargoHome = root ++ "/.toolchain/cargo"
-      targetDir = devPrefix ++ "/rust2idris/target"
+      targetDir = rust2IdrisTarget root
       manifestPath = root ++ "/packages/rust2idris/Cargo.toml"
   command ["env", "-u", "CARGO_ENCODED_RUSTFLAGS", "-u", "RUSTFLAGS",
            "RUSTC=" ++ rustc, "CARGO_HOME=" ++ cargoHome,
@@ -62,7 +65,6 @@ buildRust2Idris root timer command = do
 layout : String -> String -> String -> Command -> IO Layout
 layout root dest timer command = do
   machine <- target (root ++ "/.toolchain")
-  devPrefix <- fromMaybe (root ++ "/build/dev") <$> getEnv "IDRIS_LLVM_PREFIX"
   (path, 0) <- System.Escaped.run [timer, "30", "sh", "-c",
                  "root=$1; . \"$root/tools/toolchain.sh\" && project_rustc", "runtime", root]
     | _ => die "pinned Rust compiler missing or stale; run ./dev bootstrap rust"
@@ -73,10 +75,10 @@ layout root dest timer command = do
            (root ++ "/runtime/rust/Cargo.toml")
            (root ++ "/runtime/rust/reactor/stack.sh")
            (root ++ "/runtime/link_check.c")
-           (devPrefix ++ "/rust2idris/target/release/rust2idris")
+           (rust2IdrisTarget root ++ "/release/rust2idris")
            rustCompiler (parentOf rustCompiler ++ "/cargo")
            (root ++ "/.toolchain/cargo")
-           (devPrefix ++ "/runtime/rust/cargo")
+           (root ++ "/build/dev/runtime/rust/cargo")
            (Just timer) True Nothing command)
 
 clang : Layout -> String -> List String

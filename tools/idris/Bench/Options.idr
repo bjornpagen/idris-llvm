@@ -13,13 +13,13 @@ record Options where
   constructor Settings
   suite : String
   selected, compilers : List String
-  jobs, runs, warmups, slow, timeout, chez, compile : Nat
+  jobs, runs, warmups, slow, timeout, compile : Nat
   work, recordDir : String
   prebuilt, report : Maybe String
 
 export
 defaults : Options
-defaults = Settings "all" [] ["idris-llvm","c"] 1 3 1 5 600 300 300
+defaults = Settings "all" [] ["idris-llvm","c"] 1 3 1 5 600 300
                     "build/bench" "" Nothing Nothing
 
 -- Inventory is independent of local files. A missing executable or input
@@ -83,18 +83,17 @@ set o "--build-dir" s = Right ({work := s} o)
 set o "--suite" s = Right ({suite := s} o)
 set o "--compilers" s =
   let cs = nub (map trim (forget (split (== ',') s))) in
-  if all (\c => elem c ["idris-llvm","c","chez"]) cs
-     then Right ({compilers := cs} o) else Left "expected idris-llvm,c,chez"
+  if all (\c => elem c defaults.compilers) cs
+     then Right ({compilers := cs} o) else Left "expected idris-llvm,c"
 set o flag s = do
   Just n <- pure (parsePositive {a=Nat} s) | _ => Left ("invalid " ++ flag)
-  when (n == 0 && not (elem flag ["--warmups","--chez-timeout"])) (Left (flag ++ " must be positive"))
+  when (n == 0 && flag /= "--warmups") (Left (flag ++ " must be positive"))
   case flag of
     "--jobs" => Right ({jobs := n} o)
     "--warmups" => Right ({warmups := n} o)
     "--runs" => Right ({runs := n} o)
     "--timeout" => Right ({timeout := n} o)
     "--slow-threshold" => Right ({slow := n} o)
-    "--chez-timeout" => Right ({chez := n} o)
     "--build-timeout" => Right ({compile := n} o)
     _ => Left ("unknown flag " ++ flag)
 

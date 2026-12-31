@@ -1555,10 +1555,7 @@ CPP
   finish
 }
 
-# Chez Scheme, with the host's C compiler. Idris 2 runs on it and bench/
-# times Idris's Chez backend on it, so it is one pinned release on every
-# host, not whichever the host packages. Idris's support library is
-# loaded into its process.
+# The bootstrap compiler loads its support library into this pinned Scheme.
 step_chez() {
   begin chez "Chez Scheme $chez_tag, with the host's C compiler" || return 0
   need git make "$host_cc"

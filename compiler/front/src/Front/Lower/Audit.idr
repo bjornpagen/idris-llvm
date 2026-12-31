@@ -43,8 +43,7 @@ isForbiddenPragma k = k `elem` [KwBuiltin, KwExtern, KwForeign, KwInline, KwNoIn
                                 KwPair, KwSpec, KwTCInline, KwTransform, KwUnsafe]
 
 unsolvedHole : Ident -> FC -> Either FrontErr ()
-unsolvedHole hId hLoc =
-  Left (refuse RefEscapeHatch hLoc ("unsolved hole ?" ++ show hId) "fill all program holes before compilation")
+unsolvedHole hId hLoc = Left (refuse RefEscapeHatch hLoc ("unsolved hole ?" ++ show hId) "fill all program holes before compilation")
 
 refuseUnfinished : List PragmaUse -> SourceSpelling -> Either FrontErr ()
 refuseUnfinished ps sp = case find (\p => isForbiddenPragma p.kind) ps of
@@ -54,14 +53,11 @@ refuseUnfinished ps sp = case find (\p => isForbiddenPragma p.kind) ps of
     (h,fc) :: _ => unsolvedHole h fc
     [] => Right ()
 
-mainFcOf : ModuleIdent -> GlobalDef -> FC
-mainFcOf mainMod mainDef = if mainDef.location == EmptyFC then MkFC (PhysicalIdrSrc mainMod) (0, 0) (0, 0) else mainDef.location
-
 export
 auditMain : {auto c : Ref Ctxt Defs} -> ModuleIdent -> Name -> GlobalDef -> Core (Either FrontErr ())
 auditMain mainMod mainName mainDef = do
   defs <- get Ctxt
-  let mainFc = mainFcOf mainMod mainDef
+  let mainFc = if mainDef.location == EmptyFC then MkFC (PhysicalIdrSrc mainMod) (0, 0) (0, 0) else mainDef.location
   mainIdent <- intern "main"
   visMains <- lookupCtxtName (UN (Basic mainIdent)) defs.gamma
   fullMains <- traverse (\(n, _, gd) => (\fn => (fn, gd.visibility)) <$> toFullNames n) visMains
@@ -105,22 +101,20 @@ hatchUses spelt written = go
 ||| source first spells it.
 export
 auditAfterLowerWorld : {auto c : Ref Ctxt Defs} -> CheckedWorld -> Core (Either FrontErr ())
-auditAfterLowerWorld world = case concatMap (\(_, _, sp) => sp.hatches) sources of
+auditAfterLowerWorld world = case concatMap (\(_, _, sp) => sp.hatches) (worldLocalSources world) of
   [] => pure (Right ())
   spelt@((i, fc) :: _) => do
-    uses <- traverse (usesOf (map fst spelt) . fst) !(localDeclarations world)
+    let written = isUserFCSet (SortedSet.fromList (map fst (worldLocalSources world)))
+    uses <- traverse (usesOf written (map fst spelt) . fst) !(localDeclarations world)
     let shown = if isPrefixOf "prim__" i.text then i.text else "Builtin." ++ i.text
         (hatch, at) = maybe (shown, fc) (mapFst show) (head' (concat uses))
     pure (Left (refuse RefEscapeHatch at ("escape hatch " ++ hatch ++ " is forbidden in user code")
                   "remove unchecked casts, crashes, and totality assertions"))
   where
-    sources : List (ModuleIdent, List PragmaUse, SourceSpelling)
-    sources = worldLocalSources world
-
-    usesOf : List Ident -> GlobalDef -> Core (List (Name, FC))
-    usesOf spelt gd = do
+    usesOf : (FC -> Bool) -> List Ident -> GlobalDef -> Core (List (Name, FC))
+    usesOf written spelt gd = do
       let found : {0 us : Scope} -> Term us -> Core (List (Name, FC))
-          found tm = hatchUses spelt (isUserFCSet (SortedSet.fromList (map fst sources))) <$> toFullNames tm
+          found tm = hatchUses spelt written <$> toFullNames tm
           inTree : {0 t : Scoped} -> {0 us : Scope} -> Leaves t -> CaseTree' t us -> Core (List (Name, FC))
           inTree leaf (STerm _ rhs) = leafTerm leaf rhs >>= found
           inTree leaf (Case _ _ _ alts) = concat <$> traverse (\alt => withAltTree 0 alt (\_, sc => inTree leaf sc)) alts
@@ -140,13 +134,12 @@ auditSource world = do
   Right () <- pure (Prelude.traverse_ (\(_, ps, sp) => refuseUnfinished ps sp) (worldLocalSources world)) | Left err => pure (Left err)
   Nothing <- externalHole ({ externalHoleSites := worldExternalHoles world } defs)
     | Just (h,fc) => pure (unsolvedHole h fc)
-  decls <- localDeclarations world
-  audit (map fst decls)
+  audit (map fst !(localDeclarations world))
   where
-    forbidden : FC -> Name -> Maybe FrontErr
+    forbidden : FC -> Name -> Maybe (Name, FrontErr)
     forbidden fc n = do
       FnHook (HookRefuse k pre suf how) <- classifyKnownFn n | _ => Nothing
-      let err = Just (refuse k fc (pre ++ show n ++ suf) how)
+      let err = Just (n, refuse k fc (pre ++ show n ++ suf) how)
       case k of RefThreads => err; RefFinalizer => err; _ => Nothing
 
     audit : List GlobalDef -> Core (Either FrontErr ())
@@ -156,10 +149,16 @@ auditSource world = do
       deps <- case (gd.definition, gd.refersToM) of
         (PMDef _ _ body, Nothing) => keys . CaseTree.addRefs (NS builtinNS (knownUN Kassert_total)) empty <$> treeOf body
         _ => pure (map fst (refersTo gd))
-      refs <- traverse toFullNames (deps ++ sig)
-      case mapMaybe (forbidden gd.location) refs of
+      bad <- mapMaybe (forbidden gd.location) <$> traverse toFullNames (deps ++ sig)
+      -- Prefer the operation to its type. Interning order depends on which imports came first.
+      ranked <- for bad $ \(n, err) => do
+        def <- lookupDefExact n (!(get Ctxt)).gamma
+        pure ((case def of Just (TCon {}) => True; _ => False), n, err)
+      let first : (Bool, Name, FrontErr) -> (Bool, Name, FrontErr) -> (Bool, Name, FrontErr)
+          first x@(t, n, _) y@(u, m, _) = if (compare t u <+> contentOrder n m) == GT then y else x
+      case ranked of
         [] => audit gds
-        e :: _ => pure (Left e)
+        x :: xs => let (_, _, err) = foldl first x xs in pure (Left err)
 
 -- A builtin must present the same evidence as a local definition. Its
 -- name can force a refusal, never select an operand or the cast direction.

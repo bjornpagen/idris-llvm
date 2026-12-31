@@ -6,12 +6,8 @@
 # libraries alone (the C library, its math library, the dynamic loader); a
 # Mach-O executable names only the operating system's own libraries
 # (/usr/lib, /System/Library: libSystem and the like), and never a shared
-# libc++, since the pinned libc++ is static. The compiler under Chez
-# Scheme (exec/*_app) is the exception: until the compiler compiles itself
-# it is Idris's own executable. The executables are read from the build
-# tree, every other executable file of an object format that the build made,
-# so a new one is checked without naming it here; a program linked with the
-# runtime stands for the programs.
+# libc++, since the pinned libc++ is static. Inspect every executable
+# in the native build and a program linked with its runtime.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 build=${IDRIS_LLVM_HOSTED%/}
 program=$work/start
@@ -57,13 +53,13 @@ else
   say "the rule: does not refuse exactly the planted libraries it must"
 fi
 
-# The build's executables: each regular executable file outside the
-# compiler's Chez application whose object format llvm-objdump names.
-find "$build" -name '*_app' -prune -o -type f -perm -u+x -print | LC_ALL=C sort |
+find "$build" -type f -perm -u+x -print | LC_ALL=C sort |
   while IFS= read -r file; do
     "$llvm_bin/llvm-objdump" --file-headers "$file" 2> /dev/null | grep -q 'file format ' &&
       printf '%s\n' "$file"
   done > "$work/executables"
+grep -Fxq "$build/exec/idris-llvm" "$work/executables" ||
+  { say "the build lacks a native compiler"; exit 1; }
 for mode in release checked; do
   grep -Fxq "$build/runtime/idris_rt_link_check_$mode" "$work/executables" ||
     { say "the build's executables lack the $mode runtime link check"; exit 1; }

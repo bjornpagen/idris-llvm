@@ -114,6 +114,18 @@ failing "Forcing a non-delayed type"
   badForceNonDelayed : Bool
   badForceNonDelayed = Force True
 
+-- Both branches must pass on the suspended argument without forcing it.
+start, eager : Bool -> Inf (Stream Nat) -> Stream Nat
+start True = (::) 1
+start False = (::) 0
+eager True = start True
+eager False = \xs => Force xs
+ones : Stream Nat
+ones = start True ones
+failing "possibly not terminating"
+  loop : Stream Nat
+  loop = eager False loop
+
 -- Negative: unguarded Inf self-recursion must not pass %default total.
 failing "possibly not terminating"
   badInfLoop : Type

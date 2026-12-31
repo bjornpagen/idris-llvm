@@ -15,16 +15,14 @@ import ArchiveTest
 
 %default covering
 
-data Program = Compiler | Proofs
-data Package = Library String | Executable Program
+data Package = Library String | Compiler
 
 packageName : Package -> String
 packageName (Library name) = name
-packageName (Executable Compiler) = "idris-llvm-front"
-packageName (Executable Proofs) = "idris-llvm-uop"
+packageName Compiler = "idris-llvm-front"
 
-data Product = Configure | Rust2Idris | Runtime | MetalRunner | Seed (List String) (List Program)
-             | InstallClients | ArchiveContracts | VerifyPrefix | SelfHost
+data Product = Configure | Rust2Idris | Runtime | MetalRunner | Seed (List String) (List Package)
+             | InstallClients | Proofs | ArchiveContracts | VerifyPrefix | SelfHost
 
 record Environment where
   constructor Env
@@ -69,8 +67,6 @@ environment = do
   Just root <- currentDir | Nothing => die "missing working directory"
   Just work <- getEnv "IDRIS_LLVM_WORK" | Nothing => die "use ./dev"
   Just clock <- getEnv "IDRIS_LLVM_TIMEOUT" | Nothing => die "timeout missing"
-  (_,0) <- System.Escaped.run [clock,"60","sh","tools/verify-pins.sh","seed"]
-    | _ => die "the installed Idris compiler failed verification"
   version <- field "version" ".toolchain/idris2/src/libs/prelude/prelude.ipkg"
   output <- setting "IDRIS_LLVM_HOSTED" ""
   runtime <- setting "IDRIS_LLVM_RUNTIME_DIR" (root ++ "/build/dev/runtime")
@@ -106,19 +102,14 @@ projectFile cfg pkg = do
   exec cfg ["cp",manifest pkg.name,project]
   pure (project ++ "/" ++ pkg.name ++ ".ipkg")
 
--- Stock Idris would keep the interfaces of a proof whose lemma stopped being
--- total, so every module is checked in an empty directory.
+-- Each seed package is checked in an empty directory.
 buildSeed : Environment -> Package -> IO ()
 buildSeed cfg action = do
   let name = packageName action
       stage = cfg.scratch ++ "/install"
-      suffix = case action of
-        Executable Compiler => "/exec"
-        Executable Proofs => "/check"
-        Library _ => ""
       objects = case action of
         Library _ => stage ++ "/objects"
-        Executable _ => cfg.output ++ suffix
+        Compiler => cfg.output ++ "/exec"
   info <- packageInfo (manifest name)
   source <- projectFile cfg !(readSources name info)
   let command = seed cfg ++ ["--build-dir",objects,"--output-dir",objects]
@@ -128,11 +119,9 @@ buildSeed cfg action = do
       let dest = hostStore cfg ++ dir
       exec cfg (command ++ ["--install",source])
       verify dest name
-    Executable program => do
+    Compiler => do
       exec cfg (command ++ ["--build",source])
-      case program of
-        Compiler => Native.chezSupport cfg.root cfg.runtimeDir (objects ++ "/idris-llvm_app") [] (exec cfg)
-        Proofs => exec cfg [objects ++ "/uop-check"]
+      Native.chezSupport cfg.root cfg.runtimeDir (objects ++ "/idris-llvm_app") [] (exec cfg)
   exec cfg ["rm","-rf",stage]
 
 -- Native interfaces have a distinct wire format. Always build their
@@ -150,19 +139,26 @@ execute cfg Runtime = Native.runtime cfg.root cfg.runtimeDir cfg.timeout (exec c
 execute cfg MetalRunner = Native.metal cfg.root cfg.runtimeDir cfg.timeout (exec cfg)
 execute cfg (Seed roots programs) = do
   unless (cfg.output == cfg.scratch ++ "/hosted") (die "missing private package directory")
+  exec cfg ["sh","tools/verify-pins.sh","seed"]
   exec cfg ["mkdir","-p",hostStore cfg ++ "/" ++ cfg.api]
-  let binaries = map (packageName . Executable) programs
+  let binaries = map packageName programs
   packages <- packageOrder (roots ++ binaries)
   let names = filter (\n => not (elem n ("prelude" :: "base" :: binaries))) (map (.name) packages)
   traverse_ (buildSeed cfg . Library) names
-  traverse_ (buildSeed cfg . Executable) programs
+  traverse_ (buildSeed cfg) programs
 execute cfg InstallClients = traverse_ (install cfg . (.name)) !(packageOrder clientRoots)
+execute cfg Proofs = do
+  install cfg "idris-llvm-device"
+  let name = "idris-llvm-uop"
+  source <- projectFile cfg !(readSources name !(packageInfo (manifest name)))
+  exec cfg [compiler cfg,"--prefix",nativeStore cfg,"--tool-processes=1","--no-lto-cache","--build-pkg",source]
+  exec cfg [cfg.scratch ++ "/install/src/build/exec/uop-check"]
 execute cfg ArchiveContracts = do
   True <- ArchiveTest.run [cfg.runtimeDir ++ "/libidris_rt.a"]
     | False => die "runtime archive contracts failed"
   pure ()
 execute cfg VerifyPrefix = do
-  when (null cfg.output) (die "missing hosted compiler; run ./dev build")
+  when (null cfg.output) (die "missing native compiler; run ./dev self")
   packages <- packageOrder clientRoots
   for_ packages $ \pkg => do
     let name = pkg.name
@@ -191,11 +187,11 @@ plan target =
     "metal-run" => Just [Configure, Rust2Idris, Runtime, MetalRunner]
     "devices" => Just [Seed ["idris-array-device", "idris-ml-metal"] []]
     "compiler" => Just build
-    "uop-check" => Just [Seed [] [Proofs]]
+    "uop-check" => Just [Proofs]
     "check-archive" => Just [ArchiveContracts]
     "verify-prefix" => Just [VerifyPrefix]
     "build" => Just build
-    "test" => Just [Configure,Rust2Idris,Runtime,Seed clientRoots [Compiler,Proofs],InstallClients]
+    "test" => Just [Configure,Rust2Idris,Runtime,Proofs]
     "self" => Just [Configure, Rust2Idris, Runtime, Seed clientRoots [Compiler], SelfHost]
     _ => Nothing
 

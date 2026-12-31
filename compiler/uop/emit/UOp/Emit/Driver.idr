@@ -187,6 +187,7 @@ public export data SourceCommand = CheckDraft | DescribeAPI | Lower SourceProduc
 public export
 data CliAction
   = ActQuery QueryKind TargetSpec
+  | ActManifest String
   | ActPackage SourceOptions PackageAction CompileCli
   | ActSource SourceOptions SourceCommand CompileCli
 
@@ -215,6 +216,7 @@ usageText = fastUnlines
   , "  --check, -c                   Check the source without lowering"
   , "  --interface                   Read a draft from stdin and write IDRC"
   , "  --library                     Lower public operations for Wasm64"
+  , "  --dump-ipkg-json FILE         Print package name, version, sources, dependencies and entry point"
   , "  --install-pkg, --build-pkg    Build a package and its declared native executable"
   , "  --prefix, --package-path      Set the package prefix or search path"
   , "  --source-dir <path>           Set the root of the source namespace"
@@ -250,6 +252,7 @@ usageText = fastUnlines
 
 export
 parseCli : List String -> Either UsageError CliAction
+parseCli ["--dump-ipkg-json", file] = Right (ActManifest file)
 parseCli args = go args emptyRawCli
   where
     delivery : RawCli -> Either UsageError Delivery

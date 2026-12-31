@@ -301,37 +301,28 @@ lhsOf fc n ps = apply fc (Ref fc Func (Resolved n)) (map (mkTerm []) ps)
 -- variables. A constructor beyond that stands only where each other one of
 -- its family is refuted: then it is one of the things the tests say. What
 -- the clause solved outside itself stays solved for these questions, and
--- nothing they solve is kept. Tests that are typed only by what stands at an
--- erased place refute nothing: a value of another type can pass them.
+-- nothing they solve is kept. If a later pattern needs the erased argument
+-- to type check, only tests up to that argument can rule out its alternatives.
+-- They too must check on their own.
 saysNoMore : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> {auto dl : Ref DLY DelayedElabs} ->
              {auto s : Ref Syn SyntaxInfo} ->
              FC -> Int -> RigCount -> (said, alone : List Pat) -> Core ()
 saysNoMore fc n mult said alone
-    = do answer <- checkAlone n mult (lhsOf fc n alone)
-         let Just found = standing answer
-              | Nothing => pure ()
-         places@((p, _) :: _) <- saysBeyond (Resolved n) said found
-              | [] => pure ()
-         Just more <- forced (typed answer) found places
-              | Nothing => refuse (fromMaybe p (find written (map fst places)))
-         saysNoMore fc n mult said more
+    = case !(checkAlone n mult (lhsOf fc n alone)) of
+           Refuted => pure ()
+           Stands found => beyond found (\_ => pure (Just found))
+           Undecided => let tests = lhsOf fc n (snd (varied 0 alone)) in beyond tests (through tests)
   where
-    -- What unification filled in stands where the type it came from is
-    -- written, so the pattern refused is one the clause wrote, if there is one.
     written : Pat -> Bool
     written p = mergeFC fc (getLoc (mkTerm [] p)) == Just fc
 
-
-    -- Where the tests cannot be checked by themselves, since what types them
-    -- stands at an erased place, they say what they are and nothing else.
-    standing : Alone -> Maybe ClosedTerm
-    standing Refuted = Nothing
-    standing (Stands found) = Just found
-    standing Undecided = Just (lhsOf fc n (snd (varied 0 alone)))
-
-    typed : Alone -> Bool
-    typed (Stands _) = True
-    typed _ = False
+    through : ClosedTerm -> Name -> Core (Maybe ClosedTerm)
+    through tm@(App _ f (Ref _ Bound v)) x
+        = if x /= v then through f x else do
+             Stands _ <- checkAlone n mult tm | _ => pure Nothing
+             pure (Just tm)
+    through (App _ f _) x = through f x
+    through _ _ = pure Nothing
 
     reason : Pat -> DotReason
     reason (PLoc {}) = NonLinearVar
@@ -344,10 +335,6 @@ saysNoMore fc n mult said alone
     refuse p = let tm = mkTerm [] p in
                    throw (BadDotPattern (if written p then getLoc tm else fc) Env.empty (reason p) tm tm)
 
-    refuted : Alone -> Core Bool
-    refuted Refuted = pure True
-    refuted _ = pure False
-
     -- The constructors found, with one more where `v` stands.
     put : Name -> ClosedTerm -> Pat -> Core (List Pat)
     put v found p
@@ -357,22 +344,27 @@ saysNoMore fc n mult said alone
     -- What is found, with one constructor beyond it that has to stand where
     -- it does. Filling one place may force another: `Refl`, its sides. So the
     -- only one of its family goes first.
-    forced : (typed : Bool) -> ClosedTerm -> List (Pat, Maybe Name) -> Core (Maybe (List Pat))
-    forced typed found places
-        = do (sole, several) <- partition (null . snd . snd) . catMaybes <$> traverse shaped places
-             Just (v, this, _) <- first (if typed then sole ++ several else sole)
-                  | Nothing => pure Nothing
-             Just <$> put v found this
+    beyond : ClosedTerm -> (Name -> Core (Maybe ClosedTerm)) -> Core ()
+    beyond found tests
+        = do places@((p, _) :: _) <- saysBeyond (Resolved n) said found
+                  | [] => pure ()
+             (sole, several) <- partition (null . snd . snd) . catMaybes <$> traverse shaped places
+             Just (v, this, _) <- first (sole ++ several)
+                  | Nothing => refuse (fromMaybe p (find written (map fst places)))
+             saysNoMore fc n mult said !(put v found this)
       where
         shaped : (Pat, Maybe Name) -> Core (Maybe (Name, Pat, List Pat))
         shaped (p, at) = maybe (pure Nothing) (\v => map (v,) <$> forms p) at
 
+        refuted : ClosedTerm -> Name -> Pat -> Core Bool
+        refuted tm v p = (\case { Refuted => True; _ => False }) <$> checkAlone n mult (lhsOf fc n !(put v tm p))
+
         first : List (Name, Pat, List Pat) -> Core (Maybe (Name, Pat, List Pat))
         first [] = pure Nothing
+        first (at@(_, _, []) :: _) = pure (Just at)
         first (at@(v, _, others) :: ps)
-            = do True <- allM (\other => do refuted !(checkAlone n mult (lhsOf fc n !(put v found other)))) others
-                      | False => first ps
-                 pure (Just at)
+            = do Just tm <- tests v | Nothing => first ps
+                 if !(allM (refuted tm v) others) then pure (Just at) else first ps
 
 -- A clause's left-hand side, which says no more than its match tests.
 checkClauseLHS : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> {auto dl : Ref DLY DelayedElabs} ->

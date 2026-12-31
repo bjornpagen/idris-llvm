@@ -94,9 +94,10 @@ cite no documents and no rule numbers.
   `Fin`, `Equal`, `Void`) is trusted **only** when its transitive `refersTo`
   closure is total, covering, strictly positive, and escape-hatch-free;
   otherwise it states nothing (never UB, never refused).
-- **No Chez oracle.** A test's expected files, our own reference checkers, and
-  `runtime/`'s documented semantics are the specification — never compare
-  against Chez.
+- **Chez is for bootstrap only.** Run tests and benchmarks with the native
+  compiler. Never use Chez as an oracle or add standalone Chez tests.
+  Expected files, our reference checkers and documented runtime semantics
+  define the answers.
 - **Monomorphic by construction.** Bounded choices compile via specialization,
   closed sums, and defunctionalization. Megamorphic constructs are refused
   with a structured 4-field `unsupported` error (`what`, `where`, `why` rule
@@ -202,7 +203,7 @@ cite no documents and no rule numbers.
 - Patch bugs in pinned upstreams (`LLVM`, `Clang`, `LLD`, `Idris2`,
   `snmalloc`, `simdutf`, `ChezScheme`) cleanly under
   `upstream/<NN>-<bug>/<project>.patch`, applied by `tools/bootstrap.sh` and
-  verified by `tools/verify-pins.sh`, with a reproducer test in
+  verified by `tools/verify-pins.sh`. Keep native reproducers in
   `tests/upstream-<bug>`. Delete any patch once the pin fixes it or nothing
   reaches it. Never send AI-generated PRs to upstream Idris 2.
 
@@ -211,8 +212,7 @@ cite no documents and no rule numbers.
 - Tests assert contracts only (exit status, stdout/stderr, programmatic
   UOp/LLVM properties, `libidris_rt_checked.a` memory safety, differential
   pass-skipping checks) — never SSA names, clone numbers, or op order.
-- Run `./dev uop-check`, `./dev build`, `./dev check-archive`, `./dev test`,
-  and `./dev wasm-test` (plus `./dev devices` / `./dev self` when relevant)
-  after changes — `./dev build` builds the frontend and compiler (there is no
-  `./dev front`). Never report skipped tests as passed. Every test command has
-  a timeout.
+- Run `./dev build` to build the seed and `./dev self` to publish the native
+  compiler before running `./dev uop-check`, `./dev check-archive`, `./dev test`
+  and `./dev wasm-test` (plus `./dev devices` when relevant). Never report
+  skipped tests as passed. Every test command has a timeout.

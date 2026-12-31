@@ -67,7 +67,6 @@ dispatch ("contractions" :: args) = do
 dispatch ("gpu-check" :: args) = require (GpuGate.run args)
 dispatch ["ptx-diagnostics", arch, entry] = require (GpuGate.lintPtx arch entry)
 dispatch ["wasm-test"] = do
-  runBuild "build"
   require ((== 0) <$> runContracts ["--checked", "-v", "--filter", "wasm-library"])
 dispatch ("test" :: args) = do
   let Right full = unfiltered args | Left msg => die msg

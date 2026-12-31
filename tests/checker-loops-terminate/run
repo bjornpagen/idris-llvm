@@ -3,8 +3,8 @@
 # Copyright (c) 2026 Bjorn Pagen
 # The checker's size-change decision (`loopsTerminate`), which the
 # frontend asks of each component of a program, run on the components of
-# Loops.idr by the pinned Idris against the installed checker, which `make
-# build` installs before the frontend: a diverging and a terminating cycle of
+# Loops.idr by the native compiler against its installed checker. It tries
+# a diverging and a terminating cycle of
 # three functions, which a decision composing its paths in the wrong order
 # judges the other way round, and a swap that decreases every other time
 # round and one that never does; each loop it says goes round for ever is
@@ -12,11 +12,12 @@
 # expected-stdout.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 mkdir -p "$work/src" && cp "$here/Loops.idr" "$work/src/Main.idr" || exit 1
-packages=$(echo "$IDRIS_LLVM_HOSTED"/host/idris2-*)
-if (cd "$work" && checker_idris --source-dir src --exec main src/Main.idr) > "$work/out" 2>&1 &&
-   grep -v '^ *[0-9]*/[0-9]*: Building' "$work/out" | cmp -s - "$here/expected-stdout"; then
+if (cd "$work" && bounded "$idris_llvm" --prefix "$checkout_prefix" --tool-processes=1 \
+    -p typecomb -p idris-linear -p idris-array -p idris-hash -p idris-contrib -p idris-llvm-checker \
+    --source-dir src -o loops src/Main.idr) > "$work/build.log" 2>&1 &&
+   bounded "$work/loops" > "$work/out" 2>&1 && cmp -s "$work/out" "$here/expected-stdout"; then
   say "loops-terminate: every component judged as expected-stdout says"
 else
   say "loops-terminate: a component judged otherwise"
-  show "$work/out"
+  show "$work/build.log" "$work/out"
 fi

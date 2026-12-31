@@ -29,6 +29,7 @@ startTracer (Just path) = do
 hexChar : Int -> Char
 hexChar n = let d = n .&. 15 in if d < 10 then chr (ord '0' + d) else chr (ord 'a' + (d - 10))
 
+export
 escapeJson : String -> String
 escapeJson = pack . concatMap esc . unpack
   where

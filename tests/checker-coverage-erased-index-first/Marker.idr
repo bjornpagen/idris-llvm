@@ -1,8 +1,5 @@
 module Marker
 
--- upstream/110-coverage-erased-index-first/Marker.idr, importing the
--- Prelude, as every module of a program does.
-
 import Prelude
 
 %default total

@@ -122,8 +122,7 @@ measure g name cid src ref = do
   let dir = g.dir ++ "/runs/" ++ name ++ "/" ++ cid
   mkdir dir
   let o = g.opts
-  let limit = if cid == "chez" && o.chez > 0 then o.chez else o.timeout
-  let budget = Limit g.timer limit
+  let budget = Limit g.timer o.timeout
   let file = dir ++ "/stdout"
   let mem = dir ++ "/peak"
   let err = dir ++ "/err"
@@ -157,9 +156,8 @@ measure g name cid src ref = do
   Right times <- samples budget bin src dir runs | Left e => pure (problem cid e)
   let low :: _ = sort times | [] => pure (bad "no timed runs")
   buildTime <- parseDouble . trim <$> optional (folder g name cid ++ "/build-ms")
-  sz <- if cid == "chez" then pure JNull else do
-          let copy = dir ++ "/stripped"
-          (_,rc) <- System.Escaped.run [g.root ++ "/.toolchain/llvm/bin/llvm-strip","-o",copy,bin]
-          if rc == 0 then pure (JNumber (!(size copy) / 1024)) else pure JNull
+  let copy = dir ++ "/stripped"
+  (_,rc) <- System.Escaped.run [g.root ++ "/.toolchain/llvm/bin/llvm-strip","-o",copy,bin]
+  sz <- if rc == 0 then pure (JNumber (!(size copy) / 1024)) else pure JNull
   pure $ JObject (facts ++ [("status",JString "ok"),("error",JString ""),("compile_ms",maybe JNull JNumber buildTime),
                             ("binary_kib",sz),("runs_ms",cast times),("min_ms",JNumber low),("median_ms",JNumber (median times))])

@@ -84,7 +84,7 @@ provenance g = do
                  ("compilers",cast o.compilers),("toolchains",JObject infos),
                  ("runs",JNumber (cast o.runs)),("warmups",JNumber (cast o.warmups)),
                  ("slow_threshold_s",JNumber (cast o.slow)),("suite",JString o.suite),
-                 ("timeout_s",JNumber (cast o.timeout)),("chez_timeout_s",JNumber (cast o.chez)),
+                 ("timeout_s",JNumber (cast o.timeout)),
                  ("prebuilt_dir",maybe JNull JString o.prebuilt)])
 
 session : Options -> IO Session
@@ -100,7 +100,7 @@ session opts = do
 export
 run : List String -> IO Bool
 run ["--help"] = do
-  putStrLn "./dev bench [--suite official|unofficial|all] [--compilers idris-llvm,c,chez] [--record DIR] [--prebuilt-dir DIR] [--runs N] [--jobs N] [NAME...]"
+  putStrLn "./dev bench [--suite official|unofficial|all] [--compilers idris-llvm,c] [--record DIR] [--prebuilt-dir DIR] [--runs N] [--jobs N] [NAME...]"
   putStrLn "./dev bench --from-json FILE [--record DIR]"
   pure True
 run args = do
@@ -117,7 +117,7 @@ run args = do
             _ => []
       pure (needs ++ map (name,) o.compilers)
     pure (nub (concat jobs))
-  unless (null jobs) $ acquire (map snd jobs)
+  unless (null jobs) acquire
   info <- provenance g
   compile g jobs
   rows <- traverse (row g) specs

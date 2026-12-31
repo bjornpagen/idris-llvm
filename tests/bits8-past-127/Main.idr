@@ -18,4 +18,6 @@ main = do
   printLn n
   printLn i
   printLn (i > 127, b > 127)
-  printLn (cast n == i)
+  -- Adding 2^64 keeps the same low byte but forces a full Integer conversion.
+  let wide = the Integer (cast (length w)) + 18446744073709551616
+  printLn (cast n == i && cast wide == b)

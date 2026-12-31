@@ -34,22 +34,19 @@ stock() {
 front() {
   "$timeout_cmd" 180 "$compiler" -p idris-concurrency --prefix "$hosted/prefix" --source-dir "$wl" "$@"
 }
-stock -p idris-concurrency --total --source-dir "$wl" --check "$wl/GemmaGather.idr"
+front --total --check "$wl/GemmaGather.idr"
 for file in NegMutateAfterFreeze NegReuseAfterThaw; do
   case $file in
     NegMutateAfterFreeze) issue="raw is not accessible" ;;
     NegReuseAfterThaw) issue="linear name snap in non-linear context" ;;
   esac
-  for check in stock front; do
-    if [ "$check" = stock ]; then set -- --source-dir "$wl"; rc=1; else set --; rc=3; fi
-    status=0
-    "$check" "$@" --check "$wl/$file.idr" >"$check-$file.log" 2>&1 || status=$?
-    if [ "$status" -ne "$rc" ] || ! grep -Fq "$issue" "$check-$file.log"; then
-      cat "$check-$file.log" >&2
-      exit 1
-    fi
-    echo "PASS $check $file rejected ($issue)"
-  done
+  status=0
+  front --check "$wl/$file.idr" >"$file.log" 2>&1 || status=$?
+  if [ "$status" -ne 3 ] || ! grep -Fq "$issue" "$file.log"; then
+    cat "$file.log" >&2
+    exit 1
+  fi
+  echo "PASS $file rejected ($issue)"
 done
 
 front --save-request="$work/gemma.uir" --tool-processes=1 -o "$work/gemma" "$wl/GemmaGather.idr"

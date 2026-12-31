@@ -84,12 +84,12 @@ for name in cmake ninja chez llvm sysroot simdjson; do
     echo "Pinned $name: $(problem "$name")"
   fi
 done
-proofs=$(selected_run "$root/build/hosted" proofs) || proofs=
-for path in "${idris_llvm#"$root"/}" \
-            "${proofs:+${proofs#"$root"/}/check/uop-check}"; do
-  [ -n "$path" ] || { echo "hosted compiler: not built"; continue; }
-  if [ -f "$root/$path" ]; then echo "$path: built"; else echo "$path: not built"; fi
-done
+if [ -x "$idris_llvm" ]; then echo "${idris_llvm#"$root"/}: built"; else echo "bootstrap compiler: not built"; fi
+if native=$(selected_run "$root/build/self" native)/stage3 && native_ready; then
+  echo "${native#"$root"/}/$compiler: built"
+else
+  echo "native compiler: run ./dev self"
+fi
 # The two hosts install different packages. List what each actually
 # finished installing, including the version, so stale installs are visible.
 for prefix in "$host_prefix" "$checkout_prefix"; do

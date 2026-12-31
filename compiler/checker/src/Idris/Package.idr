@@ -36,6 +36,7 @@ installDir p = name p
             ++ "-"
             ++ show (fromMaybe (MkPkgVersion (0 ::: [])) (version p))
 
+public export
 data DescField  : Type where
   PVersion      : FC -> PkgVersion -> DescField
   PLangVersions : FC -> PkgVersionBounds -> DescField
@@ -279,6 +280,7 @@ parsePkgTokens fname (MkPkgTok (PKName _ (Just PropPackage)) _ _ :: rest) = do
   Right (pkgName, fields)
 parsePkgTokens _ ts = pkgErr "Expected property package" ts
 
+export
 parsePkgFileIO : String -> IO (Either Error (String, List DescField))
 parsePkgFileIO fname = do
   Right src <- sourceFromFile fname

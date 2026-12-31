@@ -1,8 +1,5 @@
 module Contracts
 
--- upstream/110-coverage-erased-index-first/Contracts.idr, importing the
--- Prelude, as every module of a program does.
-
 import Prelude
 
 %default total

@@ -36,6 +36,8 @@ source_paths() {
   printf '%s\0' toolchain.lock.json dev tools/self.sh tools/toolchain.sh tools/host.sh \
     packages/device-hosts/Ml/MetalAdmission.h
   dev_source_paths
+  find runtime -name target -prune -o -type f \( -name '*.rs' -o -name '*.c' -o -name '*.h' \
+    -o -name '*.sh' -o -name Cargo.toml -o -name Cargo.lock \) -print0
   find compiler libs third_party/typecomb/idris .toolchain/idris2/src/libs/prelude .toolchain/idris2/src/libs/base \
     tests/packet-boundary \
     -name 'build*' -prune -o \( -name '*.idr' -o -name '*.ipkg' -o -name 'expected*' \) -print0

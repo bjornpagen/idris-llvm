@@ -7,7 +7,6 @@ import Contracts.Process
 import Data.List
 import Data.String
 import Language.JSON
-import Manifest
 import System
 import System.File
 
@@ -16,7 +15,6 @@ import System.File
 data Compiler
   = Native String
   | Clang String (List String) (List String)
-  | Chez String String String
 
 environment : String -> IO String
 environment key = do
@@ -36,8 +34,8 @@ snapshot : String
 snapshot = "IDRIS_LLVM_BENCH_RELEASE"
 
 export
-acquire : List String -> IO ()
-acquire compilers = when (elem "idris-llvm" compilers || elem "c" compilers) $ do
+acquire : IO ()
+acquire = do
   root <- environment "IDRIS_LLVM_ROOT"
   path <- tool root "use_native_compiler && printf '%s' \"$release\""
   True <- setEnv snapshot path True | False => die "cannot pass compiler release to workers"
@@ -49,8 +47,7 @@ release dir =
 
 compiler : String -> String -> IO Compiler
 compiler root cid = do
-  let tc = root ++ "/.toolchain"
-      clang = tc ++ "/llvm/bin/clang"
+  let clang = root ++ "/.toolchain/llvm/bin/clang"
   case cid of
     "idris-llvm" => Native <$> environment snapshot
     "c" => do
@@ -62,18 +59,9 @@ compiler root cid = do
       -- The only C client requiring it is pidigits.
       pure (Clang clang (["-O3"] ++ words cpu ++ ["-ffp-contract=off"])
                   (takeWhile (isPrefixOf "-") (words link)))
-    "chez" => do
-      generation <- environment "IDRIS_LLVM_HOSTED"
-      info <- packageInfo (tc ++ "/idris2/src/libs/prelude/prelude.ipkg")
-      Just (JString ver) <- pure (lookup "version" info) | _ => die "missing prelude version"
-      let api = "/idris2-" ++ ver
-          local = if null generation then "" else generation ++ "/host" ++ api ++ ":"
-      pure (Chez (tc ++ "/idris2") (tc ++ "/chez/bin/scheme")
-                 (local ++ tc ++ "/idris2" ++ api))
     _ => die ("unknown benchmark compiler " ++ cid)
 
-chezFlags, emitFlags : List String
-chezFlags = ["--quiet","--no-color","--cg","chez"]
+emitFlags : List String
 emitFlags = ["--tool-processes=1","--no-lto-cache"]
 
 gmp : String -> Compiler -> List String
@@ -100,9 +88,6 @@ flags cid = do
     Clang clang opts link =>
       pure $ JObject [("clang_version",!(version clang)),("clang_path",JString clang),
                       ("c_flags",cast opts),("link_flags",cast link),("pidigits",extra)]
-    Chez stock scheme _ =>
-      pure $ JObject [("idris2_version",!(version (stock ++ "/bin/idris2"))),
-                      ("chez_version",!(version scheme)),("flags",cast chezFlags)]
 
 -- Variants share the same physical C input. Their Idris program,
 -- packages, measurements and result directory belong to the requested task.
@@ -114,8 +99,8 @@ baseline "json-comb" = "json-hand"
 baseline "json-linear" = "json-hand"
 baseline name = name
 
-arguments : String -> String -> String -> Compiler -> IO (List String)
-arguments root name dir c = do
+arguments : String -> String -> Compiler -> IO (List String)
+arguments root name c = do
   let src = root ++ "/bench/" ++ name
       ref = root ++ "/bench/" ++ baseline name
       pi = if name == "pidigits" then gmp (root ++ "/.toolchain/sysroot/usr") c else []
@@ -126,10 +111,6 @@ arguments root name dir c = do
     Native path => release path ++ [path ++ "/stage3/idris-llvm","--prefix",path ++ "/stage3/prefix"] ++
                    emitFlags ++ packages ++ ["-o","prog"] ++ input
     Clang clang opts link => clang :: opts ++ [ref ++ "/main.c","-o","prog"] ++ link ++ pi
-    Chez stock scheme paths =>
-      ["env","IDRIS2_PREFIX=" ++ stock,"IDRIS2_PACKAGE_PATH=" ++ paths,
-       "CHEZ=" ++ scheme, stock ++ "/bin/idris2"] ++ chezFlags ++ packages ++
-      ["--output-dir",dir,"-o","prog"] ++ input
 
 export
 build : String -> String -> String -> String -> IO Bool
@@ -139,7 +120,7 @@ build dir name cid seconds = do
   Just secs <- pure (parsePositive seconds) | _ => die "invalid build timeout"
   mkdir dir
   ignore (output ["rm","-f",dir ++ "/prog"])
-  argv <- arguments root name dir !(compiler root cid)
+  argv <- arguments root name !(compiler root cid)
   start <- now
   result <- invoke (Limit timer secs) "compile" dir "/dev/null" (dir ++ "/compile.out") (dir ++ "/compile.err") argv
   save (dir ++ "/build-ms") (show !(elapsed start))

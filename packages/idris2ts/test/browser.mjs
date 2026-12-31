@@ -15,10 +15,9 @@ test("browser ESM imports the package and fetches its own Wasm", async t => {
   const dir = fixture(t); build(dir)
   const roots = new Map([["app", join(dir, "dist")], ["host", join(pkg, "dist")], ["effect", join(pkg, "node_modules/effect/dist")]])
   const server = createServer((req, res) => {
-    if (req.url === "/") {
-      res.setHeader("Content-Type", "text/html; charset=utf-8")
-      return res.end(`<!DOCTYPE html><body><script type="importmap">{"imports":{"effect/Effect":"/effect/Effect.js","@idris-llvm/idris2ts":"/host/browser.js"}}</script><script type="module">import * as Effect from "effect/Effect";import { measure, echo } from "/app/call.js";document.body.textContent=String(await Effect.runPromise(measure))+await Effect.runPromise(echo("🎂"))</script></body>`)
-    }
+    // Keep the load event pending until the Wasm calls finish and the DOM can be read.
+    if (req.url === "/") return res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+      .end(`<!DOCTYPE html><body><script type="importmap">{"imports":{"effect/Effect":"/effect/Effect.js","@idris-llvm/idris2ts":"/host/browser.js"}}</script><script type="module">import * as Effect from "effect/Effect";import { measure, echo } from "/app/call.js";document.open().write("<!DOCTYPE html><body>");try{document.body.textContent=String(await Effect.runPromise(measure))+await Effect.runPromise(echo("🎂"))}finally{document.close()}</script></body>`)
     const [, key, ...parts] = req.url.split("/"), root = roots.get(key)
     if (!root || !parts.every(p => /^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$/.test(p))) return res.writeHead(404).end()
     try {
@@ -30,7 +29,7 @@ test("browser ESM imports the package and fetches its own Wasm", async t => {
   await new Promise(done => server.listen(0, "127.0.0.1", done))
   const { stdout } = await promisify(execFile)(chromium, [
     "--headless", "--disable-gpu", "--disable-background-networking", "--no-first-run", "--no-default-browser-check",
-    "--user-data-dir=" + isolated(t), "--use-mock-keychain", "--dump-dom", "--virtual-time-budget=10000",
+    "--user-data-dir=" + isolated(t), "--use-mock-keychain", "--dump-dom",
     "http://127.0.0.1:" + server.address().port
   ], { timeout: 30_000 })
   assert.match(stdout, /<body>4295032856🎂<\/body>/)

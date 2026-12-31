@@ -51,9 +51,9 @@ main = do
   let k = n + m
   printLn (maximum n k, maximum k n, minimum n k, minimum k n)
   printLn (below m n, below n m, below n n)
-  -- A proof that d is at most 9 holds d successors.
+  -- Adding the inequality to itself doubles the number of LTESucc constructors.
   case isLTE (integerToNat d) 9 of
-    Yes p => printLn (steps p)
+    Yes p => printLn (steps p, steps (plusLteMonotone p p))
     No _ => putStrLn "no"
   printLn (finToNat (coerce {n = S n} Refl (last {n})))
   -- Nat's functions partially applied, as closures.

@@ -31,8 +31,10 @@ export
 manifest : String -> String
 manifest name = location name ++ "/" ++ name ++ ".ipkg"
 
-stockCommand : IO (List String)
-stockCommand = do
+packageReader : IO (List String)
+packageReader = do
+  Nothing <- getEnv "IDRIS_LLVM_COMPILER"
+    | Just compiler => timed [compiler]
   mScheme <- getEnv "IDRIS_BAZEL_SCHEME"
   mSo <- getEnv "IDRIS_BAZEL_IDRIS2_SO"
   case (mScheme, mSo) of
@@ -45,15 +47,19 @@ stockCommand = do
             scheme, "--program", so, "--quiet"]
     _ => do
       Just root <- getEnv "IDRIS_LLVM_ROOT" | Nothing => die "missing IDRIS_LLVM_ROOT"
+      timed [root ++ "/.toolchain/idris2/bin/idris2", "--quiet"]
+  where
+    timed : List String -> IO (List String)
+    timed argv = do
       Just timeout <- getEnv "IDRIS_LLVM_TIMEOUT" | Nothing => die "missing IDRIS_LLVM_TIMEOUT"
-      pure [timeout, "300", root ++ "/.toolchain/idris2/bin/idris2", "--quiet"]
+      pure (timeout :: "300" :: argv)
 
--- The pinned compiler resolves the package grammar, including multiline fields.
+-- Read the same manifest projection during bootstrap and native builds.
 export
 covering
 packageInfo : String -> IO JSON
 packageInfo path = do
-  command <- stockCommand
+  command <- packageReader
   (text, 0) <- System.Escaped.run (command ++ ["--dump-ipkg-json", path])
     | (out, status) => die (path ++ ": package reader failed (" ++ show status ++ ")\n" ++ out)
   Just (JObject fields) <- pure (Language.JSON.parse text)
