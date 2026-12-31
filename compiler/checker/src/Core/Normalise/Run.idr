@@ -27,6 +27,34 @@ public export
 Stack : Scoped
 Stack vars = List (FC, Closure vars)
 
+||| An evaluation that shares each `let` it would put in.
+export
+sharingLets : Evaluation -> Evaluation
+sharingLets opts = case opts.running of
+  RunsAllPrimitives => { running := RunsSharingLets } opts
+  _ => opts
+
+||| A closure that shares each `let` it would put in. Only its head says so:
+||| the run it starts reads what the closure holds so too (`heldFor`), and
+||| what no run reads is never visited. Closures share what they hold, so to
+||| visit all of it would take time exponential in how deep they nest.
+export
+toSharedLets : Closure vs -> Closure vs
+toSharedLets (MkClosure o opts locs env tm) = MkClosure o (sharingLets opts) locs env tm
+toSharedLets (MkNFClosure opts env nf) = MkNFClosure (sharingLets opts) env nf
+toSharedLets (MkNatClosure m i) = MkNatClosure m i
+toSharedLets (MkReadClosure applied opts env nf) = MkReadClosure (toSharedLets applied) (sharingLets opts) env nf
+toSharedLets (MkSharedClosure var val) = MkSharedClosure var (toSharedLets val)
+toSharedLets (MkMarkedClosure mark val) = MkMarkedClosure mark (toSharedLets val)
+
+||| A closure an environment holds, as a run at an evaluation reads it: one
+||| that shares its `let`s shares those of its locals.
+export
+heldFor : Evaluation -> Closure vs -> Closure vs
+heldFor ev cl = case ev.running of
+  RunsSharingLets => toSharedLets cl
+  _ => cl
+
 ||| A closure of a term in a local environment: a local of the environment
 ||| is the closure the environment holds for it; any other term is closed
 ||| over the environment as it is.
@@ -40,7 +68,7 @@ mkClosure o opts locs env tm@(Local _ _ ix) = lookupOrClose ix.unIx locs
   where
     lookupOrClose : {0 vs : Scope} -> Int -> LocalEnv free vs -> Closure free
     lookupOrClose _ EmptyL = MkClosure o opts locs env tm
-    lookupOrClose i (ConsL x rest) = if i == 0 then x else lookupOrClose (i - 1) rest
+    lookupOrClose i (ConsL x rest) = if i == 0 then heldFor opts x else lookupOrClose (i - 1) rest
 mkClosure o opts locs env tm = MkClosure o opts locs env tm
 
 ||| A value as the function, over a binder, that applies it to its argument.
@@ -485,76 +513,38 @@ toHolesOnly : Closure vs -> Closure vs
 toHolesOnly (MkClosure o opts locs env tm) = MkClosure o ({ running $= delayedRunning } opts) locs env tm
 toHolesOnly c = c
 
-sharingLets : Evaluation -> Evaluation
-sharingLets opts = case opts.running of
-  RunsAllPrimitives => { running := RunsSharingLets } opts
-  _ => opts
+||| A value, its head as it was evaluated, whose parts share their `let`s.
+export
+partsShareLets : NF vs -> NF vs
+partsShareLets v = case v of
+    NBind fc x b sc => NBind fc x (map toSharedLets b) (scope sc)
+    NApp fc (NMeta n i margs) args => NApp fc (NMeta n i (map toSharedLets margs)) (stack args)
+    NApp fc f args => NApp fc f (stack args)
+    VGlue fc (UHSolved n i margs) args ev env => VGlue fc (UHSolved n i (map toSharedLets margs)) (stack args) ev env
+    VGlue fc hd args ev env => VGlue fc hd (stack args) ev env
+    NDCon fc n t ar args => NDCon fc n t ar (stack args)
+    NTCon fc n ar args => NTCon fc n ar (stack args)
+    NAs fc s a p => NAs fc s (partsShareLets a) (partsShareLets p)
+    NDelayed fc r t => NDelayed fc r (partsShareLets t)
+    NDelay fc r ty tm => NDelay fc r (toSharedLets ty) (toSharedLets tm)
+    NForce fc r tm args => NForce fc r (partsShareLets tm) (stack args)
+    NErased fc (Dotted t) => NErased fc (Dotted (partsShareLets t))
+    _ => v
+  where
+    stack : Stack vs -> Stack vs
+    stack = map (mapSnd toSharedLets)
 
-mutual
-  localEnvShareLets : LocalEnv vs ws -> LocalEnv vs ws
-  localEnvShareLets EmptyL = EmptyL
-  localEnvShareLets (ConsL c cs) = ConsL (toSharedLets c) (localEnvShareLets cs)
+    scope : ScopeClosure vs -> ScopeClosure vs
+    scope (Evaluating o opts env locs sc stk) = Evaluating o (sharingLets opts) env locs sc (stack stk)
+    scope (Applied opts env sc stk) = Applied (sharingLets opts) env (scope sc) (stack stk)
+    scope (Sharing val sc) = Sharing (toSharedLets val) (scope sc)
 
-  closuresShareLets : List (Closure vs) -> List (Closure vs)
-  closuresShareLets [] = []
-  closuresShareLets (c :: cs) = toSharedLets c :: closuresShareLets cs
-
-  stackShareLets : List (FC, Closure vs) -> List (FC, Closure vs)
-  stackShareLets [] = []
-  stackShareLets ((fc, c) :: cs) = (fc, toSharedLets c) :: stackShareLets cs
-
-  piShareLets : PiInfo (Closure vs) -> PiInfo (Closure vs)
-  piShareLets (DefImplicit c) = DefImplicit (toSharedLets c)
-  piShareLets p = p
-
-  binderShareLets : Binder (Closure vs) -> Binder (Closure vs)
-  binderShareLets (Lam fc c p ty) = Lam fc c (piShareLets p) (toSharedLets ty)
-  binderShareLets (Let fc c val ty) = Let fc c (toSharedLets val) (toSharedLets ty)
-  binderShareLets (Pi fc c p ty) = Pi fc c (piShareLets p) (toSharedLets ty)
-  binderShareLets (PVar fc c p ty) = PVar fc c (piShareLets p) (toSharedLets ty)
-  binderShareLets (PLet fc c val ty) = PLet fc c (toSharedLets val) (toSharedLets ty)
-  binderShareLets (PVTy fc c ty) = PVTy fc c (toSharedLets ty)
-
-  headShareLets : NHead vs -> NHead vs
-  headShareLets (NMeta n i args) = NMeta n i (closuresShareLets args)
-  headShareLets hd = hd
-
-  unfoldHeadShareLets : UnfoldHead vs -> UnfoldHead vs
-  unfoldHeadShareLets (UHSolved n mid margs) = UHSolved n mid (closuresShareLets margs)
-  unfoldHeadShareLets hd = hd
-
-  scopeShareLets : ScopeClosure vs -> ScopeClosure vs
-  scopeShareLets (Evaluating o opts env locs sc stk) =
-    Evaluating o (sharingLets opts) env (localEnvShareLets locs) sc (stackShareLets stk)
-  scopeShareLets (Applied opts env sc stk) =
-    Applied (sharingLets opts) env (scopeShareLets sc) (stackShareLets stk)
-  scopeShareLets (Sharing val sc) =
-    Sharing (toSharedLets val) (scopeShareLets sc)
-
-  ||| A closure that shares each `let` it would put in.
-  export
-  toSharedLets : Closure vs -> Closure vs
-  toSharedLets (MkClosure o opts locs env tm) = MkClosure o (sharingLets opts) (localEnvShareLets locs) env tm
-  toSharedLets (MkNFClosure opts env nf) = MkNFClosure (sharingLets opts) env (partsShareLets nf)
-  toSharedLets (MkNatClosure m i) = MkNatClosure m i
-  toSharedLets (MkReadClosure applied opts env nf) = MkReadClosure (toSharedLets applied) (sharingLets opts) env (partsShareLets nf)
-  toSharedLets (MkSharedClosure var val) = MkSharedClosure var (toSharedLets val)
-  toSharedLets (MkMarkedClosure mark val) = MkMarkedClosure mark (toSharedLets val)
-
-  ||| A value, its head as it was evaluated, whose parts share their `let`s.
-  export
-  partsShareLets : NF vs -> NF vs
-  partsShareLets (NBind fc x b sc) = NBind fc x (binderShareLets b) (scopeShareLets sc)
-  partsShareLets (NApp fc f args) = NApp fc (headShareLets f) (stackShareLets args)
-  partsShareLets (VGlue fc hd args ev env) = VGlue fc (unfoldHeadShareLets hd) (stackShareLets args) ev env
-  partsShareLets (NDCon fc n t ar args) = NDCon fc n t ar (stackShareLets args)
-  partsShareLets (NTCon fc n ar args) = NTCon fc n ar (stackShareLets args)
-  partsShareLets (NAs fc s a p) = NAs fc s (partsShareLets a) (partsShareLets p)
-  partsShareLets (NDelayed fc r v) = NDelayed fc r (partsShareLets v)
-  partsShareLets (NDelay fc r ty tm) = NDelay fc r (toSharedLets ty) (toSharedLets tm)
-  partsShareLets (NForce fc r tm args) = NForce fc r (partsShareLets tm) (stackShareLets args)
-  partsShareLets (NErased fc (Dotted t)) = NErased fc (Dotted (partsShareLets t))
-  partsShareLets v = v
+||| A value as a run at an evaluation reads it (`heldFor`).
+export
+valueFor : Evaluation -> NF vs -> NF vs
+valueFor ev v = case ev.running of
+  RunsSharingLets => partsShareLets v
+  _ => v
 
 ------------------------------------------------------------------------------
 -- Closed naturals, held by their counts

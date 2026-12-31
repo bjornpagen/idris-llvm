@@ -221,7 +221,8 @@ parameters {0 free : Scope}
     -- does. A run at another evaluation applies what the glue runs to, so
     -- that how it applies it (`keepsApplied`, `letHandling`) is its own.
     applyStack vg@(VGlue loc hd sp ev env') stk =
-      if evalKey ev /= evalKey topopts then applyStack !(forceWHNF defs scope vg) stk
+      if evalKey ev /= evalKey topopts
+         then applyToStackGlued defs topopts scope env !(forceWHNF defs scope vg) stk
          else pure (VGlue loc hd (onto sp stk) ev env')
     applyStack (NApp loc hd args) stk = case hd of
       NRef BoundName _ => pure (NApp loc hd (onto args stk))
@@ -270,14 +271,14 @@ parameters {0 free : Scope}
                 Ix -> Stack free -> LocalEnv free vars -> NbE (NF free)
     evalLocal o loc mrig ix stk EmptyL = outerLocal loc mrig (outerLvl (lengthInt env) o ix) stk
     evalLocal o loc mrig (MkIx i) stk (ConsL x locs) =
-      if i == 0 then evalLocClosure stk x else evalLocal o loc mrig (MkIx (i - 1)) stk locs
+      if i == 0 then evalLocClosure stk (heldFor topopts x) else evalLocal o loc mrig (MkIx (i - 1)) stk locs
 
     -- Case-tree evaluation: scrutinise one local, open shared lets, keep the
     -- read value in its slot, and match alternatives.
     evalTree : {0 args : Scope} -> {0 t : Scoped} ->
                LocalEnv free args -> CaseTree' t args -> NbE (Walked t free args)
     evalTree loc (Case idx x _ alts) = do
-      let slot = argumentAt idx x loc
+      let slot = heldFor topopts (argumentAt idx x loc)
       xval <- exposed !(evalLocClosure [] slot)
       evalAlts (slotAsked slot) (readArgument topopts env idx x slot xval loc) xval alts
     evalTree loc (STerm _ tm) = pure (AtLeaf loc tm)
@@ -413,7 +414,7 @@ parameters {0 free : Scope}
           pure (maybe (Right start) Left (os >>= naturalResult fc n op cons))
 
 evalGluedAt defs ev scope env = eval defs ev scope env
-applyToStackGlued defs ev scope env = applyStack defs ev scope env
+applyToStackGlued defs ev scope env v = applyStack defs ev scope env (valueFor ev v)
 
 evalClosureGlued scope defs (MkClosure o ev locs env tm) = evalGluedAt defs ev scope env o locs tm []
 evalClosureGlued scope defs (MkNFClosure ev env nf) = applyToStackGlued defs ev scope env nf []

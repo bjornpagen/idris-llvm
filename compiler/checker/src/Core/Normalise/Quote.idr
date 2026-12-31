@@ -118,18 +118,20 @@ parameters {0 free : Scope} (defs : Defs) (env : Env Term free) (baseLvl : Int)
 public export
 interface Quote tm where
   valueIn : {0 vars : Scope} -> LookupScope -> Defs -> tm vars -> NbE (NF vars)
-  ||| As it is, but each `let` it would put in stays a `let`.
-  sharingItsLets : tm vars -> tm vars
+  ||| As `valueIn`, but each `let` its parts would put in stays a `let`.
+  valueSharing : {0 vars : Scope} -> LookupScope -> Defs -> tm vars -> NbE (NF vars)
 
 export
 Quote NF where
   valueIn _ _ v = pure v
-  sharingItsLets = partsShareLets
+  valueSharing scope defs v = case partsShareLets v of
+    VGlue fc hd args ev env => forceWHNF defs scope (VGlue fc hd args (sharingLets ev) env)
+    shared => forceWHNF defs scope shared
 
 export
 Quote Closure where
   valueIn = evalClosureGlued
-  sharingItsLets = toSharedLets
+  valueSharing scope defs = evalClosureGlued scope defs . toSharedLets
 
 ||| A value read back, seeing only what always reduces, under `bdepth` binders
 ||| crossed since `env`.
@@ -139,26 +141,26 @@ quoteClearedAtNbE : {0 bound, vars : Scope} ->
                     NbE (Term (bound ++ vars))
 quoteClearedAtNbE defs env = quoteNF defs env (lengthInt env) ReturnsReducing
 
-quoteAtNbE : Quote tm => {0 vars : Scope} ->
-             LookupScope -> Defs -> Env Term vars -> tm vars -> NbE (Term vars)
-quoteAtNbE scope defs env tm = do
+quoteAtNbE : {0 vars : Scope} ->
+             LookupScope -> Defs -> Env Term vars -> NbE (NF vars) -> NbE (Term vars)
+quoteAtNbE scope defs env v = do
   chargeWorkNbE defs.gamma.sessionTrace { allocations $= S }
-  quoteNF defs env (lengthInt env) {bound = []} scope 0 !(valueIn scope defs tm)
+  quoteNF defs env (lengthInt env) {bound = []} scope 0 !v
 
 export
 quote : Quote tm => {0 vars : Scope} -> Defs -> Env Term vars -> tm vars -> Core (Term vars)
-quote defs env tm = liftNbE (quoteAtNbE ReturnsEvery defs env tm)
+quote defs env tm = liftNbE (quoteAtNbE ReturnsEvery defs env (valueIn ReturnsEvery defs tm))
 
 ||| Quote seeing only `alwaysReduce` definitions, without copying `Defs`/`Context`.
 export
 quoteCleared : Quote tm => {0 vars : Scope} -> Defs -> Env Term vars -> tm vars -> Core (Term vars)
-quoteCleared defs env tm = liftNbE (quoteAtNbE ReturnsReducing defs env tm)
+quoteCleared defs env tm = liftNbE (quoteAtNbE ReturnsReducing defs env (valueIn ReturnsReducing defs tm))
 
 ||| A type quoted to be kept: as `quoteCleared`, but a `let` stays a `let`,
 ||| its value written once however often its variable is used.
 export
 quoteType : Quote tm => {0 vars : Scope} -> Defs -> Env Term vars -> tm vars -> Core (Term vars)
-quoteType defs env tm = quoteCleared defs env (sharingItsLets tm)
+quoteType defs env tm = liftNbE (quoteAtNbE ReturnsReducing defs env (valueSharing ReturnsReducing defs tm))
 
 ||| A type read back with its head open, and the head of what each of its Pis
 ||| ends in. The value is walked, so each argument's type is read back once,
@@ -211,7 +213,8 @@ abstractedIn : {0 vars : Scope} ->
 abstractedIn _ Z _ _ _ = pure Unabstracted
 abstractedIn own (S n) defs env (Bind fc x b@(Pi pfc c p dom) sc) = do
   sc' <- abstractedIn (pred own) n defs (b :: env) sc
-  p' <- NbE.PiInfo.traverse (\t => quoteAtNbE ReturnsReducing defs env (toClosure defaultOpts env t)) p
+  p' <- NbE.PiInfo.traverse (\t => quoteAtNbE ReturnsReducing defs env
+                                     (nfGluedWith ReturnsReducing defs env t)) p
   pure (AbstractsPi fc x pfc c p' (if own == 0 then dom else Erased pfc Placeholder) sc')
 abstractedIn own n defs env tm =
   abstractedFrom {bound = []} own n defs (lengthInt env) 0 env !(nfGlued defs env tm)
