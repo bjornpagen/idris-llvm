@@ -27,19 +27,7 @@ public export
 data Provider hook = LibraryHook hook | ImportLeaf RustLeaf
 
 public export
-Eq hook => Eq (Provider hook) where
-  LibraryHook a == LibraryHook b = a == b
-  ImportLeaf a  == ImportLeaf b  = a == b
-  _             == _             = False
-
-public export
 data HookPolicy = RefusalHook | TrustedStdlibHook
-
-public export
-Eq HookPolicy where
-  RefusalHook       == RefusalHook       = True
-  TrustedStdlibHook == TrustedStdlibHook = True
-  _                 == _                 = False
 
 public export
 isCallableDef : Def -> Bool
@@ -191,7 +179,7 @@ provider sources _ decl with (SortedMap.lookup (producerKey decl, declarationNam
 -- (generated crates, sealed `idris_rt.r2i`, direct imports), and refuses
 -- unregistered Rust leaves.
 export
-sealProviders : {auto c : Ref Ctxt Defs} -> Eq hook =>
+sealProviders : {auto c : Ref Ctxt Defs} ->
                 (openTm : ClosedTerm -> Core ClosedTerm) ->
                 (sourceWorld : CheckedWorld) ->
                 (imports : RustRegistry) ->
@@ -224,10 +212,14 @@ sealProviders openTm sourceWorld imports rustLeaves userMods hooks = do
                    ApprovedMap -> Either FrontErr ApprovedMap
     insertUnique fc nm key entry acc = case SortedMap.lookup key acc of
       Nothing => Right (SortedMap.insert key entry acc)
-      Just prev =>
-        if prev.entryOp == entry.entryOp then Right acc
-        else Left (refuse RefForeign fc ("conflicting provider entries for " ++ show nm)
-                     "ensure each declaration maps to a single unambiguous provider")
+      -- A name selects one hook, so only two leaves can meet and agree.
+      Just prev => case (prev.entryOp, entry.entryOp) of
+        (ImportLeaf a, ImportLeaf b) => if a == b then Right acc else conflicting
+        _ => conflicting
+      where
+        conflicting : Either FrontErr ApprovedMap
+        conflicting = Left (refuse RefForeign fc ("conflicting provider entries for " ++ show nm)
+                              "ensure each declaration maps to a single unambiguous provider")
 
     notRootMod : {0 gd : GlobalDef} -> (decl : Declaration sourceWorld gd) ->
                  Maybe ((producerModule decl /= worldRoot sourceWorld) = True)

@@ -190,7 +190,7 @@ mutual
                List (CaseAlt' t vs) -> Core Bool
   namesEvery alts = if any (\case DefaultCase _ => True; DelayCase _ _ _ => True; _ => False) alts then pure True else do
     let ConCase cn _ _ _ :: _ = alts | _ => pure False
-    Just (DeclaredCtor _ _ _ _ _ (Just tn)) <- constructorDecl cn | _ => pure False
+    Just (DeclaredCtor _ _ _ _ (Just tn)) <- constructorDecl cn | _ => pure False
     Just (TCon _ _ _ fl _ (Just cons) _) <- lookupDefExact tn (!(get Ctxt)).gamma | _ => pure False
     names <- traverse toFullNames (mapMaybe (\case ConCase n _ _ _ => Just n; _ => Nothing) alts)
     pure (not fl.external && length names == length alts && sort names == sort !(traverse toFullNames cons))
@@ -352,7 +352,7 @@ mutual
                     LowerTarget -> FnBuilder -> LowerM {world} (RegionId, FnBuilder)
   buildDefaultArm cb onLeaf fc leaf lenv mDef tgt b0 =
     bindL (lowerMaybeDefault cb onLeaf fc leaf lenv mDef tgt (enterArm b0)) $ \end =>
-      pure (finishSubE end)
+      pure (finishSubRegion end)
 
   lowerZeroSucc : {0 world : CheckedWorld} -> {0 t : Scoped} ->
                   LowerCallbacks world -> LeafLower world t -> FC -> Leaves t ->
@@ -418,12 +418,7 @@ mutual
       lowerZeroSucc cb onLeaf fc leaf lenv mScrutIdx scrutUid TBig mShell scrutTyTerm alts tgt False
         (\dc => dc == Just DCZ || dc == Just DCFZ) (\dc => dc == Just DCS || dc == Just DCFS)
         (emitRuntime loc st.rustImports "idris_rt_big_pred" [scrutUid])
-        (\mkZ, mkS =>
-          bindL (mkZ (enterArm b3)) $ \zeroEnd =>
-          bindL (pure (finishSubE zeroEnd)) $ \(zRgn, b4) =>
-          bindL (mkS (enterArm b4)) $ \succEnd =>
-          bindL (pure (finishSubE succEnd)) $ \(sRgn, b5) =>
-            ok (BranchOn isZ [(1, zRgn)] sRgn, b5))
+        (\mkZ, mkS => emitTwoWay @{Core.Core.Monad.CORE} isZ 1 mkZ mkS b3)
 
   lowerFinCase : {0 world : CheckedWorld} -> {0 t : Scoped} ->
                  LowerCallbacks world -> LeafLower world t -> FC -> Leaves t ->
@@ -436,7 +431,9 @@ mutual
       let predTy = finTyForBound (fv.fvBound - 1) in
       lowerZeroSucc cb onLeaf fc leaf lenv mScrutIdx scrutUid predTy mShell scrutTyTerm alts tgt True
         (== Just DCFZ) (== Just DCFS) (\bS => emitFinPred loc fv bS predTy)
-        (emitFinZeroSuccSwitch @{Core.Core.Monad.CORE} fv)
+        -- Test the bits themselves, not a flag: that the other arm excludes
+        -- zero is what proves the bound of the predecessor there.
+        (\mkZ, mkS => emitTwoWay @{Core.Core.Monad.CORE} fv.fvRaw 0 mkZ mkS fv.fvBuilder)
 
   lowerNonScrutConstCases : {0 world : CheckedWorld} -> {0 t : Scoped} ->
                             LowerCallbacks world -> LeafLower world t -> FC -> Leaves t ->
@@ -459,11 +456,9 @@ mutual
                 TBig => emitBuiltin loc SymBigCmp [scrutUid, cUid] b1 >>= uncurry (cmpEqZero loc)
                 _    => emitPrimAlu loc AluEq TBool [scrutUid, cUid] b1
           bindL (pure compareWith) $ \(eqBool, b2) =>
-            bindL (lowerTreeWith cb onLeaf fc leaf lenv armTree tgt (enterArm b2)) $ \matchEnd =>
-            bindL (pure (finishSubE matchEnd)) $ \(matchR, b3) =>
-            bindL (lowerNonScrutConstCases cb onLeaf fc leaf lenv scrutUid scrutTy rest mDef tgt (enterArm b3)) $ \elseEnd =>
-            bindL (pure (finishSubE elseEnd)) $ \(elseR, b4) =>
-              ok (BranchOn eqBool [(1, matchR)] elseR, b4)
+            emitTwoWay @{Core.Core.Monad.CORE} eqBool 1
+              (\b => lowerTreeWith cb onLeaf fc leaf lenv armTree tgt b)
+              (\b => lowerNonScrutConstCases cb onLeaf fc leaf lenv scrutUid scrutTy rest mDef tgt b) b2
 
   lowerRuntimeCase : {0 world : CheckedWorld} -> {0 t : Scoped} ->
                      LowerCallbacks world -> LeafLower world t -> FC -> Leaves t ->
@@ -508,7 +503,7 @@ mutual
           if elem key seen
             then failE (refuse RefUnsupported fc ("duplicate case switch key " ++ show key) "remove redundant overlapping case branch")
             else bindL (build (enterArm b)) $ \armEnd =>
-                 bindL (pure (finishSubE armEnd)) $ \(armR, b1) =>
+                 bindL (pure (finishSubRegion armEnd)) $ \(armR, b1) =>
                  bindL (lowerSwitchArms match (key :: seen) rs b1) $ \(rest, b2) =>
                    ok ((key, armR) :: rest, b2)
 
@@ -830,4 +825,4 @@ runTree cb fc env tree tgt b0 =
       leafLower : LeafLower w Term
       leafLower = MkLeafLower (\lfc, lenv, rhs, ltgt, lb0 => cb.lowerTail lfc lenv rhs ltgt lb0)
   in bindL (lowerTreeWith cb leafLower fc live env tree tgt b0) $ \end =>
-     pure (finishRootE end)
+     pure (finishRoot end)

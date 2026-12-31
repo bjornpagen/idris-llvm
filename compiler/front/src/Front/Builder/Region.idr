@@ -77,19 +77,6 @@ record OpenRegion where
   bindings  : SortedMap UOpId LocalDef
   recipes   : SortedMap PureKey UOpId
 
-public export
-record ScopeFrontier where
-  constructor MkScopeFrontier
-  sfFnName    : String
-  sfRegionId  : RegionId
-  sfStepCount : Nat
-  sfTopStep   : Maybe UOpId
-
-public export
-Eq ScopeFrontier where
-  a == b = a.sfFnName == b.sfFnName && a.sfRegionId == b.sfRegionId
-        && a.sfStepCount == b.sfStepCount && a.sfTopStep == b.sfTopStep
-
 -- Only the certified representation map of the resolved declaration licenses dropping this call.
 export
 data Crossing : (0 w : CheckedWorld) -> (0 gd : GlobalDef) -> (0 args : List (Term vs)) -> Type where
@@ -194,22 +181,6 @@ builderFn b = b.self.fnId
 export
 builderFnName : FnBuilder -> String
 builderFnName b = b.self.mangledName
-
-export
-builderRegionId : FnBuilder -> RegionId
-builderRegionId b = b.current.rgnId
-
-export
-builderFrontier : FnBuilder -> ScopeFrontier
-builderFrontier b =
-  MkScopeFrontier b.self.mangledName b.current.rgnId b.current.stepCount (head' b.current.stepsRev)
-
-export
-builderPrevFrontier : FnBuilder -> Maybe ScopeFrontier
-builderPrevFrontier b = case b.current.stepsRev of
-  [] => Nothing
-  [_] => Just (MkScopeFrontier b.self.mangledName b.current.rgnId 0 Nothing)
-  (_ :: prev :: _) => Just (MkScopeFrontier b.self.mangledName b.current.rgnId (pred b.current.stepCount) (Just prev))
 
 -- A call between a witness and this import could split them into separate
 -- continuations. Reuse only an adjacent extent or extent-and-guard pair.
@@ -361,11 +332,24 @@ close (exit, b) = do
   Right (body, sub.rgnId, { finishedRgnsRev $= (sealed ::), nodesRev $= (nd ::)
                           , nextNode $= snd . allot, parents := rest, current := parent } b)
 
+misbuilt : FnBuilder -> Either RegionError a -> Either FrontErr a
+misbuilt b = mapFst (ErrInternal (builderFnName b) . Misbuilt . show)
+
 export
-finishSubRegion : RegionEnd -> Either RegionError (RegionId, FnBuilder)
-finishSubRegion term = do
+finishSubRegion : RegionEnd -> Either FrontErr (RegionId, FnBuilder)
+finishSubRegion term@(_, last) = misbuilt last $ do
   (Arm, rid, b) <- close term | _ => Left (ErrBinding "expected switch arm")
   pure (rid, b)
+
+||| Test one value against `key`. The arm of the key is built before the other.
+export
+emitTwoWay : Monad eff => (tested : UOpId) -> (key : Integer) ->
+             (onKey, onOther : FnBuilder -> eff (Either FrontErr RegionEnd)) ->
+             FnBuilder -> eff (Either FrontErr RegionEnd)
+emitTwoWay tested key onKey onOther b = do
+  Right (keyArm, b1) <- (>>= finishSubRegion) <$> onKey (enterArm b) | Left err => pure (Left err)
+  Right (otherArm, b2) <- (>>= finishSubRegion) <$> onOther (enterArm b1) | Left err => pure (Left err)
+  pure (Right (BranchOn tested [(key, keyArm)] otherArm, b2))
 
 public export
 record BuiltBody where
@@ -378,8 +362,8 @@ export bodyInfo : BuiltBody -> FnInfo
 bodyInfo b = let g = b.bodyGraph in MkFnInfo g.fnId g.fnName g.params g.retTy
 
 export
-finishRoot : RegionEnd -> Either RegionError BuiltBody
-finishRoot (exit, b) = do
+finishRoot : RegionEnd -> Either FrontErr BuiltBody
+finishRoot (exit, b) = misbuilt b $ do
   AtRoot <- pure b.parents | InSub {} => Left (ErrFinishWithOpenSub b.current.rgnId)
   nd <- terminal exit b
   let root = b.current
@@ -635,24 +619,6 @@ emitFinSucc loc xU predTy dstTy b0 = do
       b4 <- guardFinBelow loc sumU dstBnd b3
       emitFinWrapChecked loc sumU b4 dstTy
 
-||| Switch on `fv.fvRaw` itself, not on a flag: that its other arm excludes zero
-||| is what proves the bound of the predecessor there.
-export
-emitFinZeroSuccSwitch : Monad eff =>
-  (fv : FinVal) ->
-  (onZero : FnBuilder -> eff (Either FrontErr RegionEnd)) ->
-  (onSucc : FnBuilder -> eff (Either FrontErr RegionEnd)) ->
-  eff (Either FrontErr RegionEnd)
-emitFinZeroSuccSwitch fv onZero onSucc = do
-  Right zeroEnd <- onZero (enterArm fv.fvBuilder) | Left err => pure (Left err)
-  case mapFst (ErrInternal (builderFnName (snd zeroEnd)) . Misbuilt . show) (finishSubRegion zeroEnd) of
-    Left err => pure (Left err)
-    Right (zRgn, b1) => do
-      Right succEnd <- onSucc (enterArm b1) | Left err => pure (Left err)
-      case mapFst (ErrInternal (builderFnName (snd succEnd)) . Misbuilt . show) (finishSubRegion succEnd) of
-        Left err => pure (Left err)
-        Right (sRgn, b2) => pure (Right (BranchOn fv.fvRaw [(0, zRgn)] sRgn, b2))
-
 ||| Predecessor for a nonzero `Fin` scalar, returning `CUnit` when `predTy = TUnit`
 ||| and rejecting bounds `<= 1`.
 export
@@ -871,7 +837,7 @@ coerceFinDirect loc u actTy expTy (FCFinBounded bnd) b0 = do
 ||| Total helper for switching on a sub-region arm in `Front.Builder`.
 export
 switchArmE : FnBuilder -> (FnBuilder -> Either FrontErr RegionEnd) -> Either FrontErr (RegionId, FnBuilder)
-switchArmE b0 f = f (enterArm b0) >>= \end => mapFst (ErrInternal (builderFnName (snd end)) . Misbuilt . show) (finishSubRegion end)
+switchArmE b0 f = f (enterArm b0) >>= finishSubRegion
 
 export
 natCmpZeroB : Loc -> AluOp -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)

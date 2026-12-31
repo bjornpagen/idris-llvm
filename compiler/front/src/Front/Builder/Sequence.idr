@@ -63,7 +63,6 @@ data RepKind : Type where
 public export
 record RepLayout where
   constructor MkRepLayout
-  familyKey            : Digest
   familyName           : Name
   familyArity          : Nat
   toFn                 : Name
@@ -159,13 +158,9 @@ export
 emptyClosureLedger : ProofClosureLedger w
 emptyClosureLedger = MkClosureLedger SortedMap.empty
 
-export
-data TrustedClosure : (0 w : CheckedWorld) -> (0 roots : List (DeclHandle w)) -> Type where
-  MkTrustedClosure : TrustedClosure w seeds
-
 public export
 data ClosureStep : (0 w : CheckedWorld) -> (0 seeds : List (DeclHandle w)) -> Type where
-  ClosureTrusted  : ProofClosureLedger w -> TrustedClosure w seeds -> ClosureStep w seeds
+  ClosureTrusted  : ProofClosureLedger w -> ClosureStep w seeds
   ClosureRejected : ProofClosureLedger w -> Name -> ClosureStep w seeds
 
 mutual
@@ -239,7 +234,7 @@ closureDeps w name gd = case signatureRefs gd of
 
 walkClosure : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> {0 roots : List (DeclHandle w)} ->
               ProofClosureLedger w -> Nat -> List (DeclHandle w) -> SortedMap (DeclHandle w) SlotAudit -> Core (ClosureStep w roots)
-walkClosure _ _ _ [] trial = pure (ClosureTrusted (MkClosureLedger trial) MkTrustedClosure)
+walkClosure _ _ _ [] trial = pure (ClosureTrusted (MkClosureLedger trial))
 walkClosure w ledger@(MkClosureLedger m) rem (h :: hs) trial = case SortedMap.lookup h trial of
   Just SlotTrusted => walkClosure w ledger rem hs trial
   prior => do
@@ -495,7 +490,7 @@ startSealRep w ledger tgd tdecl = do
         let roots = [declarationHandle tdecl, declarationHandle toDecl, declarationHandle fromDecl] ++ extra ++ proofRoots
         pure $ case !(startProofClosure w ledger roots) of
           ClosureRejected l' _ => RepRejected l' (RejUntrustedFamily famN)
-          ClosureTrusted l' _  => RepSealed l' (MkCertifiedRep (MkRepLayout (producerKey tdecl) famN famAr rw.rwTo toAr toOp rw.rwFrom fromAr fromOp rw.rwTarget kind))
+          ClosureTrusted l'    => RepSealed l' (MkCertifiedRep (MkRepLayout famN famAr rw.rwTo toAr toOp rw.rwFrom fromAr fromOp rw.rwTarget kind))
 
 export indexOpts : Evaluation
 indexOpts = MkEvaluation TotalDefinitions RunsAllPrimitives RemovesAs

@@ -237,7 +237,7 @@ mutual
             | Left err => failE err
           fixedMask <- if NatSet.isEmpty unchanged then pure []
                          else case !(constructorDecl sCtor.ctorName) of
-                           Just (DeclaredCtor _ _ _ _ cTy (Just parent)) => do
+                           Just (DeclaredCtor _ _ _ cTy (Just parent)) => do
                              sameFam <- (==) <$> toFullNames parent <*> toFullNames srcInfo.tyName
                              pure (if sameFam then unchangedCtorFieldMask unchanged cTy else [])
                            _ => pure []
@@ -513,7 +513,7 @@ lowerNamedCon cb fc fullN kind tag arity args lenv expTy b0 = do
       succOf nTm = bindL (lowerExprU cb fc lenv nTm TBig b0) $ \(nU, b1) => do
         st <- get LSt
         let (one, b2) = emitConst (CBig 1) b1
-        bindL (pure (emitHookOp st.rustImports (fcToLoc fc) (OpNatBin NatAdd) [nU, one] b2)) $ \(res, b3) =>
+        bindL (pure (emitHookOp st.rustImports (fcToLoc fc) (OpRuntime "idris_rt_big_add") [nU, one] b2)) $ \(res, b3) =>
           coerceUnionVal fc res TBig expTy b3
       partialCtor : Core (Either FrontErr (UOpId, FnBuilder))
       partialCtor = lowerPartialApp cb fc (DataCon tag arity) fullN arity args lenv expTy b0
@@ -657,21 +657,22 @@ suppliedAs m cb fc lenv evaluate tyTm value extra expTy b0 =
   bindL (evaluate value source b0) $ \(u, paid) =>
     map (liftCallOut m) <$> applyAndCoerce cb fc lenv u source extra expTy paid
 
+||| Call a lowered function, then apply its result to the arguments beyond its arity.
 export
-finishCall : {0 world : CheckedWorld} -> (m : CallDest) -> FC -> LocalEnv vs -> GlobalDef ->
-             List (Term vs) -> FnInfo -> List UOpId -> LowerTarget -> FnBuilder ->
+finishCall : {0 world : CheckedWorld} -> (m : CallDest) -> LowerCallbacks world -> FC -> LocalEnv vs -> GlobalDef ->
+             (args, extra : List (Term vs)) -> FnInfo -> List UOpId -> LowerTarget -> FnBuilder ->
              LowerM {world} (CallOut m)
-finishCall m callFc env gdVal noteArgs fnInfo aUids tgt b1 =
+finishCall m cb fc env gdef args extra fnInfo aUids tgt b1 =
   let evalAndNote : (d : CallDest) -> Core (Either FrontErr (CallOut d))
       evalAndNote d =
-        bindL (pure (emitCall (fcToLoc callFc) fnInfo aUids b1)) $ \(rUid, b2) =>
-        bindL (coerceUnionVal callFc rUid fnInfo.retTy (targetTy tgt) b2) $ \out =>
-          Right <$> noteTransport d gdVal.location gdVal noteArgs env (liftCallOut d out)
+        bindL (pure (emitCall (fcToLoc fc) fnInfo aUids b1)) $ \(rUid, b2) =>
+        bindL (applyAndCoerce cb fc env rUid fnInfo.retTy extra (targetTy tgt) b2) $ \out =>
+          Right <$> noteTransport d gdef.location gdef args env (liftCallOut d out)
   in case m of
     DestExpr => evalAndNote DestExpr
     DestTail =>
-      if fnInfo.retTy == targetTy tgt && returnsFromFn b1
-        then Right <$> noteTransport DestTail gdVal.location gdVal noteArgs env (TailTo (fcToLoc callFc) fnInfo aUids, b1)
+      if isNil extra && fnInfo.retTy == targetTy tgt && returnsFromFn b1
+        then Right <$> noteTransport DestTail gdef.location gdef args env (TailTo (fcToLoc fc) fnInfo aUids, b1)
         else evalAndNote DestTail
 
 export
@@ -825,27 +826,15 @@ lowerForeign : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> SourceC
                Ty -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)
 lowerForeign cb fc call args lenv expTy b = case call.selection of
   Just (Element (ImportLeaf leaf) licensed) => do
-    let isPure = importIsPure leaf
-        word   = importWordType leaf
-        wantAr = if isPure then length leaf.operands else S (length leaf.operands)
-        defOk  = case call.callee.definition of
-          ExternDef ar    => ar == wantAr
-          ForeignDef ar _ => leaf.pkgKind == SealedRuntime && ar == wantAr
-          PMDef _ ps _    => leaf.pkgKind == SealedRuntime && length ps == wantAr
-          _               => False
-    True <- pure defOk | False => mismatch
     st <- get LSt
     let loc = crashLoc st fc
         emit : List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
         emit us builder = do
           (actual, next) <- rustArgs loc (rustParams leaf) us builder
           emitImport loc call.registry {sources=call.catalog} {decl=call.origin} leaf licensed actual next
-    abiOk <- if isPure then pureAbiOkWith @{Core.Core.Monad.CORE} normaliseHead word leaf.operands leaf.result call.callee.type
-                       else ioSignature word leaf.operands leaf.result call.callee.type
-    True <- pure abiOk | False => mismatch
     let Saturated typed extra _ _ = supplied leaf.operands args
       | PartialArgs _ => lowerPartialApp cb fc Func (declarationName call.origin) (length leaf.operands) args lenv expTy b
-    if isPure
+    if importIsPure leaf
       then case extra of
         [] => bindL (lowerExprListH cb fc lenv (toList typed) b) $ \(us, b1) =>
               bindL (pure (emit us b1)) $ \(resU, b2) => coerceUnionVal fc resU leaf.result expTy b2
@@ -943,32 +932,14 @@ unfoldStaticBind fc gdef rtTerms callArgs extraArgs lenv = do
       pure (Just (if isBind then foldl (App fc) (Ref fc Func bindN) (map (weakenClosed lenv) preArgs ++ [act, k]) else ordTm))
     _ => pure (Just ordTm)
 
+export
 lowerMonoCall : {0 world : CheckedWorld} -> (m : CallDest) -> LowerCallbacks world -> FC ->
                 SourceCall world -> List (Term vars) -> List (Term vars) -> Params -> List RtArg ->
                 LocalEnv vars -> Ty -> FnBuilder -> LowerM {world} (CallOut m)
 lowerMonoCall m cb fc call callArgs extraArgs params rtTerms lenv expTy b0 =
-  let gdef = call.callee in
   bindL (cb.cbEnsureFn fc call params lenv callArgs) $ \fnInfo =>
   bindL (lowerRtArgList cb fc rtTerms (map fst fnInfo.paramTys) b0) $ \(aUids, raw) =>
-    let evalCall : (d : CallDest) -> Core (Either FrontErr (CallOut d))
-        evalCall d =
-          bindL (pure (emitCall (fcToLoc fc) fnInfo aUids raw)) $ \(resUid, b2) =>
-          bindL (applyAndCoerce cb fc lenv resUid fnInfo.retTy extraArgs expTy b2) $ \out =>
-            Right <$> noteTransport d gdef.location gdef callArgs lenv (liftCallOut d out)
-    in case m of
-      DestExpr => evalCall DestExpr
-      DestTail => case extraArgs of
-        [] => finishCall DestTail fc lenv gdef callArgs fnInfo aUids (TargetReturn expTy) raw
-        _  => evalCall DestTail
-
-||| Post-partition ordinary PMDef lowering shared by over-app and `lowerExecMode` fallbacks.
-export
-lowerPartitionedPm : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> SourceCall world ->
-                     List (Term vars) -> List (Term vars) ->
-                     Params -> List RtArg -> LocalEnv vars -> Ty ->
-                     FnBuilder -> LowerM {world} (UOpId, FnBuilder)
-lowerPartitionedPm cb fc call callArgs extraArgs params rtTerms lenv expTy b0 =
-  lowerMonoCall DestExpr cb fc call callArgs extraArgs params rtTerms lenv expTy b0
+    finishCall m cb fc lenv call.callee callArgs extraArgs fnInfo aUids (TargetReturn expTy) raw
 
 -- Open the family with neutral locals. Closing first equates unrelated
 -- erased placeholders, losing the witness for the destination bound.

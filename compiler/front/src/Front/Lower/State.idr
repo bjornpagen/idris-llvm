@@ -212,7 +212,6 @@ record ConstructorDecl where
   fullCtor : Name
   ctorTag : Int
   ctorArity : Nat
-  erasedArgs : NatSet
   telescope : ClosedTerm
   resultFamily : Maybe Name
 
@@ -227,8 +226,6 @@ record Family where
   mayHide        : Maybe Bool
   hides          : SortedMap TypeArguments (Maybe Bool)
   relevant       : SortedMap (RelevanceMode, List (Nat, List KeyNode)) NatSet
-  relevantNoHo   : Maybe NatSet
-  declaredNoHo   : Maybe NatSet
   nullarySum     : Maybe Nat
   plainPrefix    : Maybe Nat
   scans          : SortedMap TypeArguments (List ClosedTerm, List ScanStep)
@@ -627,7 +624,7 @@ knownCall call = do
   Just meaning
 
 newFamily : Name -> Family
-newFamily fullN = MkFamily (classifyTyConName fullN) Nothing Nothing Nothing empty empty Nothing Nothing Nothing Nothing empty Nothing
+newFamily fullN = MkFamily (classifyTyConName fullN) Nothing Nothing Nothing empty empty Nothing Nothing empty Nothing
 
 export
 family : {0 world : CheckedWorld} -> {auto ls : Ref LSt (LowerState world)} -> Name -> Core Family
@@ -761,14 +758,6 @@ failE = pure . Left
 public export
 bindL : Core (Either FrontErr a) -> (a -> Core (Either FrontErr b)) -> Core (Either FrontErr b)
 bindL m k = m >>= either (pure . Left) k
-
-export total
-finishRootE : RegionEnd -> Either FrontErr BuiltBody
-finishRootE end@(_, b) = mapFst (ErrInternal (builderFnName b) . Misbuilt . show) (finishRoot end)
-
-export total
-finishSubE : RegionEnd -> Either FrontErr (RegionId, FnBuilder)
-finishSubE end@(_, b) = mapFst (ErrInternal (builderFnName b) . Misbuilt . show) (finishSubRegion end)
 
 export
 openCaptures : FnBuilder -> Maybe (LocalEnv vars) -> Core (Either FrontErr (LocalEnv vars))

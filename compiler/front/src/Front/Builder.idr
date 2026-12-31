@@ -125,21 +125,9 @@ lowerCmpPrim reg fc dir pt a bnd b0 =
     cmp : AluOp -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
     cmp op x y b = emitPrimAlu (fcToLoc fc) op TBool [x, y] b >>= uncurry (boolToInt64 (fcToLoc fc))
 
-data BigRtOp
-  = BigAdd | BigSub | BigMul | BigDiv | BigMod | BigNeg
-  | BigAnd | BigOr  | BigXor | BigShl | BigShr
-
-bigRtSym : BigRtOp -> String
-bigRtSym BigAdd = "idris_rt_big_add"; bigRtSym BigSub = "idris_rt_big_sub"
-bigRtSym BigMul = "idris_rt_big_mul"; bigRtSym BigDiv = "idris_rt_big_div"
-bigRtSym BigMod = "idris_rt_big_mod"; bigRtSym BigNeg = "idris_rt_big_neg"
-bigRtSym BigAnd = "idris_rt_big_and"; bigRtSym BigOr  = "idris_rt_big_or"
-bigRtSym BigXor = "idris_rt_big_xor"; bigRtSym BigShl = "idris_rt_big_shl"
-bigRtSym BigShr = "idris_rt_big_shr"
-
 data PrimSpec
-  = PSNumArith PrimType AluOp AluOp (Maybe AluOp) BigRtOp
-  | PSNumUnary PrimType AluOp (Maybe AluOp) BigRtOp
+  = PSNumArith PrimType AluOp AluOp (Maybe AluOp) String
+  | PSNumUnary PrimType AluOp (Maybe AluOp) String
   | PSCmp CmpDir PrimType Bool
   | PSF64Unary AluOp
   | PSF64Bin AluOp
@@ -148,17 +136,17 @@ data PrimSpec
   | PSEscape Bool
 
 classifyPrimFn : {k : Nat} -> PrimFn k -> PrimSpec
-classifyPrimFn (Add pt)      = PSNumArith pt AluAdd AluAdd (Just AluFAdd) BigAdd
-classifyPrimFn (Sub pt)      = PSNumArith pt AluSub AluSub (Just AluFSub) BigSub
-classifyPrimFn (Mul pt)      = PSNumArith pt AluMul AluMul (Just AluFMul) BigMul
-classifyPrimFn (Div pt)      = PSNumArith pt AluEuclidDiv AluUDiv (Just AluFDiv) BigDiv
-classifyPrimFn (Mod pt)      = PSNumArith pt AluEuclidMod AluURem Nothing BigMod
-classifyPrimFn (ShiftL pt)   = PSNumArith pt AluShlS AluShlU Nothing BigShl
-classifyPrimFn (ShiftR pt)   = PSNumArith pt AluShrS AluShrU Nothing BigShr
-classifyPrimFn (BAnd pt)     = PSNumArith pt AluAnd AluAnd Nothing BigAnd
-classifyPrimFn (BOr pt)      = PSNumArith pt AluOr AluOr Nothing BigOr
-classifyPrimFn (BXOr pt)     = PSNumArith pt AluXor AluXor Nothing BigXor
-classifyPrimFn (Neg pt)      = PSNumUnary pt AluNeg (Just AluFNeg) BigNeg
+classifyPrimFn (Add pt)      = PSNumArith pt AluAdd AluAdd (Just AluFAdd) "idris_rt_big_add"
+classifyPrimFn (Sub pt)      = PSNumArith pt AluSub AluSub (Just AluFSub) "idris_rt_big_sub"
+classifyPrimFn (Mul pt)      = PSNumArith pt AluMul AluMul (Just AluFMul) "idris_rt_big_mul"
+classifyPrimFn (Div pt)      = PSNumArith pt AluEuclidDiv AluUDiv (Just AluFDiv) "idris_rt_big_div"
+classifyPrimFn (Mod pt)      = PSNumArith pt AluEuclidMod AluURem Nothing "idris_rt_big_mod"
+classifyPrimFn (ShiftL pt)   = PSNumArith pt AluShlS AluShlU Nothing "idris_rt_big_shl"
+classifyPrimFn (ShiftR pt)   = PSNumArith pt AluShrS AluShrU Nothing "idris_rt_big_shr"
+classifyPrimFn (BAnd pt)     = PSNumArith pt AluAnd AluAnd Nothing "idris_rt_big_and"
+classifyPrimFn (BOr pt)      = PSNumArith pt AluOr AluOr Nothing "idris_rt_big_or"
+classifyPrimFn (BXOr pt)     = PSNumArith pt AluXor AluXor Nothing "idris_rt_big_xor"
+classifyPrimFn (Neg pt)      = PSNumUnary pt AluNeg (Just AluFNeg) "idris_rt_big_neg"
 classifyPrimFn (LT pt)       = PSCmp CmpLt pt False; classifyPrimFn (LTE pt) = PSCmp CmpLe pt False
 classifyPrimFn (EQ pt)       = PSCmp CmpEq pt False; classifyPrimFn (GT pt)  = PSCmp CmpLt pt True
 classifyPrimFn (GTE pt)      = PSCmp CmpLe pt True
@@ -189,7 +177,7 @@ primArgTys pfn = case classifyPrimFn pfn of
 public export
 lowerPrimValue : RustRegistry -> FC -> {arity : Nat} -> PrimFn arity -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 lowerPrimValue reg fc pfn args st = case (classifyPrimFn pfn, args) of
-  (PSNumArith pt sOp uOp mFOp bigOp, [a, b]) => case classifyPrim pt of
+  (PSNumArith pt sOp uOp mFOp bigSym, [a, b]) => case classifyPrim pt of
     PCInt w s =>
       emitPrimAlu (fcToLoc fc) (case s of Signed => sOp; Unsigned => uOp) (TInt w s) [a, b] st
     PCF64 => maybe (Left (refuse RefPrimitive fc ("unsupported " ++ show pfn ++ " on " ++ show pt) "use integral types"))
@@ -197,13 +185,13 @@ lowerPrimValue reg fc pfn args st = case (classifyPrimFn pfn, args) of
     PCBig => do
       (d, st1) <- if aluRequiresNonZero sOp then emitGuardVal GuardNonZero CrashDivisionByZero (fcToLoc fc) b [] st
                                             else Right (b, st)
-      emitRt reg (fcToLoc fc) (bigRtSym bigOp) [a, d] st1
+      emitRt reg (fcToLoc fc) bigSym [a, d] st1
     _     => Left (refuse RefPrimitive fc ("unsupported " ++ show pfn ++ " on " ++ show pt) "use numeric types")
-  (PSNumUnary pt iOp mFOp bigOp, [a]) => case classifyPrim pt of
+  (PSNumUnary pt iOp mFOp bigSym, [a]) => case classifyPrim pt of
     PCInt w s => emitPrimAlu (fcToLoc fc) iOp (TInt w s) [a] st
     PCF64     => maybe (Left (refuse RefPrimitive fc ("unsupported Neg on " ++ show pt) "use numeric types"))
                        (\fop => emitPrimAlu (fcToLoc fc) fop TF64 [a] st) mFOp
-    PCBig     => emitRt reg (fcToLoc fc) (bigRtSym bigOp) [a] st
+    PCBig     => emitRt reg (fcToLoc fc) bigSym [a] st
     _         => Left (refuse RefPrimitive fc ("unsupported Neg on " ++ show pt) "use numeric types")
   (PSCmp dir pt swap, [a, b]) => if swap then lowerCmpPrim reg fc dir pt b a st else lowerCmpPrim reg fc dir pt a b st
   (PSF64Unary aop, [x])       => emitPrimAlu (fcToLoc fc) aop TF64 [x] st
@@ -238,37 +226,6 @@ lowerPrimValue reg fc pfn args st = case (classifyPrimFn pfn, args) of
 public export
 data ArrayMutKind = MutWrite | MutExchange
 
-public export
-Eq ArrayMutKind where
-  MutWrite == MutWrite = True
-  MutExchange == MutExchange = True
-  _ == _ = False
-
-public export
-data NatDivModKind = NatDiv | NatMod
-
-public export
-Eq NatDivModKind where
-  NatDiv == NatDiv = True
-  NatMod == NatMod = True
-  _ == _ = False
-
-public export
-data NatRtUnary = NatFromBig
-
-public export
-Eq NatRtUnary where
-  NatFromBig == NatFromBig = True
-
-public export
-data NatRtBin = NatAdd | NatMul
-
-public export
-Eq NatRtBin where
-  NatAdd == NatAdd = True
-  NatMul == NatMul = True
-  _ == _ = False
-
 ||| Closed pure emitter algebra for remaining non-R2I compiler hooks
 ||| (polymorphic UOp memory/array/ref/buffer ops, exit, and `TBig` Nat arithmetic).
 ||| OS/file/dir/clock/buffer-IO/string hooks live directly in sealed `idris_rt.r2i`.
@@ -291,50 +248,11 @@ data HookOp
   | OpBufGet BufScalarKind
   | OpBufSet BufScalarKind
   | OpNatCmpZero AluOp
-  | OpNatUnary NatRtUnary
-  | OpNatBin NatRtBin
+  | OpRuntime String
   | OpNatMinus
   | OpNatMinMax Bool
   | OpNatCmp CtorInfo CtorInfo CtorInfo
-  | OpNatDivMod NatDivModKind
-
-eqBufScalar : BufScalarKind -> BufScalarKind -> Bool
-eqBufScalar BSByte BSByte = True
-eqBufScalar BSIntNative BSIntNative = True
-eqBufScalar BSDouble BSDouble = True
-eqBufScalar (BSBits x) (BSBits y) = x == y
-eqBufScalar (BSInt x) (BSInt y) = x == y
-eqBufScalar _ _ = False
-
-eqCtorKey : CtorInfo -> CtorInfo -> Bool
-eqCtorKey a b = a.ctorSum == b.ctorSum && a.ctorId == b.ctorId && a.ctorName == b.ctorName
-
-public export
-Eq HookOp where
-  OpBuiltin a == OpBuiltin b = a == b
-  OpConst a == OpConst b = a == b
-  OpExit == OpExit = True
-  OpNewArray a == OpNewArray b = a == b
-  OpArrayRead == OpArrayRead = True
-  OpArrayMut a == OpArrayMut b = a == b
-  OpArraySwap == OpArraySwap = True
-  OpNewIORef a == OpNewIORef b = a == b
-  OpReadIORef == OpReadIORef = True
-  OpWriteIORef == OpWriteIORef = True
-  OpIsNullHandle == OpIsNullHandle = True
-  OpIdentity == OpIdentity = True
-  OpExtent == OpExtent = True
-  OpBufNew == OpBufNew = True
-  OpBufGet a == OpBufGet b = eqBufScalar a b
-  OpBufSet a == OpBufSet b = eqBufScalar a b
-  OpNatCmpZero a == OpNatCmpZero b = a == b
-  OpNatUnary a == OpNatUnary b = a == b
-  OpNatBin a == OpNatBin b = a == b
-  OpNatMinus == OpNatMinus = True
-  OpNatMinMax a == OpNatMinMax b = a == b
-  OpNatCmp a1 a2 a3 == OpNatCmp b1 b2 b3 = eqCtorKey a1 b1 && eqCtorKey a2 b2 && eqCtorKey a3 b3
-  OpNatDivMod a == OpNatDivMod b = a == b
-  _ == _ = False
+  | OpNatDivMod String
 
 bufCheckFixedB : Loc -> UOpId -> UOpId -> Integer -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 bufCheckFixedB loc bu off nBytes b0 = do
@@ -376,9 +294,7 @@ emitHookOp reg loc op args b = case (op, args) of
     (stV, bb) <- case k of BSByte => emitIntConvert loc W8 Unsigned vu ba; _ => Right (vu, ba)
     emitStoreBytes loc bu okO stV bb
   (OpNatCmpZero alu, [x, y]) => natCmpZeroB loc alu x y b
-  (OpNatUnary NatFromBig, [x]) => emitRt reg loc "idris_rt_nat_from_big" [x] b
-  (OpNatBin NatAdd, [x, y]) => emitRt reg loc "idris_rt_big_add" [x, y] b
-  (OpNatBin NatMul, [x, y]) => emitRt reg loc "idris_rt_big_mul" [x, y] b
+  (OpRuntime sym, us) => emitRt reg loc sym us b
   (OpNatMinus, [x, y]) => do
     (d, b1) <- emitRt reg loc "idris_rt_big_sub" [x, y] b
     emitRt reg loc "idris_rt_nat_from_big" [d] b1
@@ -397,16 +313,10 @@ emitHookOp reg loc op args b = case (op, args) of
     (gtU, s7) <- emitCon loc cGT [] s6
     (eg, s8) <- emitWhere loc isEq eqU gtU s7
     emitWhere loc isLt ltU eg s8
-  (OpNatDivMod k, [x, y]) => do
+  (OpNatDivMod sym, [x, y]) => do
     (d, s1) <- emitGuardVal GuardNonZero CrashPremiseFalse loc y [] b
-    emitRt reg loc (case k of NatDiv => "idris_rt_big_div"; NatMod => "idris_rt_big_mod") [x, d] s1
+    emitRt reg loc sym [x, d] s1
   _ => Left (badOperand loc "hook op operand mismatch")
-
-||| Predicate checking whether `dstCtors` has no live arity-matching image for `sCtor`.
-public export
-noLiveTransportDst : CtorInfo -> List CtorInfo -> Bool
-noLiveTransportDst sCtor =
-  all (\dc => not (dc.ctorName == sCtor.ctorName && not dc.isImpossible && length dc.fieldTys == length sCtor.fieldTys))
 
 -- The storage key can omit an index that rules out a tag at this particular
 -- endpoint. Only a rigid contradiction in the declared result excludes it.
@@ -430,31 +340,15 @@ buildSumTransport : (loc : Loc) -> (fnI : FnInfo) ->
                     (srcInfo, dstInfo : SumInfo) ->
                     ((sCtor, dCtor : CtorInfo) -> Core (Either FrontErr TransportArmPlan)) ->
                     Core (Either FrontErr BuiltBody)
-buildSumTransport loc fnI srcInfo dstInfo planArm =
-  case (decEqParamList fnI.paramTys [(TSum srcInfo.sumId, Owned)],
-        decEqTy fnI.retTy (TSum dstInfo.sumId)) of
-    (Yes _, Yes _) => case initFnBuilder fnI of
-      ([srcP], b0) => case emitTag loc srcP b0 of
-        Left err => pure (Left err)
-        Right (tagU, b1) => do
-          Right (arms, b2) <- buildArms srcP srcInfo.ctors b1
-            | Left err => pure (Left err)
-          case finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm b2) of
-            Left err => pure (Left (ErrInternal (builderFnName b2) (Misbuilt (show err))))
-            Right (defR, b3) => case finishRoot (BranchOn tagU arms defR, b3) of
-              Left err => pure (Left (ErrInternal (builderFnName b3) (Misbuilt (show err))))
-              Right body => case (decEqFnInfo (bodyInfo body) fnI,
-                                  decEqParamList (bodyInfo body).paramTys [(TSum srcInfo.sumId, Owned)],
-                                  decEqTy (bodyInfo body).retTy (TSum dstInfo.sumId)) of
-                (Yes _, Yes _, Yes _) => pure (Right body)
-                _ => pure (Left (ErrInternal fnI.mangledName Misfit))
-      _ => pure (Left (ErrInternal fnI.mangledName Misfit))
-    _ => pure (Left (ErrInternal fnI.mangledName Misfit))
+buildSumTransport loc fnI srcInfo dstInfo planArm = case initFnBuilder fnI of
+  ([srcP], b0) => do
+    Right (tagU, b1) <- pure (emitTag loc srcP b0) | Left err => pure (Left err)
+    Right (arms, b2) <- buildArms srcP srcInfo.ctors b1 | Left err => pure (Left err)
+    pure (closeDead b2 >>= \(defR, b3) => finishRoot (BranchOn tagU arms defR, b3))
+  _ => pure (Left (ErrInternal fnI.mangledName Misfit))
   where
-    closeDead : FnBuilder -> Core (Either FrontErr (RegionId, FnBuilder))
-    closeDead b = pure $ case finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm b) of
-      Left err => Left (ErrInternal (builderFnName b) (Misbuilt (show err)))
-      Right ok => Right ok
+    closeDead : FnBuilder -> Either FrontErr (RegionId, FnBuilder)
+    closeDead b = finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm b)
 
     buildFields : UOpId -> CtorInfo -> Nat -> List Ty ->
                   List (UOpId -> FnBuilder -> Core (Either FrontErr (UOpId, FnBuilder))) ->
@@ -474,29 +368,16 @@ buildSumTransport loc fnI srcInfo dstInfo planArm =
 
     buildArm : UOpId -> CtorInfo -> FnBuilder -> Core (Either FrontErr (RegionId, FnBuilder))
     buildArm srcP sCtor b =
-      if sCtor.ctorSum /= srcInfo.sumId then
-        pure (Left (refuseAt RefType loc "source constructor sum mismatch during transport"
-                      "report this internal sum transport mismatch"))
-      else if sCtor.isImpossible then closeDead b
+      if sCtor.isImpossible then pure (closeDead b)
       else case find (\dc => dc.ctorName == sCtor.ctorName && not dc.isImpossible && length dc.fieldTys == length sCtor.fieldTys) dstInfo.ctors of
-        Nothing => if noLiveTransportDst sCtor dstInfo.ctors
-                     then closeDead b
-                     else pure (Left (ErrInternal (show sCtor.ctorName) Misfit))
+        Nothing => pure (closeDead b)
         Just dCtor => do
-          Right plan <- planArm sCtor dCtor | Left err => pure (Left err)
-          case plan of
-            ArmBlocked => closeDead b
-            ArmFields coercers =>
-              if dCtor.ctorSum /= dstInfo.sumId || dCtor.isImpossible || length dCtor.fieldTys /= length sCtor.fieldTys then
-                pure (Left (refuseAt RefType loc "destination constructor mismatched during sum transport"
-                              "report this internal sum transport mismatch"))
-              else do
-                Right (fUids, bF) <- buildFields srcP sCtor 0 dCtor.fieldTys coercers (enterArm b)
-                  | Left err => pure (Left err)
-                Right (u, bC) <- pure (emitCon loc dCtor fUids bF) | Left err => pure (Left err)
-                pure $ case finishSubRegion (YieldValue u, bC) of
-                  Left err => Left (ErrInternal (builderFnName bC) (Misbuilt (show err)))
-                  Right ok => Right ok
+          Right (ArmFields coercers) <- planArm sCtor dCtor
+            | Right ArmBlocked => pure (closeDead b)
+            | Left err => pure (Left err)
+          Right (fUids, bF) <- buildFields srcP sCtor 0 dCtor.fieldTys coercers (enterArm b)
+            | Left err => pure (Left err)
+          pure (emitCon loc dCtor fUids bF >>= \(u, bC) => finishSubRegion (YieldValue u, bC))
 
     buildArms : UOpId -> List CtorInfo -> FnBuilder -> Core (Either FrontErr (List (Integer, RegionId), FnBuilder))
     buildArms _ [] b = pure (Right ([], b))

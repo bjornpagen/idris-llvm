@@ -140,16 +140,6 @@ record FnInfo where
   paramTys    : List (Ty, OwnershipMode)
   retTy       : Ty
 
-public export
-decEqFnInfo : (a, b : FnInfo) -> Dec (a = b)
-decEqFnInfo (MkFnInfo i1 n1 p1 r1) (MkFnInfo i2 n2 p2 r2) =
-  case (decEq i1 i2, decEq n1 n2, decEqParamList p1 p2, decEqTy r1 r2) of
-    (Yes Refl, Yes Refl, Yes Refl, Yes Refl) => Yes Refl
-    (No neq, _, _, _) => No (\eq => neq (cong (.fnId) eq))
-    (_, No neq, _, _) => No (\eq => neq (cong (.mangledName) eq))
-    (_, _, No neq, _) => No (\eq => neq (cong (.paramTys) eq))
-    (_, _, _, No neq) => No (\eq => neq (cong (.retTy) eq))
-
 ||| Decide a Boolean predicate into an erased equality proof when true.
 export
 checkTrue : (b : Bool) -> Maybe (b = True)

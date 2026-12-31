@@ -61,7 +61,7 @@ isProofTermTrusted tm = do
       startFn = withWorldEq st {p = \w => ProofClosureLedger w -> (rs : List (DeclHandle w)) -> Core (ClosureStep w rs)}
                             (startProofClosure st.checkedWorld)
   case !(startFn st.closureLedger roots) of
-    ClosureTrusted ledger' _  => True <$ update LSt { closureLedger := ledger' }
+    ClosureTrusted ledger'    => True <$ update LSt { closureLedger := ledger' }
     ClosureRejected ledger' _ => False <$ update LSt { closureLedger := ledger' }
 
 ||| Discover and cache a `CertifiedRep` by name via `resolveDeclW`.
@@ -150,7 +150,7 @@ lookupRepCtor : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
                 {auto ls : Ref LSt (LowerState world)} ->
                 (src : Name) -> Core (Either RepReject (Maybe (CtorProjection src)))
 lookupRepCtor src = do
-  Just (DeclaredCtor fullD _ _ _ _ (Just f)) <- constructorDecl src | _ => pure (Right Nothing)
+  Just (DeclaredCtor fullD _ _ _ (Just f)) <- constructorDecl src | _ => pure (Right Nothing)
   Nothing <- pure (classifyDataCon fullD) | _ => pure (Right Nothing)
   Right (Just (_ ** rep)) <- discoverRepCert f
     | Left err => pure (Left err)
@@ -413,7 +413,7 @@ singleCtorTCon fullN = do
   Just (tgd ** _) <- resolveDeclW fullN | Nothing => pure Nothing
   TCon arity paramPos _ fl _ (Just [dcon]) _ <- pure tgd.definition | _ => pure Nothing
   False <- pure (fl.external || NatSet.size paramPos /= arity) | True => pure Nothing
-  Just (DeclaredCtor fullD _ dArity _ cTy _) <- constructorDecl dcon | _ => pure Nothing
+  Just (DeclaredCtor fullD _ dArity cTy _) <- constructorDecl dcon | _ => pure Nothing
   True <- pure (dArity == arity + 1 || dArity == arity + 2) | False => pure Nothing
   let walk : {vs : Scope} -> Env Term vs -> Nat -> SortedMap Nat () -> Maybe WrapperField -> Maybe WrapperField ->
              Term vs -> Maybe (Name, Nat, Nat, List (Nat, Nat), WrapperField, Maybe WrapperField)
@@ -544,7 +544,7 @@ lookupWrapperCon rawD = do
     Just DCMkIORes => pure (Just (MkWrapperSpec fullD fullD 1 3 1 (Just 2) [(0, 0)] TokAlwaysUnit True))
     Just DCMkIO    => pure (Just (MkWrapperSpec fullD fullD 1 2 1 Nothing [(0, 0)] TokAlwaysUnit True))
     _ => do
-      Just (DeclaredCtor _ _ ar _ _ (Just tn)) <- constructorDecl fullD | _ => pure Nothing
+      Just (DeclaredCtor _ _ ar _ (Just tn)) <- constructorDecl fullD | _ => pure Nothing
       Just spec <- lookupWrapperTy tn | Nothing => pure Nothing
       pure (toMaybe (spec.wsDCon == fullD && ar == spec.wsDConArity) spec)
 
@@ -834,7 +834,7 @@ transportFields fc sumTyTm ct = do
   let mismatch = \why => refuse RefType fc ("cannot recover the field layout of " ++ show ct.ctorName ++ " (" ++ why ++ ")")
                    "supply a concrete constructor instance with the declared erasure and fields"
   (Ref _ (TyCon _) head, args) <- pure (unwindApp carrier) | _ => failE (mismatch "no type constructor")
-  Just (DeclaredCtor _ _ ar _ cTy (Just parent)) <- constructorDecl ct.ctorName | _ => failE (mismatch "missing declaration")
+  Just (DeclaredCtor _ _ ar cTy (Just parent)) <- constructorDecl ct.ctorName | _ => failE (mismatch "missing declaration")
   True <- pure (parent == !(toFullNames head) && ar == ct.arity) | False => failE (mismatch "declaration differs")
   used <- extractHoInstClosed parent args >>= relevantParamPos parent
   Just bMap <- bindersAt (LayoutIndex fc used) cTy (map bare args)
@@ -1004,7 +1004,7 @@ mutual
                    LowerM (All (\_ => (Nat, Maybe (List Bool, List Ty))) dcons)
   lowerCtorSpecs _ _ _ _ [] = ok []
   lowerCtorSpecs fc parent paramPos tyArgs (cn :: cns) = do
-    Just (DeclaredCtor fullC _ car _ cTy _) <- constructorDecl cn
+    Just (DeclaredCtor fullC _ car cTy _) <- constructorDecl cn
       | Nothing => failE (refuse RefUnsupported fc ("missing data constructor " ++ show cn) "ensure all imported data constructors are available")
     mFields <- case !(bindersAt (LayoutIndex fc paramPos) cTy tyArgs) of
       Nothing   => ok (car, Nothing)

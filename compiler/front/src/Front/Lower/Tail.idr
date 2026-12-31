@@ -637,16 +637,6 @@ lowerNonLet cb fc lenv head args expTy b0 =
   bindL (pure (operandTy (fcToLoc fc) b1 fnUid)) $ \fnTy =>
     applyAndCoerce cb fc lenv fnUid fnTy args expTy b1
 
-branchBoolArms : UOpId -> (FnBuilder -> Core (Either FrontErr RegionEnd)) ->
-                 (FnBuilder -> Core (Either FrontErr RegionEnd)) -> FnBuilder ->
-                 Core (Either FrontErr RegionEnd)
-branchBoolArms condUid mkTrue mkFalse b0 =
-  bindL (mkTrue (enterArm b0)) $ \tEnd =>
-  bindL (pure (finishSubE tEnd)) $ \(tArm, b1) =>
-  bindL (mkFalse (enterArm b1)) $ \fEnd =>
-  bindL (pure (finishSubE fEnd)) $ \(fArm, b2) =>
-    ok (BranchOn condUid [(1, tArm)] fArm, b2)
-
 lookupTwoCtorSum : Bool -> FC -> Name -> List (Term vars) -> LocalEnv vars ->
                    LowerM (Maybe (Nat, CtorInfo, CtorInfo))
 lookupTwoCtorSum isEither fc fullN preArgs lenv = do
@@ -706,7 +696,8 @@ mutual
           shortArm b = let (s, b') = emitConst (CBool (not isAnd)) b in ok (YieldValue s, b')
           rhsArm : FnBuilder -> Core (Either FrontErr RegionEnd)
           rhsArm b = runLazyBranch cb fc lenv rhsBr tgt b
-      in if isAnd then branchBoolArms lUid rhsArm shortArm b2 else branchBoolArms lUid shortArm rhsArm b2
+      in emitTwoWay @{Core.Core.Monad.CORE} lUid 1
+           (if isAnd then rhsArm else shortArm) (if isAnd then shortArm else rhsArm) b2
 
   lowerIfThenElse : {0 world : CheckedWorld} -> LowerCallbacks world -> FC ->
                     Term vars -> Term vars -> Term vars -> LocalEnv vars -> LowerTarget -> FnBuilder ->
@@ -715,30 +706,24 @@ mutual
     bindL (lowerExprU cb fc lenv condTm TBool b0) $ \(cUid, b1) =>
     bindL (prepLazyBranch cb fc lenv tTm tgt b1) $ \(tBr, b2) =>
     bindL (prepLazyBranch cb fc lenv fTm tgt b2) $ \(fBr, b3) =>
-      branchBoolArms cUid (\b => runLazyBranch cb fc lenv tBr tgt b) (\b => runLazyBranch cb fc lenv fBr tgt b) b3
+      emitTwoWay @{Core.Core.Monad.CORE} cUid 1 (\b => runLazyBranch cb fc lenv tBr tgt b) (\b => runLazyBranch cb fc lenv fBr tgt b) b3
 
   export
   emitTwoCtorSwitch : {0 world : CheckedWorld} -> LowerCallbacks world -> FC ->
                       Maybe (CtorInfo, Ty) -> CtorInfo -> Ty ->
                       Term vars -> Term vars -> UOpId ->
                       LocalEnv vars -> LowerTarget -> FnBuilder ->
-                      LowerM {world} (UOpId, RegionId, RegionId, FnBuilder)
+                      LowerM {world} RegionEnd
   emitTwoCtorSwitch cb fc mLeft c1 ty1 arm0Tm arm1Tm scrutUid lenv tgt b0 =
     bindL (pure (emitTag (fcToLoc fc) scrutUid b0)) $ \(tagUid, b1) =>
-       let buildArm0 : Core (Either FrontErr RegionEnd)
-           buildArm0 = case mLeft of
-             Nothing => Front.Lower.Tail.lowerTail cb fc lenv arm0Tm tgt (enterArm b1)
-             Just (c0, t0) =>
-               bindL (pure (emitField (fcToLoc fc) c0 0 scrutUid (enterArm b1))) $ \(f0Uid, b1a) =>
-                 Front.Lower.Tail.lowerTail cb fc (LCons {x = MN (known Kx) 0} (VRuntime f0Uid t0) lenv)
-                   (App fc (weaken arm0Tm) (localOf fc Nothing Var.first)) tgt b1a
-       in bindL buildArm0 $ \end0 =>
-          bindL (pure (finishSubE end0)) $ \(rgn0, b2) =>
-          bindL (pure (emitField (fcToLoc fc) c1 0 scrutUid (enterArm b2))) $ \(f1Uid, b3) =>
-          bindL (Front.Lower.Tail.lowerTail cb fc (LCons {x = MN (known Kx) 0} (VRuntime f1Uid ty1) lenv)
-                   (App fc (weaken arm1Tm) (localOf fc Nothing Var.first)) tgt b3) $ \end1 =>
-          bindL (pure (finishSubE end1)) $ \(rgn1, b4) =>
-            ok (tagUid, rgn0, rgn1, b4)
+      let payload : CtorInfo -> Ty -> Term vars -> FnBuilder -> Core (Either FrontErr RegionEnd)
+          payload ci ty arm ba = bindL (pure (emitField (fcToLoc fc) ci 0 scrutUid ba)) $ \(u, bb) =>
+            Front.Lower.Tail.lowerTail cb fc (LCons {x = MN (known Kx) 0} (VRuntime u ty) lenv)
+              (App fc (weaken arm) (localOf fc Nothing Var.first)) tgt bb
+          plain : FnBuilder -> Core (Either FrontErr RegionEnd)
+          plain ba = Front.Lower.Tail.lowerTail cb fc lenv arm0Tm tgt ba
+      in emitTwoWay @{Core.Core.Monad.CORE} tagUid 0
+           (maybe plain (\(c0, t0) => payload c0 t0 arm0Tm) mLeft) (payload c1 ty1 arm1Tm) b1
 
   lowerTwoCtor : {0 world : CheckedWorld} -> (m : CallDest) -> Bool -> LowerCallbacks world -> FC -> Name ->
                  List (Term vars) -> Term vars -> Term vars -> Term vars -> LocalEnv vars ->
@@ -758,8 +743,7 @@ mutual
       go sid mLeft c1 t1 aIn bIn =
         bindL (lowerExprU cb fc lenv scrutTm (TSum sid) b0) $ \(u, b1) => case m of
           DestTail =>
-            bindL (emitTwoCtorSwitch cb fc mLeft c1 t1 aIn bIn u lenv tgt b1) $ \(tagUid, r0, r1, bEnd) =>
-              ok (BranchOn tagUid [(0, r0)] r1, bEnd)
+            emitTwoCtorSwitch cb fc mLeft c1 t1 aIn bIn u lenv tgt b1
           DestExpr =>
             cb.cbBranch fc lenv u (TaggedChoice sid mLeft c1 t1) (targetTy tgt) aIn bIn b1
 
@@ -977,7 +961,7 @@ mutual
                            Params -> List RtArg -> Core (Either FrontErr (CallOut m))
       execViaPartitioned loc call callArgs extraArgs params rtTerms =
         map (liftCallOut m) <$>
-          runActionClos DestExpr loc innerTy (\ty => lowerPartitionedPm cb loc call callArgs extraArgs params rtTerms lenv ty b0)
+          runActionClos DestExpr loc innerTy (\ty => lowerMonoCall DestExpr cb loc call callArgs extraArgs params rtTerms lenv ty b0)
 
       execIf : FC -> Term vars -> Term vars -> Term vars -> Core (Either FrontErr (CallOut m))
       execIf ifc condTm tTm fTm = case m of
@@ -995,7 +979,7 @@ mutual
             ordinary : Core (Either FrontErr (CallOut m))
             ordinary =
               bindL (lowerRtArgList cb loc actuals (map fst info.paramTys) b0) $ \(ids, raw) =>
-                finishCall m loc lenv gdef callArgs info ids (TargetIOReturn innerTy) raw
+                finishCall m cb loc lenv gdef callArgs [] info ids (TargetIOReturn innerTy) raw
         case (actuals, info.paramTys) of
           ([RtExpr env action], [_]) => do
             let (Ref refFc Func n, supplied) = unwindApp action | _ => ordinary

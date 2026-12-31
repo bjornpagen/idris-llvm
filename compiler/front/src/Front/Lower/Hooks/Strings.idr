@@ -41,11 +41,9 @@ withSynthFn : {0 world : CheckedWorld} -> String -> String -> List (Ty, Ownershi
 withSynthFn key stem params retTy build =
   withMemoFn key ("idr___" ++ stem) params retTy $ \info =>
     let (pIds, b0) = initFnBuilder info in
-    case build info pIds b0 >>= finishRootE of
+    case build info pIds b0 >>= finishRoot of
       Left err => failE err
-      Right body => case decEqFnInfo (bodyInfo body) info of
-        No _  => failE (ErrInternal info.mangledName Misfit)
-        Yes _ => do st' <- get LSt; st'.installSupport body; ok ()
+      Right body => do st' <- get LSt; st'.installSupport body; ok ()
 
 withSynth1 : {0 world : CheckedWorld} -> String -> String -> (Ty, OwnershipMode) -> Ty ->
              (FnInfo -> UOpId -> FnBuilder -> Either FrontErr RegionEnd) -> LowerM {world} FnInfo

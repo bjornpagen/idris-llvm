@@ -179,7 +179,7 @@ lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 =
              st <- get LSt
              bindL (lowerExprU cb fc lenv mTm TBig b0) $ \(mU, b1) =>
                bindL (lowerExprU cb fc lenv fTm TBig b1) $ \(fU, b2) =>
-               bindL (pure (emitHookOp st.rustImports (fcToLoc fc) (OpNatBin NatAdd) [mU, fU] b2)) $ \(sumU, b3) =>
+               bindL (pure (emitHookOp st.rustImports (fcToLoc fc) (OpRuntime "idris_rt_big_add") [mU, fU] b2)) $ \(sumU, b3) =>
                  coerceBig CrashPremiseFalse Nothing sumU b3
            _ => lowerPartialApp cb fc Func fullN 3 args lenv expTy b0
   FinFromNat => case args of

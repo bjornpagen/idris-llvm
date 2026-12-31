@@ -80,12 +80,8 @@ executes : ImageKind -> Bool
 executes ProgramImage = True
 executes (LibraryImage _) = False
 
-attached : List BuiltBody -> Adapters img -> Type
-attached workers RunAction = ()
-attached workers (Operations _ more) = All (\op => Any (\w => bodyInfo w = fst op) workers) more
-
 finishAdapter : FC -> List ClosHandle -> UOpId -> List UOpId -> FnBuilder -> Either FrontErr BuiltBody
-finishAdapter _ [] value [] b = mapFst (ErrInternal (builderFnName b) . Misbuilt . show) (finishRoot (YieldValue value, b))
+finishAdapter _ [] value [] b = finishRoot (YieldValue value, b)
 finishAdapter _ [] _ _ b = Left (ErrInternal (builderFnName b) Misfit)
 finishAdapter fc (h :: rest) value args b = do
   let (xs, more) = splitAt (length h.argParams) args
@@ -215,10 +211,7 @@ buildWorker cb fc tgt (MkProjectedBody args proj _ ps) info = do
   Just env <- pure (workerEnv args vals)
     | Nothing => failE (refuse RefType fc "pattern arguments do not match the specialized signature"
                           "check the function's declared arity")
-  bindL (runTree cb fc env proj tgt b0) $ \fg =>
-    case decEqFnInfo (bodyInfo fg) info of
-      No _ => failE (ErrInternal info.mangledName Misfit)
-      Yes _ => ok fg
+  runTree cb fc env proj tgt b0
 
 ||| Emit a helper function for a non-tail `ifThenElse`, `either` or `maybe`
 ||| action, so it lowers by `OpSwitch` with no closure and one continuation.
@@ -236,19 +229,16 @@ buildBranch bds cb fc lenv u shape innerTy a b b1 = do
     (scrutP :: capParams, hb0) =>
       bindL (openCaptures hb0 (install capParams)) $ \hEnv =>
         let sealCall : RegionEnd -> Core (Either FrontErr (UOpId, FnBuilder))
-            sealCall end = bindL (pure (finishRootE end)) $ \body => do
+            sealCall end = bindL (pure (finishRoot end)) $ \body => do
               update Bds (SortedMap.insert body.bodyGraph.fnId body)
               pure (emitCall (fcToLoc fc) fnInfo (u :: map fst captured) b1)
         in case shape of
           TaggedChoice _ left ci ty =>
-            bindL (emitTwoCtorSwitch cb fc left ci ty sa sb scrutP hEnv (TargetIOReturn innerTy) hb0) $ \(tagUid, r0, r1, bEnd) =>
-              sealCall (BranchOn tagUid [(0, r0)] r1, bEnd)
+            bindL (emitTwoCtorSwitch cb fc left ci ty sa sb scrutP hEnv (TargetIOReturn innerTy) hb0) sealCall
           BooleanChoice =>
-            bindL (Front.Lower.Tail.lowerTail cb fc hEnv sa (TargetIOReturn innerTy) (enterArm hb0)) $ \tEnd =>
-            bindL (pure (finishSubE tEnd)) $ \(tArm, hb1) =>
-            bindL (Front.Lower.Tail.lowerTail cb fc hEnv sb (TargetIOReturn innerTy) (enterArm hb1)) $ \fEnd =>
-            bindL (pure (finishSubE fEnd)) $ \(fArm, hb2) =>
-              sealCall (BranchOn scrutP [(1, tArm)] fArm, hb2)
+            bindL (emitTwoWay @{Core.Core.Monad.CORE} scrutP 1
+                     (\b => Front.Lower.Tail.lowerTail cb fc hEnv sa (TargetIOReturn innerTy) b)
+                     (\b => Front.Lower.Tail.lowerTail cb fc hEnv sb (TargetIOReturn innerTy) b) hb0) sealCall
     _ => failE (ErrInternal fnInfo.mangledName Misfit)
 
 mutual
@@ -368,8 +358,8 @@ mutual
           st0 <- get LSt
           put LSt ({ polySites $= insert key ({ paState := SiteBuiltAt (length mems) info } site) } st0)
           bindL (buildArms info polySid paArg polyUid rtUids mems b1) $ \(arms, b2) =>
-            bindL (pure (finishSubE (CrashAt CrashPremiseFalse paLoc, enterArm b2))) $ \(defArm, b3) =>
-            bindL (pure (finishRootE (BranchOn tagUid arms defArm, b3))) $ \fg => do
+            bindL (pure (finishSubRegion (CrashAt CrashPremiseFalse paLoc, enterArm b2))) $ \(defArm, b3) =>
+            bindL (pure (finishRoot (BranchOn tagUid arms defArm, b3))) $ \fg => do
               update Bds (SortedMap.insert fg.bodyGraph.fnId fg)
               ok ()
       _ => failE (ErrInternal info.mangledName Misfit)
@@ -399,7 +389,7 @@ mutual
               case remArgs of
                 [] =>
                   bindL (invokeArg m info ba1 capEnv bodyTm paArg rtUids) $ \armEnd =>
-                  bindL (pure (finishSubE armEnd)) $ \(armR, ba3) =>
+                  bindL (pure (finishSubRegion armEnd)) $ \(armR, ba3) =>
                   bindL (buildArms info polySid paArg pUid rtUids ms ba3) $ \(rest, bFin) =>
                     ok ((cast m.pmCtor.ctorId, armR) :: rest, bFin)
                 _ => failE (ErrInternal info.mangledName Misfit)
@@ -444,25 +434,6 @@ issueProviders inputs world = do
       hooks = foldlNames (\acc, n, _ => maybe acc (\k => (n, k, hookPolicy k) :: acc) (classifyKnownFn n)) [] defs.gamma.resolvedAs
       rustLeaves = concatMap (.leaves) inputs.imports
   sealProviders normaliseHead world inputs.leaves rustLeaves userMods hooks
-
--- Resolve every export, but do not allocate the path to its worker.
-findBody : (ws : List BuiltBody) -> (info : FnInfo) -> Maybe (Proven (Any (\w => bodyInfo w = info) ws))
-findBody [] _ = Nothing
-findBody (w :: ws) info = case decEqFnInfo (bodyInfo w) info of
-  Yes eq => Just (Because (Here eq))
-  No _   => do Because later <- findBody ws info
-               pure (Because (There later))
-
-findAttached : {0 image : ImageKind} -> (ws : List BuiltBody) -> (plan : Adapters image) -> Maybe (Proven (attached ws plan))
-findAttached _ RunAction = Just (Because ())
-findAttached ws (Operations _ more) = go more
-  where
-    go : (ops : List (FnInfo, List ClosHandle, Ty)) -> Maybe (Proven (All (\op => Any (\w => bodyInfo w = fst op) ws) ops))
-    go [] = Just (Because [])
-    go ((info, _, _) :: rest) = do
-      Because here <- findBody ws info
-      Because later <- go rest
-      pure (Because (here :: later))
 
 ||| Only executable programs acquire the zero-argument IO wrapper. A library
 ||| keeps the concrete parameters and return of its checked operation.
@@ -697,8 +668,6 @@ lowerModule inputs world entry path providers = do
             | Left err => failE err
           Just signatures <- pure (closureSignatures stFin.closTable)
             | Nothing => failE (ErrInternal (head wrappers).bodyGraph.fnName Misfit)
-          Just (Because _) <- pure (findAttached (worker :: support) plan)
-            | Nothing => failE (ErrInternal path Misfit)
           let finSums = sumInfosMap stFin.sumReg
               allSums = map (\si => (si.sumId, map (.fieldTys) si.ctors)) (values finSums)
           let bodies = worker :: (support ++ forget wrappers)

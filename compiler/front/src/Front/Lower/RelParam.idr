@@ -316,7 +316,7 @@ constructorDecl cn = do
     Just (def ** decl) <- resolveDeclaration st.checkedWorld name | Nothing => pure Nothing
     DCon tag ar _ <- pure def.definition | _ => pure Nothing
     let ty = declarationSpine st.checkedWorld decl
-    pure (Just (DeclaredCtor name tag ar def.eraseArgs ty (declaredFamily ty)))
+    pure (Just (DeclaredCtor name tag ar ty (declaredFamily ty)))
 
 export
 constructorType : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> Name -> Core (Maybe ClosedTerm)
@@ -1099,15 +1099,6 @@ settle query = do
   let Just _ = SortedMap.pop (!(get RelBatch)).pending | Nothing => pure result
   runRelBatchFixpoint >> settle query
 
-relevantFor declared fullN [] = do
-  fam <- family fullN
-  case (if declared then fam.declaredNoHo else fam.relevantNoHo) of
-    Just cached => pure cached
-    Nothing => do
-      rb <- newRef RelBatch ({ declared := declared } freshBatch)
-      res <- settle (family fullN >>= \f => discoverRelPos (Right (declared, True)) fullN f [])
-      note fullN (if declared then { declaredNoHo := Just res } else { relevantNoHo := Just res })
-      pure res
 relevantFor declared fullN instArgs = do
   rb <- newRef RelBatch ({ declared := declared } freshBatch)
   settle (family fullN >>= \fam => discoverRelPos (Right (declared, True)) fullN fam instArgs)

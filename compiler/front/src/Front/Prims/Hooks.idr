@@ -153,12 +153,12 @@ classifyExact [b, a] leaf = case a.text of
       "fastConcat" => hk (HookStrNat StrFastConcat)
       "fastPack" => hk (HookStrNat StrFastPack); "pack" => hk (HookStrNat StrFastPack)
       "fastUnpack" => hk (HookStrNat StrFastUnpack); "unpack" => hk (HookStrNat StrFastUnpack)
-      "integerToNat" => pureOp (OpNatUnary NatFromBig) [TBig]
-      "prim__integerToNat" => pureOp (OpNatUnary NatFromBig) [TBig]
+      "integerToNat" => pureOp (OpRuntime "idris_rt_nat_from_big") [TBig]
+      "prim__integerToNat" => pureOp (OpRuntime "idris_rt_nat_from_big") [TBig]
       "natToInteger" => pureOp OpIdentity [TBig]
-      "plus" => pureOp (OpNatBin NatAdd) [TBig, TBig]
+      "plus" => pureOp (OpRuntime "idris_rt_big_add") [TBig, TBig]
       "minus" => pureOp OpNatMinus [TBig, TBig]
-      "mult" => pureOp (OpNatBin NatMul) [TBig, TBig]
+      "mult" => pureOp (OpRuntime "idris_rt_big_mul") [TBig, TBig]
       "equalNat" => pureOp (OpNatCmpZero AluEq) [TBig, TBig]
       "compareNat" => hk (HookStrNat NatCmp); _ => Nothing
     _ => Nothing
@@ -177,8 +177,8 @@ classifyExact [b, a] leaf = case a.text of
       "lte" => pureOp (OpNatCmpZero AluSLe) [TBig, TBig]
       "minimum" => pureOp (OpNatMinMax True) [TBig, TBig]
       "maximum" => pureOp (OpNatMinMax False) [TBig, TBig]
-      "divNatNZ" => simple (OpNatDivMod NatDiv) [TBig, TBig] False True
-      "modNatNZ" => simple (OpNatDivMod NatMod) [TBig, TBig] False True; _ => Nothing
+      "divNatNZ" => simple (OpNatDivMod "idris_rt_big_div") [TBig, TBig] False True
+      "modNatNZ" => simple (OpNatDivMod "idris_rt_big_mod") [TBig, TBig] False True; _ => Nothing
     "Buffer" => classifyBufLeaf leaf.text
     "IORef"  => case leaf.text of
       "prim__newIORef" => hk (HookElemIO ElemNewIORef)
@@ -226,59 +226,6 @@ refuseSysNs : List Ident -> Maybe KnownFn
 refuseSysNs ns =
   if hasNsPrefix2 "System" "Concurrency" ns then hk refuseThr
   else if hasNsPrefix2 "System" "Signal" ns then hk refuseSig else Nothing
-
-public export
-Eq StrNatHook where
-  StrFastConcat == StrFastConcat = True; StrFastPack == StrFastPack = True
-  StrFastUnpack == StrFastUnpack = True; StrUnlines == StrUnlines = True
-  StrJoinBy == StrJoinBy = True; NatCmp == NatCmp = True; _ == _ = False
-
-public export
-Eq FinHook where
-  FinToBig == FinToBig = True; FinWeaken a == FinWeaken b = a == b; FinLast == FinLast = True
-  FinShift == FinShift = True; FinFromNat == FinFromNat = True; FinNatToFin == FinNatToFin = True
-  FinStrengthen == FinStrengthen = True; _ == _ = False
-
-public export
-Eq ElemHook where
-  ElemNewArray == ElemNewArray = True; ElemArrayRead == ElemArrayRead = True
-  ElemArrayMut a == ElemArrayMut b = a == b; ElemArraySwap == ElemArraySwap = True
-  ElemNewIORef == ElemNewIORef = True; ElemReadIORef == ElemReadIORef = True
-  ElemWriteIORef == ElemWriteIORef = True; _ == _ = False
-
-public export
-Eq KnownControl where
-  CtrlAnd == CtrlAnd = True; CtrlOr == CtrlOr = True; CtrlIfThenElse == CtrlIfThenElse = True
-  CtrlEither == CtrlEither = True; CtrlMaybe == CtrlMaybe = True; CtrlFromPrim == CtrlFromPrim = True
-  CtrlToPrim == CtrlToPrim = True; CtrlIOPure == CtrlIOPure = True; CtrlIOBind == CtrlIOBind = True
-  CtrlIOMap == CtrlIOMap = True; _ == _ = False
-
-public export
-Eq DecEqKind where
-  DecEqCore == DecEqCore = True; DecEqStd == DecEqStd = True; DecEqFin == DecEqFin = True
-  FastArrIdx1D == FastArrIdx1D = True; _ == _ = False
-
-public export
-Eq FastFoldKind where
-  FastConcat == FastConcat = True; FastConcatMap == FastConcatMap = True
-  FastFoldMap == FastFoldMap = True; _ == _ = False
-
-public export
-Eq ExternalHook where
-  HookSimple o1 t1 i1 c1 == HookSimple o2 t2 i2 c2 = o1 == o2 && t1 == t2 && i1 == i2 && c1 == c2
-  HookElemIO a == HookElemIO b = a == b; HookExit == HookExit = True
-  HookStrNat a == HookStrNat b = a == b; HookFin a == HookFin b = a == b
-  HookHandleTyped a == HookHandleTyped b = a == b; HookDeprecated a == HookDeprecated b = a == b
-  HookRefuse k1 p1 s1 g1 == HookRefuse k2 p2 s2 g2 =
-    refusalKindName k1 == refusalKindName k2 && p1 == p2 && s1 == s2 && g1 == g2
-  _ == _ = False
-
-public export
-Eq KnownFn where
-  FnControl a == FnControl b = a == b; FnDecEq a == FnDecEq b = a == b
-  FnFastFold a == FnFastFold b = a == b; FnHook a == FnHook b = a == b
-  FnCoercion == FnCoercion = True; FnAssertion == FnAssertion = True; FnUnsafePerformIO == FnUnsafePerformIO = True
-  _ == _ = False
 
 public export
 hookPolicy : KnownFn -> HookPolicy
