@@ -379,43 +379,6 @@ checkDeclarationsExtension up imports (MkUIRModule oldRoots oldNext oldSums oldC
 checkDeclaredSignatures : Declarations -> List FnSig -> Either VerifyError ()
 checkDeclaredSignatures ds = traverse_ (\sig => traverse_ (declaredTy ds) (sig.retTy :: map Builtin.fst sig.params))
 
-||| Without the provider registry, only direct import callers need to wait
-||| for body checking. Their signatures and phase are already decidable.
-export
-inspectPreDefunc : (m : UIRModule) -> Either VerifyError (Maybe (LinkedProof PhPreDefunc UOp.ExtSym.noImports m))
-inspectPreDefunc m =
-  if any needsImports m.fns then do
-    case firstDuplicateLabel m.fns of
-      Just dup => Left (ErrInFunction dup.fnName ErrDuplicateFnLabel)
-      Nothing  => Right ()
-    ds <- declare PhPreDefunc noImports m.sums m.closures
-    let sigs = map graphSignature m.fns
-    callees <- calleesFor m.roots m.nextFn sigs
-    checkDeclaredSignatures ds sigs
-    traverse_ (inspect ds callees) m.fns
-    Right Nothing
-  else Just <$> checkLinked PhPreDefunc noImports m
-  where
-    needsImports : FnGraph -> Bool
-    needsImports f = any (\n => case n.instr of InstExtCall (RustCall _) => True; _ => False) f.nodes
-
-    inspect : Declarations -> Callees -> FnGraph -> Either VerifyError ()
-    inspect ds callees f =
-      if needsImports f
-        then mapFst (ErrInFunction f.fnName) (traverse_ (checkNodePhase PhPreDefunc) f.nodes)
-        else checkDefinition PhPreDefunc ds callees f
-
-||| One function against declarations and signatures given by hand.
-export
-verifyFn : (ph : Phase) -> (tenv : TypeEnv) -> (closures : ClosEnv) -> (sigs : List FnSig) ->
-           FnGraph -> Either VerifyError ()
-verifyFn ph tenv closures sigs fg = do
-  ds <- declare ph noImports (map (\sm => (sm.sumId, sm.ctors)) tenv.sums) closures
-  callees <- buildSigs (spanning (.fnId) emptyBound sigs) sigs
-  checkDeclaredSignatures ds sigs
-  unless (maybe True (== graphSignature fg) (lookupCallee fg.fnId callees)) (Left (ErrDuplicateFunction fg.fnId))
-  checkDefinition ph ds callees fg
-
 ||| Linkage certifies the exact signatures and graph list. Entry selection
 ||| is specific to an executable or library and belongs to lowering.
 public export

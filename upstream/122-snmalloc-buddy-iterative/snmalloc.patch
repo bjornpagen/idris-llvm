@@ -113,3 +113,17 @@ index 58cafacb11..1251bb0e31 100644
      }
    };
  } // namespace snmalloc
+diff --git a/src/snmalloc/ds_core/redblacktree.h b/src/snmalloc/ds_core/redblacktree.h
+--- a/src/snmalloc/ds_core/redblacktree.h
++++ b/src/snmalloc/ds_core/redblacktree.h
+@@ -87,7 +87,9 @@
+   template<
+     SNMALLOC_CONCEPT(RBRep) Rep,
+-    bool run_checks = Debug,
++    // The check walks the whole tree, recursively, at every insert and
++    // remove: with assertions on, giving back n chunks would cost n * n.
++    bool run_checks = false,
+     bool TRACE = false>
+   class RBTree
+   {
+     using H = typename Rep::Handle;

@@ -388,53 +388,17 @@ opRole : Op -> OpRole
 opRole o = (opSpec o).role
 
 public export
-opMinPhase : Op -> Phase
-opMinPhase o = (opSpec o).window.minPh
-
-public export
-opMaxPhase : Op -> Phase
-opMaxPhase o = (opSpec o).window.maxPh
-
-public export
-opAllocates : Op -> Bool
-opAllocates o = memAllocates (opSpec o).mem
-
-public export
-opReadsMutable : Op -> Bool
-opReadsMutable o = memReadsMutable (opSpec o).mem
-
-public export
 opWritesMemory : Op -> Bool
 opWritesMemory o = memWritesMemory (opSpec o).mem
-
-public export
-opMutatesRc : Op -> Bool
-opMutatesRc o = memMutatesRc (opSpec o).mem
 
 public export
 opInvalidatesHeapReads : Op -> Bool
 opInvalidatesHeapReads o = memInvalidatesHeapReads (opSpec o).mem
 
-public export
-opMayHaveEffect : Op -> Bool
-opMayHaveEffect o = memMayHaveEffect (opSpec o).mem
-
 ||| Exact op-level hash-cons eligibility: identical to `opRole o == RolePure`.
 public export
 opCanHashCons : Op -> Bool
 opCanHashCons o = opRole o == RolePure
-
-public export
-opFixedArity : Op -> Maybe Nat
-opFixedArity o = (opSpec o).fixedArity
-
-public export
-opOwnership : Op -> InstrOwnership
-opOwnership o = (opSpec o).defaultProps.ownership
-
-public export
-opPureFoldable : Op -> Bool
-opPureFoldable o = opCanHashCons o
 
 ||| Witness that opcode `o` is legal in compilation phase `ph`.
 public export

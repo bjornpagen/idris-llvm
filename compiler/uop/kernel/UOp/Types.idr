@@ -464,10 +464,6 @@ isReuseTokTy : Ty -> Bool
 isReuseTokTy TReuseTok = True
 isReuseTokTy _         = False
 
-public export
-isShareableManagedTy : Ty -> Bool
-isShareableManagedTy t = isManagedTy t && not (isStrictlyLinearTy t)
-
 -- Niche decoding
 
 -- A constructor with no payload uses its tag as the word. When the
@@ -475,11 +471,6 @@ isShareableManagedTy t = isManagedTy t && not (isStrictlyLinearTy t)
 public export
 atomLimit : (payload, atoms : Nat) -> Nat
 atomLimit payload atoms = if payload == atoms then atoms else S atoms
-
-public export
-decodeNicheWord : (payload, atoms, word : Nat) -> Nat
-decodeNicheWord payload atoms word =
-  if word < atomLimit payload atoms then word else payload
 
 -- Only language storage has a type here. Rust releases are explicit
 -- calls, so the last reference to a cell cannot invoke user code.
@@ -501,10 +492,6 @@ record TypeEnv where
   sums     : List SumMeta
 
 public export
-emptyTypeEnv : TypeEnv
-emptyTypeEnv = MkTypeEnv []
-
-public export
 lookupSum : Nat -> List SumMeta -> Maybe SumMeta
 lookupSum _ [] = Nothing
 lookupSum k (s :: ss) = if s.sumId == k then Just s else lookupSum k ss
@@ -519,11 +506,6 @@ listNth (S k) (_ :: xs) = listNth k xs
 public export
 lookupCtorFields : TypeEnv -> (sid : Nat) -> (cid : Nat) -> Maybe (List Ty)
 lookupCtorFields env sid cid = lookupSum sid env.sums >>= \sm => listNth cid sm.ctors
-
-||| Lookup the type of field `fidx` of constructor `cid` of sum `sid`.
-public export
-lookupFieldTy : TypeEnv -> (sid : Nat) -> (cid : Nat) -> (fidx : Nat) -> Maybe Ty
-lookupFieldTy env sid cid fidx = lookupCtorFields env sid cid >>= listNth fidx
 
 -- A rewrite may inspect an array's elements. Sharing a call result
 -- would also share the container and therefore needs a stronger law.
@@ -599,13 +581,6 @@ visitSum k e (_ :: rest) sid seen =
 public export
 isSendTy : TypeEnv -> Ty -> Bool
 isSendTy e t = isJust (inspectTy LocalOnly (visitSum LocalOnly e e.sums) t [])
-
-||| Fuel-safe immutable result closure over `TypeEnv`: traverses `TProd` and
-||| `TMemo` structurally and consumes sum-table budget strictly once per newly
-||| visited `TSum`, so unrelated sums in `TypeEnv` never affect the answer.
-public export
-isImmutableResultTy : TypeEnv -> Ty -> Bool
-isImmutableResultTy e t = isJust (inspectTy ImmutableResult (visitSum ImmutableResult e e.sums) t [])
 
 ||| Dependencies on other sums for static cell promotion. A direct
 ||| promise or a linear array forbids promotion before any graph walk.

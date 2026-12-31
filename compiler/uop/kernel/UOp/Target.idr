@@ -373,11 +373,6 @@ record TmemLimits where
   minCols    : Nat
 
 public export
-maxStaticSharedOf : SharedLimits -> Nat
-maxStaticSharedOf (PtxSharedLim _ _ st _ _) = st
-maxStaticSharedOf (MetalTgLim tg _)         = tg
-
-public export
 maxBlockSharedOf : SharedLimits -> Nat
 maxBlockSharedOf (PtxSharedLim _ opt _ _ _) = opt
 maxBlockSharedOf (MetalTgLim tg _)          = tg

@@ -70,28 +70,12 @@ Eq MemEffect where
   _             == _             = False
 
 public export
-memEffectCode : MemEffect -> Bits8
-memEffectCode MemNone       = 0
-memEffectCode MemRead       = 1
-memEffectCode MemArgMemRead = 2
-memEffectCode MemWrite      = 3
-
-public export
 memEffectFromCode : Bits8 -> Maybe MemEffect
 memEffectFromCode 0 = Just MemNone
 memEffectFromCode 1 = Just MemRead
 memEffectFromCode 2 = Just MemArgMemRead
 memEffectFromCode 3 = Just MemWrite
 memEffectFromCode _ = Nothing
-
-public export
-effectsCode : Effects -> Bits8
-effectsCode e =
-     (if e.io      then 1  else 0)
-  .|. (if e.crash   then 2  else 0)
-  .|. (if e.diverge then 4  else 0)
-  .|. (if e.exit    then 8  else 0)
-  .|. (if e.wait    then 16 else 0)
 
 public export
 effectsFromCode : Bits8 -> Maybe Effects
@@ -254,21 +238,6 @@ abiScalar RustStr       = (TStr, RustPlain)
 abiScalar RustBuffer    = (TBuffer, RustBufferCell)
 abiScalar RustBig       = (TBig, RustPlain)
 abiScalar RustPtrHandle = (ti64, RustPlain)
-
-public export
-rustParamModes : RustLeaf -> List (Ty, OwnershipMode)
-rustParamModes leaf = case leaf.signature of
-  RustDigest          => []
-  RustDirect args _   => concatMap flatten args
-  RustDirectPure as _ => concatMap flatten as
-  RustStart args      => concatMap flatten args
-  RustCollect _       => [(tu64, Borrow), (TBuffer, Borrow), (ti64, Borrow)]
-  RustClose           => [(tu64, Borrow)]
-  where
-    flatten : (RustInput, OwnershipMode) -> List (Ty, OwnershipMode)
-    flatten (RustSlice, m)     = [(TBuffer, m), (ti64, Borrow)]
-    flatten (RustReceipt, m)   = [(TBuffer, m), (ti64, Borrow)]
-    flatten (RustValue s, m)   = [(fst (abiScalar s), m)]
 
 public export
 rustParams : RustLeaf -> List (Ty, RustExtension)

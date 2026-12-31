@@ -61,30 +61,12 @@ pureEff : Effects
 pureEff = MkEffects False False False False False
 
 public export
-effIO : Effects
-effIO = MkEffects True False False False False
-
-public export
 effCrash : Effects
 effCrash = MkEffects False True False False False
 
 public export
 effExit : Effects
 effExit = MkEffects False False False True False
-
-public export
-effWait : Effects
-effWait = MkEffects False False False False True
-
-||| Least upper bound (bitwise OR) in the five-bit effect lattice.
-public export
-joinEff : Effects -> Effects -> Effects
-joinEff a b = MkEffects
-  (a.io      || b.io)
-  (a.crash   || b.crash)
-  (a.diverge || b.diverge)
-  (a.exit    || b.exit)
-  (a.wait    || b.wait)
 
 ||| Boolean implication, kept top-level so the `OpSpec` obligations reduce.
 public export

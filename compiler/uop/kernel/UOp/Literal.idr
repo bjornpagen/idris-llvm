@@ -71,12 +71,6 @@ constTy (CStr _)        = TStr
 constTy (CAtom sid _)   = TSum sid
 constTy (CFin b _)      = TFin b
 
-public export
-constValid : TypeEnv -> ConstVal -> Bool
-constValid tenv (CAtom sid cid) = lookupCtorFields tenv sid cid == Just []
-constValid _    (CFin b v)      = isValidFinBound b && v < b
-constValid _    _               = True
-
 -- Recipe interning and call reuse must agree even on noncanonical
 -- integers and IEEE payloads. A new literal needs an explicit comparison.
 compareConst : ConstVal -> ConstVal -> Ordering

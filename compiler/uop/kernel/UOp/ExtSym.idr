@@ -69,10 +69,6 @@ public export
 extCanHashCons : ExtSym -> Bool
 extCanHashCons s = canEliminate s.effects && s.mem == MemNone && not s.allocates
 
-public export
-extSymInvalidatesHeapReads : ExtSym -> Bool
-extSymInvalidatesHeapReads s = s.mem == MemWrite
-
 public export br : Ty -> (Ty, OwnershipMode); br t = (t, Borrow)
 public export ow : Ty -> (Ty, OwnershipMode); ow t = (t, Owned)
 
@@ -96,13 +92,6 @@ builtinExtSym SymStrPutB        = MkExtSym 115 "idris_rt_str_put_b_bld"    (Fixe
 public export
 symCode : BuiltinSym -> Bits8
 symCode s = (builtinExtSym s).code
-
-public export
-allBuiltinSyms : List BuiltinSym
-allBuiltinSyms =
-  [ SymExit, SymStrLength, SymStrBytesLength, SymStrScalarBytes, SymStrFreeze
-  , SymBigCmp, SymStrScalarAt, SymStrConcat
-  , SymStrPutS, SymStrPutC, SymStrPutI, SymStrPutU, SymStrPutD, SymStrPutB ]
 
 public export
 symFromCode : Bits8 -> Maybe BuiltinSym

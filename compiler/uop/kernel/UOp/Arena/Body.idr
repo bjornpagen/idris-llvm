@@ -71,10 +71,6 @@ bodyIsSubtree (MkCheckedBody _ _ subs _ _) anc child = case (atId anc subs, atId
   _                => False
 
 export
-bodyScopeVisible : CheckedBody ph ds -> (siteR, ownerR : RegionId) -> Maybe Point
-bodyScopeVisible (MkCheckedBody _ placement _ _ _) = scheduleVisible placement
-
-export
 bodyHasPosition : CheckedBody ph ds -> UOpId -> Bool
 bodyHasPosition (MkCheckedBody _ placement _ _ _) = schedulePosition placement
 

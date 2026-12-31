@@ -468,12 +468,6 @@ finite b = case finiteF64ToBits w b of
   Nothing => Stuck NotFinite
 
 public export
-rawResultBits : Result (TInt w s) -> Either ScalarFault Integer
-rawResultBits (Exact (VBits _ _ x))    = Right (rawBits x)
-rawResultBits (Modelled (VBits _ _ x)) = Right (rawBits x)
-rawResultBits (Stuck f)                = Left f
-
-public export
 scalarCast : {a, b : Ty} -> CastTyping op a b -> Value a -> Result b
 scalarCast (CTBitcast ok) v = bitcast ok v
 scalarCast CTUIntFin (VBits _ _ x) {b = TFin bound} =
@@ -491,14 +485,6 @@ scalarCast CTUIToFP (VBits _ _ x) = double (doubleToF64Bits (cast (rawBits x)))
 scalarCast CTFPToSI v {b = TInt _ _} = onDouble finite v
 scalarCast CTFPToUI v {b = TInt _ _} = onDouble finite v
 scalarCast _ _ = Stuck Unmodelled
-
-||| Checked narrowing of an unsigned machine word into `TFin bound` backed by
-||| a certified `FinBoundSource bound`; still fails closed with `OutOfFinRange`
-||| if runtime bits violate `bound`.
-public export
-narrowFinChecked : {bound : Bits64} -> FinBoundSource bound ->
-                   Value (TInt (finBoundWidth bound) Unsigned) -> Result (TFin bound)
-narrowFinChecked {bound} src = scalarCast (CTUIntFin {b = bound} {valid = finBoundSourceValid src})
 
 ||| One step of a reduction.
 public export

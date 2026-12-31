@@ -29,10 +29,6 @@ public export
 extBuiltinProps : ExtSym -> InstrProps
 extBuiltinProps s = rawExtProps s.effects s.mem s.allocates
 
-public export
-rustLeafProps : RustLeaf -> InstrProps
-rustLeafProps leaf = rawExtProps leaf.effects leaf.mem leaf.allocates
-
 ||| Single payload-dispatch view eliminating the parallel 38-row `instrProps`
 ||| and `instrPropsLaws` tables.
 public export
@@ -91,10 +87,6 @@ payloadCastOp (PCast op) = Just op
 payloadCastOp _          = Nothing
 
 public export
-castInstrOp : Instruction -> Maybe CastOp
-castInstrOp ins = payloadCastOp (instrPayload ins)
-
-public export
 payloadIsFinNarrow : InstrPayload -> Ty -> Bool
 payloadIsFinNarrow (PCast op) t = castNeedsFinGuard op t
 payloadIsFinNarrow _          _ = False
@@ -102,11 +94,6 @@ payloadIsFinNarrow _          _ = False
 public export
 instrIsFinNarrow : Instruction -> Ty -> Bool
 instrIsFinNarrow ins t = payloadIsFinNarrow (instrPayload ins) t
-
-||| True iff `nd` is a checked `CTUIntFin` narrowing cast into `TFin`.
-public export
-nodeIsFinNarrow : UOpNode -> Bool
-nodeIsFinNarrow nd = instrIsFinNarrow nd.instr nd.ty
 
 public export
 nodePropsAt : Instruction -> Ty -> InstrProps
