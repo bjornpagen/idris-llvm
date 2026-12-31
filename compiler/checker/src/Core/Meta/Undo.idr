@@ -34,8 +34,6 @@ public export
 record UndoTrail (slot : Type) where
   constructor MkUndoTrail
   replaced : IORef (Nat, List (Held slot))
-  ||| Counts the writes to either table; `MetaStore.epoch` is this reference.
-  epoch : IORef Int
 
 ||| Where a branch began: how much was on the trail, and the written goals.
 public export
@@ -54,7 +52,7 @@ record TrailDelta (slot : Type) where
 
 export
 newUndoTrail : HasIO io => io (UndoTrail slot)
-newUndoTrail = pure (MkUndoTrail !(newIORef (0, [])) !(newIORef 0))
+newUndoTrail = pure (MkUndoTrail !(newIORef (0, [])))
 
 ||| Leaving the outermost branch: nothing written in it can be taken back.
 export %inline
@@ -79,7 +77,6 @@ writeSlotWithUndo depth trail slots idx next = do
   Just prior <- Array.World.read slots idx
     | Nothing => pure NoSlot
   pushUndo depth trail (HeldDef idx prior)
-  modifyIORef trail.epoch (+ 1)
   Array.World.write slots idx next
 
 export %inline
@@ -105,8 +102,7 @@ since trail mark = do
   (n, helds) <- readIORef trail.replaced
   pure (splitAt (n `minus` mark.replacedBefore) helds)
 
-||| Takes back every write since the mark, the last first. Each begins a new
-||| epoch, so no value made of what was taken back is read again.
+||| Takes back every write since the mark, the last first.
 export
 rollbackTo : HasIO io => UndoTrail slot -> WorldArray slot -> MetaStore -> UndoMark -> io Bool
 rollbackTo trail slots metas mark = do

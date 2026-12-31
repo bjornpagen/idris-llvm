@@ -546,7 +546,7 @@ mutual
   partsShareLets : NF vs -> NF vs
   partsShareLets (NBind fc x b sc) = NBind fc x (binderShareLets b) (scopeShareLets sc)
   partsShareLets (NApp fc f args) = NApp fc (headShareLets f) (stackShareLets args)
-  partsShareLets (VGlue fc hd args cell) = VGlue fc (unfoldHeadShareLets hd) (stackShareLets args) cell
+  partsShareLets (VGlue fc hd args ev env) = VGlue fc (unfoldHeadShareLets hd) (stackShareLets args) ev env
   partsShareLets (NDCon fc n t ar args) = NDCon fc n t ar (stackShareLets args)
   partsShareLets (NTCon fc n ar args) = NTCon fc n ar (stackShareLets args)
   partsShareLets (NAs fc s a p) = NAs fc s (partsShareLets a) (partsShareLets p)
@@ -775,9 +775,9 @@ stuckTop fc n b spine = NApp fc (NRef (StuckOn b) n) spine
 ||| reader whose scope shows its definition or its solution.
 public export
 demoteGlueHead : NF free -> NF free
-demoteGlueHead (VGlue fc (UHTopVar n) sp _) =
+demoteGlueHead (VGlue fc (UHTopVar n) sp _ _) =
   stuckTop fc n (Waiting OfTheRun (OnRef (askedTop n sp))) sp
-demoteGlueHead (VGlue fc (UHSolved n mid margs) sp _) =
+demoteGlueHead (VGlue fc (UHSolved n mid margs) sp _ _) =
   NApp fc (NMeta n mid margs) sp
 demoteGlueHead v = v
 
@@ -839,8 +839,8 @@ public export
 blockerOf : Env Term free -> NF free -> Blocker
 blockerOf _ (NApp _ (NRef (StuckOn (Waiting a w)) _) _) = Waiting a w
 blockerOf _ (NApp _ (NMeta _ i _) _) = Waiting OfTheRun (OnUnknown i)
-blockerOf _ (VGlue _ (UHTopVar n) sp _) = Waiting OfTheRun (OnRef (askedTop n sp))
-blockerOf _ (VGlue _ (UHSolved _ i _) _ _) = Waiting OfTheRun (OnUnknown i)
+blockerOf _ (VGlue _ (UHTopVar n) sp _ _) = Waiting OfTheRun (OnRef (askedTop n sp))
+blockerOf _ (VGlue _ (UHSolved _ i _) _ _ _) = Waiting OfTheRun (OnUnknown i)
 blockerOf env (NApp _ (NLocal mrig lvl _) _) = localBlocker mrig lvl env
 blockerOf env (NForce _ _ v _) = blockerOf env v
 blockerOf _ (NAs {}) = Waiting OfTheRun OnAsPattern

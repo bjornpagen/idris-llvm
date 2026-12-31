@@ -13,7 +13,6 @@ import Core.Primitives
 import Core.TT.Stored
 import Core.Value
 
-import Data.IORef
 import Data.Vect
 import Libraries.Data.List.SizeOf
 
@@ -23,10 +22,6 @@ import Libraries.Data.List.SizeOf
 public export
 toClosure : Evaluation -> Env Term outer -> Term outer -> Closure outer
 toClosure ev env tm = MkClosure Whole ev LocalEnv.empty env tm
-
-%inline
-newGlueCache : Evaluation -> Env Term free -> NbE (IORef (GlueCache free))
-newGlueCache ev env = liftIO (newIORef (Unforced ev env))
 
 ------------------------------------------------------------------------------
 -- What the evaluator runs at an evaluation or an environment not its own
@@ -192,17 +187,17 @@ parameters {0 free : Scope}
       Computes {arity} _ => case takeLocated arity stk of
         ShortOf more => pure (stuckTop loc fn (UnderApplied more) stk)
         SplitAt _ (_ :: _) => pure (stuckTop loc fn Rigid stk)
-        SplitAt _ [] => VGlue loc (UHTopVar fn) stk <$> newGlueCache topopts env
+        SplitAt _ [] => pure (VGlue loc (UHTopVar fn) stk topopts env)
       Walks _ args _ => case argsFromStack args stk of
         ShortBy more => pure (stuckTop loc fn (UnderApplied more) stk)
-        AllGiven _ _ => VGlue loc (UHTopVar fn) stk <$> newGlueCache topopts env
+        AllGiven _ _ => pure (VGlue loc (UHTopVar fn) stk topopts env)
 
     evalMetaRef : FC -> Name -> Int -> List (Closure free) -> Stack free -> NbE (NF free)
     evalMetaRef loc nm idx margs stk = do
       entry <- readMetaNbE defs.metas idx
-      if maybe False (metaUnfolds defs topopts scope) entry
-         then VGlue loc (UHSolved nm idx margs) stk <$> newGlueCache topopts env
-         else pure (NApp loc (NMeta nm idx margs) stk)
+      pure (if maybe False (metaUnfolds defs topopts scope) entry
+               then VGlue loc (UHSolved nm idx margs) stk topopts env
+               else NApp loc (NMeta nm idx margs) stk)
 
     -- A variable of the environment applied: its `let`'s value, where the
     -- evaluation puts it in.
@@ -225,11 +220,9 @@ parameters {0 free : Scope}
     -- Glue applied is the longer call, where this run evaluates as the glue
     -- does. A run at another evaluation applies what the glue runs to, so
     -- that how it applies it (`keepsApplied`, `letHandling`) is its own.
-    applyStack vg@(VGlue loc hd sp cell) stk = do
-      (ev, env') <- origOfCache <$> liftIO (readIORef cell)
-      if evalKey ev False /= evalKey topopts False then applyStack !(forceWHNF defs scope vg) stk
-         else if null stk then pure vg
-         else VGlue loc hd (onto sp stk) <$> newGlueCache ev env'
+    applyStack vg@(VGlue loc hd sp ev env') stk =
+      if evalKey ev /= evalKey topopts then applyStack !(forceWHNF defs scope vg) stk
+         else pure (VGlue loc hd (onto sp stk) ev env')
     applyStack (NApp loc hd args) stk = case hd of
       NRef BoundName _ => pure (NApp loc hd (onto args stk))
       -- A defined name's run that stopped is run again only where what
@@ -436,27 +429,8 @@ applyScopeGlued scope defs (Applied ev env sc stk) arg =
 applyScopeGlued scope defs (Sharing val sc) arg =
   applyScopeGlued scope defs sc (MkSharedClosure arg val)
 
--- The cell's answer is one step of the call at its own evaluation, under the
--- scope asked, from the namespaces it was read in, in the epoch no unknown has
--- been solved or given up since. It
--- may have stopped on a definition not made yet, so it is read again as any
--- value held is (`blockerRead`), and never handed out as it was kept.
-forceStep defs scope (VGlue loc hd sp cell) = do
-  held <- liftIO (readIORef cell)
-  epoch <- getMetaEpochNbE defs.metas
-  let (ev, env) = origOfCache held
-      key = evalKey ev (case seenIn defs scope of { ReturnsReducing => True; ReturnsEvery => False })
-      run : NbE (Maybe (NF free))
-      run = do
-        Just v <- unfoldHead defs ev scope env loc hd sp | Nothing => pure Nothing
-        unlessFailed (writeIORef cell (Forced key epoch defs.currentNS defs.nestedNS ev env v))
-        pure (Just v)
-  case held of
-    Forced k e current nested _ _ v =>
-      if k == key && e == epoch && current == defs.currentNS && nested == defs.nestedNS
-         then Just <$> applyToStackGlued defs ev scope env v []
-         else run
-    Unforced _ _ => run
+-- One step of the call at its own evaluation, under the scope asked.
+forceStep defs scope (VGlue loc hd sp ev env) = unfoldHead defs ev scope env loc hd sp
 forceStep _ _ _ = pure Nothing
 
 ||| An unknown solved since the value was made, glued to its solution at the
@@ -529,7 +503,7 @@ export
 holeView : {0 free : Scope} -> Defs -> Env Term free -> Closure free -> NF free -> Core (HoleView free)
 holeView defs env cl v = case v of
   NApp _ (NMeta _ i margs) stk => view i margs stk
-  VGlue _ (UHSolved _ i margs) stk _ => view i margs stk
+  VGlue _ (UHSolved _ i margs) stk _ _ => view i margs stk
   _ => pure WithheldHole
   where
     view : Int -> List (Closure free) -> Stack free -> Core (HoleView free)

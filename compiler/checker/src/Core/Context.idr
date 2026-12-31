@@ -422,10 +422,6 @@ export %inline
 readMetaNbE : MetaStore -> MetaId -> NbE (Maybe MetaEntry)
 readMetaNbE store mid = liftPrim (readMetaPrim store mid)
 
-export %inline
-getMetaEpochNbE : MetaStore -> NbE Int
-getMetaEpochNbE store = liftPrim (getMetaEpochPrim store)
-
 ||| Check if the given name has been hidden by the `%hide` directive.
 export
 isHidden : Name -> Context -> Bool
@@ -689,7 +685,7 @@ HasNames (UnfoldHead free) where
 export
 HasNames (NF free) where
   onNames to defs (NApp fc hd xs) = pure $ NApp fc !(onNames to defs hd) xs
-  onNames to defs (VGlue fc hd xs cell) = pure $ VGlue fc !(onNames to defs hd) xs cell
+  onNames to defs (VGlue fc hd xs ev env) = pure $ VGlue fc !(onNames to defs hd) xs ev env
   onNames to defs (NDCon fc n tag arity xs) = pure $ NDCon fc !(onNames to defs n) tag arity xs
   onNames to defs (NTCon fc n arity xs) = pure $ NTCon fc !(onNames to defs n) arity xs
   onNames to defs (NAs fc side a b) = pure $ NAs fc side !(onNames to defs a) !(onNames to defs b)
@@ -1200,7 +1196,7 @@ data Ctxt : Type where
 initDefsWith : Ref Interned Idents -> Ref Files ModuleFiles -> TimeTracer -> Core Defs
 initDefsWith ids files work
     = do gam <- initCtxt ids work
-         ms  <- coreLift (newMetaStore gam.undo.epoch)
+         ms  <- coreLift newMetaStore
          opts <- defaults
          pure $ MkDefs
            { gamma = gam

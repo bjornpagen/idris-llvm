@@ -97,13 +97,10 @@ asBits : AsPatterns -> Int
 asBits RemovesAs = 0
 asBits KeepsAs = 1
 
-||| Packed 7-bit mode key (`0 .. 127`) guarding `VGlue` `GlueCache.Forced`
-||| entries so cached WHNFs never leak across distinct `Evaluation` or
-||| `LookupScope` (`reducingOnly = True` for `ReturnsReducing`) queries.
+||| One number (`0 .. 63`) for each evaluation: equal exactly for equal ones.
 public export %inline
-evalKey : Evaluation -> (reducingOnly : Bool) -> Int
-evalKey ev red
+evalKey : Evaluation -> Int
+evalKey ev
     = unfoldingBits ev.unfolding
     + (runningBits ev.running * 4)
     + (asBits ev.asPatterns * 32)
-    + (if red then 64 else 0)

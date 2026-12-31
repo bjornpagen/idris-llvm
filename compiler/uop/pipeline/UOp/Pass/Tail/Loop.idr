@@ -193,15 +193,6 @@ leavesFnST fg =
     regions <- loadRgnTblST fg.regions
     testBitST <$> computeFnRetRgnsST regions fg.regions (regionCapacity fg)
 
-export
-forEachCallST : FnGraph -> (FnId -> Bool -> ST s ()) -> ST s ()
-forEachCallST fg visit = do
-  leaves <- leavesFnST fg
-  forEachST fg.nodes (\n => case n.instr of
-    InstCall fn _ => visit fn False
-    InstTailCall fn _ => leaves n.home >>= visit fn
-    _ => pure ())
-
 public export
 computeInLoopRgnsST : STMap RegionId s RegionNode -> List RegionNode -> Bound Regions -> ST s (STSet RegionId s)
 computeInLoopRgnsST = regionsWhereST (\outer, r => r.kind == RgnLoop || fromMaybe False outer)
@@ -308,19 +299,55 @@ record STCallGraph (0 s : Type) where
 
 data LastEdge = NoEdge | TailFrom FnId | NonTailFrom FnId
 
+||| Until suspensions are closed, a force calls the body of every delay of its
+||| type. One caller above the functions stands for the bodies of each type.
+delayedBodies : UIRModule -> (List (Ty, FnId), Bound Functions)
+delayedBodies m = foldl (\acc, fg => foldl add acc fg.nodes) ([], m.nextFn) m.fns
+  where
+    add : (List (Ty, FnId), Bound Functions) -> UOpNode -> (List (Ty, FnId), Bound Functions)
+    add acc@(rows, end) n = case (n.instr, n.ty) of
+      (InstMemoDelay _ _, TMemo answer) => case lookup answer rows of
+        Nothing => let (body, next) = allot end in ((answer, body) :: rows, next)
+        Just _  => acc
+      _ => acc
+
+forEachTransferST : List (Ty, FnId) -> FnGraph -> (FnId -> FnId -> Bool -> ST s ()) -> ST s ()
+forEachTransferST delayed fg visit = do
+  leaves <- leavesFnST fg
+  let bodies = mapMaybe (\n => case (n.instr, n.ty) of
+        (InstMemoDelay _ r, TMemo answer) => map (r,) (lookup answer delayed)
+        _ => Nothing) fg.nodes
+  callers <- ifST (null bodies) (pure Nothing) (do
+    owners <- newSTTable (regionCapacity fg)
+    forEachST bodies (\(r, body) => insertST owners r body)
+    map Just (inheritST (\outer, r => map (<|> join outer) (lookupST owners r.rgnId))
+                        !(loadRgnTblST fg.regions) fg.regions (regionCapacity fg)))
+  let callerAt : RegionId -> ST s FnId
+      callerAt home = case callers of
+        Nothing => pure fg.fnId
+        Just owned => map (fromMaybe fg.fnId) (lookupNatMapOr owned home Nothing)
+  forEachST fg.nodes (\n => case n.instr of
+    InstCall fn _ => callerAt n.home >>= \u => visit u fn False
+    InstTailCall fn _ => do u <- callerAt n.home; leaves n.home >>= visit u fn
+    InstMemoForce _ => whenJustST (lookup n.ty delayed) (\body => callerAt n.home >>= \u => visit u body False)
+    _ => pure ())
+
+export
+forEachCallST : FnGraph -> (FnId -> Bool -> ST s ()) -> ST s ()
+forEachCallST fg visit = forEachTransferST [] fg (const visit)
+
 ||| O(F + E + N log F) interprocedural call graph and iterative Tarjan SCC.
 ||| Includes ALL functions (including exported roots) so non-tail recursive
 ||| roots are never missed by `FrameCycles`.
 public export
 computeCallGraphST : UIRModule -> ST s (STCallGraph s)
 computeCallGraphST mod = do
-  seen <- newSTIdTable mod.nextFn NoEdge
-  adjTbl <- newSTIdTable mod.nextFn (the (List FnId) [])
-  ntTbl <- newSTIdTable mod.nextFn (the (List FnId) [])
+  let (delayed, end) = delayedBodies mod
+  seen <- newSTIdTable end NoEdge
+  adjTbl <- newSTIdTable end (the (List FnId) [])
+  ntTbl <- newSTIdTable end (the (List FnId) [])
   marked <- newSTRef (the Nat 0)
-  forEachST mod.fns (\fg => do
-    let u = fg.fnId
-    forEachCallST fg (\v, tail => do
+  forEachST mod.fns (\fg => forEachTransferST delayed fg (\u, v, tail => do
       whenST tail (modifySTRef marked S)
       whenJustST !(readIdTable seen v) (\prev => do
         let hasEdge = case prev of TailFrom c => c == u; NonTailFrom c => c == u; NoEdge => False
@@ -329,7 +356,7 @@ computeCallGraphST mod = do
         ifST (not tail)
           (unlessST hasNT $ modifyIdTable ntTbl u (v ::) >> writeIdTable seen v (NonTailFrom u))
           (unlessST hasEdge (writeIdTable seen v (TailFrom u))))))
-  MkSTCallGraph mod.nextFn <$> readSTRef marked <*> pure ntTbl <*> idComponentsST adjTbl
+  MkSTCallGraph end <$> readSTRef marked <*> pure ntTbl <*> idComponentsST adjTbl
 
 sccHasIntraNonTailST : STCallGraph s -> STSet FnId s -> List FnId -> ST s Bool
 sccHasIntraNonTailST _ _ [] = pure False
@@ -354,7 +381,7 @@ suspendingGroups : UIRModule -> List (List FnId)
 suspendingGroups m = runST (\s => do
   cg <- computeCallGraphST {s} m
   groups <- newSTVec 4
-  forSuspendingST cg (ignore . pushSTVec groups)
+  forSuspendingST cg (ignore . pushSTVec groups . filter (within m.nextFn))
   toListSTVec groups)
 
 public export

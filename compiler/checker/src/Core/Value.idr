@@ -8,7 +8,6 @@ import public Core.Evaluation
 import Core.Name.Naturals
 import Core.TT
 
-import Data.IORef
 import Data.Maybe
 import Libraries.Data.IntMap
 import Libraries.Data.List.SizeOf
@@ -199,19 +198,6 @@ mutual
     UHTopVar : Name -> UnfoldHead vars
     UHSolved : Name -> (mid : Int) -> (margs : List (Closure vars)) -> UnfoldHead vars
 
-  ||| Strictly DAG-acyclic memoization cell for `VGlue`:
-  ||| - `Unforced`: 2-field first-order data (0 heap lambda-closure alloc;
-  |||   never points back to its own `IORef`, so 0 mutable cycles).
-  ||| - `Forced`: cached single-step unfolded `NF`, stamped with all its step
-  |||   depended on beside the cell itself: `(key : Int)` (`evalKey`), `(epoch
-  |||   : Int)` (`MetaStore.epoch`) and the namespaces it was read from
-  |||   (`current`, `nested`), which decide what private and export names unfold.
-  public export
-  data GlueCache : Scoped where
-    Unforced : Evaluation -> Env Term vars -> GlueCache vars
-    Forced   : (key : Int) -> (epoch : Int) -> (current : Namespace) -> (nested : List Namespace) ->
-               Evaluation -> Env Term vars -> NF vars -> GlueCache vars
-
   -- Values themselves. 'Closure' is an unevaluated thunk, which means
   -- we can wait until necessary to reduce constructor arguments
   public export
@@ -221,8 +207,11 @@ mutual
     -- had it as an argument. It's necessary so as to not lose file context
     -- information when creating the normal form.
     NApp     : FC -> NHead vars -> List (FC, Closure vars) -> NF vars
+    -- A call that can run, with the evaluation and environment it is run in.
+    -- Its answer is not kept: a cell for it would be a value that can hold
+    -- itself, and an answer is one step, whose parts are closures.
     VGlue    : FC -> UnfoldHead vars -> List (FC, Closure vars) ->
-               IORef (GlueCache vars) -> NF vars
+               Evaluation -> Env Term vars -> NF vars
     -- Its arguments are in the order they are applied.
     NDCon    : FC -> Name -> (tag : Int) -> (arity : Nat) -> List (FC, Closure vars) -> NF vars
     NTCon    : FC -> Name -> (arity : Nat) -> List (FC, Closure vars) -> NF vars
@@ -255,11 +244,6 @@ freshLvlNF binder fc lvl = NApp fc (NLocal (Just False) lvl (BoundLvl binder)) [
 public export %inline
 freshLvlClosure : {0 free : Scope} -> (0 binder : Name) -> FC -> Env Term free -> Lvl -> Closure free
 freshLvlClosure binder fc env lvl = MkNFClosure defaultOpts env (freshLvlNF binder fc lvl)
-
-public export
-origOfCache : GlueCache vars -> (Evaluation, Env Term vars)
-origOfCache (Unforced ev env) = (ev, env)
-origOfCache (Forced _ _ _ _ ev env _) = (ev, env)
 
 namespace LocalEnv
   public export
@@ -314,7 +298,7 @@ export
 getLoc : NF vars -> FC
 getLoc (NBind fc _ _ _) = fc
 getLoc (NApp fc _ _) = fc
-getLoc (VGlue fc _ _ _) = fc
+getLoc (VGlue fc _ _ _ _) = fc
 getLoc (NDCon fc _ _ _ _) = fc
 getLoc (NTCon fc _ _ _) = fc
 getLoc (NAs fc _ _ _) = fc
@@ -413,7 +397,7 @@ mutual
   nfMetasSeen : Maybe (Name -> Maybe Int) -> (IntMap (), NfSeeds) -> NF vs -> (IntMap (), NfSeeds)
   nfMetasSeen mres st (NBind _ _ b sc) = scopeMetas mres (binderClosMetas mres st b) sc
   nfMetasSeen mres st (NApp _ hd args) = stackMetas mres (headMetas mres st hd) args
-  nfMetasSeen mres st (VGlue _ hd args _) = stackMetas mres (unfoldHeadMetas mres st hd) args
+  nfMetasSeen mres st (VGlue _ hd args _ _) = stackMetas mres (unfoldHeadMetas mres st hd) args
   nfMetasSeen mres st (NDCon _ _ _ _ args) = stackMetas mres st args
   nfMetasSeen mres st (NTCon _ _ _ args) = stackMetas mres st args
   nfMetasSeen mres st (NAs _ _ a p) = nfMetasSeen mres (nfMetasSeen mres st a) p

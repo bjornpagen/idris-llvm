@@ -114,10 +114,6 @@ isOpenWrittenGoal e = isUnsolvedMeta e && case e.kind of
 ||| - `entries`: flat `WorldArray MetaEntry` (`0 .. nextMeta - 1`).
 ||| - `nextMeta`: monotonic allocator counter (never decremented on rollback so
 |||   speculative IDs never alias).
-||| - `epoch`: how many times a definition or a metavariable was written, by a
-|||   solve, a revision, a rollback or a replay. It never goes back, so a value
-|||   made at one epoch is right exactly while the epoch is that one. The undo
-|||   trail counts on the same reference.
 ||| - `goals`: sparse `NameMap MetaId` populated **only** for `MetaGoal` (`?foo`),
 |||   eliminating thousands of throwaway `MN` insertions from `Context.resolvedAs`
 |||   and `Context.possibles`.
@@ -127,7 +123,6 @@ record MetaStore where
   firstMeta : MetaId
   entries   : WorldArray MetaEntry
   nextMeta  : IORef MetaId
-  epoch     : IORef Int
   goals     : IORef (NameMap MetaId)
 
 ||| Records the entry a write replaces: on the undo trail inside a branch,
@@ -136,11 +131,10 @@ public export
 UndoLogger : (io : Type -> Type) -> Type
 UndoLogger io = MetaId -> MetaEntry -> io ()
 
-||| An empty store counting its writes on `epoch`.
+||| An empty store.
 export
-newMetaStore : HasIO io => (epoch : IORef Int) -> io MetaStore
-newMetaStore epoch =
-  pure (MkMetaStore 0 !(Array.World.new 4096) !(newIORef 0) epoch !(newIORef NameMap.empty))
+newMetaStore : HasIO io => io MetaStore
+newMetaStore = pure (MkMetaStore 0 !(Array.World.new 4096) !(newIORef 0) !(newIORef NameMap.empty))
 
 ||| Advance `firstMeta` at a module boundary so imported metas cannot be assigned.
 export
@@ -151,11 +145,6 @@ withFirstMeta base store = { firstMeta := base } store
 export %inline
 getNextMeta : HasIO io => MetaStore -> io MetaId
 getNextMeta store = readIORef store.nextMeta
-
-||| The current epoch, which stamps a forced `VGlue`.
-export %inline
-getMetaEpochPrim : MetaStore -> PrimIO Int
-getMetaEpochPrim store = toPrim (readIORef store.epoch)
 
 ||| Look up a user-written `?goal` by name (`TTImp.Elab.Hole.checkHole` guard).
 export
@@ -205,7 +194,7 @@ isAssignableMeta store mid e = isLocalMeta store mid && case e.kind of
   _            => False
 
 ||| Every write to an allocated metavariable: tells `logPrior` the entry it
-||| replaces and begins a new epoch. False where `mid` was never allocated.
+||| replaces. False where `mid` was never allocated.
 export
 modifyMetaSlot : HasIO io => UndoLogger io ->
                  MetaStore -> MetaId -> (MetaEntry -> MetaEntry) -> io Bool
@@ -213,7 +202,6 @@ modifyMetaSlot logPrior store mid f = do
   Just prior <- Array.World.read store.entries mid
     | Nothing => pure False
   logPrior mid prior
-  modifyIORef store.epoch (+ 1)
   Wrote <- Array.World.write store.entries mid (f prior)
     | NoSlot => pure False
   pure True

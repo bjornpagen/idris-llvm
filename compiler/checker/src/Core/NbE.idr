@@ -41,14 +41,6 @@ orFail answer act = MkNbE (\failed => toPrim (coreRun act
               pure answer)
   pure))
 
-||| Keeps a value past the run, unless a read of the run failed: the value
-||| may then be made of the answer given in the read's place.
-export
-unlessFailed : IO () -> NbE ()
-unlessFailed keep = MkNbE (\failed => toPrim (do
-  Nothing <- readIORef failed | Just _ => pure ()
-  keep))
-
 export %inline
 liftNbE : NbE a -> Core a
 liftNbE act = coreResult (toPrim (do

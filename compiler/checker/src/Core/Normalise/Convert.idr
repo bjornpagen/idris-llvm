@@ -349,7 +349,7 @@ parameters {0 vars : Scope} (defs : Defs) (env : Env Term vars)
         -- Not where the scope is as narrow as `asWritten`'s: what it unfolds
         -- there, a nest of calls would compare again at each.
         oneCall : NF vars -> NF vars -> NbE Bool
-        oneCall (VGlue _ h xs _) (VGlue _ h' ys _) = case (ask.scope, h, h') of
+        oneCall (VGlue _ h xs _ _) (VGlue _ h' ys _ _) = case (ask.scope, h, h') of
           (ReturnsEvery, UHTopVar n, UHTopVar n') =>
             if n == n' then asWritten (map snd xs) (map snd ys) else pure False
           (ReturnsEvery, UHSolved _ i margs, UHSolved _ i' margs') =>

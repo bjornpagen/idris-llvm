@@ -759,14 +759,14 @@ parameters {auto c : Ref Ctxt Defs} {auto u : Ref UST UState}
                Defs -> Env Term inVars -> PartialRenaming -> NF inVars -> Renamed (Term outVars)
     renameNF defs env pren nf0 =
       inCore (liftNbE (forceNone defs defaultOpts ReturnsEvery env nf0)) >>= \case
-        v@(VGlue fc hd stk _) => do
+        v@(VGlue fc hd stk _ _) => do
           Nothing <- inCore (liftNbE (forceStep defs ReturnsReducing v))
             | Just stepped => renameNF defs env pren stepped
           renameFolded defs env (into InCompact pren) fc hd stk `orElse` \err =>
             case pren.place of
               InCompact => refuse err
               _ => inCore (liftNbE (forceAll defs ReturnsEvery v)) >>= \case
-                VGlue fc hd stk _ => renameFolded defs env (into InFunction pren) fc hd stk
+                VGlue fc hd stk _ _ => renameFolded defs env (into InFunction pren) fc hd stk
                 forced => renameNF defs env pren forced
         NErased fc Placeholder => pure (Erased fc Placeholder)
         NErased fc Impossible => pure (Erased fc Impossible)
