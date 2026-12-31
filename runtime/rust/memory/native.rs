@@ -52,67 +52,68 @@ unsafe fn reallocate(block: *mut u8, size: usize) -> *mut u8 {
 #[cfg(not(idris_rt_checked))]
 pub(super) mod cache {
     use super::{Local, current, heap, release_on};
+    use crate::platform::local;
     use crate::memory::counting::idris_rt_last_maybe_cell;
     use core::ptr;
 
     const BINS: usize = 16;
 
     #[derive(Clone, Copy)]
-    pub(in crate::memory) struct Bin { head: *mut u8, count: u32 }
+    pub(in crate::memory) struct Bin { head: *mut u8, room: usize }
 
     impl Bin {
         #[inline(always)]
         unsafe fn push(&mut self, cell: *mut u8) {
+            let next = Self { head: cell, room: self.room - 1 };
             unsafe { cell.cast::<*mut u8>().write(self.head); }
-            self.head = cell;
-            self.count += 1;
+            *self = next;
         }
         #[inline(always)]
         unsafe fn pop(&mut self) -> *mut u8 {
             let head = self.head;
-            self.head = unsafe { head.cast::<*mut u8>().read() };
-            self.count -= 1;
+            *self = Self { head: unsafe { head.cast::<*mut u8>().read() }, room: self.room + 1 };
             head
         }
     }
 
     pub(in crate::memory) type Bins = [Bin; BINS];
-    pub(in crate::memory) const EMPTY: Bins = [Bin { head: ptr::null_mut(), count: 0 }; BINS];
+    pub(in crate::memory) const CLOSED: Bins = [Bin { head: ptr::null_mut(), room: 0 }; BINS];
+    pub(in crate::memory) const EMPTY: Bins = {
+        let mut bins = CLOSED;
+        let mut i = 0;
+        while i < BINS { bins[i].room = if i < BINS / 2 { 16_384 } else { 8_192 }; i += 1; }
+        bins
+    };
 
     #[inline(always)]
-    unsafe fn bin(local: *mut Local, size: usize) -> Option<(*mut Bin, u32)> {
-        let index = size.wrapping_sub(1) / size_of::<usize>();
-        (index < BINS).then(|| (
-            unsafe { (&raw mut (*local).bins).cast::<Bin>().add(index) },
-            if index <= 7 { 16_384 } else { 8_192 },
-        ))
+    unsafe fn bin(local: *mut Local, size: usize) -> Option<(*mut Bin, usize)> {
+        let i = size.wrapping_sub(1) / size_of::<usize>();
+        (i < BINS).then(|| (unsafe { (&raw mut (*local).bins).cast::<Bin>().add(i) }, EMPTY[i].room))
     }
 
     #[inline(always)]
     pub(super) unsafe fn pop(local: *mut Local, size: usize) -> *mut u8 {
-        unsafe {
-            match bin(local, size) {
-                Some((b, _)) if !(*b).head.is_null() => (*b).pop(),
-                _ => ptr::null_mut(),
-            }
+        match unsafe { bin(local, size) } {
+            Some((b, _)) if unsafe { !(*b).head.is_null() } => unsafe { (*b).pop() },
+            _ => ptr::null_mut(),
         }
     }
 
     #[cold]
     #[inline(never)]
-    unsafe fn drain(local: *mut Local, bin: *mut Bin, keep: u32) {
-        unsafe { while (*bin).count > keep { release_on(local, (*bin).pop()); } }
+    unsafe fn drain(local: *mut Local, bin: *mut Bin, room: usize) {
+        unsafe { while (*bin).room < room { release_on(local, (*bin).pop()); } }
     }
 
     #[inline(always)]
     pub(in crate::memory) unsafe fn free_spine(mut cell: *mut u8, next_off: usize, size: usize) -> bool {
-        let Some(local) = heap::sole() else { return false };
+        let Some(local) = (unsafe { local::sole() }) else { return false };
         let Some((b, cap)) = (unsafe { bin(local, size) }) else { return false };
         unsafe {
             let mut cur = *b;
             loop {
                 let next = cell.add(next_off).cast::<*mut u8>().read();
-                if cur.count == cap {
+                if cur.room == 0 {
                     *b = cur;
                     drain(local, b, cap / 2);
                     cur = *b;
@@ -129,33 +130,30 @@ pub(super) mod cache {
     pub(in crate::memory) unsafe fn drain_all() {
         let local = unsafe { current() };
         let bins = unsafe { (&raw mut (*local).bins).cast::<Bin>() };
-        for i in 0..BINS { unsafe { drain(local, bins.add(i), 0); } }
+        for (i, bin) in EMPTY.iter().enumerate() { unsafe { drain(local, bins.add(i), bin.room); } }
     }
 
     #[cold]
     #[inline(never)]
     unsafe fn push_slow(cell: *mut u8, size: usize) {
         unsafe {
-            let local = match heap::sole() {
+            let local = match local::sole() {
                 Some(l) => l,
                 None => {
-                    let l = current();
+                    let l = local::current_slow();
                     if !heap::idris_sn_same_origin(l.cast(), cell) { return release_on(l, cell); }
                     l
                 }
             };
             let Some((b, cap)) = bin(local, size) else { return release_on(local, cell); };
-            if (*b).count == cap { drain(local, b, cap / 2); }
+            if (*b).room == 0 { drain(local, b, cap / 2); }
             (*b).push(cell);
         }
     }
 
     #[inline(always)]
     pub(super) unsafe fn push(cell: *mut u8, size: usize) {
-        if let Some(local) = heap::sole()
-            && let Some((b, cap)) = unsafe { bin(local, size) }
-            && unsafe { (*b).count } < cap
-        {
+        if let Some((b, _)) = unsafe { bin(local::cache(), size) } && unsafe { (*b).room } != 0 {
             unsafe { (*b).push(cell) };
             return;
         }
@@ -216,8 +214,8 @@ unsafe extern "C" fn idris_rt_caf_enter(cell: *mut u8) -> bool {
 #[inline(never)]
 unsafe fn new_block_slow(size: usize) -> *mut u8 {
     unsafe {
-        if let Some(local) = heap::sole() { return allocate_on(local, size); }
-        let local = current();
+        if let Some(local) = crate::platform::local::sole() { return allocate_on(local, size); }
+        let local = crate::platform::local::current_slow();
         let cached = cache::pop(local, size);
         if cached.is_null() { allocate_on(local, size) } else { cached }
     }
@@ -227,11 +225,8 @@ unsafe fn new_block_slow(size: usize) -> *mut u8 {
 pub(super) unsafe fn new_block(size: usize) -> *mut u8 {
     #[cfg(not(idris_rt_checked))]
     unsafe {
-        if let Some(local) = heap::sole() {
-            let cached = cache::pop(local, size);
-            if !cached.is_null() { return cached; }
-        }
-        new_block_slow(size)
+        let cached = cache::pop(crate::platform::local::cache(), size);
+        if cached.is_null() { new_block_slow(size) } else { cached }
     }
     #[cfg(idris_rt_checked)]
     unsafe {

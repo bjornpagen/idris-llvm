@@ -35,7 +35,7 @@ pub(crate) use {
 };
 
 #[repr(C)]
-struct Header { count: u32, info: u32 }
+pub(crate) struct Header { count: u32, info: u32 }
 
 const _: () = assert!(size_of::<Header>() == size_of::<usize>());
 

@@ -101,6 +101,7 @@ read
 readdir
 recv
 remove
+rename
 rmdir
 sched_yield
 select

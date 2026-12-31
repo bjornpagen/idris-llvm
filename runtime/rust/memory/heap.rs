@@ -66,7 +66,7 @@ pub(crate) unsafe fn initialise(limit: usize) -> bool {
 #[repr(C)]
 pub(crate) struct Local {
     pub(crate) frames: crate::frames::Stack,
-    pub(super) allocator: *mut c_void,
+    pub(crate) allocator: *mut c_void,
     #[cfg(not(idris_rt_checked))]
     pub(super) bins: super::native::cache::Bins,
     pub(crate) activity: crate::start::Activity,
@@ -77,33 +77,28 @@ pub(crate) struct Local {
     pub(crate) cleanup: Option<unsafe extern "C" fn()>,
 }
 
-#[cfg(not(idris_rt_checked))]
-#[inline(always)]
-pub(crate) fn sole() -> Option<*mut Local> { platform::local::sole().map(|p| p.cast()) }
+impl Local {
+    pub(crate) const CLOSED: Self = Self {
+        frames: crate::frames::EMPTY, allocator: ptr::null_mut(),
+        #[cfg(not(idris_rt_checked))] bins: super::native::cache::CLOSED,
+        activity: crate::start::Activity { endpoint: ptr::null_mut(), task: 0, live: 0 },
+        stack_bytes: 0, io: crate::io::Table::EMPTY,
+        #[cfg(target_os = "linux")] placement: None,
+        cleanup: None,
+    };
+}
 
-#[inline(always)]
-pub(crate) unsafe fn current() -> *mut Local { unsafe { platform::local::current().cast() } }
+pub(crate) use platform::local::current;
 
 unsafe fn attach() -> Result<(), i32> {
     unsafe {
         if !platform::local::registered().is_null() { return Ok(()); }
-        if platform::local::sole().is_some() { platform::local::idris_rt_enter_multi(); }
+        if platform::local::has_owner() { platform::local::idris_rt_enter_multi(); }
         let allocator = idris_sn_acquire();
         if allocator.is_null() { return Err(libc::ENOMEM); }
         let ctx = idris_sn_try_alloc(allocator, size_of::<Local>()).cast::<Local>();
         if ctx.is_null() { idris_sn_return(allocator); return Err(libc::ENOMEM); }
-        ctx.write(Local {
-            allocator,
-            frames: crate::frames::EMPTY,
-            activity: crate::start::Activity::default(),
-            stack_bytes: 0,
-            io: crate::io::Table::EMPTY,
-            #[cfg(target_os = "linux")]
-            placement: None,
-            cleanup: None,
-            #[cfg(not(idris_rt_checked))]
-            bins: super::native::cache::EMPTY,
-        });
+        ctx.write(Local { allocator, #[cfg(not(idris_rt_checked))] bins: super::native::cache::EMPTY, ..Local::CLOSED });
         if let Err(error) = platform::local::bind(ctx.cast()) {
             idris_sn_dealloc(allocator, ctx.cast());
             idris_sn_return(allocator);

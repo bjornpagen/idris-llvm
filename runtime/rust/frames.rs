@@ -23,10 +23,20 @@ unsafe fn active() -> *mut Stack {
 
 unsafe fn capacity(chunk: *mut Chunk) -> usize { unsafe { (*chunk).end.addr() - chunk.addr() } }
 
+#[inline(always)]
+unsafe fn try_push(s: *mut Stack, frame: usize) -> Option<*mut u8> {
+    let base = unsafe { (*s).top };
+    if frame > unsafe { (*s).limit.addr() } - base.addr() { return None; }
+    unsafe { (*s).top = base.wrapping_add(frame); }
+    Some(base)
+}
+
 #[cold]
 #[inline(never)]
-unsafe fn grow(s: &mut Stack, frame: usize) -> *mut u8 {
+unsafe fn push_slow(frame: usize) -> *mut u8 {
     unsafe {
+        let s = &mut *active();
+        if let Some(base) = try_push(s, frame) { return base; }
         let header = size_of::<Chunk>();
         let (chunk, end) = if !s.spare.is_null() && capacity(s.spare) - header >= frame {
             let spare = s.spare;
@@ -65,60 +75,36 @@ unsafe fn retire(s: &mut Stack) {
     }
 }
 
-#[inline(always)]
-unsafe fn push_on(s: &mut Stack, bytes: i64) -> *mut u8 {
-    unsafe {
-        let (frame, base) = (bytes as usize, s.top);
-        if frame > s.limit.addr() - base.addr() { return grow(s, frame); }
-        s.top = base.wrapping_add(frame);
-        base
-    }
-}
-
-#[inline(always)]
-unsafe fn pop_on(s: &mut Stack, bytes: i64) {
-    unsafe {
-        s.top = s.top.wrapping_sub(bytes as usize);
-        if s.top == s.newest.wrapping_add(1).cast() { retire(s); }
-    }
-}
-
-#[inline(always)]
-unsafe fn on_active<R>(f: impl FnOnce(&mut Stack) -> R) -> R {
-    #[cfg(not(target_arch = "wasm64"))]
-    {
-        #[cold]
-        #[inline(never)]
-        unsafe fn slow() -> *mut Stack { unsafe { active() } }
-        let s = match crate::platform::local::sole() {
-            Some(local) => unsafe { &raw mut (*local.cast::<memory::Local>()).frames },
-            None => unsafe { slow() },
-        };
-        f(unsafe { &mut *s })
-    }
-    #[cfg(target_arch = "wasm64")]
-    f(unsafe { &mut *active() })
-}
-
 #[unsafe(no_mangle)]
 #[expect(unused_attributes)]
 #[inline]
 pub unsafe extern "C" fn idris_rt_frame_push(bytes: i64) -> *mut u8 {
-    unsafe { on_active(|s| push_on(s, bytes)) }
+    // Both closed stacks are shared. Only a positive request can test room without finding its owner.
+    if bytes == 0 { return unsafe { idris_rt_frame_top() }; }
+    let frame = bytes as usize;
+    #[cfg(not(target_arch = "wasm64"))]
+    let stack = unsafe { &raw mut (*crate::platform::local::cache()).frames };
+    #[cfg(target_arch = "wasm64")]
+    let stack = unsafe { active() };
+    unsafe { try_push(stack, frame).unwrap_or_else(|| push_slow(frame)) }
 }
 
 #[unsafe(no_mangle)]
 #[expect(unused_attributes)]
 #[inline]
 pub unsafe extern "C" fn idris_rt_frame_top() -> *mut u8 {
-    unsafe { on_active(|s| s.top) }
+    unsafe { (*active()).top }
 }
 
 #[unsafe(no_mangle)]
 #[expect(unused_attributes)]
 #[inline]
 pub unsafe extern "C" fn idris_rt_frame_pop(bytes: i64) {
-    unsafe { on_active(|s| pop_on(s, bytes)) }
+    unsafe {
+        let s = &mut *active();
+        s.top = s.top.wrapping_sub(bytes as usize);
+        if s.top == s.newest.wrapping_add(1).cast() { retire(s); }
+    }
 }
 
 pub(crate) unsafe fn release() {

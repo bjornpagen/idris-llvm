@@ -4,14 +4,21 @@
 //! Allocate a single pthread key for entry from generated code, GMP and
 //! hosted workers. Only the first attachment builds the process heap.
 
+use crate::memory::Local;
 use core::{ffi::c_void, ptr, sync::atomic::{AtomicBool, AtomicPtr, Ordering}};
 
 static mut START: libc::pthread_mutex_t = libc::PTHREAD_MUTEX_INITIALIZER;
 static mut KEY: libc::pthread_key_t = 0;
 static PUBLISHED: AtomicBool = AtomicBool::new(false);
 
-const MULTI: *mut c_void = ptr::without_provenance_mut(1);
-static SOLE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+// Both addresses stay read-only. Empty bins and stacks with no room force an owner lookup.
+static mut CLOSED: [Local; 2] = [Local::CLOSED, Local::CLOSED];
+const UNBOUND: *mut Local = (&raw mut CLOSED).cast();
+const MULTI: *mut Local = UNBOUND.wrapping_add(1);
+static SOLE: AtomicPtr<Local> = AtomicPtr::new(UNBOUND);
+
+#[inline(always)]
+pub(crate) fn cache() -> *mut Local { SOLE.load(Ordering::Relaxed) }
 
 #[cfg(target_os = "linux")]
 type Affinity = unsafe extern "C" fn(*mut c_void) -> i32;
@@ -74,18 +81,22 @@ pub(crate) fn registered() -> *mut c_void {
     if PUBLISHED.load(Ordering::Acquire) { unsafe { libc::pthread_getspecific(KEY) } } else { ptr::null_mut() }
 }
 
+// Before attaching the caller may not inspect another thread's Local.
+pub(crate) fn has_owner() -> bool { let p = cache(); p != UNBOUND && p != MULTI }
+
 #[inline(always)]
-pub(crate) fn sole() -> Option<*mut c_void> {
-    let p = SOLE.load(Ordering::Relaxed);
-    (p.addr() > 1).then_some(p)
+pub(crate) unsafe fn sole() -> Option<*mut Local> {
+    let p = cache();
+    (!unsafe { (*p).allocator.is_null() }).then_some(p)
 }
 
+// An attached thread that saw no sole owner remains in shared mode.
 #[cold]
 #[inline(never)]
-unsafe fn current_slow() -> *mut c_void { unsafe { libc::pthread_getspecific(KEY) } }
+pub(crate) unsafe fn current_slow() -> *mut Local { unsafe { libc::pthread_getspecific(KEY).cast() } }
 
 #[inline(always)]
-pub(crate) unsafe fn current() -> *mut c_void { sole().unwrap_or_else(|| unsafe { current_slow() }) }
+pub(crate) unsafe fn current() -> *mut Local { unsafe { sole().unwrap_or_else(|| current_slow()) } }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn idris_rt_enter_multi() { SOLE.store(MULTI, Ordering::Release); }
@@ -96,15 +107,10 @@ fn set_key(value: *mut c_void) -> Result<(), i32> {
 
 pub(crate) unsafe fn bind(value: *mut c_void) -> Result<(), i32> {
     set_key(value)?;
-    if SOLE.compare_exchange(ptr::null_mut(), value, Ordering::Release, Ordering::Relaxed).is_err() {
-        SOLE.store(MULTI, Ordering::Release);
-    }
+    if SOLE.compare_exchange(UNBOUND, value.cast(), Ordering::Release, Ordering::Relaxed).is_err() { idris_rt_enter_multi(); }
     Ok(())
 }
 
-pub(crate) unsafe fn restore(value: *mut c_void) -> Result<(), i32> {
-    SOLE.store(MULTI, Ordering::Release);
-    set_key(value)
-}
+pub(crate) unsafe fn restore(value: *mut c_void) -> Result<(), i32> { idris_rt_enter_multi(); set_key(value) }
 
 pub(crate) unsafe fn unbind() -> Result<(), i32> { unsafe { restore(ptr::null_mut()) } }

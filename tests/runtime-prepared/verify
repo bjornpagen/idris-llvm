@@ -46,6 +46,7 @@ imports() {
   done
   comm -23 undefined defined > needs
   grep -qx idris_rt_program_built needs
+  grep -qx rename needs
   while read -r s; do allowed "$s" || { echo "unexpected import $s" >&2; exit 1; }; done < needs
 }
 imports "$rt/libidris_rt.a" "$rt/idris_rt.thin.o"

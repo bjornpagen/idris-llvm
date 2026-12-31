@@ -120,7 +120,9 @@ unsafe extern "C" fn idris_rt_str_put_str(s: *mut Str, at: usize, part: *const S
 unsafe extern "C" fn idris_rt_str_grow(old: *mut Str, bytes: usize) -> *mut Str {
     unsafe {
         let room = if old.is_null() { 0 } else { (*old).bytes };
-        let new = alloc(bytes.max(2 * room), 0);
+        // Until freeze, the two lengths bound requests known to round to this capacity.
+        let request = bytes.max(2 * room);
+        let new = alloc(request, request);
         #[cfg(not(target_arch = "wasm64"))] { (*new).bytes = room_for((*new).bytes); }
         if room != 0 {
             ptr::copy_nonoverlapping(Str::data(old), Str::data(new).cast_mut(), room);
@@ -139,7 +141,7 @@ unsafe extern "C" fn idris_rt_str_freeze(s: *mut Str, bytes: usize, scalars: usi
     unsafe {
         assert!(bytes <= (*s).bytes && scalars <= bytes);
         #[cfg(not(target_arch = "wasm64"))]
-        if room_for(bytes) != (*s).bytes { let text = copy(Str::data(s), bytes, scalars); memory::free_cell(s.cast()); return text; }
+        if bytes < (*s).scalars && room_for(bytes) != (*s).bytes { let text = copy(Str::data(s), bytes, scalars); memory::free_cell(s.cast()); return text; }
         ((*s).bytes, (*s).scalars) = (bytes, scalars);
     }
     s
