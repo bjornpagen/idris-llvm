@@ -6,7 +6,6 @@ import Core.Env
 import Core.Unify
 import Data.SortedMap as SM
 
-import Idris.REPL.Opts
 import Idris.Syntax
 
 import TTImp.BindImplicits
@@ -149,11 +148,8 @@ argumentsAt n tm target = foldr (\ (r, arg), m => maybe m (\i => SM.insert i arg
     position : {0 inner : Scope} -> Nat -> Term inner -> Maybe Nat
     position d (Bind _ _ (Lam {}) body) = position (S d) body
     position d t = case getFnArgs t of
-      (Local _ _ (MkIx ix), args) =>
-        let di : Int = cast d
-            ni : Int = cast n
-        in integerToNat (cast (di + ni - 1 - ix)) <$
-             guard (di <= ix && ix < di + ni && cast (length args) == di)
+      (Local _ _ ix, args) =>
+        let i = ixNat ix in minus (d + n) (S i) <$ guard (d <= i && i < d + n && length args == d)
       _ => Nothing
 
 export
@@ -211,7 +207,6 @@ fieldFunction : {vars, scope : _} ->
                 {auto u : Ref UST UState} ->
                 {auto dl : Ref DLY DelayedElabs} ->
                 {auto s : Ref Syn SyntaxInfo} ->
-                {auto o : Ref ROpts REPLOpts} ->
                 FC -> Env Term vars -> NestedNames vars ->
                 RigCount -> Visibility -> List FnOpt ->
                 Name -> (lhs, rhs : RawImp) ->
@@ -228,7 +223,6 @@ methodFunction : {vars, scope : _} ->
                  {auto u : Ref UST UState} ->
                  {auto dl : Ref DLY DelayedElabs} ->
                  {auto s : Ref Syn SyntaxInfo} ->
-                 {auto o : Ref ROpts REPLOpts} ->
                  Env Term vars -> NestedNames vars -> Visibility ->
                  (cname : Name) -> (bindNames : List Name) ->
                  (params : List (Name, (RigCount, RawImp))) ->
@@ -271,7 +265,6 @@ constraintHint : {vars, scope : _} ->
                  {auto u : Ref UST UState} ->
                  {auto dl : Ref DLY DelayedElabs} ->
                  {auto s : Ref Syn SyntaxInfo} ->
-                 {auto o : Ref ROpts REPLOpts} ->
                  FC -> Env Term vars -> NestedNames vars -> Visibility ->
                  Name -> (cname : Name) ->
                  (constraints : List Name) ->
@@ -327,7 +320,6 @@ elabInterface : {vars : _} ->
                 {auto u : Ref UST UState} ->
                 {auto dl : Ref DLY DelayedElabs} ->
                 {auto s : Ref Syn SyntaxInfo} ->
-                {auto o : Ref ROpts REPLOpts} ->
                 FC -> WithDefault Visibility Private ->
                 Env Term vars -> NestedNames vars ->
                 (constraints : List (Maybe Name, RawImp)) ->

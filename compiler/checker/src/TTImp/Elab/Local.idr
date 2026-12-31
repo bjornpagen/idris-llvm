@@ -6,7 +6,6 @@ module TTImp.Elab.Local
 import Core.Env
 import Core.Unify
 
-import Idris.REPL.Opts
 import Idris.Syntax
 
 import TTImp.Elab.Check
@@ -24,7 +23,6 @@ checkLocal : {vars : _} ->
              {auto dl : Ref DLY DelayedElabs} ->
              {auto e : Ref EST EState} ->
              {auto s : Ref Syn SyntaxInfo} ->
-             {auto o : Ref ROpts REPLOpts} ->
              RigCount -> ElabInfo ->
              NestedNames vars -> Env Term vars ->
              FC -> List ImpDecl -> (scope : RawImp) ->
@@ -35,6 +33,8 @@ checkLocal {vars} rigc elabinfo nest env _ nestdecls_in scope expty = do
   let f = est.defining
   defs <- get Ctxt
   gdef <- lookupCtxtExact (Resolved f) (gamma defs)
+  -- If the parent function is public, the nested definitions need to be
+  -- public too, and if it is erased, they are erased too
   let vis  = maybe Public (collapseDefault . visibility) gdef
       mult = maybe linear GlobalDef.multiplicity gdef
       nestdeclsVis  = if vis == Public then map setPublic nestdecls_in else nestdecls_in
@@ -42,9 +42,18 @@ checkLocal {vars} rigc elabinfo nest env _ nestdecls_in scope expty = do
       defNames = definedInBlock emptyNS nestdeclsMult
   names' <- traverse (applyEnv f) defNames
   let nest' = { names $= (names' ++) } nest
+      -- For the local definitions, don't allow access to linear things
+      -- unless they're explicitly passed.
+      -- This is because, at the moment, we don't have any mechanism of
+      -- ensuring the nested definition is used exactly once
       env' = eraseLinear env
+  -- We don't want to keep rechecking delayed elaborators in the
+  -- locals block, because they're not going to make progress until
+  -- we come out again, so save them
   olddelayed <- get DLY
   put DLY (the DelayedElabs [])
+  -- store the local hints, so we can reset them after we've elaborated
+  -- everything
   oldhints <- localHints <$> get Ctxt
   nestdecls <- traverse (updateName nest') nestdeclsMult
   traverse_ (processDecl [] nest' env') nestdecls
@@ -62,6 +71,9 @@ checkLocal {vars} rigc elabinfo nest env _ nestdecls_in scope expty = do
       pure (inner, (Just nestedName, nestedIn $ \fc, nt =>
               applyToFull fc (Ref fc nt (Resolved n')) env))
 
+    -- Update the names in the declarations to the new 'nested' names.
+    -- When we encounter the names in elaboration, we'll update to an
+    -- application of the nested name.
     updateTyName : NestedNames vars -> ImpTy -> ImpTy
     updateTyName nst ty = { tyName $= map (mapNestedName nst) } ty
 
@@ -79,11 +91,17 @@ checkLocal {vars} rigc elabinfo nest env _ nestdecls_in scope expty = do
       MkImpRecord ({ name $= map (mapNestedName nst) } header)
                   (map (map (updateFieldName nst)) ({ name $= map (mapNestedName nst) } body))
 
+    -- The namespace a name is spelled as: its own namespace, then its root
+    -- as one more part. A nested name's root is text it does not hold, so
+    -- the session's table makes that part an identifier.
     nameNS : Name -> Core Namespace
     nameNS (NS outer n) = (outer <.>) <$> nameNS n
     nameNS (UN (Basic i)) = pure (nsOf [i])
     nameNS n = pure (nsOf [!(intern (show n))])
 
+    -- A record's fields are in the namespace its name spells, so a record
+    -- this block defines has its fields in the namespace of its nested
+    -- name. Only a namespace of one part spells a name defined here.
     updateRecordNS : NestedNames vars -> Maybe Namespace -> Core (Maybe Namespace)
     updateRecordNS _ Nothing = pure Nothing
     updateRecordNS nst (Just ns) = case unsafeUnfoldNamespace ns of
@@ -130,7 +148,6 @@ checkCaseLocal : {vars : _} ->
                  {auto dl : Ref DLY DelayedElabs} ->
                  {auto e : Ref EST EState} ->
                  {auto s : Ref Syn SyntaxInfo} ->
-                 {auto o : Ref ROpts REPLOpts} ->
                  RigCount -> ElabInfo ->
                  NestedNames vars -> Env Term vars ->
                  FC -> Name -> Name -> CaseArgs -> RawImp ->

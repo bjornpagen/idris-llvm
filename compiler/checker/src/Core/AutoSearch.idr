@@ -8,7 +8,6 @@ import Core.Env
 import Core.Meta.Store
 import Core.Normalise
 import Core.Normalise.Run
-import Core.TT.Var
 import Core.Unify
 import Core.Value
 
@@ -145,7 +144,7 @@ mutual
   -- the term itself are around it (`inner`).
   shapeIn : (k, inner : Nat) -> Term vs -> Shape
   shapeIn k inner (Local _ _ ix)
-      = let idx = cast {to = Nat} (max 0 ix.unIx) in
+      = let idx = ixNat ix in
         if idx < inner + k
            then shaped SearchLocal []
            else shaped (RootLocal (minus idx (inner + k))) []
@@ -282,20 +281,17 @@ mkArgs : {vars : _} ->
          FC -> RigCount ->
          Env Term vars -> NF vars ->
          Core (List (ArgInfo vars), NF vars)
-mkArgs fc rigc env tyRaw
+mkArgs fc rigc env (NBind nfc x (Pi fc' c p ty) sc)
     = do defs <- get Ctxt
-         tyForced <- liftNbE (whnfView defs env tyRaw)
-         case tyForced of
-           NBind _ _ (Pi fc' c p ty) sc => do
-             nm <- genName (known Ksa)
-             argTy <- quoteCleared defs env ty
-             let argRig = rigMult rigc c
-             (idx, arg) <- newMeta fc' argRig env nm argTy MetaInfer False
-             setMetaInvertibleCtxt idx True
-             (rest, restTy) <- mkArgs fc rigc env
-                                  !(applyScope defs sc (toClosure defaultOpts env arg))
-             pure (MkArgInfo idx argRig p arg argTy :: rest, restTy)
-           _ => pure ([], tyForced)
+         nm <- genName (known Ksa)
+         argTy <- quoteCleared defs env ty
+         let argRig = rigMult rigc c
+         (idx, arg) <- newMeta fc' argRig env nm argTy MetaInfer False
+         setMetaInvertibleCtxt idx True
+         (rest, restTy) <- mkArgs fc rigc env
+                              !(applyScope defs sc (toClosure defaultOpts env arg))
+         pure (MkArgInfo idx argRig p arg argTy :: rest, restTy)
+mkArgs fc rigc env ty = pure ([], ty)
 
 -- Single-pass partition: explicit arguments before implicit/auto/default ones.
 impLast : List (ArgInfo vars) -> List (ArgInfo vars)
@@ -333,7 +329,7 @@ solveSubgoals fc defaults trying ispair track def top env head args
              Just entry <- lookupMeta (holeID arg)
                   | Nothing => cantSolve fc top
              let True = isUnsolvedMeta entry | False => pure (Found ())
-             top' <- if ispair then normaliseScope defs Env.empty (metaEntryTypeTerm entry) else pure top
+             top' <- if ispair then normaliseScope defs Env.empty entry.type else pure top
              andThen (searchType fc (argRig arg) defaults trying track def False top' env
                                  !(normaliseScope defs env (argType arg))) $ \argdef =>
                do ok <- solveIfUndefined env (metaApp arg) argdef
@@ -448,41 +444,38 @@ mutual
   usableLocal : {vars : _} -> {auto c : Ref Ctxt Defs} ->
                 Defs -> (defaults : Bool) ->
                 Env Term vars -> (locTy : NF vars) -> Core Bool
-  usableLocal defs defaults env locTyRaw = do
-    locTy <- liftNbE (whnfView defs env locTyRaw)
-    case locTy of
-      NApp _ (NMeta (PV {}) _ _) _ => pure True
-      NApp _ (NMeta {}) _ => pure False
-      NTCon tfc n _ args => do
-        (dets, _) <- lookupTCon defs tfc n
-        if not defaults || NatSet.isEmpty dets
-           then pure True
-           else usableArgs defs defaults env (OnlyDets 0 dets) args
-      NDCon _ _ _ _ args => usableArgs defs defaults env OpenOnly args
-      NApp _ (NLocal {}) args => usableArgs defs defaults env AllFields args
-      NBind fc _ (Pi {}) sc =>
-        usableLocal defs defaults env
+  usableLocal _ _ _ (NApp _ (NMeta (PV {}) _ _) _) = pure True
+  usableLocal _ _ _ (NApp _ (NMeta {}) _) = pure False
+  usableLocal defs defaults env (NTCon tfc n _ args)
+      = do (dets, _) <- lookupTCon defs tfc n
+           if not defaults || NatSet.isEmpty dets
+              then pure True
+              else usableArgs defs defaults env (OnlyDets 0 dets) args
+  usableLocal defs defaults env (NDCon _ _ _ _ args) = usableArgs defs defaults env OpenOnly args
+  usableLocal defs defaults env (NApp _ (NLocal {}) args) = usableArgs defs defaults env AllFields args
+  usableLocal defs defaults env (NBind fc _ (Pi {}) sc)
+      = usableLocal defs defaults env
           !(applyScope defs sc (toClosure defaultOpts env (Erased fc Placeholder)))
-      NErased {} => pure False
-      _ => pure True
+  usableLocal _ _ _ (NErased {}) = pure False
+  usableLocal _ _ _ _ = pure True
 
+-- Whether a local of the type can be found for a goal of the family `goal`:
+-- what it gives is of the family or a pair (`findPos`), or is fixed by a
+-- pattern. An unknown is not: `findDirect` would solve it to the goal, and
+-- take a function that is only called for an instance.
 mayMeet : {0 vars : Scope} -> {auto c : Ref Ctxt Defs} -> Name -> Env Term vars -> NF vars -> Core Bool
-mayMeet goal env tyRaw = do
-  defs <- get Ctxt
-  ty <- liftNbE (whnfView defs env tyRaw)
-  case ty of
-    NTCon _ n _ _ => if n == goal then pure True else isPairType n
-    NApp _ (NMeta (PV {}) _ _) _ => pure True
-    NBind fc _ (Pi {}) sc =>
-      mayMeet goal env !(applyScope defs sc (toClosure defaultOpts env (Erased fc Placeholder)))
-    NErased _ (Dotted t) => mayMeet goal env t
-    _ => pure False
+mayMeet goal _ (NTCon _ n _ _) = if n == goal then pure True else isPairType n
+mayMeet goal _ (NApp _ (NMeta (PV {}) _ _) _) = pure True
+mayMeet goal env (NBind fc _ (Pi {}) sc)
+    = mayMeet goal env !(applyScope !(get Ctxt) sc (toClosure defaultOpts env (Erased fc Placeholder)))
+mayMeet goal env (NErased _ (Dotted t)) = mayMeet goal env t
+mayMeet _ _ _ = pure False
 
 data LocalHint : Scope -> Type where
-  HintAt : FC -> (ix : Ix) -> NF vs -> LocalHint vs
+  HintAt : FC -> Ix -> NF vs -> LocalHint vs
 
--- Search precedes linearity checking. Non-erased goals must NEVER use erased
--- (`Rig0`) local binders (closes hostile `#12 qtt-0-leak-via-auto-search`).
+-- Search precedes linearity checking. Only erased goals may use restricted
+-- binders. Inspect each type in its defining tail before retaining the local.
 localCandidates : {auto c : Ref Ctxt Defs} -> {0 free, done, vars : Scope} ->
                   Defs -> RigCount -> Env Term free -> NF free -> SizeOf done ->
                   (0 same : done ++ vars = free) -> Env Term vars ->
@@ -491,8 +484,7 @@ localCandidates _ _ _ _ _ _ [] acc = pure (reverse acc)
 localCandidates {vars = v :: vs} {done} {free} defs rig full target p same (b :: env) acc = do
   let shift = sucR {a = v} p
       0 next = trans (sym (appendAssociative done (Scope.single v) vs)) same
-      canUse = isErased rig || (not (isErased (multiplicity b)) && (multiplicity b == top || rig <= multiplicity b))
-  acc' <- if canUse
+  acc' <- if multiplicity b == top || isErased rig
              then do ty <- nfTail defs next shift full (binderType b)
                      keep <- case target of
                        NTCon _ goal _ _ => mayMeet goal full ty
@@ -505,25 +497,24 @@ searchLocalVars : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST US
                   FC -> RigCount -> (defaults : Bool) -> List (Term vars) ->
                   (track : Track) -> (defining : Name) -> (topTy : ClosedTerm) ->
                   Env Term vars -> (target : NF vars) -> Core (Searched (Term vars))
-searchLocalVars fc rig defaults trying track def top env targetRaw
+searchLocalVars fc rig defaults trying track def top env target
     = do defs <- get Ctxt
-         target <- liftNbE (whnfView defs env targetRaw)
          candidates <- localCandidates defs rig env target zero Refl env []
-         tryCandidates RequireUnique fc env top target (searchLocal defs target) candidates
+         tryCandidates RequireUnique fc env top target (searchLocal defs) candidates
   where
-    clearEnvAt : {0 vs : Scope} -> Int -> FC -> Env Term vs -> Env Term vs
-    clearEnvAt _ _ [] = Env.empty
-    clearEnvAt k lfc (b :: bs) =
-      if k <= 0
-         then Lam (binderLoc b) (multiplicity b) Explicit (Erased lfc Placeholder) :: bs
-         else b :: clearEnvAt (k - 1) lfc bs
+    clearEnvType : Ix -> FC -> Env Term vs -> Env Term vs
+    clearEnvType _ _ [] = []
+    clearEnvType (MkIx i) fc (b :: env)
+        = if i == 0
+             then Lam (binderLoc b) (multiplicity b) Explicit (Erased fc Placeholder) :: env
+             else b :: clearEnvType (MkIx (i - 1)) fc env
 
     clash : NF vars -> NF vars -> Bool
     clash (NTCon _ n _ _) (NTCon _ goal _ _) = n /= goal
     clash _ _ = False
 
-    searchLocal : Defs -> NF vars -> LocalHint vars -> Core (Searched (Term vars))
-    searchLocal defs target (HintAt loc ix nty) = findPos [<] nty
+    searchLocal : Defs -> LocalHint vars -> Core (Searched (Term vars))
+    searchLocal defs (HintAt loc ix nty) = findPos [<] nty
       where
         prf : Term vars
         prf = Local loc Nothing ix
@@ -543,22 +534,19 @@ searchLocalVars fc rig defaults trying track def top env targetRaw
                  if !(usableLocal !(get Ctxt) defaults env ty)
                     then do head <- part path
                             solveSubgoals fc defaults trying False ({ via := ByLocal } track)
-                                          def top (clearEnvAt ix.unIx loc env) head args
+                                          def top (clearEnvType ix loc env) head args
                     else cantSolve fc top
 
         findPos : SnocList (Name, Closure vars, Closure vars) -> NF vars -> Core (Searched (Term vars))
-        findPos path tyRaw = do
-          ty <- liftNbE (whnfView defs env tyRaw)
-          case ty of
-            NTCon _ pn _ [(_, xty), (_, yty)] =>
-              tryUnifyUnambig (findDirect path ty) $
-                do Just fname <- fstName | _ => cantSolve fc top
-                   Just sname <- sndName | _ => cantSolve fc top
-                   True <- isPairType pn | _ => cantSolve fc top
-                   tryCandidates RequireUnique fc env top target
-                       (\(proj, cl) => evalClosure defs cl >>= \t => findPos (path :< (proj, xty, yty)) t)
-                       [(fname, xty), (sname, yty)]
-            _ => findDirect path ty
+        findPos path ty@(NTCon _ pn _ [(_, xty), (_, yty)])
+            = tryUnifyUnambig (findDirect path ty) $
+                 do Just fname <- fstName | _ => cantSolve fc top
+                    Just sname <- sndName | _ => cantSolve fc top
+                    True <- isPairType pn | _ => cantSolve fc top
+                    tryCandidates RequireUnique fc env top target
+                        (\(proj, cl) => evalClosure defs cl >>= \t => findPos (path :< (proj, xty, yty)) t)
+                        [(fname, xty), (sname, yty)]
+        findPos path ty = findDirect path ty
 
 -- Lazily forced structural view of a goal, keyed by argument position in an
 -- `IntMap` (zero `List Nat` path keys or `SortedMap`). Threaded purely across
@@ -610,7 +598,7 @@ mayUnify defs gv@(GoalTCon n args cache) ty = case getFn ty of
              if fixed (getFn t)
                 then do (v, c2) <- case IntMap.lookup i c1 of
                           Just cached => pure (cached, c1)
-                          Nothing => do forced <- mkGoalView <$> (evalClosure defs x >>= liftNbE . whnfView defs)
+                          Nothing => do forced <- mkGoalView <$> evalClosure defs x
                                         pure (forced, IntMap.insert i forced c1)
                         (ok, v') <- mayUnify defs v t
                         pure (ok, IntMap.insert i v' c2)
@@ -622,19 +610,17 @@ searchNames : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState
               (track : Track) -> (defining : Name) -> (topTy : ClosedTerm) ->
               Env Term vars -> AmbigPolicy -> List Name ->
               (target : NF vars) -> Core (Searched (Term vars))
-searchNames fc rigc defaults trying track defining topty env policy names targetRaw
+searchNames fc rigc defaults trying track defining topty env policy names target
     = do defs <- get Ctxt
-         target <- liftNbE (whnfView defs env targetRaw)
          let nspace = currentNS defs :: nestedNS defs
          matched <- collectVisible defs nspace (mkGoalView target) names [<]
-         tryCandidates policy fc env topty target (searchOne target) matched
+         tryCandidates policy fc env topty target searchOne matched
   where
-    searchOne : NF vars -> (Name, GlobalDef) -> Core (Searched (Term vars))
-    searchOne target (n, ndef)
+    searchOne : (Name, GlobalDef) -> Core (Searched (Term vars))
+    searchOne (n, ndef)
         = do defs <- get Ctxt
              nty <- nfClosed defs env ndef.type
-             (args, appTyRaw) <- unifyCandidate fc rigc topty env target nty
-             appTy <- liftNbE (whnfView defs env appTyRaw)
+             (args, appTy) <- unifyCandidate fc rigc topty env target nty
              ispair <- case appTy of
                             NTCon _ pn _ _ => isPairType pn
                             _ => pure False
@@ -673,37 +659,29 @@ concreteDets {vars} defs fc env top pos dets ((_, arg) :: args)
            concrete argnf TopDet
          concreteDets defs fc env top (1 + pos) dets args
   where
-    failDet : DetDepth -> Name -> MetaId -> Core ()
-    failDet TopDet n i = throw (DeterminingArg fc n i Env.empty top)
-    failDet NestedDet _ _ = throw (CantSolveGoal fc defs.gamma Env.empty top Nothing)
-
     concrete : NF vars -> DetDepth -> Core ()
-    concrete nfRaw depth = do
-      nfForced <- liftNbE (whnfView defs env nfRaw)
-      case nfForced of
-        NBind nfc _ _ sc => do
-          scnf <- applyScope defs sc (toClosure defaultOpts env (Erased nfc Placeholder))
-          concrete scnf NestedDet
-        NTCon _ n _ targs => do
-          (ndets, _) <- lookupTCon defs fc n
-          unless (NatSet.isEmpty ndets) $
-            traverse_ (\(_, parg) => evalClosure defs parg >>= \argnf => concrete argnf NestedDet)
-                      (NatSet.take ndets targs)
-        NDCon _ _ _ _ dargs => checkOpen dargs
-          where
-            checkOpen : List (FC, Closure vars) -> Core ()
-            checkOpen [] = pure ()
-            checkOpen ((_, cl) :: cs) = case fieldView cl of
-              HeldField _ => checkOpen cs
-              OpenField o => do concrete !(evalClosure defs o) NestedDet
-                                checkOpen cs
-        NApp _ (NMeta n i _) _ => do
-          Just entry <- lookupMeta i
-            | Nothing => failDet depth n i
-          let True = isImplicitBinderHole entry
-            | False => failDet depth n i
-          pure ()
-        _ => pure ()
+    concrete (NBind nfc _ _ sc) _
+        = do scnf <- applyScope defs sc (toClosure defaultOpts env (Erased nfc Placeholder))
+             concrete scnf NestedDet
+    concrete (NTCon _ n _ targs) _
+        = do (ndets, _) <- lookupTCon defs fc n
+             unless (NatSet.isEmpty ndets) $
+               traverse_ (\(_, parg) => evalClosure defs parg >>= \argnf => concrete argnf NestedDet)
+                         (NatSet.take ndets targs)
+    concrete (NDCon _ _ _ _ dargs) _ = checkOpen dargs
+      where
+        checkOpen : List (FC, Closure vars) -> Core ()
+        checkOpen [] = pure ()
+        checkOpen ((_, cl) :: cs) = case fieldView cl of
+          HeldField _ => checkOpen cs
+          OpenField o => do concrete !(evalClosure defs o) NestedDet
+                            checkOpen cs
+    concrete (NApp _ (NMeta n i _) _) depth
+        = do binder <- maybe False isImplicitBinderHole <$> lookupMeta i
+             unless binder $ case depth of
+                  TopDet => throw (DeterminingArg fc n i Env.empty top)
+                  NestedDet => throw (CantSolveGoal fc defs.gamma Env.empty top Nothing)
+    concrete _ _ = pure ()
 
 checkConcreteDetsWith : {vars : _} -> {auto c : Ref Ctxt Defs} ->
                         Defs -> FC -> Bool -> Env Term vars -> (top : ClosedTerm) ->
@@ -719,13 +697,10 @@ checkConcreteDetsWith defs fc defaults env top tyn dets args
                   concreteDets defs fc env top 0 active args
   where
     checkSub : NF vars -> Core ()
-    checkSub subRaw = do
-      subNF <- liftNbE (whnfView defs env subRaw)
-      case subNF of
-        NTCon _ sub _ sargs => do
-          (sdets, _) <- lookupTCon defs fc sub
-          checkConcreteDetsWith defs fc defaults env top sub sdets sargs
-        _ => pure ()
+    checkSub (NTCon _ sub _ sargs)
+        = do (sdets, _) <- lookupTCon defs fc sub
+             checkConcreteDetsWith defs fc defaults env top sub sdets sargs
+    checkSub _ = pure ()
 
 -- A goal convertible with one before it on its path repeats it: the step
 -- finds nothing there for the goal sought, and the search tries what else
@@ -754,7 +729,7 @@ searchType {vars} fc rigc defaults trying track def checkdets top env target
     = do defs <- get Ctxt
          andThen (abandonIfCycle defs top env target trying) $ \_ =>
            do let trying' = target :: trying
-              nty <- liftNbE (whnfView defs env !(nf defs env target))
+              nty <- nf defs env target
               case nty of
                    NTCon tfc tyn a args =>
                        if a == length args
@@ -802,5 +777,4 @@ searchType {vars} fc rigc defaults trying track def checkdets top env target
 --          (defining : Name) -> (goal : ClosedTerm) -> Core (Searched ClosedTerm)
 Core.Unify.search fc rigc defaults def goal
     = do countWork { searches $= S }
-         andThen (searchType fc rigc defaults [] (MkTrack 0 AtTop []) def True goal Env.empty goal) $ \tm =>
-           do pure (Found tm)
+         searchType fc rigc defaults [] (MkTrack 0 AtTop []) def True goal Env.empty goal

@@ -6,9 +6,7 @@ module TTImp.Unelab
 import Core.Case.CaseTree
 import Core.Context.Log
 import Core.Env
-import Core.Meta.Store
 import Core.Normalise
-import Core.TT.Var
 import Core.Value
 
 import TTImp.TTImp
@@ -138,7 +136,7 @@ mutual
       substArgs : SizeOf vs -> List (NatSet, Term vars) -> Term vs -> Term (vs ++ vars)
       substArgs p substs tm =
         let
-          substs' = map (bimap id (weakenNs p)) substs
+          substs' = map (mapSnd (weakenNs p)) substs
           tm' = embed tm
         in
           substVars substs' tm'
@@ -191,12 +189,10 @@ mutual
       = pure (IVar fc (scopeNameAt {vars} (MkVar ix)))
   unelabTm umode _ _ (Ref fc _ n) = fst <$> unelabRef umode fc n
   unelabTm umode _ _ (Meta fc n i _)
-      = do mentry <- lookupMeta i
-           case (mentry, umode) of
+      = do entry <- lookupMeta i
+           case (map (\e => (isUnsolvedMeta e, e.kind)) entry, umode) of
                 (Nothing, ImplicitHoles) => pure (Implicit fc True)
-                (Just entry, _) => case entry.kind of
-                  MetaSearch {} => pure (ISearch fc)
-                  _ => holeIn umode fc <$> rootIdent n
+                (Just (True, MetaSearch {}), _) => pure (ISearch fc)
                 _ => holeIn umode fc <$> rootIdent n
   unelabTm umode nest env (Bind fc x b sc)
       = do (x' ** body) <- binderScope umode vars x sc
@@ -284,11 +280,10 @@ mutual
           = do defs <- get Ctxt
                Just entry <- lookupMeta i
                  | Nothing => pure (NErased fc Placeholder)
-               applyPiArgs fc defs e !(nfClosed defs e (metaEntryTypeTerm entry)) args
+               applyPiArgs fc defs e !(nfClosed defs e entry.type) args
       fallbackTy e (As _ _ _ p) = fallbackTy e p
       fallbackTy e (TForce _ _ inner)
-          = do defs <- get Ctxt
-               NDelayed _ _ fty <- liftNbE (whnfView defs e !(fallbackTy e inner))
+          = do NDelayed _ _ fty <- fallbackTy e inner
                  | _ => pure (NErased (getLoc inner) Placeholder)
                pure fty
       fallbackTy _ t = pure (NErased (getLoc t) Placeholder)
@@ -304,9 +299,7 @@ mutual
   unelabApp umode nest env fc fn arg
       = do Nothing <- caseBlock umode
              | Just tm => pure (tm, 0, Nothing)
-           (fn', hidden, fntyRaw) <- unelabFn umode nest env fn
-           defs <- get Ctxt
-           fnty <- liftNbE (whnfView defs env fntyRaw)
+           (fn', hidden, fnty) <- unelabFn umode nest env fn
            let scope : Maybe (ScopeClosure vars)
                  = case fnty of
                         NBind _ _ (Pi {}) sc => Just sc

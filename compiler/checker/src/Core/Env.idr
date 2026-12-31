@@ -5,7 +5,6 @@ module Core.Env
 
 import Core.TT
 import Data.DPair
-import Data.List
 import Data.List.HasLength as L
 import Data.Nat
 import Data.SnocList

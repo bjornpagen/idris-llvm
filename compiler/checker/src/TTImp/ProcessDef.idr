@@ -7,14 +7,16 @@ import Core.Case.CaseTree
 import Core.Coverage
 import Core.Env
 import Core.LinearCheck
+import Core.Meta.Store
 import Core.Normalise
 import Core.Termination
 import Core.Termination.CallGraph
-import Core.Value
+import Core.Termination.References
+import Core.TT.Var
 import Core.UnifyState
+import Core.Value
 
 import Idris.Error
-import Idris.REPL.Opts
 import Idris.Syntax
 
 import TTImp.BindImplicits
@@ -36,19 +38,16 @@ import Libraries.Data.IntMap
 import Libraries.Data.NameMap
 import Libraries.Data.WithDefault
 
-import Core.Meta.Store
-import Core.TT.Var
-
 %default covering
 
 impossibleErrOK : {auto c : Ref Ctxt Defs} ->
                   Defs -> Error -> Core Bool
 impossibleErrOK defs (CantConvert fc gam env l r)
     = do let defs = { gamma := gam } defs
-         mismatchNF StopAtDelays defs env !(nf defs env l) !(nf defs env r)
+         mismatchNF StopAtDelays defs !(nf defs env l) !(nf defs env r)
 impossibleErrOK defs (CantSolveEq fc gam env l r)
     = do let defs = { gamma := gam } defs
-         mismatchNF StopAtDelays defs env !(nf defs env l) !(nf defs env r)
+         mismatchNF StopAtDelays defs !(nf defs env l) !(nf defs env r)
 impossibleErrOK defs (CyclicMeta {}) = pure True
 impossibleErrOK defs (AllFailed errs@(_ :: _))
     = allM (impossibleErrOK defs) (map snd errs)
@@ -74,15 +73,15 @@ extendEnv : {vars : _} ->
 -- A variable is its position in the scope, and its name only a label: the
 -- type's scope is read in the pattern's, its variables labelled with the
 -- pattern's names, whatever labels the type's binders gave them. The labels
--- met are carried down the binder chain as one proof (`CompatibleVars`,
--- erased) and the type relabelled once, at the chain's end, where
+-- met are carried down the binder chain as one proof (`CompatibleVars`)
+-- and the type relabelled once, at the chain's end, where
 -- relabelling the rest of the type at each binder cost the binders times
 -- the type.
 extendEnv env p nest tm ty = go env p nest tm Pre ty
   where
     go : {vars : _} ->
          Env Term vars -> Thin orig vars -> NestedNames vars -> Term vars ->
-         {0 tyvars : Scope} -> (0 _ : CompatibleVars tyvars vars) -> Term tyvars ->
+         {0 tyvars : Scope} -> CompatibleVars tyvars vars -> Term tyvars ->
          Core (vars' **
                  (Thin orig vars',
                   Env Term vars', NestedNames vars',
@@ -134,30 +133,28 @@ findLinear top patBinds inner rig tm acc
       findLinArg : {vars : _} ->
                    RigCount -> ClosedNF -> List (Term vars) -> List (Nat, Name, RigCount) ->
                    Core (List (Nat, Name, RigCount))
-      findLinArg _ _ [] acc = pure acc
-      findLinArg {vars} rig tyRaw allArgs@(arg0 :: as) acc = do
-        defs <- get Ctxt
-        ty <- liftNbE (whnfView defs Env.empty tyRaw)
-        case (ty, arg0) of
-          (NBind _ _ (Pi _ c _ _) _, As _ u a p) =>
-            if isLinear (rigMult c rig)
+      findLinArg rig ty@(NBind _ _ (Pi _ c _ _) _) (As _ u a p :: as) acc
+          = if isLinear (rigMult c rig)
                then case u of
                          UseLeft => findLinArg rig ty (p :: as) acc
                          UseRight => findLinArg rig ty (a :: as) acc
                else findLinArg rig ty (p :: as) !(findLinArg rig ty [a] acc)
-          (NBind fc x (Pi _ c _ _) sc, a) => do
-            acc' <- case a of
-                      Local _ _ ix =>
-                        let idx = cast {to = Nat} (max 0 ix.unIx) in
-                        pure (if idx >= inner && idx < inner + patBinds
-                                 then (minus (inner + patBinds) (S idx), scopeNameAt {vars} (MkVar ix), rigMult c rig) :: acc
-                                 else acc)
-                      _ => findLinear False patBinds inner (c |*| rig) a acc
-            let _ :: _ = as | [] => pure acc'
-            let loc = case a of Local at _ _ => at; _ => fc
-            sc' <- applyScope defs sc (toClosure defaultOpts Env.empty (Ref loc Bound x))
-            findLinArg rig sc' as acc'
-          (_, a) => findLinArg rig ty as !(findLinear False patBinds inner rig a acc)
+      findLinArg rig (NBind fc x (Pi _ c _ _) sc) (a :: as) acc
+          = do acc' <- case a of
+                    Local _ _ ix =>
+                      let idx = ixNat ix in
+                      pure (if idx >= inner && idx < inner + patBinds
+                               then (minus (inner + patBinds) (S idx), scopeNameAt {vars} (MkVar ix), rigMult c rig) :: acc
+                               else acc)
+                    _ => findLinear False patBinds inner (c |*| rig) a acc
+               let _ :: _ = as | [] => pure acc'
+               defs <- get Ctxt
+               let loc = case a of Local at _ _ => at; _ => fc
+               sc' <- applyScope defs sc (toClosure defaultOpts Env.empty (Ref loc Bound x))
+               findLinArg rig sc' as acc'
+      findLinArg rig ty (a :: as) acc
+          = findLinArg rig ty as !(findLinear False patBinds inner rig a acc)
+      findLinArg _ _ [] acc = pure acc
 
 total
 setLinear : IntMap RigCount -> Term vars -> Term vars
@@ -195,7 +192,6 @@ checkLHS : {vars : _} ->
            {auto u : Ref UST UState} ->
            {auto dl : Ref DLY DelayedElabs} ->
            {auto s : Ref Syn SyntaxInfo} ->
-           {auto o : Ref ROpts REPLOpts} ->
            Bool -> -- in transform
            (mult : RigCount) ->
            Int -> List ElabOpt -> NestedNames vars -> Env Term vars ->
@@ -264,7 +260,7 @@ hasEmptyPat defs env _ = pure False
 data Alone = Refuted | Stands ClosedTerm | Undecided
 
 checkAlone : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> {auto dl : Ref DLY DelayedElabs} ->
-             {auto s : Ref Syn SyntaxInfo} -> {auto o : Ref ROpts REPLOpts} ->
+             {auto s : Ref Syn SyntaxInfo} ->
              Int -> RigCount -> ClosedTerm -> Core Alone
 checkAlone n mult tm
     = do itm <- unelabNoPatvars Env.empty tm
@@ -291,12 +287,9 @@ checkAlone n mult tm
                       else pure Undecided
   where
     closeEnv : Defs -> ClosedNF -> Core ClosedTerm
-    closeEnv defs nfRaw = do
-      nfForced <- liftNbE (whnfView defs Env.empty nfRaw)
-      case nfForced of
-        NBind bfc x (PVar {}) sc =>
-          closeEnv defs !(applyScopeWith ReturnsReducing defs sc (toClosure defaultOpts Env.empty (Ref bfc Bound x)))
-        _ => quoteCleared defs Env.empty nfForced
+    closeEnv defs (NBind bfc x (PVar {}) sc)
+        = closeEnv defs !(applyScopeWith ReturnsReducing defs sc (toClosure defaultOpts Env.empty (Ref bfc Bound x)))
+    closeEnv defs nf = quoteCleared defs Env.empty nf
 
 lhsOf : FC -> Int -> List Pat -> ClosedTerm
 lhsOf fc n ps = apply fc (Ref fc Func (Resolved n)) (map (mkTerm []) ps)
@@ -311,7 +304,7 @@ lhsOf fc n ps = apply fc (Ref fc Func (Resolved n)) (map (mkTerm []) ps)
 -- nothing they solve is kept. Tests that are typed only by what stands at an
 -- erased place refute nothing: a value of another type can pass them.
 saysNoMore : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> {auto dl : Ref DLY DelayedElabs} ->
-             {auto s : Ref Syn SyntaxInfo} -> {auto o : Ref ROpts REPLOpts} ->
+             {auto s : Ref Syn SyntaxInfo} ->
              FC -> Int -> RigCount -> (said, alone : List Pat) -> Core ()
 saysNoMore fc n mult said alone
     = do answer <- checkAlone n mult (lhsOf fc n alone)
@@ -376,7 +369,7 @@ saysNoMore fc n mult said alone
 
 -- A clause's left-hand side, which says no more than its match tests.
 checkClauseLHS : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> {auto dl : Ref DLY DelayedElabs} ->
-                 {auto s : Ref Syn SyntaxInfo} -> {auto o : Ref ROpts REPLOpts} ->
+                 {auto s : Ref Syn SyntaxInfo} ->
                  (mult : RigCount) ->
                  Int -> List ElabOpt -> NestedNames vars -> Env Term vars ->
                  FC -> RawImp ->
@@ -401,22 +394,17 @@ checkClauseLHS mult n opts nest env fc lhs_in
     isPattern before i
         = do let True = i >= before
                   | False => pure False
-             Just entry <- lookupMeta i
-                  | Nothing => pure False
-             pure $ case entry.kind of
-               MetaImpBind => True
-               _ => False
+             Just MetaImpBind <- map kind <$> lookupMeta i
+                  | _ => pure False
+             pure True
 
     -- An unknown of the term around the clause has one value whatever the
     -- clause is matched with, so the clause's own variables are not in it.
     namesNoPattern : (before : MetaId) -> MetaId -> Core ()
     namesNoPattern before i
-        = do Just entry <- lookupMeta i
+        = do Just soln <- (>>= metaSolutionTerm) <$> lookupMeta i
                   | Nothing => pure ()
-             let Just soln0 = metaSolutionTerm entry
-                  | Nothing => pure ()
-             defs <- get Ctxt
-             soln <- normaliseOpts ({ asPatterns := RemovesAs } withHoles) defs Env.empty soln0
+             soln <- normaliseOpts ({ asPatterns := RemovesAs } withHoles) !(get Ctxt) Env.empty soln
              when !(Core.Core.anyM (isPattern before) (foldMetas (\_, j, js => j :: js) [] soln)) $
                 throw (BadDotPattern fc Env.empty NotConstructor soln soln)
 
@@ -437,7 +425,6 @@ checkClause : {vars : _} ->
               {auto u : Ref UST UState} ->
               {auto dl : Ref DLY DelayedElabs} ->
               {auto s : Ref Syn SyntaxInfo} ->
-              {auto o : Ref ROpts REPLOpts} ->
               (mult : RigCount) -> (vis : Visibility) ->
               (totreq : TotalReq) ->
               Int -> List ElabOpt -> NestedNames vars -> Env Term vars ->
@@ -670,11 +657,9 @@ installTree : {auto c : Ref Ctxt Defs} -> {args : Scope} ->
               Name -> Name -> GlobalDef -> PMDefInfo -> Body args -> Core ()
 installTree at fn def info body = do
   tree <- treeOf body
-  let refs = addRefs at empty tree
+  refs <- treeRefs at tree
   ignore $ addDef fn ({ definition := PMDef info args body, refersToM := Just (NameMap.toList refs) } def)
-  let metas = keys (CaseTree.getMetas tree)
-  traverse_ addToSave metas
-  traverse_ visit (keys refs ++ keys (getRefs at def.type))
+  traverse_ visit (keys refs ++ keys !(termRefs at def.type))
   where
     visit : Name -> Core ()
     visit n = do
@@ -696,12 +681,19 @@ isAlias lhs
        args <- traverse (isExplicit >=> bitraverse pure isIBindVar) apps
        pure (hd, args)
 
+-- Whether a name's clauses may still be given. A goal the source leaves open
+-- is declared as a claim is, but its definition is the unknown's.
+awaitsClauses : {auto c : Ref Ctxt Defs} -> GlobalDef -> Core Bool
+awaitsClauses def
+  = do let None = definition def
+         | _ => pure False
+       isNothing <$> coreLift (lookupGoal (metas !(get Ctxt)) def.fullname)
+
 lookupOrAddAlias : {vars : _} ->
                    {auto c : Ref Ctxt Defs} ->
                    {auto u : Ref UST UState} ->
                    {auto dl : Ref DLY DelayedElabs} ->
                    {auto s : Ref Syn SyntaxInfo} ->
-                   {auto o : Ref ROpts REPLOpts} ->
                    List ElabOpt -> NestedNames vars -> Env Term vars -> FC ->
                    Name -> List ImpClause -> Core (Maybe GlobalDef)
 lookupOrAddAlias eopts nest env fc n [cl@(PatClause _ lhs _)]
@@ -719,8 +711,8 @@ lookupOrAddAlias eopts nest env fc n [cl@(PatClause _ lhs _)]
                 decls <- for kept $ \ (cand, vis, weight) => do
                     Just gdef <- lookupCtxtExact cand (gamma defs)
                       | Nothing => pure Nothing -- should be impossible
-                    let None = definition gdef
-                      | _ => pure Nothing
+                    True <- awaitsClauses gdef
+                      | False => pure Nothing
                     pure (Just (cand, vis, weight))
                 pure $ showSimilarNames (currentNS defs) n $ catMaybes decls
           | (_ :: _) => throw (NoDeclaration fc n)
@@ -748,7 +740,6 @@ processDef : {vars : _} ->
              {auto u : Ref UST UState} ->
              {auto dl : Ref DLY DelayedElabs} ->
              {auto s : Ref Syn SyntaxInfo} ->
-             {auto o : Ref ROpts REPLOpts} ->
              List ElabOpt -> NestedNames vars -> Env Term vars -> FC ->
              Name -> List ImpClause -> Core ()
 processDef opts nest env fc n_in cs_in
@@ -756,8 +747,8 @@ processDef opts nest env fc n_in cs_in
        defs <- get Ctxt
        Just gdef <- lookupOrAddAlias opts nest env fc n cs_in
          | Nothing => throw (NoDeclaration fc n)
-       let None = definition gdef
-            | _ => throw (AlreadyDefined fc n)
+       True <- awaitsClauses gdef
+            | False => throw (AlreadyDefined fc n)
        let ty = gdef.type
        let mult = if isErased (multiplicity gdef)
                      then erased
@@ -789,14 +780,10 @@ processDef opts nest env fc n_in cs_in
          if InCase `elem` opts
             then do let body = PMDef defaultPI cargs (PendingCase tree_ct clauses)
                     ignore $ addDef (Resolved nidx) ({ definition := body } gdef)
-                    when (collapseDefault (visibility gdef) == Public) $
-                      traverse_ addToSave (keys (CaseTree.getMetas tree_ct))
             else do atotal <- toResolvedNames (NS builtinNS (knownUN Kassert_total))
                     installTree atotal (Resolved nidx) gdef defaultPI (LiveBody tree_ct clauses)
                     sc <- calculateSizeChange n clauses
                     setSizeChange fc n sc
-       when (isUserName n && collapseDefault (visibility gdef) /= Private) $
-           traverse_ addToSave (keys (getMetas ty))
        addToSave n
 
        cov <- logTime "checker.coverage" 3 ("Checking Coverage " ++ show n) $

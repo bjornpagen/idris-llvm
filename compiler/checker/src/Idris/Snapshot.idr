@@ -23,8 +23,6 @@ import Core.UnifyState
 
 import Idris.Error
 import Idris.ProcessIdr
-import Idris.REPL.Common
-import Idris.REPL.Opts
 import Idris.Syntax.TTC
 import Idris.Pretty
 
@@ -346,7 +344,7 @@ reportGoals report =
   for_ (IntMap.toList !getHoles) $ \(i, (fc, name)) =>
     do Just e <- lookupMeta i | Nothing => pure ()
        when (isOpenWrittenGoal e) $
-         report fc name e.ambient (metaEntryTypeTerm e)
+         report fc name e.ambient e.type
 
 data Discovery = Declared (Maybe FileName) | Visiting | Settled
 data Work = Discover FC (Maybe ModuleIdent) ModuleIdent | Finish PlannedMod
@@ -380,7 +378,6 @@ resolveSnapshotSource snap loc importer declaredPath ident =
 ||| exact header import order (including implicit `Prelude`). A tombstoned
 ||| import fails explicitly and never falls back to an installed package.
 walkSnapshot : {auto c : Ref Ctxt Defs} ->
-               {auto o : Ref ROpts REPLOpts} ->
                SourceSnapshot ->
                List (ModuleIdent, Maybe FileName) ->
                Core (List PlannedMod)
@@ -577,11 +574,6 @@ loadRoot (Just root) opts ids settled = traceCore "checker.freeze" "checker" [] 
   settledSlots <- settleSlotTotality rawSlots
   issue rootKey images closure (finalizeSlotIndices settledSlots) prims (reverse localSourcesRev) defs.externalHoleSites
   where
-    hasBodyOrHole : Def -> Bool
-    hasBodyOrHole None = False
-    hasBodyOrHole (TCon _ _ _ _ _ Nothing _) = False
-    hasBodyOrHole _ = True
-
     pushListMap : Ord k => k -> v -> SortedMap k (List v) -> SortedMap k (List v)
     pushListMap k v m = SortedMap.insert k (v :: fromMaybe [] (SortedMap.lookup k m)) m
 
@@ -645,10 +637,10 @@ loadRoot (Just root) opts ids settled = traceCore "checker.freeze" "checker" [] 
         Just existingSlot =>
           case IntMap.lookup existingSlot table.entries of
             Just (prev, existingGd) =>
-              if not (hasBodyOrHole existingGd.definition) && hasBodyOrHole gd.definition
+              if not (isDefined existingGd.definition) && isDefined gd.definition
                 then do
                   saveSpine existingSlot gd ({ entries $= IntMap.insert existingSlot (owner, gd) } table)
-                else if hasBodyOrHole existingGd.definition && hasBodyOrHole gd.definition &&
+                else if isDefined existingGd.definition && isDefined gd.definition &&
                         (prev.producer /= owner.producer || prev.digest /= owner.digest)
                   then throw (GenericMsg EmptyFC ("duplicate definition " ++ show nm ++ " across " ++ show prev.producer ++ " and " ++ show owner.producer))
                   else pure table
@@ -734,7 +726,6 @@ loadRoot (Just root) opts ids settled = traceCore "checker.freeze" "checker" [] 
 export
 checkSnapshot : {auto c : Ref Ctxt Defs} ->
                 {auto s : Ref Syn SyntaxInfo} ->
-                {auto o : Ref ROpts REPLOpts} ->
                 SourceSnapshot ->
                 PublishPolicy ->
                 ObservableNeeds ->
@@ -841,7 +832,6 @@ checkSnapshot snap policy obs primaryRoot roots = traceCore "checker.snapshot" "
 export
 checkSource : {auto c : Ref Ctxt Defs} ->
               {auto s : Ref Syn SyntaxInfo} ->
-              {auto o : Ref ROpts REPLOpts} ->
               Maybe GoalReporter -> ModuleIdent -> String -> SourceBuf -> Core (CheckedSnapshot CheckedWorld)
 checkSource reporter name file bytes =
   checkSnapshot (MkSourceSnapshot (SortedMap.singleton name (file, bytes)) SortedSet.empty Nothing)
@@ -850,7 +840,6 @@ checkSource reporter name file bytes =
 export
 buildAll : {auto c : Ref Ctxt Defs} ->
            {auto s : Ref Syn SyntaxInfo} ->
-           {auto o : Ref ROpts REPLOpts} ->
            List (ModuleIdent, String) -> Core ()
 buildAll roots =
   ignore (checkSnapshot (emptySnapshot Nothing) PublishDisk (MkObservableNeeds Nothing False True)
@@ -859,7 +848,6 @@ buildAll roots =
 export
 buildMain : {auto c : Ref Ctxt Defs} ->
             {auto s : Ref Syn SyntaxInfo} ->
-            {auto o : Ref ROpts REPLOpts} ->
             ModuleIdent -> String -> List (ModuleIdent, String) -> Core CheckedWorld
 buildMain entry file others = do
   res <- checkSnapshot (emptySnapshot Nothing) PublishDisk (MkObservableNeeds Nothing False True)

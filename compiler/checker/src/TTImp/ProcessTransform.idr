@@ -5,7 +5,6 @@ module TTImp.ProcessTransform
 import Core.Env
 import Core.UnifyState
 
-import Idris.REPL.Opts
 import Idris.Syntax
 
 import TTImp.Elab
@@ -27,7 +26,6 @@ processTransform : {vars : _} ->
                    {auto u : Ref UST UState} ->
                    {auto dl : Ref DLY DelayedElabs} ->
                    {auto s : Ref Syn SyntaxInfo} ->
-                   {auto o : Ref ROpts REPLOpts} ->
                    List ElabOpt -> NestedNames vars -> Env Term vars -> FC ->
                    Name -> RawImp -> RawImp -> Core ()
 processTransform eopts nest env fc tn_in lhs rhs

@@ -7,7 +7,6 @@ import        Core.CompileExpr
 import        Core.Env
 import        Core.Binary.Tables
 import        Core.TT.Stored
-import        Core.Value
 import public Core.Meta.Store
 import public Core.Meta.Undo
 import public Core.Name
@@ -44,29 +43,14 @@ data Ref : (l : label) -> Type -> Type where
      MkRef : IORef a -> Ref x a
 
 public export
-data HoleInfo
-        = NotHole
-        | SolvedHole Nat
-        | SolvedSearch
-
--- Both kinds substitute their solution. Only a unification hole can be
--- assigned again. Search has already committed to a dictionary.
-public export
-isSolution : HoleInfo -> Bool
-isSolution NotHole = False
-isSolution _ = True
-
-public export
 record PMDefInfo where
   constructor MkPMDefInfo
-  holeInfo : HoleInfo -- data if it comes from a solved hole
   alwaysReduce : Bool -- always reduce, even when quoting etc
-                 -- typically for inlinable metavariable solutions
 %name PMDefInfo pminfo
 
 export
 defaultPI : PMDefInfo
-defaultPI = MkPMDefInfo NotHole False
+defaultPI = MkPMDefInfo False
 
 public export
 record TypeFlags where
@@ -77,9 +61,6 @@ record TypeFlags where
 export
 defaultFlags : TypeFlags
 defaultFlags = MkTypeFlags False False
-
-public export
-data HoleOrigin = Inference | ImplicitBinder | WrittenGoal
 
 ||| A stored case tree's term: its root in the definition's arena, and the
 ||| term it decodes to, kept from the first time an evaluation reaches it,
@@ -192,23 +173,8 @@ data Def : Type where
                     -- detagging, if it's possible (to check if it's
                     -- safe to erase)
            Def
-    Hole : (numlocs : Nat) -> -- Number of locals in scope at binding point
-                              -- (mostly to help display)
-           HoleOrigin ->
-           Def
-    BySearch : RigCount -> (defining : Name) -> Def
-    -- Constraints are integer references into the current map of
-    -- constraints in the UnifyState (see Core.UnifyState)
-    Guess : (guess : ClosedTerm) ->
-            (envbind : Nat) -> -- Number of things in the environment when
-                               -- we guessed the term
-            (constraints : List Int) -> Def
-    ImpBind : Def -- global name temporarily standing for an implicitly bound name
     -- a name standing for a universe level in a Type
     UniverseLevel : Integer -> Def
-    -- A delayed elaboration. The elaborators themselves are stored in the
-    -- unification state
-    Delayed : Def
 
 defNameType : Def -> Maybe NameType
 defNameType None = Nothing
@@ -218,12 +184,7 @@ defNameType (ForeignDef {}) = Just Func
 defNameType (Builtin {}) = Just Func
 defNameType (DCon tag ar _) = Just (DataCon tag ar)
 defNameType (TCon ar _ _ _ _ _ _) = Just (TyCon ar)
-defNameType (Hole {}) = Just Func
-defNameType (BySearch {}) = Nothing
-defNameType (Guess {}) = Nothing
-defNameType ImpBind = Just Bound
 defNameType (UniverseLevel {}) = Nothing
-defNameType Delayed = Nothing
 
 showRoot : {vs : Scope} -> Root vs -> String
 showRoot = show
@@ -253,14 +214,7 @@ Show Def where
   show (ForeignDef a cs) = "<foreign def with arity " ++ show a ++
                            " " ++ show cs ++">"
   show (Builtin {arity} _) = "<builtin with arith " ++ show arity ++ ">"
-  show (Hole _ ImplicitBinder) = "Hole [impl]"
-  show (Hole _ WrittenGoal) = "Goal"
-  show (Hole _ Inference) = "Hole"
-  show (BySearch c def) = "Search in " ++ show def
-  show (Guess tm _ cs) = "Guess " ++ show tm ++ " when " ++ show cs
   show (UniverseLevel i) = "Universe level #" ++ show i
-  show ImpBind = "Bound name"
-  show Delayed = "Delayed"
 
 public export
 Constructor' : Type -> Type
@@ -384,12 +338,6 @@ record GlobalDef where
   flags : List DefFlag
   ||| One entry per dependency, including names used only by patterns.
   refersToM : Maybe (List (Name, RefUse))
-  invertible : Bool -- for an ordinary definition, is it invertible in unification
-  noCycles : Bool -- for metavariables, whether they can be cyclic (this
-                  -- would only be allowed when using a metavariable as a
-                  -- placeholder for a yet to be elaborated arguments, but
-                  -- not for implicits because that'd indicate failing the
-                  -- occurs check)
   definition : Def
   sizeChange : List SCCall
   belongsTo : Belonging
@@ -597,11 +545,12 @@ record Context where
     possibles : UserNameMap (List PossibleName)
     -- Each position's slot (`ContextSlot`), below `nextEntry`.
     content : WorldArray ContextSlot
-    -- Active speculative branch depth (0 at top level; > 0 logs pre-write
-    -- slots and metas onto `undo` before mutating `content`/`metas` in place).
+    -- Branching depth, in a backtracking elaborator: 0 is top level, below
+    -- which a write to `content` or `Defs.metas` keeps on `undo` what it
+    -- replaces.
     branchDepth : Int
-    -- Shared flat append-only undo stack replacing `staging : IntMap ContextEntry`.
-    undo : UndoTrail ContextSlot ClosedNF
+    -- Shared by every context made from this one, as `content` is.
+    undo : UndoTrail ContextSlot
 
     -- Namespaces which are visible (i.e. have been imported), each once
     -- however often it is imported, so that a namespace is asked of them

@@ -5,7 +5,6 @@ module TTImp.ProcessParams
 import Core.Env
 import Core.UnifyState
 
-import Idris.REPL.Opts
 import Idris.Syntax
 
 import TTImp.BindImplicits
@@ -30,7 +29,6 @@ processParams : {vars : _} ->
                 {auto u : Ref UST UState} ->
                 {auto dl : Ref DLY DelayedElabs} ->
                 {auto s : Ref Syn SyntaxInfo} ->
-                {auto o : Ref ROpts REPLOpts} ->
                 NestedNames vars ->
                 Env Term vars ->
                 FC -> List ImpParameter -> List ImpDecl ->

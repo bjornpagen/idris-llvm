@@ -7,7 +7,6 @@ import Core.Env
 import Core.Unify
 
 import Idris.Elab.Interface
-import Idris.REPL.Opts
 import Idris.Syntax
 
 import TTImp.BindImplicits
@@ -107,7 +106,6 @@ elabImplementation : {vars : _} ->
                      {auto u : Ref UST UState} ->
                      {auto dl : Ref DLY DelayedElabs} ->
                      {auto s : Ref Syn SyntaxInfo} ->
-                     {auto o : Ref ROpts REPLOpts} ->
                      FC -> Visibility -> List FnOpt -> Pass ->
                      Env Term vars -> NestedNames vars ->
                      (implicits : List (WithFCRigName (PiBindData RawImp))) ->
@@ -166,6 +164,9 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
                 do u <- uniVar
                    -- If the definition is filled in, it wasn't a forward declaration
                    let None = definition gdef
+                     | _ => throw (AlreadyDefined vfc impName)
+                   -- nor is a goal the source wrote
+                   Nothing <- coreLift (lookupGoal defs.metas impName)
                      | _ => throw (AlreadyDefined vfc impName)
                    (ty,_) <- elabTerm tidx InType [] nest env
                                       (IBindHere vfc (PI erased) impTy)

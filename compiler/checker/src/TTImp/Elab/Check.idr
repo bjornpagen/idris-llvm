@@ -4,23 +4,18 @@
 module TTImp.Elab.Check
 
 import Core.Env
-import Core.Meta.Store
 import Core.Normalise
-import Core.TT.Var
 import Core.Unify
 import Core.Value
 
-import Idris.REPL.Opts
 import Idris.Syntax
 
 import TTImp.TTImp
 
 import Data.Either
-import Decidable.Equality
 import Libraries.Data.IntMap
 import Libraries.Data.List.SizeOf
 import Libraries.Data.NameMap
-import Libraries.Data.NatSet
 import Libraries.Data.UserNameMap
 import Libraries.Data.WithDefault
 
@@ -29,10 +24,10 @@ import Libraries.Data.WithDefault
 public export
 data ElabMode = InType | InLHS RigCount | InExpr | InTransform
 
--- O(1) dense `WorldArray MetaEntry` lookup (W3.1a): only open inference /
--- implicit-binder metas of the current elaboration may be generalised or copied.
+-- Only open inference and implicit-binder metas of the current elaboration may
+-- be generalised or copied.
 export
-elaborationHole : {auto u : Ref UST UState} -> Defs -> MetaId -> Core (Maybe (MetaEntry ClosedNF))
+elaborationHole : {auto u : Ref UST UState} -> Defs -> MetaId -> Core (Maybe MetaEntry)
 elaborationHole defs mid = do
   True <- isCurrentHole mid | False => pure Nothing
   Just entry <- coreLift (readMeta defs.metas mid) | Nothing => pure Nothing
@@ -70,11 +65,9 @@ Eq ElabOpt where
   InTrans == InTrans = True
   _ == _ = False
 
--- Existentially-scoped implicit/pattern binding tagged with creation depth `bindDepth`
--- and `MetaId` (100% kernel-verified, 0 `believe_me`). Pre-existing outer bindings
--- (`bindDepth <= targetDepth`) pay 0 weaken/strengthen traversals across nested
--- `inScope` binders; only bindings created inside the exiting scope run
--- `normaliseHoles` + `shrink`.
+-- An implicit or pattern binding, in the scope it was made in or has been
+-- brought out to, `bindDepth` binders deep. Going under a binder leaves it as
+-- it is, and only what a scope itself bound is strengthened on the way out.
 public export
 data ImplBindingAt : Scope -> Type where
   NameBinding : MetaId -> FC -> RigCount -> PiInfo (Term vs) ->
@@ -101,12 +94,6 @@ bindingMetaId (MkImplBinding _ (NameBinding mid _ _ _ _ _)) = mid
 bindingMetaId (MkImplBinding _ (AsBinding mid _ _ _ _ _)) = mid
 
 export
-bindingMetas : ImplBinding -> IntMap Bool
-bindingMetas (MkImplBinding _ (NameBinding _ _ _ _ _ ty)) = termMetas IntMap.empty ty
-bindingMetas (MkImplBinding _ (AsBinding _ _ _ _ ty pat)) =
-  termMetas (termMetas IntMap.empty ty) pat
-
-export
 bindingRig : ImplBinding -> RigCount
 bindingRig (MkImplBinding _ (NameBinding _ _ c _ _ _)) = c
 bindingRig (MkImplBinding _ (AsBinding _ c _ _ _ _)) = c
@@ -118,79 +105,86 @@ setBindingRig c (MkImplBinding d (NameBinding mid fc _ p tm ty)) =
 setBindingRig c (MkImplBinding d (AsBinding mid _ p tm ty pat)) =
   MkImplBinding d (AsBinding mid c p tm ty pat)
 
--- Kernel-verified scope alignment (0 `believe_me`): peels `(curDepth - bindDepth)`
--- leading binders from `vars` and unifies the tail with `bindVars`.
+||| Two scopes of one length: a term of the first is one of the second, as
+||| a variable is its place.
+export
+renaming : (xs, ys : Scope) -> Maybe (CompatibleVars xs ys)
+renaming [] [] = Just Pre
+renaming (_ :: xs) (_ :: ys) = Ext <$> renaming xs ys
+renaming _ _ = Nothing
+
+-- Where the scope `at` is in one under more binders.
+within : (at, vars : Scope) -> Maybe (here : Scope ** (CompatibleVars at here, Thin here vars))
+within at vars = go (length vars `minus` length at) vars
+  where
+    go : Nat -> (vs : Scope) -> Maybe (here : Scope ** (CompatibleVars at here, Thin here vs))
+    go (S k) (_ :: vs) = map (\(here ** (same, sub)) => (here ** (same, Drop sub))) (go k vs)
+    go _ vs = map (\same => (vs ** (same, Refl))) (renaming at vs)
+
 export
 weakenBindingAt : {vars : Scope} -> FC -> ImplBinding -> Core (ImplBindingAt vars)
-weakenBindingAt {vars} fc (MkImplBinding _ {bindVars} b) =
-  case align vars bindVars of
-    Just (pref ** same) => pure (rewrite sym same in shiftImpl (mkSizeOf pref) b)
-    Nothing => throw (InternalError "Implicit binding scope mismatch")
-  where
-    shiftImpl : {0 pref, vs : Scope} -> SizeOf pref -> ImplBindingAt vs -> ImplBindingAt (pref ++ vs)
-    shiftImpl sz (NameBinding mid lfc c p tm ty) =
-      NameBinding mid lfc c (map (weakenNs sz) p) (weakenNs sz tm) (weakenNs sz ty)
-    shiftImpl sz (AsBinding mid c p tm ty pat) =
-      AsBinding mid c (map (weakenNs sz) p) (weakenNs sz tm) (weakenNs sz ty) (weakenNs sz pat)
+weakenBindingAt fc (MkImplBinding _ {bindVars} b) = do
+  let Just (_ ** (same, sub)) = within bindVars vars
+        | Nothing => throw (InternalError "An implicit binding is of another scope")
+  let into : Term bindVars -> Term vars
+      into tm = thin (compatNs same tm) sub
+  pure $ case b of
+    NameBinding mid loc c p tm ty => NameBinding mid loc c (map into p) (into tm) (into ty)
+    AsBinding mid c p tm ty pat => AsBinding mid c (map into p) (into tm) (into ty) (into pat)
 
-    align : (cur : Scope) -> (target : Scope) -> Maybe (pref : Scope ** pref ++ target = cur)
-    align cur target = case decEq cur target of
-      Yes eq => Just ([] ** sym eq)
-      No _ => case cur of
-        [] => Nothing
-        (x :: xs) => do
-          (p ** eq) <- align xs target
-          Just (x :: p ** cong (x ::) eq)
-
--- Encode a `Thin outer vars` as a compact `List Bool` (`True` = `Keep`, `False` = `Drop`,
--- `[]` = `Refl` at `outer`) so `inScopeSlow` pushes/pops in O(1) (`False ::` / `drop 1`)
--- and `rebuildThin` reconstructs the exact kernel-checked `Thin outer vars` on demand!
-export
-encodeThin : Thin outer vars -> List Bool
-encodeThin Refl = []
-encodeThin (Drop p) = False :: encodeThin p
-encodeThin (Keep p) = True :: encodeThin p
-
-export
-rebuildThin : {outer, vars : Scope} -> List Bool -> Maybe (Thin outer vars)
-rebuildThin {outer} {vars} [] = case decEq outer vars of
-  Yes eq => Just (rewrite eq in Refl)
-  No _ => Nothing
-rebuildThin {outer} {vars = _ :: vs} (False :: ms) = Drop <$> rebuildThin {outer} {vars = vs} ms
-rebuildThin {outer = o :: os} {vars = v :: vs} (True :: ms) = case decEq o v of
-  Yes Refl => Keep <$> rebuildThin {outer = os} {vars = vs} ms
-  No _ => Nothing
-rebuildThin _ = Nothing
-
+||| The environment the elaborator runs in, as `vars` holds it. Its names are
+||| parametric as far as a case expression goes, and are all that an unbound
+||| implicit can depend on.
 public export
-record BindIfUnsolvedEntry where
+data OuterScope : Scope -> Type where
+  MkOuterScope : {outer : Scope} -> Env Term outer -> Thin outer vars -> OuterScope vars
+
+||| A hole to add as an unbound implicit if it is still one when those are
+||| added, and the outer environment as its scope holds it.
+public export
+record BindIfUnsolved where
   constructor MkBindIfUnsolved
   metaId   : MetaId
   holeName : Name
   loc      : FC
   rig      : RigCount
-  thinMask : List Bool
-  siteData : (vs : Scope ** (Env Term vs, PiInfo (Term vs), Term vs, Term vs))
+  {siteVars : Scope}
+  env      : Env Term siteVars
+  info     : PiInfo (Term siteVars)
+  tm, type : Term siteVars
+  site     : OuterScope siteVars
 
--- Unindexed elaboration state: ONE `Ref EST EState` per `elabTermSubMarked`
--- (zero `newRef EST` on `inScope`; dead `polyMetavars` and `allPatVars` deleted;
--- `linearUsed` keyed by unboxed `Int` de Bruijn level via `NatSet`).
+-- The state of one elaboration, the same at every binder it goes under.
 public export
 record EState where
   constructor MkEState
+  -- The function or constructor being worked on (resolved id)
   defining         : Int
-  curDepth         : Int
-  outerActive      : Bool
-  thinMask         : List Bool
-  outerEnvBox      : (outer : Scope ** Env Term outer)
+  outer            : (at : Scope ** OuterScope at)
+  -- The binders in scope, innermost first, each by a number of its own
+  binders          : List Int
+  nextBinder       : Int
+  -- What each implicit or pattern variable elaborated to
   boundNames       : List (Name, ImplBinding)
+  -- Those which haven't been bound yet
   toBind           : List (Name, ImplBinding)
-  bindIfUnsolved   : List BindIfUnsolvedEntry
+  bindIfUnsolved   : List BindIfUnsolved
+  -- Names bound on a left-hand side outside a dot pattern: every occurrence
+  -- but the first needs to be dotted
   lhsPatVars       : List Name
-  linearUsed       : NatSet
+  -- The linear binders used so far, by number
+  linearUsed       : IntMap ()
+  -- Things to save, even if solved
   saveHoles        : NameMap ()
+  -- The holes standing for arguments the patterns leave to unification
+  -- (`leftToUnification`)
   marks            : List Name
+  -- Whether an expression stands where no pattern can (`checkDots`), and
+  -- where the holes of `marks` stand in the pattern, read by `checkBindHere`
+  -- before their solutions are put in
   unified          : (Bool, Unified)
+  -- What a user name is known to be, with no disambiguation: used in
+  -- with-expressions
   unambiguousNames : UserNameMap (Name, Int, GlobalDef)
 
 export
@@ -199,167 +193,137 @@ data EST : Type where
 export
 initEStateSub : {outer, vars : _} ->
                 Int -> Env Term outer -> Env Term vars -> Thin outer vars -> EState
-initEStateSub n oenv venv sub =
-  let mask = encodeThin sub in
-  MkEState
-    { defining = n
-    , curDepth = lengthInt venv
-    , outerActive = not (isNil mask)
-    , thinMask = mask
-    , outerEnvBox = (outer ** oenv)
-    , boundNames = []
-    , toBind = []
-    , bindIfUnsolved = []
-    , lhsPatVars = []
-    , linearUsed = NatSet.empty
-    , saveHoles = empty
-    , marks = []
-    , unified = (False, noneUnified)
-    , unambiguousNames = empty
-    }
+initEStateSub n oenv venv sub = MkEState
+  { defining = n
+  , outer = (vars ** MkOuterScope oenv sub)
+  , binders = numbered 0 venv
+  , nextBinder = lengthInt venv
+  , boundNames = []
+  , toBind = []
+  , bindIfUnsolved = []
+  , lhsPatVars = []
+  , linearUsed = IntMap.empty
+  , saveHoles = empty
+  , marks = []
+  , unified = (False, noneUnified)
+  , unambiguousNames = empty
+  }
+  where
+    numbered : Int -> Env Term vs -> List Int
+    numbered _ [] = []
+    numbered i (_ :: env) = i :: numbered (i + 1) env
 
--- Scope-local snapshot captured ONLY when `delayElab` enqueues a delayed retry
--- (zero cost on non-delayed elaboration!).
-public export
-record ScopeSnap where
-  constructor MkScopeSnap
-  snapCurDepth    : Int
-  snapOuterActive : Bool
-  snapThinMask    : List Bool
-  snapOuterEnvBox : (outer : Scope ** Env Term outer)
-  snapBoundNames  : List (Name, ImplBinding)
-  snapToBind      : List (Name, ImplBinding)
-  snapBifs        : List BindIfUnsolvedEntry
-  snapUnambig     : UserNameMap (Name, Int, GlobalDef)
-  snapLinearUsed  : NatSet
-
+||| The outer environment as the current scope holds it.
 export
-captureScopeSnap : EState -> ScopeSnap
-captureScopeSnap st =
-  MkScopeSnap st.curDepth st.outerActive st.thinMask st.outerEnvBox
-              st.boundNames st.toBind st.bindIfUnsolved st.unambiguousNames st.linearUsed
+outerScope : {vars : Scope} -> EState -> Core (OuterScope vars)
+outerScope est = do
+  let (at ** MkOuterScope env sub) = est.outer
+  let Just (_ ** (same, into)) = within at vars
+        | Nothing => throw (InternalError "The outer environment is of another scope")
+  let (_ ** (same', sub')) = renamed same sub
+  pure (MkOuterScope (renamedEnv same' env) (chain sub' into))
+  where
+    renamed : {xs, zs : Scope} -> CompatibleVars ys zs -> Thin xs ys ->
+              (ws : Scope ** (CompatibleVars xs ws, Thin ws zs))
+    renamed Pre th = (xs ** (Pre, th))
+    renamed same Refl = (zs ** (same, Refl))
+    renamed {zs = _ :: _} (Ext same) (Drop th) =
+      let (ws ** (same', th')) = renamed same th in (ws ** (same', Drop th'))
+    renamed {xs = _ :: _} {zs = z :: _} (Ext same) (Keep th) =
+      let (ws ** (same', th')) = renamed same th in (z :: ws ** (Ext same', Keep th'))
 
+    renamedEnv : CompatibleVars xs ys -> Env Term xs -> Env Term ys
+    renamedEnv Pre env = env
+    renamedEnv (Ext same) (b :: env) = map (compatNs same) b :: renamedEnv same env
+
+||| Unbound implicits have access to whatever is in scope here.
 export
-installScopeSnap : ScopeSnap -> EState -> EState
-installScopeSnap s st =
-  { curDepth := s.snapCurDepth
-  , outerActive := s.snapOuterActive
-  , thinMask := s.snapThinMask
-  , outerEnvBox := s.snapOuterEnvBox
-  , boundNames := s.snapBoundNames
-  , toBind := s.snapToBind
-  , bindIfUnsolved := s.snapBifs
-  , unambiguousNames := s.snapUnambig
-  , linearUsed := s.snapLinearUsed
-  } st
+enterBindHere : {vars : _} -> Env Term vars -> EState -> EState
+enterBindHere env = { outer := (vars ** MkOuterScope env Refl), bindIfUnsolved := [] }
+
+||| Note a use of a linear variable.
+export
+markUsed : Var vars -> EState -> EState
+markUsed v est = case drop (varIdx v) est.binders of
+  binder :: _ => { linearUsed $= IntMap.insert binder () } est
+  [] => est
+
+||| Which binders in scope are linear and used, innermost first.
+export
+usedBinders : EState -> List Bool
+usedBinders est = map (\binder => isJust (IntMap.lookup binder est.linearUsed)) est.binders
 
 export
 saveHole : {auto e : Ref EST EState} -> Name -> Core ()
 saveHole n = update EST { saveHoles $= insert n () }
 
--- Strengthen ONLY bindings created inside the exiting scope (`bindDepth > d0`).
--- Pre-existing outer bindings (`bindDepth <= d0`) stay untouched in O(1) with
--- zero `normaliseHoles` or `shrink` calls!
-strengthenDelta : {n, vars : _} ->
-                  Defs -> FC -> Env Term (n :: vars) -> (d0 : Int) ->
-                  List (Name, ImplBinding) -> Core (List (Name, ImplBinding))
-strengthenDelta _ _ _ _ [] = pure []
-strengthenDelta defs fc env d0 (entry@(f, ib) :: rest) =
-  if ib.bindDepth <= d0
-    then (entry ::) <$> strengthenDelta defs fc env d0 rest
-    else do
-      ib' <- strOne !(weakenBindingAt {vars = n :: vars} fc ib)
-      rest' <- strengthenDelta defs fc env d0 rest
-      pure ((f, MkImplBinding d0 {bindVars = vars} ib') :: rest')
+-- Bring out of a binder's scope what was bound in it.
+strengthened : {n, vars : _} ->
+               {auto c : Ref Ctxt Defs} ->
+               FC -> Env Term (n :: vars) -> Defs -> (depth : Int) ->
+               (Name, ImplBinding) -> Core (Name, ImplBinding)
+strengthened fc env defs depth (f, ib) =
+  if ib.bindDepth < depth
+    then pure (f, ib)
+    else (\b => (f, MkImplBinding (depth - 1) {bindVars = vars} b)) <$> (out !(weakenBindingAt fc ib))
   where
-    removeArgVars : List (Term (n :: vs)) -> Maybe (List (Term vs))
-    removeArgVars [] = pure []
-    removeArgVars (Local lfc r ix :: args) =
-      if ix.unIx == 0 then removeArgVars args
-      else do args' <- removeArgVars args
-              pure (Local lfc r (MkIx (ix.unIx - 1)) :: args')
-    removeArgVars (a :: args) = do
-      a' <- shrink a (Drop Refl)
-      args' <- removeArgVars args
-      pure (a' :: args')
+    -- Remove any instance of the top level local variable from an
+    -- application. Fail if it turns out to be necessary.
+    -- NOTE: While this isn't strictly correct given the type of the hole
+    -- which stands for the unbound implicits, it's harmless because we
+    -- never actually *use* that hole: this process is only to ensure that the
+    -- unbound implicit doesn't depend on any variables it doesn't have
+    -- in scope.
+    removeArg : Term (n :: vars) -> Maybe (Term vars)
+    removeArg tm = do
+      let (fn, args) = getFnArgs tm
+          other = \case Local _ _ ix => ix /= MkIx 0
+                        _ => True
+      args' <- traverse (\arg => shrink arg (Drop Refl)) (filter other args)
+      pure (apply (getLoc fn) !(shrink fn (Drop Refl)) args')
 
-    removeArg : Term (n :: vs) -> Maybe (Term vs)
-    removeArg tm = case getFnArgs tm of
-      (fn, args) => do
-        args' <- removeArgVars args
-        fn' <- shrink fn (Drop Refl)
-        pure (apply (getLoc fn) fn' args')
+    out : ImplBindingAt (n :: vars) -> Core (ImplBindingAt vars)
+    out (NameBinding mid loc c p tm ty) = do
+      tmnf <- normaliseHoles defs env tm
+      tynf <- normaliseHoles defs env ty
+      let Just b = [| NameBinding (pure mid) (pure loc) (pure c) (shrinkPi p (Drop Refl))
+                                  (removeArg tmnf) (shrinkType tynf (Drop Refl)) |]
+            | Nothing => throw (BadUnboundImplicit fc env f ty)
+      pure b
+    out (AsBinding mid c p tm ty pat) = do
+      tmnf <- normaliseHoles defs env tm
+      tynf <- normaliseHoles defs env ty
+      patnf <- normaliseHoles defs env pat
+      let Just b = [| AsBinding (pure mid) (pure c) (shrinkPi p (Drop Refl)) (shrink tmnf (Drop Refl))
+                                (shrinkType tynf (Drop Refl)) (shrink patnf (Drop Refl)) |]
+            | Nothing => throw (BadUnboundImplicit fc env f ty)
+      pure b
 
-    strOne : ImplBindingAt (n :: vars) -> Core (ImplBindingAt vars)
-    strOne (NameBinding mid lfc c p x y) = do
-      xnf <- normaliseHoles defs env x
-      ynf <- normaliseHoles defs env y
-      case (shrinkPi p (Drop Refl), removeArg xnf, shrinkType ynf (Drop Refl)) of
-        (Just p', Just x', Just y') => pure (NameBinding mid lfc c p' x' y')
-        _ => throw (BadUnboundImplicit fc env f y)
-    strOne (AsBinding mid c p x y z) = do
-      xnf <- normaliseHoles defs env x
-      ynf <- normaliseHoles defs env y
-      znf <- normaliseHoles defs env z
-      case (shrinkPi p (Drop Refl), shrink xnf (Drop Refl), shrinkType ynf (Drop Refl), shrink znf (Drop Refl)) of
-        (Just p', Just x', Just y', Just z') => pure (AsBinding mid c p' x' y' z')
-        _ => throw (BadUnboundImplicit fc env f y)
-
-inScopeSlow : {n, vars : _} ->
-              {auto c : Ref Ctxt Defs} ->
-              {auto e : Ref EST EState} ->
-              FC -> Env Term (n :: vars) -> EState -> Core a -> Core a
-inScopeSlow fc env' est0 elab = do
-  let d0 = est0.curDepth
-      nBound0 = length est0.boundNames
-      nToBind0 = length est0.toBind
-  put EST ({ curDepth := d0 + 1, thinMask $= (False ::) } est0)
-  res <- elab
-  est1 <- get EST
-  let grew = length est1.boundNames /= nBound0 || length est1.toBind /= nToBind0
-  (bns', todo') <- if not grew
-                     then pure (est1.boundNames, est1.toBind)
-                     else do defs <- get Ctxt
-                             b <- strengthenDelta defs fc env' d0 est1.boundNames
-                             t <- strengthenDelta defs fc env' d0 est1.toBind
-                             pure (b, t)
-  let used' = if NatSet.isEmpty est1.linearUsed
-                then est1.linearUsed
-                else NatSet.deleteInt d0 est1.linearUsed
-  put EST ({ curDepth := d0
-           , thinMask := est0.thinMask
-           , boundNames := bns'
-           , toBind := todo'
-           , linearUsed := used'
-           } est1)
-  pure res
-
-||| Zero-churn scope bracket:
-||| - Reuses the single `Ref EST EState` (0 `newRef EST` allocations).
-||| - Fast path (`not outerActive && null boundNames && null toBind`, covering
-|||   99.9% of RHS / `stlc10k` binders): 0 `get Ctxt`, 0 `normaliseHoles`/`shrink`,
-|||   0 list traversals, and level-keyed `linearUsed` clears at most 1 bit on exit.
-export %inline
+||| Elaborate under a binder. What throws inside leaves the state as it was
+||| there, so whoever goes on after an error restores the state it had.
+export
 inScope : {n, vars : _} ->
           {auto c : Ref Ctxt Defs} ->
           {auto e : Ref EST EState} ->
           FC -> Env Term (n :: vars) ->
           Core a -> Core a
 inScope fc env' elab = do
-  est0 <- get EST
-  if not est0.outerActive && isNil est0.boundNames && isNil est0.toBind
-    then do
-      let d0 = est0.curDepth
-      put EST ({ curDepth := d0 + 1 } est0)
-      res <- elab
-      est1 <- get EST
-      let used' = if NatSet.isEmpty est1.linearUsed
-                    then est1.linearUsed
-                    else NatSet.deleteInt d0 est1.linearUsed
-      put EST ({ curDepth := d0, linearUsed := used' } est1)
-      pure res
-    else inScopeSlow fc env' est0 elab
+  est <- get EST
+  put EST ({ binders $= (est.nextBinder ::), nextBinder $= (+ 1) } est)
+  res <- elab
+  inner <- get EST
+  bound <- leaving inner.boundNames
+  todo <- leaving inner.toBind
+  put EST ({ binders := est.binders, boundNames := bound, toBind := todo } inner)
+  pure res
+  where
+    leaving : List (Name, ImplBinding) -> Core (List (Name, ImplBinding))
+    leaving [] = pure []
+    leaving bs = traverse (strengthened fc env' !(get Ctxt) (lengthInt env')) bs
 
+-- Return whether we already know the return type of the given function
+-- type. If we know this, we can possibly infer some argument types before
+-- elaborating them, which might help us disambiguate things more easily.
 export
 concrete : {auto c : Ref Ctxt Defs} -> {vars : _} -> Defs -> Env Term vars -> NF vars -> Core Bool
 concrete defs env ty = pure $ case snd !(signature defs env ty) of
@@ -370,23 +334,19 @@ concrete defs env ty = pure $ case snd !(signature defs env ty) of
   _ => False
 
 export
-enterBindHereEnv : {vars : _} -> Bool -> Env Term vars -> EState -> EState
-enterBindHereEnv active env st =
-  { curDepth := lengthInt env
-  , outerActive := active
-  , thinMask := []
-  , outerEnvBox := (vars ** env)
-  , bindIfUnsolved := []
-  } st
-
-export
 addBindIfUnsolved : {vars : _} ->
+                    {auto e : Ref EST EState} ->
                     MetaId -> Name -> FC -> RigCount -> PiInfo (Term vars) ->
-                    Env Term vars -> Term vars -> Term vars ->
-                    EState -> EState
-addBindIfUnsolved mid hn fc r p env tm ty st =
-  { bindIfUnsolved $= (MkBindIfUnsolved mid hn fc r st.thinMask (vars ** (env, p, tm, ty)) ::) } st
+                    Env Term vars -> Term vars -> Term vars -> Core ()
+addBindIfUnsolved mid hn fc r p env tm ty = do
+  site <- outerScope !(get EST)
+  update EST { bindIfUnsolved $= (MkBindIfUnsolved mid hn fc r env p tm ty site ::) }
 
+||| The hole `nm` stands for an argument the clause leaves to unification:
+||| an implicit it leaves out, of the definition or of a constructor in a
+||| pattern, or a wildcard. On a left-hand side, what unification puts there
+||| is no pattern the clause writes, and the case tree reads where the hole
+||| stood (`unified`).
 export
 leftToUnification : ElabMode -> Name -> EState -> EState
 leftToUnification (InLHS _) nm st = { marks $= (nm ::) } st
@@ -426,23 +386,8 @@ implBindVarWithId : {vars : _} ->
                     Core (MetaId, Term vars)
 implBindVarWithId fc rig env n ty = newMeta fc rig env n ty MetaImplicit True
 
-export
-implBindVar : {vars : _} ->
-              {auto c : Ref Ctxt Defs} ->
-              {auto u : Ref UST UState} ->
-              FC -> RigCount -> Env Term vars -> Name -> Term vars ->
-              Core (Term vars)
-implBindVar fc rig env n ty = snd <$> implBindVarWithId fc rig env n ty
-
-export
-argVar : {vars : _} ->
-         {auto c : Ref Ctxt Defs} ->
-         {auto u : Ref UST UState} ->
-         FC -> RigCount -> Env Term vars -> Name -> Term vars ->
-         Core (MetaId, Term vars)
-argVar = metaVarWithId
-
--- Keep intact: live in `Core/Termination.idr:146,169,279` (`recordUnivsIn`).
+-- A universe has a fresh identity for sharing and readback. The name
+-- claim itself supplies the reverse mapping needed by the TTC writer.
 export
 uniVar : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> Core Name
 uniVar = do
@@ -481,33 +426,28 @@ searchVar fc rig def env nest n ty = do
           tyenv = useVarsClosed (getArgs app) ndef.type
       pure (Bind fc !(toFullNames n') (Let fc top app tyenv) (weaken sc))
 
--- Continuation-head hint moved out of `Core.Normalise.Glued` (`GlueContinuation`
--- / `GlueResult` retired) onto `ElabInfo` (compared via cross-scope `eqTerm`).
+-- What the caller knows of an argument's type: the head of a continuation's
+-- result, and once under the continuation's binder, that head itself.
 public export
 data ContHint = NoContHint | PendingCont Name (vs : Scope ** Term vs) | ActiveResult Name
 
--- `bindingVars` defaults to `False` (set `True` ONLY inside `checkBindHere`
--- when `bindmode /= NONE`), eliminating 100% of RHS `bindIfUnsolved` leaks!
 public export
 record ElabInfo where
   constructor MkElabInfo
   elabMode     : ElabMode
   implicitMode : BindMode
-  topLevel     : Bool
-  bindingVars  : Bool
   preciseInf   : Bool
   contHint     : ContHint
 
 export
 initElabInfo : ElabMode -> ElabInfo
-initElabInfo m = MkElabInfo m NONE False False False NoContHint
+initElabInfo m = MkElabInfo m NONE False NoContHint
 
 export %inline
 allowsBindIfUnsolved : ElabInfo -> Bool
-allowsBindIfUnsolved info =
-  info.bindingVars && case info.implicitMode of
-    NONE => False
-    _ => True
+allowsBindIfUnsolved info = case info.implicitMode of
+  NONE => False
+  _ => True
 
 export %inline
 clearContHint : ElabInfo -> ElabInfo
@@ -522,12 +462,11 @@ refusal err = case innermost err of
   e@(GrowingSearch {}) => Just e
   _ => Nothing
 
-successful : {vars : _} ->
-             {auto c : Ref Ctxt Defs} ->
+successful : {auto c : Ref Ctxt Defs} ->
              {auto u : Ref UST UState} ->
              {auto dl : Ref DLY DelayedElabs} ->
              {auto e : Ref EST EState} ->
-             Bool ->
+             Bool -> -- constraints allowed
              List (Maybe Name, Core a) ->
              Core (List (Either (Maybe Name, Error)
                                 (Nat, a, Moment [DelayedElabs, EState])))
@@ -547,6 +486,8 @@ successful allowCons ((tm, elab) :: elabs) = do
       elabs' <- successful allowCons elabs
       pure (Left (tm, err) :: elabs')
   where
+    -- Some errors, it's not worth trying all the possibilities because
+    -- something serious has gone wrong, so just give up immediately.
     abandon : Error -> Bool
     abandon (UndefinedName {}) = True
     abandon (InType _ _ err) = abandon err
@@ -557,23 +498,22 @@ successful allowCons ((tm, elab) :: elabs) = do
     abandon _ = False
 
 export
-exactlyOne' : {vars : _} ->
-              {auto c : Ref Ctxt Defs} ->
-              {auto u : Ref UST UState} ->
-              {auto dl : Ref DLY DelayedElabs} ->
-              {auto e : Ref EST EState} ->
-              Bool -> FC -> Env Term vars ->
-              List (Maybe Name, Core (Term vars, Glued vars)) ->
-              Core (Term vars, Glued vars)
-exactlyOne' _ _ _ [(_, elab)] = elab
-exactlyOne' {vars} allowCons fc env all = do
+exactlyOne : {vars : _} ->
+             {auto c : Ref Ctxt Defs} ->
+             {auto u : Ref UST UState} ->
+             {auto dl : Ref DLY DelayedElabs} ->
+             {auto e : Ref EST EState} ->
+             Bool -> FC -> Env Term vars ->
+             List (Maybe Name, Core (Term vars, Glued vars)) ->
+             Core (Term vars, Glued vars)
+exactlyOne _ _ _ [(_, elab)] = elab
+exactlyOne {vars} allowCons fc env all = do
   elabs <- successful allowCons all
   case getRight elabs of
     Right (res, end) => adopt [dl, e] end *> pure res
     Left [] => throw (AllFailed (lefts elabs))
     Left rs => do
-      -- W3.1b (`withMoment`): replay each candidate's `TrailDelta` under a
-      -- scratch mark so candidate-local solved metas render cleanly in diagnostics.
+      -- A candidate's own solutions are in place where it is shown.
       cands <- traverse (\((tm, _), end) =>
                  (gamma end.atCtxt,) <$>
                    withMoment [dl, e] end (normaliseHoles !(get Ctxt) env tm)) rs
@@ -585,17 +525,6 @@ exactlyOne' {vars} allowCons fc env all = do
       rs => case filter (\x => fst x == Z) rs of
         [(_, res)] => Right res
         _ => Left (map snd rs)
-
-export
-exactlyOne : {vars : _} ->
-             {auto c : Ref Ctxt Defs} ->
-             {auto u : Ref UST UState} ->
-             {auto dl : Ref DLY DelayedElabs} ->
-             {auto e : Ref EST EState} ->
-             FC -> Env Term vars ->
-             List (Maybe Name, Core (Term vars, Glued vars)) ->
-             Core (Term vars, Glued vars)
-exactlyOne = exactlyOne' True
 
 export
 anyOne : {vars : _} ->
@@ -624,7 +553,6 @@ check : {vars : _} ->
         {auto dl : Ref DLY DelayedElabs} ->
         {auto e : Ref EST EState} ->
         {auto s : Ref Syn SyntaxInfo} ->
-        {auto o : Ref ROpts REPLOpts} ->
         RigCount -> ElabInfo ->
         NestedNames vars -> Env Term vars -> RawImp ->
         Maybe (Glued vars) ->
@@ -637,7 +565,6 @@ checkImp : {vars : _} ->
            {auto dl : Ref DLY DelayedElabs} ->
            {auto e : Ref EST EState} ->
            {auto s : Ref Syn SyntaxInfo} ->
-           {auto o : Ref ROpts REPLOpts} ->
            RigCount -> ElabInfo ->
            NestedNames vars -> Env Term vars -> RawImp -> Maybe (Glued vars) ->
            Core (Term vars, Glued vars)
@@ -648,7 +575,6 @@ processDecl : {vars : _} ->
               {auto u : Ref UST UState} ->
               {auto dl : Ref DLY DelayedElabs} ->
               {auto s : Ref Syn SyntaxInfo} ->
-              {auto o : Ref ROpts REPLOpts} ->
               List ElabOpt -> NestedNames vars ->
               Env Term vars -> ImpDecl -> Core ()
 
@@ -671,10 +597,7 @@ convertWithLazy withLazy fc elabinfo env x y =
                         ynf <- getNF y
                         if lazy then unifyWithLazy umode fc env xnf ynf
                                 else unify umode fc env xnf ynf
-        when (holesSolved vs) $ do
-          ust <- get UST
-          unless (IntMap.isEmpty (constraints ust)) $
-            solveConstraints umode Normal
+        when (holesSolved vs) $ solveConstraints umode Normal
         pure vs)
     (\err => do
       xtm <- getTerm x
@@ -707,8 +630,7 @@ checkExp rig elabinfo env fc tm got (Just exp) = do
     AddDelay r => pure (TDelay fc (MkDelaying r ByElaborator) !(getTerm got) tm, exp)
     Redelay r r' => do
       defs <- get Ctxt
-      gotNF <- liftNbE (whnfView defs env !(getNF got))
-      let inner = case gotNF of
+      let inner = case !(getNF got) of
                     NDelayed _ _ tmx => glueBack env tmx
                     _ => got
       pure (TDelay fc (MkDelaying r' ByElaborator) !(getTerm inner) (TForce fc r tm), exp)

@@ -138,23 +138,6 @@ insertInt i ns@(MkNatSet w ws) =
     setHigh (S k) bit [] = 0 :: setHigh k bit []
     setHigh (S k) bit (v :: vs) = v :: setHigh k bit vs
 
-||| Unboxed-`Int` deletion (`O(1)` scalar bit-clear for `0 <= i < 64`; preserves
-||| canonical `more` representation so `isEmpty` stays exact on `MkNatSet 0 []`).
-export
-deleteInt : Int -> NatSet -> NatSet
-deleteInt i ns@(MkNatSet w ws) =
-  if i < 0 then ns
-  else if i < 64 then MkNatSet (prim__and_Bits64 w (complement (prim__shl_Bits64 1 (cast i)))) ws
-  else
-    let wi : Nat = cast (prim__shr_Bits64 (cast {to = Bits64} i) 6 - 1)
-        mask : Bits64 = complement (prim__shl_Bits64 1 (prim__and_Bits64 (cast {to = Bits64} i) 63))
-    in MkNatSet w (clrHigh wi mask ws)
-  where
-    clrHigh : Nat -> Bits64 -> List Bits64 -> List Bits64
-    clrHigh _ _ [] = []
-    clrHigh Z mask (v :: vs) = more (prim__and_Bits64 v mask) vs
-    clrHigh (S k) mask (v :: vs) = more v (clrHigh k mask vs)
-
 export
 intersection : NatSet -> NatSet -> NatSet
 intersection (MkNatSet x xs) (MkNatSet y ys) = MkNatSet (prim__and_Bits64 x y) (both xs ys)

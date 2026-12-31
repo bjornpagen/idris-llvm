@@ -5,10 +5,8 @@ module Core.Case.CaseTree
 import Core.Name.Naturals
 import Core.TT
 
-import Data.DPair
 import Data.List
 import Data.String
-import Decidable.Equality
 
 import Libraries.Data.NameMap
 import Libraries.Data.List.SizeOf
@@ -275,10 +273,6 @@ export
 addRefs : (aTotal : Name) -> NameMap RefUse -> CaseTree vars -> NameMap RefUse
 addRefs = addTreeRefs
 
-export
-getMetas : CaseTree vars -> NameMap Bool
-getMetas = foldLeaves (\ns, _, tm => addMetas ns tm) empty
-
 -- The patterns a pattern holds are walked by a function of their own, so
 -- that every recursive call is on a part of its argument. An arrow's codomain
 -- says nothing of its argument: a name in it is no binder's, whatever it is.
@@ -332,99 +326,20 @@ mutual
   substPats to [] = []
   substPats to (p :: ps) = substPat to p :: substPats to ps
 
-------------------------------------------------------------------------------
--- R3 Checked Occurrence Identities (CaseTree & Term)
-------------------------------------------------------------------------------
-
 public export
 elemAt : Nat -> List a -> Maybe a
 elemAt _ [] = Nothing
 elemAt Z (x :: _) = Just x
 elemAt (S k) (_ :: xs) = elemAt k xs
 
-public export
-data AltChild : {0 t : Scoped} -> {0 vs : Scope} -> CaseAlt' t vs -> (0 child : Scope) -> CaseTree' t child -> Type where
-  ConChild     : AltChild (ConCase cn tag cargs sc) (Scope.addInner vs cargs) sc
-  ConstChild   : AltChild (ConstCase c sc) vs sc
-  DelayChild   : AltChild (DelayCase tyNm argNm sc) (Scope.addInner vs [tyNm, argNm]) sc
-  DefaultChild : AltChild (DefaultCase sc) vs sc
+------------------------------------------------------------------------------
+-- R3 Checked Occurrence Identities (CaseTree & Term)
+------------------------------------------------------------------------------
 
 public export
 data TreeOccurrence : (0 root, leaf : Scope) -> (0 tree : CaseTree' t root) -> (0 sub : CaseTree' t leaf) -> Type where
   HereTree : TreeOccurrence vs vs tree tree
-  InAlt    : {0 alt : CaseAlt' t vs} -> {0 next : Scope} -> {0 sc : CaseTree' t next} ->
-             (altIdx : Nat) ->
-             (0 atAlt : elemAt altIdx alts = Just alt) ->
-             (0 child : AltChild alt next sc) ->
-             TreeOccurrence next leaf sc sub ->
-             TreeOccurrence vs leaf (Case idx p ty alts) sub
-
-public export
-data TermStep
-  = StepAppFn
-  | StepAppArg
-  | StepBindTy
-  | StepBindVal
-  | StepBindSc
-  | StepDelayTy
-  | StepDelayTm
-  | StepForce
-  | StepAsPat
-
-termStepTag : TermStep -> Nat
-termStepTag StepAppFn   = 0
-termStepTag StepAppArg  = 1
-termStepTag StepBindTy  = 2
-termStepTag StepBindVal = 3
-termStepTag StepBindSc  = 4
-termStepTag StepDelayTy = 5
-termStepTag StepDelayTm = 6
-termStepTag StepForce   = 7
-termStepTag StepAsPat   = 8
-
-termStepInj : (x, y : TermStep) -> termStepTag x = termStepTag y -> x = y
-termStepInj StepAppFn   StepAppFn   Refl = Refl
-termStepInj StepAppArg  StepAppArg  Refl = Refl
-termStepInj StepBindTy  StepBindTy  Refl = Refl
-termStepInj StepBindVal StepBindVal Refl = Refl
-termStepInj StepBindSc  StepBindSc  Refl = Refl
-termStepInj StepDelayTy StepDelayTy Refl = Refl
-termStepInj StepDelayTm StepDelayTm Refl = Refl
-termStepInj StepForce   StepForce   Refl = Refl
-termStepInj StepAsPat   StepAsPat   Refl = Refl
-
-export
-Eq TermStep where
-  a == b = termStepTag a == termStepTag b
-
-export
-Ord TermStep where
-  compare a b = compare (termStepTag a) (termStepTag b)
-
-export
-DecEq TermStep where
-  decEq x y = case decEq (termStepTag x) (termStepTag y) of
-    Yes prf => Yes (termStepInj x y prf)
-    No contra => No (\eq => contra (cong termStepTag eq))
-
-public export
-data StepChild : TermStep -> {0 vs : Scope} -> Term vs -> (0 next : Scope) -> Term next -> Type where
-  ChildAppFn    : StepChild StepAppFn (App loc f a) vs f
-  ChildAppArg   : StepChild StepAppArg (App loc f a) vs a
-  ChildBindTy   : StepChild StepBindTy (Bind loc x b sc) vs (binderType b)
-  ChildBindVal  : StepChild StepBindVal (Bind loc x (Let bfc c v ty) sc) vs v
-  ChildBindPVal : StepChild StepBindVal (Bind loc x (PLet bfc c v ty) sc) vs v
-  ChildBindSc   : StepChild StepBindSc (Bind loc x b sc) (Scope.bind vs x) sc
-  ChildDelayTy  : StepChild StepDelayTy (TDelay loc d ty tm) vs ty
-  ChildDelayTm  : StepChild StepDelayTm (TDelay loc d ty tm) vs tm
-  ChildForce    : StepChild StepForce (TForce loc r tm) vs tm
-  ChildAsPat    : StepChild StepAsPat (As loc side as pat) vs pat
 
 public export
 data TermOccurrence : (0 outer, inner : Scope) -> (0 root : Term outer) -> (0 sub : Term inner) -> Type where
   HereTerm : TermOccurrence vs vs tm tm
-  InStep   : {0 next : Scope} -> {0 child : Term next} ->
-             (step : TermStep) ->
-             (0 edge : StepChild step tm next child) ->
-             TermOccurrence next inner child sub ->
-             TermOccurrence vs inner tm sub

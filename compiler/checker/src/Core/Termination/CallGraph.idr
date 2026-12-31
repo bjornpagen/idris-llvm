@@ -27,7 +27,7 @@ import Data.String
 -- Whether a normal form mentions one of the `own` innermost variables, or a
 -- name of a kind that is `picked`.
 mentions : {default (const False) picked : NameType -> Bool} -> (own : Nat) -> Term vars -> Bool
-mentions own (Local _ _ idx _) = idx < own
+mentions own (Local _ _ ix) = ixNat ix < own
 mentions own (Ref _ nt _) = picked nt
 mentions own (Meta _ _ _ args) = any (mentions {picked} own) args
 mentions own (Bind _ _ b sc) = any (mentions {picked} own) b || mentions {picked} (S own) sc
@@ -171,9 +171,9 @@ shown : Lets vars -> Term vars -> Term vars
 shown lets tm = fromMaybe tm (changed tm)
   where
     changed : Term vars -> Maybe (Term vars)
-    changed (Local _ _ idx p) =
-      if idx >= lets.inner then Nothing else do
-        val <- letValueAt p lets.env
+    changed (Local _ _ ix) =
+      if ixNat ix >= lets.inner then Nothing else do
+        val <- letValueAt (MkVar ix) lets.env
         Just (shown lets val)
     changed (App fc f a) = case changed f of
       Nothing => Nothing
@@ -349,7 +349,7 @@ mutual
   inTerm defs mine over (TDelayed _ r ty) = inTerm defs mine (if r == LInf then S <$> over else over) ty
   inTerm defs mine over (TForce _ _ tm)
       = inTerm defs mine (case over of { Just (S k) => Just k; _ => Nothing }) tm
-  inTerm defs mine over (Local _ _ i _) = pure (isJust over || not (mine i))
+  inTerm defs mine over (Local _ _ ix) = pure (isJust over || not (mine (ixNat ix)))
   inTerm defs mine over (Meta _ _ _ args) = allM (inTerm defs mine Nothing) args
   inTerm {vs} defs mine over tm@(App {})
       = do let (fn, args) = getFnArgs tm
@@ -429,11 +429,12 @@ mutual
   -- its value makes, read once at each guardedness it is used at, so only the
   -- first use looks for the binder. The normal form refers to a shared value
   -- only where it stands unapplied. Any other variable makes no call.
-  findSC defs env inner g pats (Local _ _ idx p) found
-      = do let key = (minus inner (S idx), g)
+  findSC defs env inner g pats (Local _ _ ix) found
+      = do let idx = ixNat ix
+               key = (minus inner (S idx), g)
            False <- pure (idx >= inner || contains key !(get LetsRead)) | True => pure found
            update LetsRead (SortedSet.insert key)
-           let Just val = letValueAt p env | Nothing => pure found
+           let Just val = letValueAt (MkVar ix) env | Nothing => pure found
            findSC defs env inner g pats val found
   findSC defs env inner g pats tm found
       = do let (fn, args) = getFnArgs tm
@@ -507,8 +508,7 @@ mutual
   -- otherwise try to expand RHS meta
   compareNew rs ls s@(Meta _ _ i args) t = do
     let False = Solution i `elem` rs | True => pure Unknown
-    Just gdef <- lookupCtxtExact (Resolved i) (gamma defs) | _ => pure Unknown
-    Just tm <- metaSolution (definition gdef) | _ => pure Unknown
+    Just tm <- (>>= metaSolutionTerm) <$> lookupMeta i | _ => pure Unknown
     sizeCompare (Solution i :: rs) ls (expandMeta (getLoc s) tm args) t
 
   -- Against a closed natural's literal, only a closed natural is smaller
@@ -543,8 +543,7 @@ mutual
            if Solution i `elem` rs
               then pure Unknown
               else do
-                Just gdef <- lookupCtxtExact (Resolved i) (gamma defs) | _ => compareRest f xs
-                Just tm <- metaSolution (definition gdef) | _ => compareRest f xs
+                Just tm <- (>>= metaSolutionTerm) <$> lookupMeta i | _ => compareRest f xs
                 sizeCompare (Solution i :: rs) ls (expandMeta (getLoc s) tm (margs ++ xs)) t
          _ => compareRest f xs
     where
@@ -571,8 +570,8 @@ mutual
       checkArgs : List (Term vars) -> List (Term vars) -> Core SizeChange
       checkArgs Nil Nil = pure Same
       checkArgs rest Nil = case t of
-          Local _ _ idx p => do ty <- normalise defs lets.env !(getTerm (gnfLocal p lets.env))
-                                pure $ if !(noLarger defs 0 ty rest) then Same else Unknown
+          Local _ _ ix => do ty <- normalise defs lets.env !(getTerm (gnfLocal (MkVar ix) lets.env))
+                             pure $ if !(noLarger defs 0 ty rest) then Same else Unknown
           _ => pure Unknown
       checkArgs (s :: ss) (t :: ts) = if equal s t then checkArgs ss ts else pure Unknown
       checkArgs _ (t :: ts) = pure Unknown
@@ -626,7 +625,7 @@ mutual
                  Just t => t
         where
           urhs : Term vs -> Term vs'
-          urhs (Local fc _ _ _) = Erased fc Placeholder
+          urhs (Local fc _ _) = Erased fc Placeholder
           urhs (Ref fc nt n) = Ref fc nt n
           urhs (Meta fc m i margs) = Meta fc m i (map (updateRHS lets ms) margs)
           urhs (App fc f a) = App fc (updateRHS lets ms f) (updateRHS lets ms a)

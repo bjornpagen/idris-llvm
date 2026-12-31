@@ -6,7 +6,6 @@ import Core.Env
 import Core.UnifyState
 import Core.Value
 
-import Idris.REPL.Opts
 import Idris.Syntax
 
 import TTImp.Elab.Check
@@ -25,7 +24,6 @@ getFnString : {auto c : Ref Ctxt Defs} ->
               {auto u : Ref UST UState} ->
               {auto dl : Ref DLY DelayedElabs} ->
               {auto s : Ref Syn SyntaxInfo} ->
-              {auto o : Ref ROpts REPLOpts} ->
                RawImp -> Core String
 getFnString (IPrimVal _ (Str st)) = pure st
 getFnString tm
@@ -34,7 +32,7 @@ getFnString tm
          let gstr = gnf Env.empty (PrimVal fc $ PrT StringType)
          etm <- checkTerm inidx InExpr [] (MkNested []) Env.empty tm gstr
          defs <- get Ctxt
-         case !(liftNbE (whnfView defs Env.empty !(nfOpts withAll defs Env.empty etm))) of
+         case !(nfOpts withAll defs Env.empty etm) of
               NPrimVal fc (Str st) => pure st
               x => throw (GenericMsg fc "%foreign calling convention must evaluate to a String (\{ show !(quoteCleared defs Env.empty x) })")
 
@@ -47,7 +45,6 @@ initDef : {vars : _} ->
           {auto u : Ref UST UState} ->
           {auto dl : Ref DLY DelayedElabs} ->
           {auto s : Ref Syn SyntaxInfo} ->
-          {auto o : Ref ROpts REPLOpts} ->
           FC -> Name -> Env Term vars -> Term vars -> List FnOpt -> Core Def
 initDef fc n env ty []
     = pure None
@@ -110,7 +107,6 @@ declareType : {vars : _} ->
               {auto u : Ref UST UState} ->
               {auto dl : Ref DLY DelayedElabs} ->
               {auto s : Ref Syn SyntaxInfo} ->
-              {auto o : Ref ROpts REPLOpts} ->
               (locals : Scope) -> FC -> (tfc : FC) ->
               RigCount -> Visibility -> List FnOpt ->
               Name -> (entry : Int) -> Env Term vars -> Term vars -> Core ()
@@ -139,7 +135,7 @@ declareType locals fc tfc rig vis opts n idx env ty
          traverse_ (processFnOpt fc (isNothing (outerOf n)) name) opts
          -- The Prelude defines its own operations with implicit imports off.
          -- Only its checked source or base's may license counted evaluation.
-         whenJust (providedOperation (naturalSource !(get ROpts)) n) $ \op =>
+         whenJust (providedOperation (naturalSource !(get Ctxt)) n) $ \op =>
            do defs <- get Ctxt
               built <- traverseConstructors Core.pure Core.(<*>) (resolved (gamma defs)) (writtenConstructors (operationValued op))
               let allResolved : {v : _} -> ValueConstructors v -> Bool
@@ -151,7 +147,6 @@ declareType locals fc tfc rig vis opts n idx env ty
               when (allResolved built) $
                 setFlag fc name (NaturalPrimitive (op ** built))
 
-         traverse_ addToSave (keys (getMetas ty))
          addToSave n
 
 export
@@ -160,7 +155,6 @@ processType : {vars : _} ->
               {auto u : Ref UST UState} ->
               {auto dl : Ref DLY DelayedElabs} ->
               {auto s : Ref Syn SyntaxInfo} ->
-              {auto o : Ref ROpts REPLOpts} ->
               List ElabOpt -> NestedNames vars -> Env Term vars ->
               FC -> RigCount -> Visibility ->
               List FnOpt -> ImpTy -> Core ()

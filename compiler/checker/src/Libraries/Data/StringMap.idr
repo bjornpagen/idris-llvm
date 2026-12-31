@@ -17,10 +17,6 @@ empty : StringMap v
 empty = MkSM SortedMap.empty
 
 export
-singleton : String -> v -> StringMap v
-singleton k v = MkSM (SortedMap.singleton k v)
-
-export
 lookup : String -> StringMap v -> Maybe v
 lookup k (MkSM m) = SortedMap.lookup k m
 
@@ -33,25 +29,5 @@ delete : String -> StringMap v -> StringMap v
 delete k (MkSM m) = MkSM (SortedMap.delete k m)
 
 export
-fromList : List (String, v) -> StringMap v
-fromList = MkSM . SortedMap.fromList
-
-export
 toList : StringMap v -> List (String, v)
 toList (MkSM m) = SortedMap.toList m
-
-export
-Functor StringMap where
-  map f (MkSM m) = MkSM (map f m)
-
-export
-merge : Semigroup v => StringMap v -> StringMap v -> StringMap v
-merge (MkSM x) (MkSM y) = MkSM (mergeWith (<+>) x y)
-
-export
-Semigroup v => Semigroup (StringMap v) where
-  (<+>) = merge
-
-export
-Semigroup v => Monoid (StringMap v) where
-  neutral = empty

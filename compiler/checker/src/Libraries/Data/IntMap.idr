@@ -304,21 +304,7 @@ mergeWith f (Both n1 p1) (Neg n2) = Both (nodeMergeWith f n1 n2) p1
 mergeWith f (Both n1 p1) (NonNeg p2) = Both n1 (nodeMergeWith f p1 p2)
 mergeWith f (Both n1 p1) (Both n2 p2) = Both (nodeMergeWith f n1 n2) (nodeMergeWith f p1 p2)
 
-||| Merge two maps using the Semigroup (and by extension, Monoid) operation.
-||| Uses mergeWith internally, so the ordering of the left map is kept.
-export
-merge : Semigroup v => IntMap v -> IntMap v -> IntMap v
-merge = mergeWith (<+>)
-
 ||| Left-biased merge, also keeps the ordering specified by the left map.
 export
 mergeLeft : IntMap v -> IntMap v -> IntMap v
 mergeLeft = mergeWith const
-
-export
-Semigroup v => Semigroup (IntMap v) where
-  (<+>) = merge
-
-export
-(Semigroup v) => Monoid (IntMap v) where
-  neutral = empty

@@ -541,24 +541,9 @@ TTC PrimNames where
   fromBuf = [| MkPrimNs fromBuf fromBuf fromBuf fromBuf fromBuf fromBuf fromBuf |]
 
 export
-TTC HoleInfo where
-  toBuf NotHole = tag 0
-  toBuf (SolvedHole n) = do tag 1; toBuf n
-  toBuf SolvedSearch = tag 2
-
-  fromBuf
-      = case !getTag of
-             0 => pure NotHole
-             1 => SolvedHole <$> fromBuf
-             2 => pure SolvedSearch
-             _ => corrupt "HoleInfo"
-
-export
 TTC PMDefInfo where
-  toBuf l
-      = do toBuf (holeInfo l)
-           toBuf (alwaysReduce l)
-  fromBuf = [| MkPMDefInfo fromBuf fromBuf |]
+  toBuf l = toBuf (alwaysReduce l)
+  fromBuf = MkPMDefInfo <$> fromBuf
 
 export
 TTC TypeFlags where
@@ -607,8 +592,8 @@ TTC SizeChange where
 
 -- A definition is written once, where its module's file is: its terms (its
 -- type, a pattern-matching definition's case tree, clause patterns and
--- clauses with their environments, a guess's term, the terms a verdict of
--- missing cases holds) are frozen into one arena (`Core.TT.Stored`), whose
+-- clauses with their environments, the terms a verdict of missing cases
+-- holds) are frozen into one arena (`Core.TT.Stored`), whose
 -- columns the file holds, each term its place there; and every name it
 -- holds is its full name's number in the file's table. A reader stores the
 -- arena as the columns hold it, a reference resolved to the context's entry
@@ -640,30 +625,6 @@ data ReadMode
 refName : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadMode -> Core Name
 refName (ReadInContext r) = resolvedName r.inContext r.resolving ids !nameNumber
 refName (ReadFrozen _) = tableName ids <$> nameNumber
-
-||| A held metavariable must still denote the same declaration. A name
-||| alone cannot repair a lost or reused position in a substitution.
-metaName : Context -> Name -> Maybe Int -> Core Name
-metaName _ x Nothing = pure x
-metaName gam x (Just i) = do
-  Just binding <- lookupBinding (Resolved i) gam | Nothing => throw (InternalError "missing metavariable entry")
-  let name = (either id (snd . fileEntry) binding).fullname
-  unless (x == name) (throw (InternalError "metavariable identity changed"))
-  pure name
-
-||| A metavariable's name and entry as a reader reads them: the name the
-||| file holds, and the entry the context resolves it to, or none, where a
-||| decode refers to it by that name (`Core.TT.Stored`).
-readMeta : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadMode -> Core (Name, Maybe Int)
-readMeta (ReadFrozen _) = do
-  k <- nameNumber
-  pure (tableName ids k, Nothing)
-readMeta (ReadInContext r)
-    = do k <- nameNumber
-         let x = tableName ids k
-         case !(resolvedName r.inContext r.resolving ids k) of
-              Resolved i => pure (x, Just i)
-              _ => pure (x, Nothing)
 
 ------------------------------------------------------------------------------
 -- The arena's columns
@@ -730,14 +691,11 @@ readCounted get
     go (S j) acc = go j (!get :: acc)
 
 ||| A node of the arena at id `own`, its children before it: a reference
-||| and a universe's name as the reader resolves them, a metavariable's as
-||| `metaName` writes it, a binder's as it is.
+||| and a universe's name as the reader resolves them, a binder's as it is.
 writeNode : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> (own : Nat) ->
             NodeOf Nat -> Core ()
-writeNode gam own (SLocal l idx) = do tag 0; writeIsLet l; putNatural idx
+writeNode gam own (SLocal l idx) = do tag 0; writeIsLet l; putNatural (ixNat idx)
 writeNode gam own (SRef nt n) = do tag 1; toBuf nt; writeFull gam n
-writeNode gam own (SMeta n i cs)
-    = do tag 2; toBuf !(metaName gam n i); writeCounted (writeChild own) cs
 writeNode gam own (SBind x bnd sc) = do tag 3; toBuf x; writeSBinderOf (writeChild own) Nothing bnd; writeChild own sc
 writeNode gam own (SApp f a) = do tag 4; writeChild own f; writeChild own a
 writeNode gam own (SAs u a p) = do tag 5; toBuf u; writeChild own a; writeChild own p
@@ -753,10 +711,8 @@ writeNode gam own (SType u) = do tag 13; writeFull gam u
 readNode : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadMode -> Core Linked -> Core (NodeOf Linked)
 readNode r child
     = case !getTag of
-           0 => do l <- readIsLet; idx <- getNatural; pure (SLocal l idx)
+           0 => do l <- readIsLet; idx <- getNatural; pure (SLocal l (MkIx (cast idx)))
            1 => [| SRef fromBuf (refName r) |]
-           2 => do (x, i) <- readMeta r
-                   SMeta x i <$> readCounted child
            3 => [| SBind fromBuf (snd <$> readSBinderWith False child) child |]
            4 => [| SApp child child |]
            5 => [| SAs fromBuf child child |]
@@ -1121,7 +1077,7 @@ frozenClauses n body
 
 ||| A definition, written: its terms frozen into the definition's arena (a
 ||| pattern-matching definition's case tree and clauses, read from what it
-||| holds, live or stored; a guess's term), and what
+||| holds, live or stored), and what
 ||| writes it once the arena is written, each term its place there.
 frozenDefinition : {auto b : BinCursor} -> {auto sp : Spelling} ->
                    Context -> RigCount -> Name -> Def -> Core (Freeze (Core ()))
@@ -1139,8 +1095,6 @@ frozenDefinition gam mult n (PMDef pi args body)
                              case cs of
                                   Nothing => tag 0
                                   Just cs' => do tag 1; writeCounted writeClausePos cs'
-frozenDefinition gam _ n (Guess _ _ _)
-    = throw (InternalError ("Cannot serialize unresolved Guess for " ++ show n))
 frozenDefinition gam _ _ None = pure (pure (tag 0))
 frozenDefinition gam _ _ (ExternDef a) = pure (pure (do tag 2; toBuf a))
 frozenDefinition gam _ _ (ForeignDef a cs) = pure (pure (do tag 3; toBuf a; toBuf cs))
@@ -1155,12 +1109,6 @@ frozenDefinition gam _ _ (TCon arity parampos detpos u ms datacons dets)
                           writeCounted (writeFull gam) ms
                           toBuf datacons'
                           toBuf dets
-frozenDefinition gam _ _ (Hole locs Inference) = pure (pure (do tag 6; toBuf locs))
-frozenDefinition gam _ _ (Hole locs ImplicitBinder) = pure (pure (do tag 12; toBuf locs))
-frozenDefinition gam _ _ (Hole locs WrittenGoal) = pure (pure (do tag 13; toBuf locs))
-frozenDefinition gam _ _ (BySearch c n) = pure (pure (do tag 7; toBuf c; writeFull gam n))
-frozenDefinition gam _ _ ImpBind = pure (pure (tag 9))
-frozenDefinition gam _ _ Context.Delayed = pure (pure (tag 10))
 frozenDefinition gam _ _ (UniverseLevel i) = pure (pure (do tag 11; toBuf i))
 
 readDefinition : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadMode -> Arena -> Core Def
@@ -1185,13 +1133,6 @@ readDefinition r a
            3 => [| ForeignDef fromBuf fromBuf |]
            4 => [| DCon fromBuf fromBuf fromBuf |]
            5 => [| TCon fromBuf fromBuf fromBuf fromBuf (readCounted (refName r)) fromBuf fromBuf |]
-           6 => pure (Hole !fromBuf Inference)
-           12 => pure (Hole !fromBuf ImplicitBinder)
-           13 => pure (Hole !fromBuf WrittenGoal)
-           7 => [| BySearch fromBuf (refName r) |]
-           8 => corrupt "Def.Guess"
-           9 => pure ImpBind
-           10 => pure Context.Delayed
            11 => UniverseLevel <$> fromBuf
            _ => corrupt "Def"
 
@@ -1224,7 +1165,7 @@ readBelonging r
 ||| A definition as its module's file holds it: its location, quantity and
 ||| full name; its arena, then the place of its type there; the names it
 ||| refers to; its definition; and its full metadata (including for non-user
-||| MN/PV helpers and solved metavariables so totality, escape hatches, flags,
+||| MN/PV helpers and open goals so totality, escape hatches, flags,
 ||| erased args, visibility and ownership never reset on TTC reload).
 export
 writeGlobal : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> GlobalDef -> Core ()
@@ -1249,8 +1190,6 @@ writeGlobal gam gdef
          writeCovering gam covAt
          toBuf (isEscapeHatch gdef)
          writeCounted (writeFlag gam) (flags gdef)
-         toBuf (invertible gdef)
-         toBuf (noCycles gdef)
          writeCounted (writeCall gam) (sizeChange gdef)
          writeBelonging gam (belongsTo gdef)
 
@@ -1282,18 +1221,15 @@ readGlobal r
          cov <- readCovering r a
          hatch <- fromBuf
          fl <- readCounted (readFlag r)
-         inv <- fromBuf
-         c <- fromBuf
          sc <- readCounted (readCall r)
          owner <- readBelonging r
          pure (MkGlobalDef loc name ty eargs specargs
-                           mul vars vis (MkTotality term cov) hatch fl refs inv c def sc owner)
+                           mul vars vis (MkTotality term cov) hatch fl refs def sc owner)
 
 -- A definition is read from its bytes in its file, with the file's tables,
 -- and stored as `readGlobal` reads it. Reading resolves names and looks up
 -- no definition, so nothing else is decoded, or written into the table,
--- meanwhile. Never overwrite the shared content array with a staged entry
--- while inside a speculative branch.
+-- meanwhile.
 Core.Context.readBinding gam kept (Coded (MkFileOrigin m key tables _) name bin)
     = do names <- namesOfFile gam m tables
          def <- readWhole "definition" bin (\b => readGlobal {ids = tables} (ReadInContext (MkReadIn gam names)))

@@ -4,7 +4,6 @@ module Idris.Error
 
 import Core.Env
 
-import Idris.REPL.Opts
 import Idris.Resugar
 import Idris.Syntax
 import Idris.Pretty
@@ -210,8 +209,8 @@ Eq Error where
 -- | Add binding site information if the term is simply a machine-inserted name
 pShowMN : {vars : _} -> Term vars -> Env t vars -> Doc -> Doc
 pShowMN t env acc = case t of
-  Local fc _ idx p => case dropAllNS (nameAt p) of
-      MN {} => acc <++> parens ("implicitly bound at" <++> pretty (getBinderLoc p env))
+  Local _ _ ix => case dropAllNS (scopeNameAt {vars} (MkVar ix)) of
+      MN {} => acc <++> parens ("implicitly bound at" <++> pretty (getBinderLoc (MkVar ix) env))
       _ => acc
   _ => acc
 
@@ -266,18 +265,27 @@ addLineNumbers size st xs =
 
 -- A failing declaration can appear in its own source excerpt. Only a
 -- display request has access to that text, including in nested errors.
-data Excerpts = MessageOnly | WithSource (Ref ROpts REPLOpts)
+data Excerpts = MessageOnly | WithSource (List String)
+
+||| The source the messages that follow show their excerpts of.
+export
+setCurrentElabSource : {auto c : Ref Ctxt Defs} -> SourceBuf -> Core ()
+setCurrentElabSource src = update Ctxt { currentElabSource := Just src, naturalSource := Nothing }
+
+withSource : {auto c : Ref Ctxt Defs} -> Core Excerpts
+withSource = case currentElabSource !(get Ctxt) of
+  Nothing => pure (WithSource [])
+  Just sb => WithSource . lines <$> coreLift (sliceUtf8IO sb 0 (sourceLen sb))
 
 ploc : {auto excerpts : Excerpts} -> FC -> Core Doc
 ploc {excerpts = MessageOnly} _ = pure emptyDoc
-ploc {excerpts = WithSource o} fc = do
+ploc {excerpts = WithSource source} fc = do
     let Just (fn, s, e) = isNonEmptyFC fc
         | Nothing => pure emptyDoc
-    let (sr, sc) = mapHom (fromInteger . cast) s
-    let (er, ec) = mapHom (fromInteger . cast) e
+    let (sr, sc) = the (Nat, Nat) (mapHom cast s)
+    let (er, ec) = the (Nat, Nat) (mapHom cast e)
     let nsize = length $ show (er + 1)
     let head = pretty fc
-    source <- lines <$> getCurrentElabSource
     if sr == er
        then do
          let emph = spaces (cast $ nsize + sc + 4) <+> pretty (replicate (ec `minus` sc) '^')
@@ -331,22 +339,21 @@ fallbackLoc fc err = if hasRenderedLoc err then pure emptyDoc else ploc fc
 -- Assumes the two FCs are sorted
 ploc2 : {auto excerpts : Excerpts} -> FC -> FC -> Core Doc
 ploc2 {excerpts = MessageOnly} _ _ = pure emptyDoc
-ploc2 {excerpts = WithSource o} fc1 fc2 =
-    do let excerpt = ploc {excerpts = WithSource o}
+ploc2 {excerpts = WithSource source} fc1 fc2 =
+    do let excerpt = ploc {excerpts = WithSource source}
        let Just (fn1, s1, e1) = isNonEmptyFC fc1
            | Nothing => excerpt fc2
        let Just (fn2, s2, e2) = isNonEmptyFC fc2
            | Nothing => excerpt fc1
-       let (sr1, sc1) = mapHom (fromInteger . cast) s1
-       let (sr2, sc2) = mapHom (fromInteger . cast) s2
-       let (er1, ec1) = mapHom (fromInteger . cast) e1
-       let (er2, ec2) = mapHom (fromInteger . cast) e2
+       let (sr1, sc1) = the (Nat, Nat) (mapHom cast s1)
+       let (sr2, sc2) = the (Nat, Nat) (mapHom cast s2)
+       let (er1, ec1) = the (Nat, Nat) (mapHom cast e1)
+       let (er2, ec2) = the (Nat, Nat) (mapHom cast e2)
        if fn1 /= fn2 || (er2 > the Nat (er1 + 5))
           then pure $ !(excerpt (MkFC fn1 s1 e1)) <+> line <+> !(excerpt (MkFC fn2 s2 e2))
           else do let nsize = length $ show (er2 + 1)
                   let head = pretty (MkFC fn1 s1 e2)
                   let firstRow = spaces (cast $ nsize + 2) <+> pipe
-                  source <- lines <$> getCurrentElabSource
                   let row = \r, e => (space <+> byShow (r + 1)) <++> align (vsep [pipe <++> maybe emptyDoc pretty (elemAt source r), e])
                       carets = \gap, c1, c2 => spaces (cast gap) <+> pretty (String.replicate (c2 `minus` c1) '^')
                       one = \r, c1, c2 => row r (pipe <++> carets c1 c1 c2)
@@ -407,9 +414,8 @@ pwarningRaw (GenericWarn fc s)
 
 pwarning : {auto c : Ref Ctxt Defs} ->
            {auto s : Ref Syn SyntaxInfo} ->
-           {auto o : Ref ROpts REPLOpts} ->
            Warning -> Core Doc
-pwarning wrn = pwarningRaw {excerpts = WithSource o} !(toFullNames wrn)
+pwarning wrn = pwarningRaw {excerpts = !withSource} !(toFullNames wrn)
 
 -- Find similar looking names in the context (moved from Core.Context).
 export
@@ -891,9 +897,8 @@ mutual
 export
 perror : {auto c : Ref Ctxt Defs} ->
          {auto s : Ref Syn SyntaxInfo} ->
-         {auto o : Ref ROpts REPLOpts} ->
          Error -> Core Doc
-perror err = perrorRaw {excerpts = WithSource o} !(toFullNames err)
+perror err = perrorRaw {excerpts = !withSource} !(toFullNames err)
 
 ||| Unannotated diagnostic text for matching and structured refusals.
 export
@@ -921,7 +926,6 @@ wrongFailure fc (Just msg) errs = do
 export
 display : {auto c : Ref Ctxt Defs} ->
           {auto s : Ref Syn SyntaxInfo} ->
-          {auto o : Ref ROpts REPLOpts} ->
           Error -> Core Doc
 display err = do
   pure $ "Error:" <++> !(perror err)
@@ -929,7 +933,51 @@ display err = do
 export
 displayWarning : {auto c : Ref Ctxt Defs} ->
                  {auto s : Ref Syn SyntaxInfo} ->
-                 {auto o : Ref ROpts REPLOpts} ->
                  Warning -> Core Doc
 displayWarning w
     = pure $ "Warning:" <++> !(pwarning w)
+
+-- A compilation prints errors alone, so a note or a warning it does not show
+-- is never built.
+printInfo : {auto c : Ref Ctxt Defs} -> Core Doc -> Core ()
+printInfo msg = case verbosity !getSession of
+  ErrorLvl => pure ()
+  InfoLvl => msg >>= coreLift . putStrLn . show
+
+||| Print a note on the progress of the run.
+export
+iputStrLn : {auto c : Ref Ctxt Defs} -> Doc -> Core ()
+iputStrLn = printInfo . pure
+
+emitError : {auto c : Ref Ctxt Defs} ->
+            {auto s : Ref Syn SyntaxInfo} ->
+            Error -> Core ()
+emitError e = display e >>= coreLift . putStrLn . show
+
+export
+emitWarning : {auto c : Ref Ctxt Defs} ->
+              {auto s : Ref Syn SyntaxInfo} ->
+              Warning -> Core ()
+emitWarning w = printInfo (displayWarning w)
+
+export
+emitWarnings : {auto c : Ref Ctxt Defs} ->
+               {auto s : Ref Syn SyntaxInfo} ->
+               Core (List Error)
+emitWarnings
+    = do defs <- get Ctxt
+         let ws = reverse (warnings defs)
+         session <- getSession
+         if session.warningsAsErrors
+           then let errs = WarningAsError <$> ws in
+                errs <$ traverse_ emitError errs
+           else [] <$ traverse_ emitWarning ws
+
+export
+emitWarningsAndErrors : {auto c : Ref Ctxt Defs} ->
+                        {auto s : Ref Syn SyntaxInfo} ->
+                        List Error -> Core (List Error)
+emitWarningsAndErrors errs = do
+  ws <- emitWarnings
+  traverse_ emitError errs
+  pure ws

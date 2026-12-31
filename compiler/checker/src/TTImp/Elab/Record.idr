@@ -3,12 +3,12 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module TTImp.Elab.Record
 
+import Core.Context
 import Core.Env
 import Core.Normalise
 import Core.Unify
 import Core.Value
 
-import Idris.REPL.Opts
 import Idris.Syntax
 
 import TTImp.Elab.Check
@@ -16,39 +16,34 @@ import TTImp.Elab.Delayed
 import TTImp.TTImp
 
 import Data.SortedSet
-import Libraries.Data.IntMap
 
 %default covering
 
-getRecordType : {0 vars : Scope} -> Defs -> Env Term vars -> NF vars -> Core (Maybe Name)
-getRecordType defs env nfRaw = do
-  v <- liftNbE (whnfView defs env nfRaw)
-  pure $ case v of
-    NTCon _ n _ _ => Just n
-    _ => Nothing
+getRecordType : NF vars -> Maybe Name
+getRecordType (NTCon _ n _ _) = Just n
+getRecordType _ = Nothing
 
 getNames : {auto c : Ref Ctxt Defs} -> Defs -> ClosedNF -> Core (SortedSet Name)
-getNames defs nfRaw = do
-  v <- liftNbE (whnfView defs Env.empty nfRaw)
-  case v of
-    NApp _ hd args => do
-      eargs <- traverse (evalClosure defs . snd) args
-      pure (nheadNames hd `union` concat !(traverse (getNames defs) eargs))
-    NDCon _ _ _ _ args => do
-      eargs <- traverse (evalClosure defs) (openFields (map snd args))
-      pure (concat !(traverse (getNames defs) eargs))
-    NTCon _ _ _ args => do
-      eargs <- traverse (evalClosure defs . snd) args
-      pure (concat !(traverse (getNames defs) eargs))
-    NDelayed _ _ tm => getNames defs tm
-    _ => pure empty
+getNames defs (NApp _ hd args) = do
+  eargs <- traverse (evalClosure defs . snd) args
+  pure (nheadNames hd `union` concat !(traverse (getNames defs) eargs))
   where
     nheadNames : NHead Scope.empty -> SortedSet Name
     nheadNames (NRef BoundName n) = singleton n
     nheadNames _ = empty
+getNames defs (NDCon _ _ _ _ args) = do
+  eargs <- traverse (evalClosure defs) (openFields (map snd args))
+  pure (concat !(traverse (getNames defs) eargs))
+getNames defs (NTCon _ _ _ args) = do
+  eargs <- traverse (evalClosure defs . snd) args
+  pure (concat !(traverse (getNames defs) eargs))
+getNames defs (NDelayed _ _ tm) = getNames defs tm
+getNames _ _ = pure empty
 
 data Rec : Type where
   Field  : Maybe Name -> Ident -> RawImp -> Rec
+  -- Keep each field's type head from opening this constructor. Every
+  -- update through it belongs to the same elaboration of the case.
   Constr : Maybe Name -> Name -> List (Ident, Maybe Name, Rec) -> Rec
 
 toLHS' : FC -> Rec -> (Maybe Name, RawImp)
@@ -89,9 +84,10 @@ findFieldsAndTypeArgs defs con = case !(lookupTyExact con (gamma defs)) of
     field p = do
       ty <- evalClosure defs (binderType p.binder)
       let given = toMaybe (isImplicit (piInfo p.binder)) p.name
-      recTy <- getRecordType defs Env.empty ty
-      pure ((!(rootIdent p.name), given, recTy), !(getNames defs ty))
+      pure ((!(rootIdent p.name), given, getRecordType ty), !(getNames defs ty))
 
+-- A fresh field variable's name is new text, so the session's table makes
+-- it an identifier.
 genFieldName : {auto c : Ref Ctxt Defs} ->
                {auto u : Ref UST UState} ->
                String -> Core Ident
@@ -121,6 +117,7 @@ findPath loc (p :: ps) full (Just tyn) val (Field mn _ _) = do
     mkArgs ((q, imp, ty) :: rest) tyArgs = do
       fldn <- genFieldName q.text
       args' <- mkArgs rest tyArgs
+      -- If other types depend on that implicit argument, leave it as _ by default
       let arg = case flip contains tyArgs <$> imp of
                   Just True => Implicit loc False
                   _ => IVar (virtualiseFC loc) (UN (Basic fldn))
@@ -135,6 +132,8 @@ findPath loc (p :: ps) full tyn val (Constr mn con args) =
         then (\r' => (p, ty, r') :: fs) <$> findPath loc ps full ty val r
         else (f ::) <$> updateField fs
 
+-- Makes the path accessible on both sides, then sets it on the right to the
+-- new value.
 getSides : {auto c : Ref Ctxt Defs} ->
            {auto u : Ref UST UState} ->
            FC -> IFieldUpdate -> Name -> Rec -> Core Rec
@@ -156,24 +155,30 @@ checkForDuplicates (x :: xs) seen dups =
       dups' = if contains path seen then insert path dups else dups
   in checkForDuplicates xs (insert path seen) dups'
 
--- Retires `GlueTail` via `gnfTail`!
+-- The record an update updates: the record of the type the update is
+-- expected to have, or, while that type is not yet a type constructor's
+-- and the record updated is a variable of the environment, the record of
+-- the type the environment gives the variable. Both name one record, since
+-- an update changes the record's parameters at most, never its name. With
+-- neither known the update waits (`RecordTypeNeeded`, which `checkUpdate`
+-- turns into a delay).
 updatedRecord : {vars : _} ->
                 {auto c : Ref Ctxt Defs} ->
                 FC -> Env Term vars -> (rec : RawImp) -> (grecty : Glued vars) ->
                 Core Name
 updatedRecord fc env rec grecty = do
-  defs <- get Ctxt
-  case !(getRecordType defs env !(getNF grecty)) of
-    Just n => pure n
-    Nothing => case rec of
-      IVar _ v => case defined v env of
-        Just (MkBinderTail same shift b _) =>
-          case !(getRecordType defs env !(getNF (gnfTail same shift env (binderType b)))) of
-            Just n => pure n
-            Nothing => throw (RecordTypeNeeded fc env)
-        Nothing => throw (RecordTypeNeeded fc env)
-      _ => throw (RecordTypeNeeded fc env)
+  let Nothing = getRecordType !(getNF grecty)
+        | Just n => pure n
+  let IVar _ v = rec
+        | _ => throw (RecordTypeNeeded fc env)
+  let Just (MkBinderTail same shift b _) = defined v env
+        | Nothing => throw (RecordTypeNeeded fc env)
+  let Just n = getRecordType !(getNF (gnfTail same shift env (binderType b)))
+        | Nothing => throw (RecordTypeNeeded fc env)
+  pure n
 
+-- Convert the collection of high level field accesses into a case expression
+-- which does the updates all in one go
 recUpdate : {auto c : Ref Ctxt Defs} ->
             {auto u : Ref UST UState} ->
             FC -> List IFieldUpdate -> (rec : RawImp) -> (rectyn : Name) ->
@@ -192,21 +197,25 @@ needType err = case innermost err of
   RecordTypeNeeded {} => True
   _ => False
 
+-- The elaborator of a record update, given the cell of delayed elaborators
+-- and the record's type (evaluated again on a retry, see delayOnFailure),
+-- and whether the update was checked against that type. It is a function
+-- of its own rather than the body of a lambda in checkUpdate: a local
+-- definition is applied to everything its parent binds, so one used in the
+-- lambda would capture checkUpdate's cell.
 checkUpdateDelayed : {vars : _} ->
                      {auto c : Ref Ctxt Defs} ->
                      {auto u : Ref UST UState} ->
                      {auto dl : Ref DLY DelayedElabs} ->
                      {auto e : Ref EST EState} ->
                      {auto s : Ref Syn SyntaxInfo} ->
-                     {auto o : Ref ROpts REPLOpts} ->
                      RigCount -> ElabInfo ->
                      NestedNames vars -> Env Term vars ->
                      FC -> List IFieldUpdate -> RawImp -> UnifyInfo ->
                      (given : Bool) -> (recty : Glued vars) ->
                      Core (Term vars, Glued vars)
 checkUpdateDelayed rig elabinfo nest env fc upds rec solvemode given recty = do
-  ust0 <- get UST
-  unless (IntMap.isEmpty (constraints ust0)) $ solveConstraints solvemode Normal
+  solveConstraints solvemode Normal
   rcase <- recUpdate fc upds rec !(updatedRecord fc env rec recty)
   check rig (clearContHint elabinfo) nest env rcase (if given then Just recty else Nothing)
 
@@ -217,7 +226,6 @@ checkUpdate : {vars : _} ->
               {auto dl : Ref DLY DelayedElabs} ->
               {auto e : Ref EST EState} ->
               {auto s : Ref Syn SyntaxInfo} ->
-              {auto o : Ref ROpts REPLOpts} ->
               RigCount -> ElabInfo ->
               NestedNames vars -> Env Term vars ->
               FC -> List IFieldUpdate -> RawImp -> Maybe (Glued vars) ->

@@ -69,28 +69,7 @@ export
 implementation Functor UserNameMap where
   map f (MkUNM m) = MkUNM (map (\(k, v) => (k, f v)) m)
 
-||| Merge two maps using the Semigroup (and by extension, Monoid) operation.
-export
-merge : Semigroup v => UserNameMap v -> UserNameMap v -> UserNameMap v
-merge (MkUNM x) (MkUNM y) = MkUNM (IntMap.mergeWith (\(k, vx), (_, vy) => (k, vx <+> vy)) x y)
-
 ||| Left-biased merge.
 export
 mergeLeft : UserNameMap v -> UserNameMap v -> UserNameMap v
 mergeLeft (MkUNM x) (MkUNM y) = MkUNM (IntMap.mergeLeft x y)
-
-export
-adjust : UserName -> (v -> v) -> UserNameMap v -> UserNameMap v
-adjust k f orig@(MkUNM m) =
-  let key = userNameKey k in
-  case IntMap.lookup key m of
-    Nothing     => orig
-    Just (_, v) => MkUNM (IntMap.insert key (k, f v) m)
-
-export
-Semigroup v => Semigroup (UserNameMap v) where
-  (<+>) = merge
-
-export
-(Semigroup v) => Monoid (UserNameMap v) where
-  neutral = empty

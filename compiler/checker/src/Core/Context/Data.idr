@@ -20,8 +20,8 @@ import Libraries.Data.WithDefault
 -- binders through a definition (`a -@ LList a -@ LList a`) shows them, and
 -- an argument of the family, which may compute a value of any size (a proof
 -- into a listing of 2^40 cells), is read no further than its head. A binder
--- the reading crosses binds the variable `levelName level`, the levels
--- counting the binders crossed, so a parameter candidate is that variable.
+-- the reading crosses binds the variable at its level, the levels counting
+-- the binders crossed, so a parameter candidate is that level.
 
 -- The constructor-binder level an argument of the family is, read to its head.
 boundVar : {auto _ : Ref Ctxt Defs} -> Defs -> ClosedClosure -> Core (Maybe Int)

@@ -2,8 +2,12 @@
 -- Copyright (c) 2020 Edwin Brady
 module Core.Termination.References
 
+import Core.Case.CaseTree
 import Core.Context.Log
+import Core.Value
 
+import Control.Applicative.Const
+import Libraries.Data.IntMap
 import Libraries.Data.NameMap
 
 -- The walk of every module the context reaches reads each module and reaches
@@ -40,6 +44,40 @@ lookupReached n
                           traverse_ (\w => do walked <- coreLift w
                                               coreLift (modifyIORef here (applyWalked walked))) walks
                           walkAll here
+
+unknownsIn : List (Name, MetaId) -> Term vars -> List (Name, MetaId)
+unknownsIn = foldMetas (\n, i, found => (n, i) :: found)
+
+-- An unknown is no definition, so its name leads nowhere: what its solution
+-- refers to stands in its place, under every use the unknown is put to. One
+-- still open keeps its name. A solution is read again only under a use it was
+-- not read under.
+throughUnknowns : {auto c : Ref Ctxt Defs} -> (aTotal : Name) ->
+                  NameMap RefUse -> List (Name, MetaId) -> Core (NameMap RefUse)
+throughUnknowns at = go empty
+  where
+    go : IntMap (Name, RefUse) -> NameMap RefUse -> List (Name, MetaId) -> Core (NameMap RefUse)
+    go read refs [] = pure (foldl (\left, solved => delete (fst solved) left) refs (values read))
+    go read refs ((n, i) :: rest)
+        = do let use = fromMaybe PatternOnly (lookup n refs)
+             let False = maybe False (\(_, was) => mergeUse was use == was) (lookup i read)
+               | True => go read refs rest
+             Just soln <- (>>= metaSolutionTerm) <$> lookupMeta i
+               | Nothing => go read refs rest
+             go (insert i (n, use) read) (addRefs use at refs soln) (unknownsIn rest soln)
+
+||| The definitions a term refers to, through its unknowns' solutions.
+export
+termRefs : {auto c : Ref Ctxt Defs} -> (aTotal : Name) -> Term vars -> Core (NameMap RefUse)
+termRefs at tm = throughUnknowns at (getRefs at tm) (unknownsIn [] tm)
+
+||| The definitions a case tree refers to, through its unknowns' solutions.
+export
+treeRefs : {auto c : Ref Ctxt Defs} -> (aTotal : Name) -> CaseTree vars -> Core (NameMap RefUse)
+treeRefs at tree = throughUnknowns at (CaseTree.addRefs at empty tree) (runConst unknowns)
+  where
+    unknowns : Const (List (Name, MetaId)) (CaseTree vars)
+    unknowns = traverseTerms (const (MkConst [])) (MkConst . unknownsIn []) tree
 
 ||| Records whether a definition the check met terminates, in the context,
 ||| for as long as what the context binds stands.

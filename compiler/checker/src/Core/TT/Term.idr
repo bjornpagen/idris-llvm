@@ -5,22 +5,16 @@
 module Core.TT.Term
 
 import Algebra
-import Array.Core
 import Core.FC
 import Core.Name.Scoped
 import Core.TT.Binder
 import Core.TT.Primitive
 import public Core.TT.Subst
 import Core.TT.Var
-import Data.Fin
 import Data.List
 import Data.List.HasLength
 import Data.Maybe
-import Data.Nat
-import Data.SnocList
 import Libraries.Data.List.SizeOf
-import Libraries.Data.SnocList.SizeOf as Snoc
-import Linear.Notation
 
 %default total
 
@@ -243,11 +237,6 @@ embedTerm (TType fc u) = TType fc u
 embedTerm (Local fc r ix) = Local fc r ix
 embedTerm tm = scopeTerm RenEmbed tm
 
--- Closed embedding (`[] ++ outer = outer` definitionally).
-public export %inline
-embedClosed : ClosedTerm -> Term outer
-embedClosed = embedTerm
-
 -- O(1) zero-copy on `Pre` (`xs = ys` definitionally) and leaf atoms.
 export
 compatTerm : CompatibleVars xs ys -> Term xs -> Term ys
@@ -265,61 +254,16 @@ thinTerm tm Refl = tm
 thinTerm tm th = scopeTerm (RenThin th) tm
 
 ------------------------------------------------------------------------
--- Shrinking & pattern projection (retained for W3.3b transition)
-
-public export
-data PatternVars : Scope -> Scope -> Type where
-  NoVars       : PatternVars [] xs
-  BindArgument : Var xs -> PatternVars ys xs -> PatternVars (y :: ys) xs
-
-inverse : {xs : Scope} -> PatternVars ys xs -> Vector (length xs) (Maybe (Var ys))
-inverse {xs} args =
-  unrestricted $ LArray.withArray [<length xs] Nothing $ \slots =>
-    LArray.freeze (write [<] args slots)
-  where
-    write : {0 inner : SnocList Name} -> Snoc.SizeOf inner -> PatternVars rest xs ->
-            (1 slots : LArray [<length xs] (Maybe (Var (inner <>> rest)))) ->
-            LArray [<length xs] (Maybe (Var (inner <>> rest)))
-    write _ NoVars slots = slots
-    write n (BindArgument {y} v laterArgs) slots = case finIdx v of
-      Just fi => write (n :< y) laterArgs (LArray.write1 slots fi (Just (mkVarChiply n)))
-      Nothing => write (n :< y) laterArgs slots
-
-%hide Snoc.SizeOf
-
-ixFin : (k : Nat) -> Ix -> Maybe (Data.Fin.Fin k)
-ixFin Z _ = Nothing
-ixFin (S k) (MkIx i) =
-  if i < 0 then Nothing
-  else if i == 0 then Just FZ
-  else FS <$> ixFin k (MkIx (i - 1))
-
-data Projection : Scope -> Scope -> Type where
-  Select : Thin ys xs -> Projection xs ys
-  Rebind : {k : Nat} -> SizeOf inner -> Vector k (Maybe (Var ys)) -> Bool ->
-           Projection (inner ++ xs) (inner ++ ys)
-
-liftProjection : Projection xs ys -> Projection (x :: xs) (x :: ys)
-liftProjection (Select th) = Select (Keep th)
-liftProjection (Rebind n image dots) = Rebind (suc n) image dots
-
-projectVar : Projection xs ys -> Var xs -> Maybe (Var ys)
-projectVar (Select th) v = shrinkVarIx v th
-projectVar (Rebind {k} {xs} {ys} n image _) v = case locateVar {outer = xs} n v of
-  Left localVar => Just (embed {outer = ys} localVar)
-  Right outerV  => weakenNs n <$> (ixFin k outerV.varIx >>= index1 image)
-
-0 Project : Scoped -> Type
-Project tm = {0 xs, ys : Scope} -> tm xs -> Projection xs ys -> Maybe (tm ys)
+-- Shrinking
 
 mutual
-  shrinkPiGo : Project (PiInfo . Term)
+  shrinkPiGo : Shrinkable (PiInfo . Term)
   shrinkPiGo Implicit _ = Just Implicit
   shrinkPiGo Explicit _ = Just Explicit
   shrinkPiGo AutoImplicit _ = Just AutoImplicit
   shrinkPiGo (DefImplicit t) th = DefImplicit <$> shrinkTermGo t th
 
-  shrinkBinderGo : Project (Binder . Term)
+  shrinkBinderGo : Shrinkable (Binder . Term)
   shrinkBinderGo (Lam fc c p ty) th = Just (Lam fc c !(shrinkPiGo p th) !(shrinkTermGo ty th))
   shrinkBinderGo (Let fc c val ty) th = Just (Let fc c !(shrinkTermGo val th) !(shrinkTermGo ty th))
   shrinkBinderGo (Pi fc c p ty) th = Just (Pi fc c !(shrinkPiGo p th) !(shrinkTermGo ty th))
@@ -327,44 +271,35 @@ mutual
   shrinkBinderGo (PLet fc c val ty) th = Just (PLet fc c !(shrinkTermGo val th) !(shrinkTermGo ty th))
   shrinkBinderGo (PVTy fc c ty) th = PVTy fc c <$> shrinkTermGo ty th
 
-  shrinkTermsGo : Project (List . Term)
+  shrinkTermsGo : Shrinkable (List . Term)
   shrinkTermsGo [] _ = Just []
   shrinkTermsGo (t :: ts) th = Just (!(shrinkTermGo t th) :: !(shrinkTermsGo ts th))
 
-  shrinkTermGo : Project Term
-  shrinkTermGo (Local fc r ix) prf = localOf fc r <$> projectVar prf (MkVar ix)
+  shrinkTermGo : Shrinkable Term
+  shrinkTermGo (Local fc r ix) th = localOf fc r <$> shrinkVarIx (MkVar ix) th
   shrinkTermGo (Ref fc x name) _ = Just (Ref fc x name)
-  shrinkTermGo (Meta fc x y ms) prf = Just (Meta fc x y !(shrinkTermsGo ms prf))
-  shrinkTermGo (Bind fc x b scope) prf =
-    Just (Bind fc x !(shrinkBinderGo b prf) !(shrinkTermGo scope (liftProjection prf)))
-  shrinkTermGo (App fc fn arg) prf = Just (App fc !(shrinkTermGo fn prf) !(shrinkTermGo arg prf))
-  shrinkTermGo (As fc s as tm) prf = Just (As fc s !(shrinkTermGo as prf) !(shrinkTermGo tm prf))
-  shrinkTermGo (TDelayed fc x y) prf = Just (TDelayed fc x !(shrinkTermGo y prf))
-  shrinkTermGo (TDelay fc x t y) prf = Just (TDelay fc x !(shrinkTermGo t prf) !(shrinkTermGo y prf))
-  shrinkTermGo (TForce fc r x) prf = Just (TForce fc r !(shrinkTermGo x prf))
+  shrinkTermGo (Meta fc x y ms) th = Just (Meta fc x y !(shrinkTermsGo ms th))
+  shrinkTermGo (Bind fc x b scope) th =
+    Just (Bind fc x !(shrinkBinderGo b th) !(shrinkTermGo scope (Keep th)))
+  shrinkTermGo (App fc fn arg) th = Just (App fc !(shrinkTermGo fn th) !(shrinkTermGo arg th))
+  shrinkTermGo (As fc s as tm) th = Just (As fc s !(shrinkTermGo as th) !(shrinkTermGo tm th))
+  shrinkTermGo (TDelayed fc x y) th = Just (TDelayed fc x !(shrinkTermGo y th))
+  shrinkTermGo (TDelay fc x t y) th = Just (TDelay fc x !(shrinkTermGo t th) !(shrinkTermGo y th))
+  shrinkTermGo (TForce fc r x) th = Just (TForce fc r !(shrinkTermGo x th))
   shrinkTermGo (PrimVal fc c) _ = Just (PrimVal fc c)
   shrinkTermGo (Erased fc Placeholder) _ = Just (Erased fc Placeholder)
   shrinkTermGo (Erased fc Impossible) _ = Just (Erased fc Impossible)
-  shrinkTermGo (Erased fc (Dotted t)) prf = do
-    body <- shrinkTermGo t prf
-    pure $ case prf of
-      Rebind _ _ False => body
-      _ => Erased fc (Dotted body)
+  shrinkTermGo (Erased fc (Dotted t)) th = Erased fc . Dotted <$> shrinkTermGo t th
   shrinkTermGo (TType fc u) _ = Just (TType fc u)
 
 export
 shrinkPi : Shrinkable (PiInfo . Term)
 shrinkPi p Refl = Just p
-shrinkPi p th = shrinkPiGo p (Select th)
+shrinkPi p th = shrinkPiGo p th
 
 shrinkTerm : Shrinkable Term
 shrinkTerm tm Refl = Just tm
-shrinkTerm tm th = shrinkTermGo tm (Select th)
-
-export
-abstractLocals : {xs : Scope} -> PatternVars ys xs -> Bool -> Term xs -> Maybe (Term ys)
-abstractLocals args dots tm =
-  shrinkTermGo tm (Rebind {inner = []} zero (inverse args) dots)
+shrinkTerm tm th = shrinkTermGo tm th
 
 public export
 GenWeaken Term where

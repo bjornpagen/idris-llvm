@@ -3,13 +3,11 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module TTImp.Elab
 
+import Core.Context
 import Core.Env
 import Core.LinearCheck
-import Core.Meta.Store
-import Core.TT.Var
 import Core.Unify
 
-import Idris.REPL.Opts
 import Idris.Syntax
 
 import TTImp.Elab.Check
@@ -22,6 +20,9 @@ import Libraries.Data.NameMap
 
 %default covering
 
+-- The names the pattern-lets give a left-hand side's binders, keyed by target
+-- binder depth so shadowing never collides; the first written wins and its
+-- own depth is kept so only that exact PLet is dropped.
 findPLetRenames : {vars : Scope} ->
                   Int -> Term vars -> IntMap (RigCount, Name, Int)
 findPLetRenames {vars} d (Bind _ n (PLet _ c (Local _ _ ix) _) sc) =
@@ -32,6 +33,10 @@ findPLetRenames {vars} d (Bind _ n (PLet _ c (Local _ _ ix) _) sc) =
 findPLetRenames d (Bind _ _ _ sc) = findPLetRenames (d + 1) sc
 findPLetRenames _ _ = IntMap.empty
 
+-- What the binders of a left-hand side met so far made of its scope,
+-- innermost first: each binder kept, perhaps under a new name, or gone, its
+-- variable now the one it named; past the first binder touched, the scope as
+-- it was.
 data Pruned : (xs, ys : Scope) -> Type where
   Untouched : Pruned xs xs
   Kept      : Pruned xs ys -> Pruned (n :: xs) (m :: ys)
@@ -41,6 +46,7 @@ keep : Pruned xs ys -> Pruned (n :: xs) (n :: ys)
 keep Untouched = Untouched
 keep pr = Kept pr
 
+-- Whether a variable's own binder went, and the variable it is now.
 prunedVar : Pruned xs ys -> Ix -> (Bool, Var ys)
 prunedVar Untouched ix = (False, MkVar ix)
 prunedVar (Kept pr) (MkIx i) =
@@ -48,6 +54,8 @@ prunedVar (Kept pr) (MkIx i) =
 prunedVar (Gone v pr) (MkIx i) =
   if i <= 0 then (True, v) else prunedVar pr (MkIx (i - 1))
 
+-- A term read in the scope its binders made: what nothing touched is
+-- shared, the rest rewritten once. A name that went is on no pattern.
 pruned : Pruned xs ys -> Term xs -> Term ys
 pruned Untouched tm = tm
 pruned pr (Local fc r ix) = localOf fc r (snd (prunedVar pr ix))
@@ -65,6 +73,11 @@ pruned _  (PrimVal fc c) = PrimVal fc c
 pruned pr (Erased fc why) = Erased fc (map (pruned pr) why)
 pruned _  (TType fc u) = TType fc u
 
+-- A left-hand side's binders renamed. A binder a pattern-let names
+-- (`findPLetRenames`) takes that name, and the pattern-let then goes, its
+-- variable read as the binder's. One walk carries down what the binders made
+-- of the scope and reads each part of the term in it once: a case block's
+-- clauses bind every local in scope this way.
 doPLetRenames : {vars : _} ->
                 IntMap (RigCount, Name, Int) ->
                 Term vars -> Term vars
@@ -89,17 +102,18 @@ doPLetRenames renames tm =
     go _ pr t = pruned pr t
 
 getRigNeeded : ElabMode -> RigCount
-getRigNeeded InType = erased
+getRigNeeded InType = erased -- unrestricted usage in types
 getRigNeeded (InLHS r) = if isErased r then erased else linear
 getRigNeeded _ = linear
 
+-- Elaborate a term, returning with it and its type whether it, as a
+-- pattern, has a dot, and what of it is left to unification (`unified`).
 export
 elabTermSubMarked : {inner, vars : _} ->
                     {auto c : Ref Ctxt Defs} ->
                     {auto u : Ref UST UState} ->
                     {auto dl : Ref DLY DelayedElabs} ->
                     {auto s : Ref Syn SyntaxInfo} ->
-                    {auto o : Ref ROpts REPLOpts} ->
                     Int -> ElabMode -> List ElabOpt ->
                     NestedNames vars -> Env Term vars ->
                     Env Term inner -> Thin inner vars ->
@@ -108,47 +122,73 @@ elabTermSubMarked : {inner, vars : _} ->
 elabTermSubMarked defining mode opts nest env env' sub tm ty = do
   let incase = elem InCase opts
       inTrans = elem InTrans opts
+  -- Record the current hole state; we only check the list of current
+  -- holes is completely solved so this needs to be accurate.
   oldhs <- if not incase then saveHoles else pure IntMap.empty
   olddelayed <- get DLY
   put DLY (the DelayedElabs [])
   constart <- getNextMetaCtxt
-  -- Single unindexed `Ref EST EState` for the entire elaboration!
   e <- newRef EST (initEStateSub defining env' env sub)
   let rigc = getRigNeeded mode
   (chktm0, chkty) <- check {e} rigc (initElabInfo mode) nest env tm ty
+  -- Final retry of constraints and delayed elaborations
+  -- - Solve any constraints, then retry any delayed elaborations
+  -- - Finally, last attempts at solving constraints, but this
+  --   is most likely just to be able to display helpful errors
   let solvemode = if onLHS mode then inLHS else inTerm
   delayed <- get DLY
-  unless (isNil delayed) $
-    catch (retryDelayed solvemode (sortBy (\x, y => compare (fst x) (fst y)) delayed))
-          (\err => put DLY olddelayed *> throw err)
+  catch (retryDelayed solvemode (sortBy (\x, y => compare (fst x) (fst y)) delayed))
+        (\err => put DLY olddelayed *> throw err)
   put DLY olddelayed
   solveConstraintsAfter constart solvemode MatchArgs
+  -- As long as we're not in the RHS of a case block,
+  -- finish off constraint solving. What quantity checks that RHS leaves,
+  -- the elaboration the block is in settles: its own start is earlier.
+  -- On the LHS the constraint solving is used to handle overloading
   when (not incase || onLHS mode) $ do
+    -- resolve any default hints
     solveConstraintsAfter constart solvemode Defaults
+    -- perhaps resolving defaults helps...
+    -- otherwise, this last go is most likely just to give us more
+    -- helpful errors.
     solveConstraintsAfter constart solvemode LastChance
     drainPendingQttAfter constart
   defs <- get Ctxt
+  -- A left-hand side was put in that form when its names were bound.
   chktm1 <- case mode of
               InLHS _ => fillHoles defs env chktm0
               InTransform => fillHoles defs env chktm0
               _ => normaliseArgHoles defs env chktm0
-  chktm <- readLiteralAt mode chktm1 (settleLiterals env chktm1)
-  case mode of
-    InLHS _ =>
+  -- Solving a hole may expose a type-level literal.
+  chktm2 <- readLiteralAt mode chktm1 (settleLiterals env chktm1)
+  -- Linearity and hole checking. On the LHS, all holes need to have been
+  -- solved. A case block may leave holes; a guess would match anything.
+  chktm <- case mode of
+    InLHS _ => do
       if not incase
         then checkUserHolesAfter constart True
         else when (any (>= constart) (IntMap.keys !getGuesses)) $
                throw (CaseCompile (getFC tm) !(getFullName (Resolved defining)) UnknownType)
-    InTransform => checkUserHolesAfter constart True
-    _ => when (not incase) $ do
-           checkUserHolesAfter constart inTrans
-           linearCheck (getFC tm) rigc env chktm
+      pure chktm2
+    InTransform => checkUserHolesAfter constart True *> pure chktm2
+    -- elsewhere, all unification problems must be solved, though a
+    -- case block defers that, since we might learn a bit more later.
+    -- Linearity checking looks in case blocks, so no need to check here.
+    _ => if incase
+           then pure chktm2
+           else do checkUserHolesAfter constart inTrans
+                   linearCheck (getFC tm) rigc env chktm2
   when (not incase) $ do
     hs <- getHoles
+    -- Put the current hole state back to what it was (minus
+    -- anything which has been solved in the meantime)
     restoreHoles (IntMap.fromList (filter (\h => isJust (IntMap.lookup (fst h) hs))
                                           (IntMap.toList oldhs)))
   est <- get EST
   traverse_ addToSave (NameMap.keys est.saveHoles)
+  -- On the LHS, finish by tidying up the plets (changing things that
+  -- were of the form x@_, where the _ is inferred to be a variable,
+  -- to just x)
   case mode of
     InLHS _ => do
       let vs = findPLetRenames 0 chktm
@@ -162,7 +202,6 @@ elabTermSub : {inner, vars : _} ->
               {auto u : Ref UST UState} ->
               {auto dl : Ref DLY DelayedElabs} ->
               {auto s : Ref Syn SyntaxInfo} ->
-              {auto o : Ref ROpts REPLOpts} ->
               Int -> ElabMode -> List ElabOpt ->
               NestedNames vars -> Env Term vars ->
               Env Term inner -> Thin inner vars ->
@@ -178,7 +217,6 @@ elabTerm : {vars : _} ->
            {auto u : Ref UST UState} ->
            {auto dl : Ref DLY DelayedElabs} ->
            {auto s : Ref Syn SyntaxInfo} ->
-           {auto o : Ref ROpts REPLOpts} ->
            Int -> ElabMode -> List ElabOpt ->
            NestedNames vars -> Env Term vars ->
            RawImp -> Maybe (Glued vars) ->
@@ -192,7 +230,6 @@ checkTermSub : {inner, vars : _} ->
                {auto u : Ref UST UState} ->
                {auto dl : Ref DLY DelayedElabs} ->
                {auto s : Ref Syn SyntaxInfo} ->
-               {auto o : Ref ROpts REPLOpts} ->
                Int -> ElabMode -> List ElabOpt ->
                NestedNames vars -> Env Term vars ->
                Env Term inner -> Thin inner vars ->
@@ -200,9 +237,15 @@ checkTermSub : {inner, vars : _} ->
                Core (Term vars)
 checkTermSub defining mode opts nest env env' sub tm ty =
   case mode of
+    -- A case in a type, made while the type's implicits are unbound,
+    -- asks by its error for the type to be elaborated again with
+    -- them bound: the first elaboration is a trial, taken back where
+    -- it asks.
     InType => recover [dl] (elab tm) $ \case
       TryWithImplicits loc _ ns => elab (bindImps loc ns tm)
       err => throw err
+    -- Only a type binds implicits (`IBindHere`); a right-hand side
+    -- binds none, so nothing in it asks.
     _ => elab tm
   where
     elab : RawImp -> Core (Term vars)
@@ -222,7 +265,6 @@ checkTerm : {vars : _} ->
             {auto u : Ref UST UState} ->
             {auto dl : Ref DLY DelayedElabs} ->
             {auto s : Ref Syn SyntaxInfo} ->
-            {auto o : Ref ROpts REPLOpts} ->
             Int -> ElabMode -> List ElabOpt ->
             NestedNames vars -> Env Term vars ->
             RawImp -> Glued vars ->

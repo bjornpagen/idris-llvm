@@ -10,7 +10,6 @@ import Libraries.Data.ANameMap
 
 import Idris.Error
 import Idris.Pretty
-import Idris.REPL.Opts
 import Idris.Syntax
 import Idris.Syntax.Builtin
 
@@ -335,7 +334,6 @@ mutual
              {auto b : Ref Bang BangData} ->
              {auto c : Ref Ctxt Defs} ->
              {auto u : Ref UST UState} ->
-             {auto o : Ref ROpts REPLOpts} ->
              Side -> List Name -> PTerm -> Core RawImp
   desugarB side ps (PRef fc x) = do
     let ns = mbNamespace !(get Bang)
@@ -607,7 +605,6 @@ mutual
                   {auto b : Ref Bang BangData} ->
                   {auto c : Ref Ctxt Defs} ->
                   {auto u : Ref UST UState} ->
-                  {auto o : Ref ROpts REPLOpts} ->
                   Side -> List Name -> PFieldUpdate -> Core IFieldUpdate
   desugarUpdate side ps (PSetField p v)
       = pure (ISetField p !(desugarB side ps v))
@@ -618,7 +615,6 @@ mutual
                {auto b : Ref Bang BangData} ->
                {auto c : Ref Ctxt Defs} ->
                {auto u : Ref UST UState} ->
-               {auto o : Ref ROpts REPLOpts} ->
                Side -> List Name ->
                (nilFC : FC) -> List (FC, PTerm) -> Core RawImp
   expandList side ps nilFC [] = pure (IVar nilFC (knownUN KNil))
@@ -631,7 +627,6 @@ mutual
                {auto b : Ref Bang BangData} ->
                {auto c : Ref Ctxt Defs} ->
                {auto u : Ref UST UState} ->
-               {auto o : Ref ROpts REPLOpts} ->
                Side -> List Name -> (nilFC : FC) ->
                SnocList (FC, PTerm) -> Core RawImp
   expandSnocList side ps nilFC [<] = pure (IVar nilFC (knownUN KLin))
@@ -655,7 +650,6 @@ mutual
                  {auto b : Ref Bang BangData} ->
                  {auto c : Ref Ctxt Defs} ->
                  {auto u : Ref UST UState} ->
-                 {auto o : Ref ROpts REPLOpts} ->
                  Side -> List Name -> FC -> Nat -> List PStr -> Core RawImp
   expandString side ps fc hashtag xs
     = do xs <- traverse toRawImp (filter notEmpty $ mergeStrLit xs)
@@ -747,7 +741,6 @@ mutual
   expandDo : {auto s : Ref Syn SyntaxInfo} ->
              {auto c : Ref Ctxt Defs} ->
              {auto u : Ref UST UState} ->
-             {auto o : Ref ROpts REPLOpts} ->
              Side -> List Name -> FC -> Maybe Namespace -> List PDo -> Core RawImp
   expandDo side ps fc ns [] = throw (GenericMsg fc "Do block cannot be empty")
   expandDo side ps _ ns [DoExp fc tm] = desugarDo side ps ns tm
@@ -885,7 +878,6 @@ mutual
   desugarType : {auto s : Ref Syn SyntaxInfo} ->
                 {auto c : Ref Ctxt Defs} ->
                 {auto u : Ref UST UState} ->
-                {auto o : Ref ROpts REPLOpts} ->
                 List Name -> PTypeDecl -> Core (List ImpTy)
   desugarType ps pty@(MkFCVal _ $ MkPTy names d ty)
       = flip Core.traverse (forget names) $ \(_, n) : (String, WithFC Name) =>
@@ -907,7 +899,6 @@ mutual
   desugarLHS : {auto s : Ref Syn SyntaxInfo} ->
                {auto c : Ref Ctxt Defs} ->
                {auto u : Ref UST UState} ->
-               {auto o : Ref ROpts REPLOpts} ->
                List Name -> (arg : Bool) -> PTerm ->
                Core (IMaybe (not arg) Name, List Name, RawImp)
                   -- ^ we only look for the head name of the expression...
@@ -931,7 +922,6 @@ mutual
     {auto s : Ref Syn SyntaxInfo} ->
     {auto c : Ref Ctxt Defs} ->
     {auto u : Ref UST UState} ->
-    {auto o : Ref ROpts REPLOpts} ->
     List Name -> PWithProblem ->
     Core (RigCount, RawImp, Maybe (RigCount, Name))
   desugarWithProblem ps (MkPWithProblem rig wval mnm)
@@ -940,7 +930,6 @@ mutual
   desugarClause : {auto s : Ref Syn SyntaxInfo} ->
                   {auto c : Ref Ctxt Defs} ->
                   {auto u : Ref UST UState} ->
-                  {auto o : Ref ROpts REPLOpts} ->
                   List Name -> (arg : Bool) -> PClause ->
                   Core (IMaybe (not arg) Name, ImpClause)
   desugarClause ps arg (MkPatClause fc lhs rhs wheres)
@@ -969,7 +958,6 @@ mutual
   desugarData : {auto s : Ref Syn SyntaxInfo} ->
                 {auto c : Ref Ctxt Defs} ->
                 {auto u : Ref UST UState} ->
-                {auto o : Ref ROpts REPLOpts} ->
                 List Name -> (doc : String) ->
                 PDataDecl -> Core ImpData
   desugarData ps doc (MkPData fc n tycon opts datacons)
@@ -989,7 +977,6 @@ mutual
   desugarField : {auto s : Ref Syn SyntaxInfo} ->
                  {auto c : Ref Ctxt Defs} ->
                  {auto u : Ref UST UState} ->
-                 {auto o : Ref ROpts REPLOpts} ->
                  List Name -> Namespace -> PField ->
                  Core (List IField)
   desugarField ps ns field
@@ -1002,7 +989,6 @@ mutual
   desugarFnOpt : {auto s : Ref Syn SyntaxInfo} ->
                  {auto c : Ref Ctxt Defs} ->
                  {auto u : Ref UST UState} ->
-                 {auto o : Ref ROpts REPLOpts} ->
                  List Name -> PFnOpt -> Core FnOpt
   desugarFnOpt ps (IFnOpt f) = pure f
   desugarFnOpt ps (PForeign tms)
@@ -1013,7 +999,6 @@ mutual
   mapDesugarPiInfo : {auto s : Ref Syn SyntaxInfo} ->
                      {auto c : Ref Ctxt Defs} ->
                      {auto u : Ref UST UState} ->
-                     {auto o : Ref ROpts REPLOpts} ->
                      List Name -> PiInfo PTerm -> Core (PiInfo RawImp)
   mapDesugarPiInfo ps = PiInfo.traverse (desugar AnyExpr ps)
 
@@ -1068,7 +1053,6 @@ mutual
   desugarDecl : {auto s : Ref Syn SyntaxInfo} ->
                 {auto c : Ref Ctxt Defs} ->
                 {auto u : Ref UST UState} ->
-                {auto o : Ref ROpts REPLOpts} ->
                 List Name -> PDecl -> Core (List ImpDecl)
   desugarDecl ps claim@(MkFCVal _ (PClaim (MkPClaim rig vis fnopts ty)))
       = do opts <- traverse (desugarFnOpt ps) fnopts
@@ -1351,7 +1335,6 @@ mutual
   desugarDo : {auto s : Ref Syn SyntaxInfo} ->
               {auto c : Ref Ctxt Defs} ->
               {auto u : Ref UST UState} ->
-              {auto o : Ref ROpts REPLOpts} ->
               Side -> List Name -> Maybe Namespace -> PTerm -> Core RawImp
   desugarDo s ps doNamespace tm
       = do b <- newRef Bang (initBangs doNamespace)
@@ -1362,7 +1345,6 @@ mutual
   desugar : {auto s : Ref Syn SyntaxInfo} ->
             {auto c : Ref Ctxt Defs} ->
             {auto u : Ref UST UState} ->
-            {auto o : Ref ROpts REPLOpts} ->
             Side -> List Name -> PTerm -> Core RawImp
 
   desugar s ps tm = desugarDo s ps Nothing tm
@@ -1374,7 +1356,6 @@ interpretPragma : {vars : _} ->
                   {auto u : Ref UST UState} ->
                   {auto dl : Ref DLY DelayedElabs} ->
                   {auto s : Ref Syn SyntaxInfo} ->
-                  {auto o : Ref ROpts REPLOpts} ->
                   FC -> NestedNames vars -> Env Term vars -> Pragma -> Core ()
 interpretPragma fc nest env (InterfacePragma vis consb tn paramsb det conname body)
     = elabInterface {dl} fc vis env nest consb tn paramsb det conname body

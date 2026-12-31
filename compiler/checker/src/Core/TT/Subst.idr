@@ -16,12 +16,6 @@ public export
 empty : Subst tm Scope.empty vars
 empty = []
 
-public export
-mapSubst : {0 tm : Scoped} -> {0 ds, vars1, vars2 : Scope} ->
-           (tm vars1 -> tm vars2) -> Subst tm ds vars1 -> Subst tm ds vars2
-mapSubst _ [] = []
-mapSubst f (t :: s) = f t :: mapSubst f s
-
 ||| What an index into `ds ++ vars` stands for: a value of the substitution,
 ||| or, past its end, what `past` makes of the variable of `vars` there.
 public export

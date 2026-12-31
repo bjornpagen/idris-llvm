@@ -5,12 +5,12 @@ module TTImp.ProcessDecls
 import Core.Directory
 import Core.Env
 import Core.Termination
+import Core.Unify
 import Core.UnifyState
 
 import Data.List1
 
 import Idris.Error
-import Idris.REPL.Opts
 import Idris.Syntax
 
 import TTImp.BindImplicits
@@ -34,7 +34,6 @@ processFailing :
   {auto u : Ref UST UState} ->
   {auto dl : Ref DLY DelayedElabs} ->
   {auto s : Ref Syn SyntaxInfo} ->
-  {auto o : Ref ROpts REPLOpts} ->
   List ElabOpt ->
   NestedNames vars -> Env Term vars ->
   FC -> Maybe String ->  List ImpDecl -> Core ()
@@ -53,20 +52,23 @@ processFailing eopts nest env fc mmsg decls
     blockErrors : Core (List Error)
     blockErrors
         = do -- What the file left unsolved before the block is not its failure
-             update UST { delayedHoles := [] }
-             start <- get Ctxt
-             mark0 <- saveCtxtMark
-             traverse_ (processDecl eopts nest env) decls
-             after <- getTotalityErrors
-             delayed <- toList <$> checkDelayedHoles
-             case after of
-                  [] => pure delayed
-                  _ => do
-                    rollbackCtxtTo mark0 start
-                    before <- getTotalityErrors
-                    case after \\ before of
-                         [] => pure delayed
-                         errs => pure errs
+             update UST { delayedHoles := [], pendingQtt := [] }
+             Gave judged end <- speculate [] (catch (Right <$> judge) (pure . Left))
+                  | Threw err => throw err
+             -- Nor is what the totality check already found wrong in it: the
+             -- file as it was is judged where the block is taken back.
+             before <- case judged of
+                            Right (_ :: _) => given !(speculate [] getTotalityErrors)
+                            _ => pure []
+             adopt [] end
+             after <- either throw pure judged
+             case after \\ before of
+                  -- It had better have left holes unsolved
+                  [] => toList <$> checkDelayedHoles
+                  errs => pure errs
+      where
+        judge : Core (List Error)
+        judge = traverse_ (processDecl eopts nest env) decls *> drainAllPendingQtt *> getTotalityErrors
 
 -- Implemented in Idris.Desugar, which makes every pragma and sees the
 -- interface and implementation elaborators, above this module
@@ -76,7 +78,6 @@ processPragma : {vars : _} ->
                 {auto u : Ref UST UState} ->
                 {auto dl : Ref DLY DelayedElabs} ->
                 {auto s : Ref Syn SyntaxInfo} ->
-                {auto o : Ref ROpts REPLOpts} ->
                 FC -> NestedNames vars -> Env Term vars -> Pragma -> Core ()
 
 -- Implements processDecl, declared in TTImp.Elab.Check
@@ -85,7 +86,6 @@ process : {vars : _} ->
           {auto u : Ref UST UState} ->
           {auto dl : Ref DLY DelayedElabs} ->
           {auto s : Ref Syn SyntaxInfo} ->
-          {auto o : Ref ROpts REPLOpts} ->
           List ElabOpt ->
           NestedNames vars -> Env Term vars -> ImpDecl -> Core ()
 process eopts nest env (IClaim dat@(MkFCVal fc (MkIClaimData rig vis opts ty)))
@@ -120,6 +120,5 @@ processDecls : {vars : _} ->
                {auto u : Ref UST UState} ->
                {auto dl : Ref DLY DelayedElabs} ->
                {auto s : Ref Syn SyntaxInfo} ->
-               {auto o : Ref ROpts REPLOpts} ->
                NestedNames vars -> Env Term vars -> List ImpDecl -> Core ()
 processDecls nest env decls = traverse_ (processDecl [] nest env) decls

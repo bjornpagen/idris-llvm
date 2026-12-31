@@ -50,10 +50,10 @@ conflictMatch makers ((x, tm) :: ms) = conflictArgs x tm ms || conflictMatch mak
 
     -- A variable under constructors. A closed natural's literal holds no
     -- variable, so it is not presented (`literalCount`).
-    under : Nat -> Term vars -> Bool
+    under : Ix -> Term vars -> Bool
 
-    findN : Nat -> Term vars -> Bool
-    findN i (Local _ _ i' _) = i == i'
+    findN : Ix -> Term vars -> Bool
+    findN i (Local _ _ i') = i == i'
     findN i tm = under i tm
 
     under i tm
@@ -66,8 +66,8 @@ conflictMatch makers ((x, tm) :: ms) = conflictArgs x tm ms || conflictMatch mak
     -- naturals' literals mismatch exactly where their counts differ, read
     -- at once (`literalCount`).
     conflictTm : Term vars -> Term vars -> Bool
-    conflictTm (Local _ _ i _) tm = under i tm
-    conflictTm tm (Local _ _ i _) = under i tm
+    conflictTm (Local _ _ i) tm = under i tm
+    conflictTm tm (Local _ _ i) = under i tm
     conflictTm tm tm'
         = case (literalCount makers tm, literalCount makers tm') of
             (Just k, Just k') => k /= k'
@@ -656,7 +656,7 @@ getNonCoveringRefs fc n
 -- 'Erased' matches against anything, we assume that's a Rig0 argument that
 -- we don't care about
 match : Term vs -> Term vs -> Bool
-match (Local _ _ i _) _ = True
+match (Local {}) _ = True
 match (Ref _ Bound n) _ = True
 match (Ref _ _ n) (Ref _ _ n') = n == n'
 match (App _ f a) (App _ f' a') = match f f' && match a a'

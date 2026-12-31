@@ -3,15 +3,14 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module TTImp.Elab.Case
 
+import Core.Context
 import Core.Env
 import Core.Meta.Store
 import Core.Normalise
-import Core.TT.Var
 import Core.Unify
 import Core.Value
 
 import Idris.Syntax
-import Idris.REPL.Opts
 
 import TTImp.Elab.Check
 import TTImp.Elab.Delayed
@@ -26,7 +25,6 @@ import Data.String
 import Libraries.Data.IntMap
 import Libraries.Data.List.SizeOf
 import Libraries.Data.NameMap
-import Libraries.Data.NatSet
 import Libraries.Data.WithDefault
 
 %default covering
@@ -41,24 +39,17 @@ changeVar old new tm = fromMaybe tm (mapTermOpt step tm)
         else Nothing
     step _ _ = Nothing
 
--- Level-based `linearUsed : NatSet` (`#505` `NatSet.elemInt`): walks `env`
--- from `lvl = lengthInt env - 1` down to `0` with ZERO `VarSet.dropFirst` shifts!
-updateMults : Maybe (Var vs) -> NatSet -> Env Term vs -> Env Term vs
-updateMults keep used env =
-  if NatSet.isEmpty used
-    then env
-    else
-      let d = lengthInt env
-          keepLvl = map (\v => d - 1 - v.varIx.unIx) keep
-      in go (d - 1) keepLvl env
+-- If the name is used elsewhere, update its multiplicity so it's
+-- not required to be used in the case block. The variable split on
+-- in place keeps its original multiplicity (never promoting a
+-- declared Rig0 binder to linear).
+updateMults : Maybe (Var vs) -> (used : List Bool) -> Env Term vs -> Env Term vs
+updateMults keep = go (maybe (-1) (\v => v.varIx.unIx) keep)
   where
-    go : {0 ws : Scope} -> Int -> Maybe Int -> Env Term ws -> Env Term ws
-    go _ _ [] = []
-    go lvl keepLvl (b :: bs) =
-      let b' = if NatSet.elemInt lvl used && keepLvl /= Just lvl
-                 then setMultiplicity b erased
-                 else b
-      in b' :: go (lvl - 1) keepLvl bs
+    go : {0 ws : Scope} -> Int -> List Bool -> Env Term ws -> Env Term ws
+    go at (used :: us) (b :: bs) =
+      (if used && at /= 0 then setMultiplicity b erased else b) :: go (at - 1) us bs
+    go _ _ bs = bs
 
 findImpsIn : {vars : _} ->
              FC -> Env Term vars -> List (Name, Term vars) -> Term vars ->
@@ -70,11 +61,16 @@ findImpsIn fc env ns (Bind _ _ b sc) =
 findImpsIn fc env ns _ =
   when (not (isNil ns)) (throw (TryWithImplicits fc env (reverse ns)))
 
+-- The variable a scrutinee written as a name is, read from the checked term:
+-- the name does not say, as a local definition may hide the variable it
+-- names. One of a delayed type is checked as forced.
 scrutineeVar : Term vs -> Maybe (Var vs)
 scrutineeVar (Local _ (Just False) ix) = Just (MkVar ix)
 scrutineeVar (TForce _ _ tm) = scrutineeVar tm
 scrutineeVar _ = Nothing
 
+-- A lifted branch takes each slot independently. Its nested applications
+-- must still use the values of aliases fixed by the enclosing pattern.
 Captures : Scope -> Type
 Captures vs = (Name, Maybe Name, List (Term vs))
 
@@ -100,9 +96,12 @@ bindCaseLocals fc ((n, mn, envns) :: rest) argns rhs =
   ICaseLocal fc n (fromMaybe n mn) (Captured argns envns)
              (bindCaseLocals fc rest argns rhs)
 
--- W3.1a: O(1) `WorldArray MetaEntry` check (replaces `defs.gamma` `GlobalDef` lookup).
+-- Whether a metavariable is unsolved. One bound as an implicit is settled:
+-- it stands for the variable it was bound to.
 stillHole : {auto c : Ref Ctxt Defs} -> MetaId -> Core Bool
-stillHole mid = maybe False isUnsolvedMeta <$> lookupMeta mid
+stillHole mid = do
+  Just entry <- lookupMeta mid | Nothing => pure False
+  pure (isUnsolvedMeta entry && case entry.kind of { MetaImpBind => False; _ => True })
 
 openHoles : {auto c : Ref Ctxt Defs} -> Term vs -> Core (IntMap ())
 openHoles tm = go IntMap.empty (IntMap.keys (termMetas IntMap.empty tm))
@@ -111,6 +110,8 @@ openHoles tm = go IntMap.empty (IntMap.keys (termMetas IntMap.empty tm))
     go acc [] = pure acc
     go acc (i :: is) = go (if !(stillHole i) then IntMap.insert i () acc else acc) is
 
+-- A variable replaced by another in the arguments of every unsolved
+-- metavariable, and nowhere else.
 changeInHoles : {0 vs : Scope} -> IntMap () -> (old : Var vs) -> (new : Var vs) ->
                 Term vs -> Term vs
 changeInHoles holes old new tm = fromMaybe tm (mapTermOpt step tm)
@@ -122,6 +123,20 @@ changeInHoles holes old new tm = fromMaybe tm (mapTermOpt step tm)
         else Nothing
     step _ _ = Nothing
 
+-- A case that splits a variable puts each clause's pattern in its place
+-- throughout the case function's type. A metavariable made outside the
+-- case, applied to that variable, would then stand applied to a
+-- constructor in every clause, where no constraint on it can be solved (it
+-- is outside the pattern fragment): the type the case must have, or an
+-- argument's type that only the case's clauses determine, is never found.
+-- So where an unsolved metavariable after it is applied to the variable,
+-- the case function takes the variable twice: split, and again, at
+-- quantity 0, just inside it and unsplit, which those metavariables are
+-- applied to instead. The second is the same value at every call, so the
+-- function's type, applied, is the one it had; inside a clause the
+-- metavariables see a variable, so the clause can solve them. This is the
+-- type with the variable at the given depth of its telescope taken twice,
+-- and the second's name, where it is.
 splitTwice : {auto c : Ref Ctxt Defs} ->
              {auto u : Ref UST UState} ->
              {0 vs : Scope} ->
@@ -136,6 +151,8 @@ splitTwice Z (Bind fc x b@(Pi pfc _ _ ty) sc) = do
     else do
       let sc' = changeInHoles holes (MkVar (MkIx 1)) (MkVar (MkIx 0))
                   (the (Term (x :: x :: vs)) (weaken sc))
+      -- The second is new to the scope, so a scope that does not mention
+      -- it held the first in no such metavariable.
       let Nothing = shrink sc' (Drop Refl) | Just _ => pure Nothing
       copy <- genVarName (known Kscr)
       pure (Just (Bind fc x b
@@ -143,6 +160,10 @@ splitTwice Z (Bind fc x b@(Pi pfc _ _ ty) sc) = do
                   copy))
 splitTwice _ _ = pure Nothing
 
+-- How a case function takes its scrutinee: as an argument after the
+-- environment's, the scrutinee being no variable of it; as the variable of
+-- the environment it is, split in place; or as that variable taken twice,
+-- split, and just inside it unsplit, under the name given (`splitTwice`).
 data Taking : Scope -> Type where
   AfterEnv : Taking vs
   InPlace  : Var vs -> Taking vs
@@ -154,7 +175,6 @@ caseBlock : {vars : _} ->
             {auto dl : Ref DLY DelayedElabs} ->
             {auto e : Ref EST EState} ->
             {auto s : Ref Syn SyntaxInfo} ->
-            {auto o : Ref ROpts REPLOpts} ->
             RigCount ->
             ElabInfo -> FC ->
             NestedNames vars ->
@@ -173,10 +193,15 @@ caseBlock {vars} rigc elabinfo fc nest env0 opts scr scrtm scrty caseRig alts ex
   owner <- blockOwner est.defining
   casen <- genCaseName !(toFullNames owner)
   defs <- get Ctxt
+  -- if the scrutinee is one of the arguments in 'env' we should split
+  -- on that, rather than adding it as a new argument. It is a hole's
+  -- solution where its type was postponed when it was checked.
   splitOn <- case scr of
                IVar _ _ => scrutineeVar <$> fillHoles defs env0 scrtm
                _ => pure Nothing
-  let env = updateMults splitOn est.linearUsed env0
+  -- Update environment so that linear bindings which were used
+  -- (esp. in the scrutinee!) are set to 0 in the case type
+  let env = updateMults splitOn (usedBinders est) env0
   parentDef <- lookupCtxtExact (Resolved est.defining) (gamma defs)
   let vis = specified $ case parentDef of
               Just gdef => if collapseDefault (visibility gdef) == Public then Public else Private
@@ -189,12 +214,18 @@ caseBlock {vars} rigc elabinfo fc nest env0 opts scr scrtm scrty caseRig alts ex
                            (const caseretty) splitOn)
   casefnty1 <- normaliseHoles defs Env.empty casefnty0
   (casefnty, taking) <- takenAs splitOn casefnty1
-  traverse_ addToSaveMeta (IntMap.keys (termMetas IntMap.empty casefnty))
+  -- If we've had to add implicits to the case type (because there
+  -- were unbound implicits) then we're in a bit of a mess. Easiest
+  -- way out is to throw an error and try again with the implicits
+  -- actually bound! This is rather hacky, but a lot less fiddly than
+  -- the alternative of fixing up the environment
   when (not (isNil fullImps)) (findImpsIn fc Env.empty [] casefnty)
   cidx <- addDef casen ({ belongsTo := BlockOf owner }
                          (newDef fc casen (if isErased rigc then erased else top)
                                  Scope.empty casefnty vis None))
   traverse_ (processFnOpt fc False casen) opts
+  -- set the totality of the case block to be the same as that
+  -- of the parent function
   let tot = fromMaybe PartialOK (parentDef >>= findSetTotal . flags)
   setFlag fc (Resolved cidx) (SetTotal tot)
   let caseRef : Term vars = Ref fc Func (Resolved cidx)
@@ -202,24 +233,45 @@ caseBlock {vars} rigc elabinfo fc nest env0 opts scr scrtm scrty caseRig alts ex
       appTm : Term vars = applyCase taking applyEnv scrtm
       nested = map (getNestData env) (names nest)
       alts' = map (updateClause casen taking nested) alts
+  -- We don't want to keep rechecking delayed elaborators in the
+  -- case block, because they're not going to make progress until
+  -- we come out again, so save them
   olddelayed <- get DLY
   put DLY (the DelayedElabs [])
+  -- Start with empty nested names, since we've extended the rhs with
+  -- ICaseLocal so they'll get rebuilt with the right environment
   processDecl [InCase] (MkNested []) Env.empty (IDef fc casen alts')
+  -- If there's no duplication of the scrutinee in the block,
+  -- flag it as inlinable.
+  -- This will be the case either if the scrutinee is a variable, in
+  -- which case the duplication won't hurt, or if there's no variable
+  -- duplicated in the body (what ghc calls W-safe)
+  -- We'll check that second condition later, after generating the
+  -- runtime (erased) case trees
   when (isJust splitOn) (setFlag fc casen Inline)
   put DLY olddelayed
   pure (appTm, gnf env caseretty)
   where
+    -- Whether a pattern is a variable, which matches without splitting.
     varPattern : RawImp -> Bool
     varPattern (Implicit _ _) = True
     varPattern (IBindVar _ _) = True
     varPattern (IAs _ _ _ _ p) = varPattern p
     varPattern _ = False
 
+    -- Whether a clause leaves the variable the case is on as it is.
     keepsVar : ImpClause -> Bool
     keepsVar (PatClause _ lhs _) = varPattern lhs
     keepsVar (WithClause _ lhs _ _ _ _ _) = varPattern lhs
     keepsVar (ImpossibleClause _ lhs) = varPattern lhs
 
+    -- The case function's type, and how it takes its scrutinee. A variable
+    -- it splits is taken twice where an unsolved metavariable is applied to
+    -- it (`splitTwice`) and every clause splits it. A clause whose pattern
+    -- there is a variable leaves it as it is, so it solves those
+    -- metavariables without the second, and with it could not, since what
+    -- it solves them to may mention its own metavariables, which depend on
+    -- its variable, not on the second.
     takenAs : Maybe (Var vars) -> ClosedTerm -> Core (ClosedTerm, Taking vars)
     takenAs Nothing ty = pure (ty, AfterEnv)
     takenAs (Just v) ty =
@@ -230,6 +282,9 @@ caseBlock {vars} rigc elabinfo fc nest env0 opts scr scrtm scrty caseRig alts ex
           Just (ty', copy) <- splitTwice pos ty | Nothing => pure (ty, InPlace v)
           pure (ty', Twice v copy)
 
+    -- The case function applied to the environment, and to the scrutinee
+    -- as it takes it: after the environment; in place of its variable; or
+    -- in place of its variable twice.
     applyCase : Taking vars -> Term vars -> Term vars -> Term vars
     applyCase AfterEnv applyEnv scrtm' = App fc applyEnv scrtm'
     applyCase (InPlace _) applyEnv _ = applyEnv
@@ -254,6 +309,8 @@ caseBlock {vars} rigc elabinfo fc nest env0 opts scr scrtm scrty caseRig alts ex
           Nothing => (i + 1, MN root i)
           Just () => spare root (i + 1)
 
+    -- Peel the very variable selected by the checked scrutinee. A second
+    -- parameter, if required, immediately follows the split one.
     splitArg : Taking (v :: vs) -> RawImp -> (Taking vs, RawImp, Maybe Name)
     splitArg AfterEnv _ = (AfterEnv, Implicit fc True, Nothing)
     splitArg (InPlace v) lhs =
@@ -265,6 +322,7 @@ caseBlock {vars} rigc elabinfo fc nest env0 opts scr scrtm scrty caseRig alts ex
         then (AfterEnv, lhs, Just copy)
         else (Twice (MkVar (MkIx (v.varIx.unIx - 1))) copy, Implicit fc True, Nothing)
 
+    -- Give names from the inside out, apply from the outside in.
     bindEnv : (vs : Scope) -> Taking vs -> Int -> NameMap () -> RawImp -> RawImp ->
               (CaseNames vs, RawImp)
     bindEnv [] _ _ _ fn _ = ([], fn)
@@ -276,6 +334,8 @@ caseBlock {vars} rigc elabinfo fc nest env0 opts scr scrtm scrty caseRig alts ex
           args = maybe [arg] (\c => [arg, IAs fc EmptyFC UseLeft c (Implicit fc True)]) copy
       in (n :: ns, apply f args)
 
+    -- Get a name update for the LHS (so that if there's a nested data declaration
+    -- the constructors are applied to the environment in the case block)
     nestLHS : FC -> Captures vars -> (Name, RawImp)
     nestLHS lfc (n, mn, ns) =
       (n, apply (IVar lfc (fromMaybe n mn)) (map (const (Implicit lfc False)) ns))
@@ -284,6 +344,9 @@ caseBlock {vars} rigc elabinfo fc nest env0 opts scr scrtm scrty caseRig alts ex
     applyNested [] lhs = lhs
     applyNested nested lhs = substNames [] (map (nestLHS (getFC lhs)) nested) lhs
 
+    -- A name the pattern binds is the pattern's in the clause: the variable
+    -- of the environment it hides is renamed, and a local definition it
+    -- hides is not rebuilt there.
     updateClause : Name -> Taking vars -> List (Captures vars) -> ImpClause -> ImpClause
     updateClause casen taking nested clause = case clause of
       PatClause loc lhs rhs =>
@@ -308,6 +371,9 @@ caseBlock {vars} rigc elabinfo fc nest env0 opts scr scrtm scrty caseRig alts ex
                       _ => f
           in (applyNested nested pat, ns, bound)
 
+-- A written Delay consumes the expected Lazy or Inf at its result site.
+-- Only follow positions checked against that same result type. A delay in
+-- a scrutinee, binding value, argument or function body belongs elsewhere.
 mutual
   total
   returnsDelay : RawImp -> Bool
@@ -330,47 +396,45 @@ mutual
   armsDelay (WithClause _ _ _ _ _ _ ws :: cs) = armsDelay ws || armsDelay cs
   armsDelay (ImpossibleClause _ _ :: cs) = armsDelay cs
 
-hasLinearEnv : Env Term vars -> Bool
-hasLinearEnv [] = False
-hasLinearEnv (b :: bs) = isLinear (multiplicity b) || hasLinearEnv bs
-
+-- A retry receives the queue it runs in. Pattern matches belong here:
+-- their generated case blocks carry the entire enclosing environment.
 checkCaseDelayed : {vars : _} ->
                    {auto c : Ref Ctxt Defs} ->
                    {auto u : Ref UST UState} ->
                    {auto e : Ref EST EState} ->
                    {auto s : Ref Syn SyntaxInfo} ->
-                   {auto o : Ref ROpts REPLOpts} ->
                    RigCount -> ElabInfo ->
                    NestedNames vars -> Env Term vars ->
                    FC -> List FnOpt -> (scr : RawImp) -> (ty : RawImp) -> List ImpClause ->
                    Ref DLY DelayedElabs -> Glued vars ->
                    Core (Term vars, Glued vars)
 checkCaseDelayed rig elabinfo nest env fc opts scr scrty_in alts dl exp = do
-  let infoClean = clearContHint elabinfo
-  True <- isLazyActive | False => direct infoClean
-  defs <- get Ctxt
-  expNF <- liftNbE (whnfView defs env !(getNF exp))
-  let NDelayed _ r under = expNF | _ => direct infoClean
+  True <- isLazyActive | False => direct
+  NDelayed _ r under <- getNF exp | _ => direct
+  -- Delaying only the arms would force an unused lazy scrutinee.
   case r of
-    LUnknown => direct infoClean
-    _ => if armsDelay alts then direct infoClean
-         else checkDelayAt {dl} rig infoClean nest env fc (MkDelaying r ByElaborator)
+    LUnknown => direct
+    _ => if armsDelay alts then direct
+         else checkDelayAt {dl} rig elabinfo nest env fc (MkDelaying r ByElaborator)
                            (ICase fc opts scr scrty_in alts) under
   where
+    -- Whether a type's head is still an unknown.
     unknown : NF vs -> Bool
     unknown (NApp _ (NMeta {}) _) = True
     unknown _ = False
 
-    solvedType : ElabInfo -> Glued vars -> Term vars -> Core (NF vars)
-    solvedType info gty ty = do
-      defs0 <- get Ctxt
-      tynf <- liftNbE (whnfView defs0 env !(getNF gty))
-      case tynf of
-        NApp _ (NMeta {}) _ => do
-          solveConstraints (if onLHS (elabMode info) then inLHS else inTerm) Normal
-          defs1 <- get Ctxt
-          liftNbE (whnfView defs1 env !(nf defs1 env ty))
-        _ => pure tynf
+    -- The scrutinee's type, normalised. Checking the scrutinee may have
+    -- postponed the constraints that fix it (`Maybe String =?= ?m ?a`,
+    -- solvable once the search for `Monad ?m` has failed on `m` and made
+    -- it invertible), so where its head is still an unknown they are
+    -- solved before the type is given up on. Solving them applies no
+    -- default, so a type only a default fixes stays unknown here.
+    solvedType : Glued vars -> Term vars -> Core (NF vars)
+    solvedType gty ty = case !(getNF gty) of
+      NApp _ (NMeta {}) _ => do
+        solveConstraints (if onLHS (elabMode elabinfo) then inLHS else inTerm) Normal
+        nf !(get Ctxt) env ty
+      tynf => pure tynf
 
     applyTo : RawImp -> Parameter Scope.empty -> RawImp
     applyTo ty p =
@@ -378,6 +442,8 @@ checkCaseDelayed rig elabinfo nest env fc opts scr scrty_in alts dl exp = do
         then INamedApp fc ty p.name (Implicit fc False)
         else IApp p.loc ty (Implicit p.loc False)
 
+    -- Guess a scrutinee type by looking at the alternatives, so that we
+    -- have a hint for building the case type
     guessScrType : List ImpClause -> Core RawImp
     guessScrType [] = pure (Implicit fc False)
     guessScrType (PatClause _ x _ :: xs) = case getFn x of
@@ -391,40 +457,35 @@ checkCaseDelayed rig elabinfo nest env fc opts scr scrty_in alts dl exp = do
       _ => guessScrType xs
     guessScrType (_ :: xs) = guessScrType xs
 
-    direct : ElabInfo -> Core (Term vars, Glued vars)
-    direct info = do
+    direct : Core (Term vars, Glued vars)
+    direct = do
       scrty_exp <- case scrty_in of
                      Implicit {} => guessScrType alts
                      _ => pure scrty_in
       u <- uniVar
-      (scrtyv, _) <- check erased info nest env scrty_exp (Just (gType fc u))
+      (scrtyv, _) <- check erased elabinfo nest env scrty_exp (Just (gType fc u))
       let chrig = if isErased rig then erased else top
-      (scrtm_in, gscrty, caseRig) <-
-        if not (hasLinearEnv env)
-          then do
-            (tm', ty') <- runDelays {keep = pure . needsType} (const True) $
-                            check chrig info nest env scr (Just (gnf env scrtyv))
-            pure (tm', ty', chrig)
-          else
-            recover [dl, e]
-              (do (tm', ty') <- runDelays {keep = pure . needsType} (const True) $
-                                  check chrig info nest env scr (Just (gnf env scrtyv))
-                  pure (tm', ty', chrig))
-              (\err =>
-                if misusesLinear err
-                  then do
-                    (tm', ty') <- runDelays {keep = pure . needsType} (const True) $
-                                    check linear info nest env scr (Just (gnf env scrtyv))
-                    pure (tm', ty', linear)
-                  else throw err)
+      -- Try checking at the given multiplicity; if that doesn't work,
+      -- try checking at Rig1 (meaning that we're using a linear variable
+      -- so the scrutinee should be linear)
+      let scrutineeAt : RigCount -> Core ((Term vars, Glued vars), RigCount)
+          scrutineeAt r = (, r) <$> runDelays {keep = pure . needsType} (const True)
+                                      (check r elabinfo nest env scr (Just (gnf env scrtyv)))
+      ((scrtm_in, gscrty), caseRig) <- recover [dl, e] (scrutineeAt chrig) $ \err =>
+        if misusesLinear err then scrutineeAt linear else throw err
       scrty <- getTerm gscrty
-      when (unknown !(solvedType info gscrty scrty)) $
+      -- The case block's type is built from the scrutinee's, so a
+      -- scrutinee whose type is still unknown is an error.
+      when (unknown !(solvedType gscrty scrty)) $
         throw (GenericMsg fc "Can't infer type for case scrutinee")
-      defs <- get Ctxt
-      scrtyvNF <- liftNbE (whnfView defs env !(nf defs env scrtyv))
-      when (unknown scrtyvNF) $
-        ignore (convert fc info env gscrty (gnf env scrtyv))
-      caseBlock rig info fc nest env opts scr scrtm_in scrty caseRig alts exp
+      -- Where no pattern names a type, the one expected is an unknown
+      -- made above, which only the scrutinee's check mentions: nothing
+      -- later can fix it. That check leaves it open for a delayed type,
+      -- as a force might come between. None does, as the block is built
+      -- from the type found.
+      when (unknown !(nf !(get Ctxt) env scrtyv)) $
+        ignore (convert fc elabinfo env gscrty (gnf env scrtyv))
+      caseBlock rig elabinfo fc nest env opts scr scrtm_in scrty caseRig alts exp
 
 export
 checkCase : {vars : _} ->
@@ -433,7 +494,6 @@ checkCase : {vars : _} ->
             {auto dl : Ref DLY DelayedElabs} ->
             {auto e : Ref EST EState} ->
             {auto s : Ref Syn SyntaxInfo} ->
-            {auto o : Ref ROpts REPLOpts} ->
             RigCount -> ElabInfo ->
             NestedNames vars -> Env Term vars ->
             FC -> List FnOpt -> (scr : RawImp) -> (ty : RawImp) -> List ImpClause ->
@@ -441,4 +501,4 @@ checkCase : {vars : _} ->
             Core (Term vars, Glued vars)
 checkCase rig elabinfo nest env fc opts scr ty alts exp =
   delayElab fc rig env exp CaseBlock
-    (checkCaseDelayed rig elabinfo nest env fc opts scr ty alts)
+    (checkCaseDelayed rig (clearContHint elabinfo) nest env fc opts scr ty alts)

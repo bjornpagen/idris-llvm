@@ -242,14 +242,14 @@ believeMeTy : ClosedTerm
 believeMeTy =
   pi Ka erased Explicit (TType emptyFC (MN (known Ktop) 0)) $
   pi Kb erased Explicit (TType emptyFC (MN (known Ktop) 0)) $
-  pi Kx linear Explicit (Local emptyFC Nothing _ (Later First)) $
-  Local emptyFC Nothing _ (Later First)
+  pi Kx linear Explicit (Local emptyFC Nothing (MkIx 1)) $
+  Local emptyFC Nothing (MkIx 1)
 
 crashTy : ClosedTerm
 crashTy =
   pi Ka erased Explicit (TType emptyFC (MN (known Ktop) 0)) $
   pi Kmsg top Explicit (PrimVal emptyFC $ PrT StringType) $
-  Local emptyFC Nothing _ (Later First)
+  Local emptyFC Nothing (MkIx 1)
 
 at : {arity : Nat} -> List PrimType -> String -> (PrimType -> PrimFn arity) ->
      (PrimType -> ClosedTerm) -> Totality -> List Prim

@@ -1,16 +1,13 @@
 -- SPDX-License-Identifier: BSD-3-Clause
 -- Copyright (c) 2026 Bjorn Pagen
-||| Flat growable undo trail and speculative forward-delta log for in-place
-||| `Context.content` (`WorldArray ContextSlot`) and `Defs.metas`
-||| (`MetaStore ClosedNF`) mutations.
+||| What a branch wrote over, so that it can be taken back.
 |||
-||| Replaces `Context.staging : IntMap ContextEntry`, making every definition
-||| and metavariable lookup `O(1)` at **all** `branchDepth`s (`0` `IntMap`
-||| probes on reads, `0` `toList` copies on `commit`).
+||| `Context.content` and `Defs.metas` are written in place at every depth, so
+||| a lookup never asks which branch it is in. Inside a branch each write
+||| first puts what the slot held on the trail.
 |||
-||| Parameterized over `(slot : Type)` and `(nf : Type)` so `Core.Meta.Undo`
-||| imports neither `Core.Context.Context` nor `Core.Core` nor `Core.Value`,
-||| sitting cleanly above `Core.Meta.Store` with zero module cycles.
+||| Parameterized over the context's slot, so that this module sits below
+||| `Core.Context.Context`.
 module Core.Meta.Undo
 
 import Array.World
@@ -24,246 +21,124 @@ import Libraries.Data.NameMap
 
 %default total
 
-||| A single pre-mutation value recorded before an in-place write under
-||| `branchDepth > 0`.
-|||
-||| `UndoDef` carries `slot` directly (never `Maybe slot`) because every valid
-||| `Context.content` index `[0, nextEntry)` is initialized to `ClaimedFor n`
-||| on allocation and `nextEntry` is monotonic across rollbacks.
+||| A slot and a value it holds: on the trail the one a write replaced, in a
+||| `TrailDelta` the one a trial left.
 public export
-data UndoEntry : (slot : Type) -> (nf : Type) -> Type where
-  UndoDef  : (idx : Int) -> (prev : slot) -> UndoEntry slot nf
-  UndoMeta : (mid : MetaId) -> (prev : MetaEntry nf) -> UndoEntry slot nf
+data Held : (slot : Type) -> Type where
+  HeldDef  : (idx : Int) -> slot -> Held slot
+  HeldMeta : (mid : MetaId) -> MetaEntry -> Held slot
 
-||| A single post-trial value captured at the end of a successful `speculate`
-||| trial before rolling back, ready for `adopt` (or diagnostic `withMoment`)
-||| to replay forward. Kept distinct from `UndoEntry` so pre-write rollback
-||| entries and post-trial forward deltas cannot be confused.
+||| The replaced values, the last write's first, with their number. Outside
+||| every branch there are none.
 public export
-data DeltaEntry : (slot : Type) -> (nf : Type) -> Type where
-  DeltaDef  : (idx : Int) -> (after : slot) -> DeltaEntry slot nf
-  DeltaMeta : (mid : MetaId) -> (after : MetaEntry nf) -> DeltaEntry slot nf
+record UndoTrail (slot : Type) where
+  constructor MkUndoTrail
+  replaced : IORef (Nat, List (Held slot))
+  ||| Counts the writes to either table; `MetaStore.epoch` is this reference.
+  epoch : IORef Int
 
-||| O(1) rollback checkpoint into the live `UndoTrail`, paired with the
-||| persistent `NameMap MetaId` snapshot of user-written `?goal`s so rolled-back
-||| trials (`failing` blocks, rejected overloads) never leak goal names.
+||| Where a branch began: how much was on the trail, and the written goals.
 public export
 record UndoMark where
   constructor MkUndoMark
-  markPos    : Int
-  savedGoals : NameMap MetaId
+  replacedBefore : Nat
+  goalsBefore    : NameMap MetaId
 
-||| Self-contained forward delta of a completed `speculate` trial (`Gave`),
-||| holding at most one final `DeltaEntry` per distinct slot or meta mutated
-||| in `[markPos, endLen)` plus the trial's resulting written-goal map.
+||| What a trial left in each slot it wrote, and the written goals, for
+||| `adopt` to write again once the trial is taken back.
 public export
-record TrailDelta (slot : Type) (nf : Type) where
+record TrailDelta (slot : Type) where
   constructor MkTrailDelta
-  writes     : List (DeltaEntry slot nf)
-  afterGoals : NameMap MetaId
+  left      : List (Held slot)
+  goalsLeft : NameMap MetaId
 
-||| Flat append-only undo stack backed by `Array.World.WorldArray`.
-||| Active entries occupy the half-open range `[0, !len)`.
-public export
-record UndoTrail (slot : Type) (nf : Type) where
-  constructor MkUndoTrail
-  entries : WorldArray (UndoEntry slot nf)
-  len     : IORef Int
-
-||| Allocate an empty `UndoTrail` with initial slot capacity `cap` (e.g. `1024`).
 export
-newUndoTrail : HasIO io => (cap : Int) -> io (UndoTrail slot nf)
-newUndoTrail cap = do
-  arr <- Array.World.new (max 64 cap)
-  cur <- newIORef 0
-  pure (MkUndoTrail arr cur)
+newUndoTrail : HasIO io => io (UndoTrail slot)
+newUndoTrail = pure (MkUndoTrail !(newIORef (0, [])) !(newIORef 0))
 
-||| Current write cursor (`0` at top-level `branchDepth == 0`).
+||| Leaving the outermost branch: nothing written in it can be taken back.
 export %inline
-trailLength : HasIO io => UndoTrail slot nf -> io Int
-trailLength trail = readIORef trail.len
+resetTrail : HasIO io => UndoTrail slot -> io ()
+resetTrail trail = writeIORef trail.replaced (0, [])
 
-||| O(1) top-level commit (`branchDepth : 1 -> 0`): drops all logged undo
-||| frames in place without copying or replaying a single entry.
+pushUndo : HasIO io => (branchDepth : Int) -> UndoTrail slot -> Held slot -> io ()
+pushUndo depth trail held =
+  when (depth > 0) $ modifyIORef trail.replaced (\(n, helds) => (S n, held :: helds))
+
+||| What a write to a metavariable does with the entry it replaces.
 export %inline
-resetTrail : HasIO io => UndoTrail slot nf -> io ()
-resetTrail trail = writeIORef trail.len 0
+metaUndoLoggerFor : HasIO io => (branchDepth : Int) -> UndoTrail slot -> UndoLogger io
+metaUndoLoggerFor depth trail mid prior = pushUndo depth trail (HeldMeta mid prior)
 
-||| Append one `UndoEntry` at `trail.len++`, growing `trail.entries` 2x on demand.
+||| Every write to a claimed slot of the context's table. A slot no name
+||| claimed holds nothing to go back to, and is not written.
 export
-pushUndo : HasIO io => UndoTrail slot nf -> UndoEntry slot nf -> io ()
-pushUndo trail entry = do
-  cur <- readIORef trail.len
-  Wrote <- Array.World.write trail.entries cur entry
-    | NoSlot => pure ()
-  writeIORef trail.len (cur + 1)
-
-||| Record the pre-write `ContextSlot` of `idx` onto `trail`.
-export %inline
-pushUndoDef : HasIO io => UndoTrail slot nf -> Int -> slot -> io ()
-pushUndoDef trail idx prev = pushUndo trail (UndoDef idx prev)
-
-||| Record the pre-write `MetaEntry` of `mid` onto `trail` (matches W3.1a's
-||| `UndoLogger` callback `MetaId -> MetaEntry nf -> io ()` directly).
-export %inline
-pushUndoMeta : HasIO io => UndoTrail slot nf -> MetaId -> MetaEntry nf -> io ()
-pushUndoMeta trail mid prev = pushUndo trail (UndoMeta mid prev)
-
-||| Construct the `UndoLogger` passed to `Core.Meta.Store` mutators:
-||| `Nothing` at top level (`branchDepth <= 0`, zero overhead), or
-||| `Just (pushUndoMeta trail)` inside a speculative branch.
-export %inline
-metaUndoLoggerFor : HasIO io => (branchDepth : Int) -> UndoTrail slot nf -> UndoLogger io nf
-metaUndoLoggerFor depth trail =
-  if depth > 0
-     then Just (pushUndoMeta trail)
-     else Nothing
-
-||| Write `next` into `slots[idx]` in place, logging the previous `slot` onto
-||| `trail` iff `branchDepth > 0`.
-export
-writeSlotWithUndo : HasIO io =>
-                    (branchDepth : Int) ->
-                    UndoTrail slot nf ->
-                    WorldArray slot ->
-                    Int ->
-                    slot ->
-                    io Written
+writeSlotWithUndo : HasIO io => (branchDepth : Int) -> UndoTrail slot ->
+                    WorldArray slot -> Int -> slot -> io Written
 writeSlotWithUndo depth trail slots idx next = do
-  when (depth > 0) $ do
-    Just prev <- Array.World.read slots idx
-      | Nothing => pure ()
-    pushUndoDef trail idx prev
+  Just prior <- Array.World.read slots idx
+    | Nothing => pure NoSlot
+  pushUndo depth trail (HeldDef idx prior)
+  modifyIORef trail.epoch (+ 1)
   Array.World.write slots idx next
 
-||| Capture an O(1) rollback mark before entering a speculative branch.
 export %inline
-saveMark : HasIO io => UndoTrail slot nf -> MetaStore nf -> io UndoMark
-saveMark trail metas = do
-  pos <- readIORef trail.len
-  gs  <- readGoalsMap metas
-  pure (MkUndoMark pos gs)
+saveMark : HasIO io => UndoTrail slot -> MetaStore -> io UndoMark
+saveMark trail metas = pure (MkUndoMark (fst !(readIORef trail.replaced)) !(readIORef metas.goals))
 
-||| Roll back every in-place `slots` and `metas` write logged in
-||| `[mark.markPos, !trail.len)` in exact reverse chronological order, restore
-||| `metas.goals` to `mark.savedGoals`, and bump `metas.metaEpoch` once if any
-||| metavariable slot was restored (invalidating W3.4a `VGlue` forced caches).
+||| Writes each value to its slot, in order; false where a slot is missing.
+writeHeld : HasIO io => (branchDepth : Int) -> UndoTrail slot -> WorldArray slot ->
+            MetaStore -> List (Held slot) -> io Bool
+writeHeld _ _ _ _ [] = pure True
+writeHeld depth trail slots metas (HeldDef idx held :: rest) = do
+  Wrote <- writeSlotWithUndo depth trail slots idx held
+    | NoSlot => pure False
+  writeHeld depth trail slots metas rest
+writeHeld depth trail slots metas (HeldMeta mid held :: rest) = do
+  True <- modifyMetaSlot (metaUndoLoggerFor depth trail) metas mid (const held)
+    | False => pure False
+  writeHeld depth trail slots metas rest
+
+||| What was replaced since the mark, the last first, and what was before it.
+since : HasIO io => UndoTrail slot -> UndoMark -> io (List (Held slot), List (Held slot))
+since trail mark = do
+  (n, helds) <- readIORef trail.replaced
+  pure (splitAt (n `minus` mark.replacedBefore) helds)
+
+||| Takes back every write since the mark, the last first. Each begins a new
+||| epoch, so no value made of what was taken back is read again.
 export
-rollbackTo : HasIO io =>
-             UndoTrail slot nf ->
-             WorldArray slot ->
-             MetaStore nf ->
-             UndoMark ->
-             io ()
+rollbackTo : HasIO io => UndoTrail slot -> WorldArray slot -> MetaStore -> UndoMark -> io Bool
 rollbackTo trail slots metas mark = do
-  endLen <- readIORef trail.len
-  writeGoalsMap metas mark.savedGoals
-  if endLen <= mark.markPos
-     then writeIORef trail.len mark.markPos
-     else do
-       let count : Nat = cast (endLen - mark.markPos)
-       touchedMeta <- rewind count (endLen - 1) False
-       writeIORef trail.len mark.markPos
-       when touchedMeta $ ignore (bumpMetaEpoch metas)
-  where
-    rewind : Nat -> Int -> Bool -> io Bool
-    rewind Z _ touched = pure touched
-    rewind (S k) i touched = do
-      Just entry <- Array.World.read trail.entries i
-        | Nothing => rewind k (i - 1) touched
-      case entry of
-        UndoDef idx prevSlot => do
-          ignore (Array.World.write slots idx prevSlot)
-          rewind k (i - 1) touched
-        UndoMeta mid prevMeta => do
-          ignore (restoreMetaRaw metas mid prevMeta)
-          rewind k (i - 1) True
-
-||| Capture the net forward `TrailDelta` of `[mark.markPos, !trail.len)` before
-||| `speculate` rolls the trial back. Deduplicates repeated writes to the same
-||| `DefId` or `MetaId` so each touched slot contributes at most one final
-||| `DeltaEntry` read straight from the live in-place arrays.
-export
-captureDelta : HasIO io =>
-               UndoTrail slot nf ->
-               WorldArray slot ->
-               MetaStore nf ->
-               UndoMark ->
-               io (TrailDelta slot nf)
-captureDelta trail slots metas mark = do
-  endLen <- readIORef trail.len
-  gs     <- readGoalsMap metas
-  if endLen <= mark.markPos
-     then pure (MkTrailDelta [] gs)
-     else do
-       let count : Nat = cast (endLen - mark.markPos)
-       ds <- collect count mark.markPos IntMap.empty IntMap.empty []
-       pure (MkTrailDelta ds gs)
-  where
-    collect : Nat ->
-              Int ->
-              IntMap () ->
-              IntMap () ->
-              List (DeltaEntry slot nf) ->
-              io (List (DeltaEntry slot nf))
-    collect Z _ _ _ acc = pure (reverse acc)
-    collect (S k) i seenDefs seenMetas acc = do
-      Just entry <- Array.World.read trail.entries i
-        | Nothing => collect k (i + 1) seenDefs seenMetas acc
-      case entry of
-        UndoDef idx _ =>
-          if isJust (IntMap.lookup idx seenDefs)
-             then collect k (i + 1) seenDefs seenMetas acc
-             else do
-               let seenDefs' = IntMap.insert idx () seenDefs
-               Just curSlot <- Array.World.read slots idx
-                 | Nothing => collect k (i + 1) seenDefs' seenMetas acc
-               collect k (i + 1) seenDefs' seenMetas (DeltaDef idx curSlot :: acc)
-        UndoMeta mid _ =>
-          if isJust (IntMap.lookup mid seenMetas)
-             then collect k (i + 1) seenDefs seenMetas acc
-             else do
-               let seenMetas' = IntMap.insert mid () seenMetas
-               Just curMeta <- readMeta metas mid
-                 | Nothing => collect k (i + 1) seenDefs seenMetas' acc
-               collect k (i + 1) seenDefs seenMetas' (DeltaMeta mid curMeta :: acc)
-
-||| Replay a captured `TrailDelta` into `slots` and `metas` (for `adopt` or
-||| temporary `withMoment` inspection). When `enclosingBranchDepth > 0`, logs
-||| pre-replay values onto `trail` so an outer enclosing branch can still roll
-||| back the adopted writes cleanly.
-export
-replayDelta : HasIO io =>
-              (enclosingBranchDepth : Int) ->
-              UndoTrail slot nf ->
-              WorldArray slot ->
-              MetaStore nf ->
-              TrailDelta slot nf ->
-              io Bool
-replayDelta depth trail slots metas delta = do
-  (ok, touchedMeta) <- applyAll delta.writes False
-  writeGoalsMap metas delta.afterGoals
-  when touchedMeta $ ignore (bumpMetaEpoch metas)
+  (undone, before) <- since trail mark
+  ok <- writeHeld 0 trail slots metas undone
+  writeIORef trail.replaced (mark.replacedBefore, before)
+  writeIORef metas.goals mark.goalsBefore
   pure ok
-  where
-    logUndo : Bool
-    logUndo = depth > 0
 
-    applyAll : List (DeltaEntry slot nf) -> Bool -> io (Bool, Bool)
-    applyAll [] touched = pure (True, touched)
-    applyAll (DeltaDef idx afterSlot :: rest) touched = do
-      when logUndo $ do
-        Just prevSlot <- Array.World.read slots idx
-          | Nothing => pure ()
-        pushUndoDef trail idx prevSlot
-      Wrote <- Array.World.write slots idx afterSlot
-        | NoSlot => pure (False, touched)
-      applyAll rest touched
-    applyAll (DeltaMeta mid afterMeta :: rest) touched = do
-      when logUndo $ do
-        Just prevMeta <- readMeta metas mid
-          | Nothing => pure ()
-        pushUndoMeta trail mid prevMeta
-      True <- restoreMetaRaw metas mid afterMeta
-        | False => pure (False, touched)
-      applyAll rest True
+||| What the slots written since the mark hold now, each once.
+export
+captureDelta : HasIO io => UndoTrail slot -> WorldArray slot -> MetaStore ->
+               UndoMark -> io (TrailDelta slot)
+captureDelta trail slots metas mark = do
+  (defs, unknowns) <- foldl distinct (IntMap.empty, IntMap.empty) . fst <$> since trail mark
+  heldDefs  <- for (IntMap.toList defs) $ \(i, prior) =>
+    HeldDef i . fromMaybe prior <$> Array.World.read slots i
+  heldMetas <- for (IntMap.toList unknowns) $ \(i, prior) =>
+    HeldMeta i . fromMaybe prior <$> readMeta metas i
+  pure (MkTrailDelta (heldDefs ++ heldMetas) !(readIORef metas.goals))
+  where
+    distinct : (IntMap slot, IntMap MetaEntry) -> Held slot ->
+               (IntMap slot, IntMap MetaEntry)
+    distinct seen (HeldDef i prior)  = mapFst (IntMap.insert i prior) seen
+    distinct seen (HeldMeta i prior) = mapSnd (IntMap.insert i prior) seen
+
+||| Writes again what a trial left. Inside an enclosing branch these are
+||| writes of that branch, which it can take back in turn.
+export
+replayDelta : HasIO io => (enclosingBranchDepth : Int) -> UndoTrail slot ->
+              WorldArray slot -> MetaStore -> TrailDelta slot -> io Bool
+replayDelta depth trail slots metas delta = do
+  ok <- writeHeld depth trail slots metas delta.left
+  writeIORef metas.goals delta.goalsLeft
+  pure ok

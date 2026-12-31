@@ -2,7 +2,6 @@
 -- Copyright (c) 2020 Edwin Brady
 module Libraries.Utils.Shunting
 
-import Core.Context.Context
 import Core.Core
 import Core.FC
 
@@ -42,12 +41,6 @@ public export
 data Tree iop pop a = Infix FC FC iop (Tree iop pop a) (Tree iop pop a)
                     | Pre FC FC pop (Tree iop pop a)
                     | Leaf a
-
-export
-(Show iop, Show pop, Show a) => Show (Tree iop pop a) where
-  show (Infix _ _ op l r) = "(" ++ show op ++ " " ++ show l ++ " " ++ show r ++ ")"
-  show (Pre _ _ op l) = "(" ++  show op ++ " " ++ show l ++ ")"
-  show (Leaf val) = show val
 
 -- The operators read and not yet applied, the most recent first: an infix
 -- one with the tree of its left operand, a prefix one waiting for its

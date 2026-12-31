@@ -38,8 +38,7 @@ processFnOpt fc True ndef (Hint d)
     = do defs <- get Ctxt
          Just ty <- lookupTyExact ndef (gamma defs)
               | Nothing => throw (UndefinedName fc ndef)
-         (_, retRaw) <- signature defs Env.empty !(nf defs Env.empty ty)
-         NTCon _ target _ _ <- liftNbE (whnfView defs Env.empty retRaw)
+         (_, NTCon _ target _ _) <- signature defs Env.empty !(nf defs Env.empty ty)
               | (_, ret) => throw (GenericMsg (getLoc ret) "Can only add hints for concrete return types")
          addHintFor fc target ndef d False
 processFnOpt fc _ ndef (Hint d)

@@ -5,7 +5,6 @@ module TTImp.ProcessRecord
 import Core.Env
 import Core.UnifyState
 
-import Idris.REPL.Opts
 import Idris.Syntax
 
 import TTImp.BindImplicits
@@ -32,7 +31,6 @@ elabRecord : {vars : _} ->
              {auto u : Ref UST UState} ->
              {auto dl : Ref DLY DelayedElabs} ->
              {auto s : Ref Syn SyntaxInfo} ->
-             {auto o : Ref ROpts REPLOpts} ->
              List ElabOpt -> FC -> Env Term vars ->
              NestedNames vars -> Maybe Namespace ->
              WithDefault Visibility Private ->
@@ -64,8 +62,8 @@ elabRecord {vars} eopts fc env nest newns def_vis mbtot tn_in params0 opts conNa
                       elabGetters tn conName params 0 [] Env.empty conty
                       -- Record that the current namespace is allowed to look
                       -- at private names in the nested namespace
-                      update Ctxt { currentNS := cns,
-                                    nestedNS := newns :: nns }
+                      setNS cns
+                      setNestedNS (newns :: nns)
 
   where
 
@@ -320,7 +318,6 @@ processRecord : {vars : _} ->
                 {auto u : Ref UST UState} ->
                 {auto dl : Ref DLY DelayedElabs} ->
                 {auto s : Ref Syn SyntaxInfo} ->
-                {auto o : Ref ROpts REPLOpts} ->
                 List ElabOpt -> NestedNames vars ->
                 Env Term vars -> Maybe Namespace ->
                 WithDefault Visibility Private -> Maybe TotalReq ->

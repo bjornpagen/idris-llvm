@@ -6,13 +6,9 @@
 module Core.TT.Var
 
 import Core.Name.Scoped
-import Data.DPair
 import Data.Fin
-import Data.List
 import Data.List.HasLength
 import Data.Nat
-import Data.Nat.Order.Properties
-import Data.SnocList
 import Data.So
 import Libraries.Data.List.SizeOf
 import Libraries.Data.SnocList.SizeOf
@@ -65,11 +61,6 @@ ixNat ix = cast (cast {from = Int, to = Bits64} ix.unIx)
 public export %inline
 lvlToIx : (depth : Int) -> Lvl -> Ix
 lvlToIx depth (MkLvl l) = MkIx (depth - l - 1)
-
-||| Convert a de Bruijn index `0 .. depth - 1` to a de Bruijn level at `depth`.
-public export %inline
-ixToLvl : (depth : Int) -> Ix -> Lvl
-ixToLvl depth (MkIx i) = MkLvl (depth - i - 1)
 
 ||| Shift index `i` when inserting `width` binders above `cut` local binders.
 public export %inline
@@ -213,10 +204,6 @@ data IsVar : a -> Nat -> List a -> Type where
   Later : IsVar n i ns -> IsVar n (S i) (m :: ns)
 
 %name IsVar idx
-
-export
-dropLater : IsVar nm (S idx) (n :: ns) -> IsVar nm idx ns
-dropLater (Later p) = p
 
 public export
 dropIsVar : (ns : List a) -> {idx : Nat} -> (0 p : IsVar name idx ns) -> List a

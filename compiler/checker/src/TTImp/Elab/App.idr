@@ -5,13 +5,10 @@ module TTImp.Elab.App
 
 import Core.Case.CaseTree
 import Core.Env
-import Core.Meta.Store
 import Core.Normalise
-import Core.TT.Var
 import Core.Unify
 import Core.Value
 
-import Idris.REPL.Opts
 import Idris.Syntax
 
 import TTImp.Elab.Check
@@ -23,12 +20,11 @@ import Data.List
 import Data.Maybe
 
 import Libraries.Data.List.Extra
-import Libraries.Data.NatSet
 
 %default covering
 
--- Level-indexed `linearUsed` (`lvl = lengthInt env - 1 - ix`) + `gnfTail`
--- retiring `GlueTail` (0 `weakenNs` AST copy on local lookup!).
+-- Get the type of a variable, assuming we haven't found it in the nested
+-- names. Look in the Env first, then the global context.
 getNameType : {vars : _} ->
               {auto c : Ref Ctxt Defs} ->
               {auto e : Ref EST EState} ->
@@ -41,9 +37,7 @@ getNameType elabMode rigc env fc x =
     Just (MkBinderTail same shift b v) => do
       let rigb = multiplicity b
       rigSafe rigb rigc
-      when (isLinear rigb && not (isErased rigc)) $ do
-        let lvl = lengthInt env - 1 - v.varIx.unIx
-        update EST { linearUsed $= NatSet.insertInt lvl }
+      when (isLinear rigb && not (isErased rigc)) $ update EST (markUsed v)
       pure (localOf fc (Just (isLet b)) v, gnfTail same shift env (binderType b))
     Nothing => do
       defs <- get Ctxt
@@ -65,6 +59,7 @@ getNameType elabMode rigc env fc x =
             "\{show gdef.fullname} is deprecated and will be removed in a future version."
             (Just (lfc, gdef.fullname))
 
+-- Get the type of a variable, looking it up in the nested names first.
 getVarType : {vars : _} ->
              {auto c : Ref Ctxt Defs} ->
              {auto e : Ref EST EState} ->
@@ -73,18 +68,16 @@ getVarType : {vars : _} ->
              FC -> Name ->
              Core (Term vars, Glued vars)
 getVarType elabMode rigc nest env fc x =
-  if isNil (names nest)
-    then getNameType elabMode rigc env fc x
-    else case lookup x (names nest) of
-           Nothing => getNameType elabMode rigc env fc x
-           Just (nestn, app) => do
-             defs <- get Ctxt
-             let n' = fromMaybe x nestn
-             Just ndef <- lookupCtxtExact n' (gamma defs)
-               | Nothing => throw (UndefinedName fc n')
-             let tm = nestedTerm app fc (getDefNameType ndef)
-             whenJust (checkVisibility defs fc ndef) throw
-             pure (tm, GlueClosed env (getArgs tm) ndef.type)
+  case lookup x (names nest) of
+    Nothing => getNameType elabMode rigc env fc x
+    Just (nestn, app) => do
+      defs <- get Ctxt
+      let n' = fromMaybe x nestn
+      Just ndef <- lookupCtxtExact n' (gamma defs)
+        | Nothing => throw (UndefinedName fc n')
+      let tm = nestedTerm app fc (getDefNameType ndef)
+      whenJust (checkVisibility defs fc ndef) throw
+      pure (tm, GlueClosed env (getArgs tm) ndef.type)
 
 export
 findNamed : Name -> List (Name, a) -> Maybe ((Name, a), List (Name, a))
@@ -102,8 +95,14 @@ isBindAllExpPattern : Name -> Bool
 isBindAllExpPattern (UN Underscore) = True
 isBindAllExpPattern _ = False
 
+-- What the walk along a function's type knows of the type's rest: nothing
+-- yet; that its return type is known, and so every binder to come; or that,
+-- besides, the arguments left do not fit it, so that the application is refused
+-- and no argument need wait. The flag: an argument before waits for the rest.
 data Rest = Unread | Known Bool | Unfit Bool
 
+-- Defer elaborating anything which will be easier given a known target
+-- type (ambiguity, cases, etc)
 needsDelayExpr : {auto c : Ref Ctxt Defs} -> RawImp -> Core Bool
 needsDelayExpr (IVar _ n) = do
   defs <- get Ctxt
@@ -123,6 +122,9 @@ needsDelayExpr (ISearch {}) = pure True
 needsDelayExpr (IRewrite {}) = pure True
 needsDelayExpr _ = pure False
 
+-- On the LHS, for any concrete thing, we need to make sure we know
+-- its type before we proceed so that we can reject it if the type turns
+-- out to be polymorphic
 needsDelayLHS : RawImp -> Bool
 needsDelayLHS (IVar {}) = True
 needsDelayLHS (IApp _ f _) = needsDelayLHS f
@@ -143,31 +145,23 @@ needsDelay (InLHS _) _ tm = pure (needsDelayLHS tm)
 needsDelay _ (Known _) tm = needsDelayExpr tm
 needsDelay _ Unread _ = pure False
 
--- Replaces `GlueContinuation`: returns `PendingCont head (vars ** resTm)` on `ElabInfo`
--- so `Glued` carries zero continuation constructors (`tests/elab-expected-overload-priority`).
-continuationHint : {vars : _} -> {auto c : Ref Ctxt Defs} ->
-                   ElabInfo -> Maybe (Glued vars) -> ScopeClosure vars -> NF vars ->
-                   Env Term vars -> Core ContHint
-continuationHint {vars} elabinfo (Just expected) (Evaluating _ _ _ _ body []) result@(NApp _ (NMeta {}) (_ :: _)) env =
-  case elabinfo.elabMode of
-    InExpr => do
-      let True = foldDependencies (\_, _ => id) (\i, free => free && i /= 0) 0 True body
-            | False => pure NoContHint
-      defs <- get Ctxt
-      mHead <- case elabinfo.contHint of
-                 ActiveResult h => pure (Just h)
-                 _ => do
-                   expNF <- liftNbE (whnfView defs env !(getNF expected))
-                   pure $ case expNF of
-                            NTCon _ h _ _ => Just h
-                            _ => Nothing
-      case mHead of
-        Nothing => pure NoContHint
-        Just head => do
-          resTm <- quoteType defs env result
-          pure (PendingCont head (vars ** resTm))
-    _ => pure NoContHint
-continuationHint _ _ _ _ _ = pure NoContHint
+-- Keep the application result unsolved until after its final argument:
+-- solving it now would give a concrete overload priority over a polymorphic
+-- one before checking their domains. Carry only its eventual rigid head.
+continuation : {vars : _} -> {auto c : Ref Ctxt Defs} ->
+               ElabInfo -> Maybe (Glued vars) -> ScopeClosure vars -> NF vars ->
+               Env Term vars -> Core ContHint
+continuation (MkElabInfo InExpr _ _ hint) (Just expected) (Evaluating _ _ _ _ body []) result@(NApp _ (NMeta {}) (_ :: _)) env = do
+  let True = foldDependencies (\_, _ => id) (\i, free => free && i /= 0) 0 True body
+        | False => pure NoContHint
+  let pending : Name -> Core ContHint
+      pending head = (\tm => PendingCont head (vars ** tm)) <$> quoteType !(get Ctxt) env result
+  case hint of
+    ActiveResult head => pending head
+    _ => case !(getNF expected) of
+           NTCon _ head _ _ => pending head
+           _ => pure NoContHint
+continuation _ _ _ _ _ = pure NoContHint
 
 checkValidPattern : {vars : Scope} ->
                     {auto c : Ref Ctxt Defs} ->
@@ -181,18 +175,27 @@ checkValidPattern (InLHS _) rig env fc (tm, ty) = case tm of
   _ => pure (tm, ty)
 checkValidPattern _ _ _ _ res = pure res
 
+-- Erased witness that a `PiInfo` is implicit (`Explicit` is unrepresentable
+-- in helpers indexed by `ImplicitPi`).
 data ImplicitPi : PiInfo t -> Type where
   IsImp  : ImplicitPi Implicit
   IsAuto : ImplicitPi AutoImplicit
   IsDef  : ImplicitPi (DefImplicit aval)
 
+-- Outcome at an implicit Pi binder when no arguments remain and an expected
+-- type is present.
 data ImplicitMatch = PlicityMatched | TryPreciseInf | SynthesizeImplicit
 
+-- On the LHS and in transforms, omitted auto and default implicits become
+-- implicit pattern metavariables rather than searching or using defaults.
 metavarImp : ElabMode -> Bool
 metavarImp (InLHS _) = True
 metavarImp InTransform = True
 metavarImp _ = False
 
+-- Decide whether the expected type's leading Pi plicity lines up with the
+-- implicit Pi binder, or whether `preciseInf` speculative fallback applies
+-- (plain `Implicit` only).
 matchExpectedImplicit : {vars : Scope} -> {auto c : Ref Ctxt Defs} ->
                         Defs -> Env Term vars -> Bool ->
                         (pinfo : PiInfo (Closure vars)) -> (0 _ : ImplicitPi pinfo) ->
@@ -205,8 +208,6 @@ matchExpectedImplicit defs env _ (DefImplicit aval) _ (NBind _ _ (Pi _ _ (DefImp
   pure (if !(convert defs env aval aval') then PlicityMatched else SynthesizeImplicit)
 matchExpectedImplicit _ _ _ (DefImplicit _) _ _ = pure SynthesizeImplicit
 
--- Separates LHS `leftToUnification` (`marks`) from `addBindIfUnsolved`
--- (`allowsBindIfUnsolved` == `False` on every RHS, killing 100% of RHS leaks!).
 mkImplicitMeta : {vars : Scope} ->
                  {auto c : Ref Ctxt Defs} ->
                  {auto u : Ref UST UState} ->
@@ -218,13 +219,12 @@ mkImplicitMeta elabinfo env fc defs info argRig tm x aty = do
   nm <- genMVName x
   metaty <- quoteType defs env aty
   (mid, metaval) <- metaVarWithId fc argRig env nm metaty
-  let markLHS = onLHS (elabMode elabinfo) && (case info of Implicit => bindingVars elabinfo; _ => True)
-  when markLHS $
-    update EST (leftToUnification (elabMode elabinfo) nm)
+  update EST (leftToUnification (elabMode elabinfo) nm)
   when (allowsBindIfUnsolved elabinfo) $
-    update EST (addBindIfUnsolved mid nm (getLoc (getFn tm)) argRig info env metaval metaty)
+    addBindIfUnsolved mid nm (getLoc (getFn tm)) argRig info env metaval metaty
   pure metaval
 
+-- Synthesize the argument term for an omitted implicit Pi binder.
 mkImplicitArg : {vars : Scope} ->
                 {auto c : Ref Ctxt Defs} ->
                 {auto u : Ref UST UState} ->
@@ -239,22 +239,31 @@ mkImplicitArg elabinfo _ env fc defs Implicit _ argRig tm x aty =
 mkImplicitArg elabinfo nest env fc defs AutoImplicit _ argRig tm x aty =
   if metavarImp (elabMode elabinfo)
     then mkImplicitMeta elabinfo env fc defs AutoImplicit argRig tm x aty
+    -- on the RHS, add a searchable hole
     else do
       nm <- genMVName x
       metaty <- quoteType defs env aty
       est <- get EST
-      searchVar fc argRig (Resolved est.defining) env nest nm metaty
+      -- The function's place, not the application's: what a found
+      -- implementation does there is what the function written there does.
+      searchVar (getLoc (getFn tm)) argRig (Resolved est.defining) env nest nm metaty
 mkImplicitArg elabinfo _ env fc defs (DefImplicit arg) _ argRig tm x aty =
   if metavarImp (elabMode elabinfo)
     then mkImplicitMeta elabinfo env fc defs AutoImplicit argRig tm x aty
     else quoteCleared defs env arg
 
+-- Keep the checked syntax at its own slot. A later pattern may already
+-- have fixed the hole through its index, using different implicit parts.
+-- The constraint still compares against that original solution.
 checkedArg : Int -> Term vars -> Term vars -> Term vars
 checkedArg i value (App loc f arg@(Meta _ _ j _)) =
   if i == j then App loc f value else App loc (checkedArg i value f) arg
 checkedArg i value (App loc f arg) = App loc (checkedArg i value f) arg
 checkedArg _ _ tm = tm
 
+-- A guess hides its body. Install the guard once, after the checked
+-- arguments occupy their own positions, so a second delayed argument
+-- cannot hide the first one's pattern behind an inferred index.
 data Spine : Scoped where
   Applied : Term vars -> Glued vars -> Maybe Postponed -> Spine vars
 
@@ -268,6 +277,8 @@ guardSpine rig env fc (Applied tm ty (Just cs)) = do
   guarded <- newConstant fc rig env tm !(getTerm ty) cs
   pure (guarded, ty)
 
+-- An application whose argument was checked after the rest of it: the
+-- argument is the solution of the hole that stood for it.
 settleArg : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
             ElabInfo -> Env Term vars -> FC -> (idx : MetaId) -> (metaval, argv : Term vars) ->
             Spine vars -> Core (Spine vars)
@@ -279,7 +290,7 @@ settleArg elabinfo env fc idx metaval argv spine@(Applied tm gty pending) = do
   if ok
     then pure settled
     else do
-      res <- convert fc (clearContHint elabinfo) env (gnf env metaval) (gnf env argv)
+      res <- convert fc elabinfo env (gnf env metaval) (gnf env argv)
       case constraints res of
         Just cs => do
           let checked = if onLHS (elabMode elabinfo) then checkedArg idx argv tm else tm
@@ -298,7 +309,6 @@ parameters {vars : Scope}
            {auto dl : Ref DLY DelayedElabs}
            {auto e : Ref EST EState}
            {auto s : Ref Syn SyntaxInfo}
-           {auto o : Ref ROpts REPLOpts}
            (rig : RigCount)
            (elabinfo : ElabInfo)
            (nest : NestedNames vars)
@@ -312,7 +322,7 @@ parameters {vars : Scope}
     let True = all isImplicitAs (autoargs ++ map snd (filter (not . isBindAllExpPattern . fst) namedargs))
           | False => throw (InvalidArgs fc env (case rest of
                { Known True => []; Unfit True => []; _ => map (const (knownUN KAutoMark)) autoargs ++ map fst namedargs }) tm)
-    ready <$> checkExp rig (clearContHint elabinfo) env fc tm (glueBack env ty) expty
+    ready <$> checkExp rig elabinfo env fc tm (glueBack env ty) expty
 
   mutual
     checkImplicitApp : (pinfo : PiInfo (Closure vars)) -> (0 _ : ImplicitPi pinfo) ->
@@ -329,8 +339,7 @@ parameters {vars : Scope}
           checkRestApp argRig tm x aty sc arg expargs autoargs namedargs' rest
         (Nothing, [], [], [], Just expty_in) => do
           defs <- get Ctxt
-          exptyNF <- liftNbE (whnfView defs env !(getNF expty_in))
-          case !(matchExpectedImplicit defs env (preciseInf elabinfo) pinfo prf exptyNF) of
+          case !(matchExpectedImplicit defs env (preciseInf elabinfo) pinfo prf !(getNF expty_in)) of
             PlicityMatched => finishApp tm ty [] [] rest
             TryPreciseInf => recover [dl, e] (finishApp tm ty [] [] rest) (\_ => synthesize)
             SynthesizeImplicit => synthesize
@@ -343,9 +352,12 @@ parameters {vars : Scope}
           fnty <- applyScope defs sc (toClosure defaultOpts env argtm)
           checkAppWith (App fc tm argtm) fnty expargs autoargs namedargs rest
 
-    -- Skips useless out-of-order deferral (`newRef CheckingArg`, `attempt`,
-    -- `quoteType`, `argVar`, `nf`, `settleArg`) when nothing remains after `arg`
-    -- (`isNothing expty && null expargs && null autoargs && null namedargs`).
+    -- Check the rest of an application given the argument type and the
+    -- raw argument. We choose elaboration order depending on whether we know
+    -- the return type now. If we know it, elaborate the rest of the
+    -- application first and come back to it, because that might infer types
+    -- for implicit arguments, which might in turn help with type-directed
+    -- disambiguation when elaborating the argument.
     checkRestApp : RigCount -> (fntm : Term vars) -> Name ->
                    (aty : Closure vars) -> (sc : ScopeClosure vars) ->
                    (arg : RawImp) ->
@@ -357,46 +369,50 @@ parameters {vars : Scope}
     checkRestApp argRig tm x aty sc arg expargs autoargs namedargs known = do
       defs <- get Ctxt
       let ordinary = GlueClosure env aty
-          hasAfter = isJust expty || not (isNil expargs && isNil autoargs && isNil namedargs)
-      (rest, argHint) <- case known of
-        Unread =>
-          if not hasAfter
-            then pure (Unread, NoContHint)
-            else do
-              sc' <- liftNbE (whnfView defs env !(applyScope defs sc (toClosure defaultOpts env (Erased fc Placeholder))))
-              False <- concrete defs env sc' | True => pure (Known False, NoContHint)
-              let (ILam _ _ Explicit _ _ (IApp {}), [], [], []) = (arg, expargs, autoargs, namedargs)
-                    | _ => pure (Unread, NoContHint)
-              pure (Unread, !(continuationHint elabinfo expty sc sc' env))
+      (rest, hint) <- case known of
+        Unread => do
+          sc' <- applyScope defs sc (toClosure defaultOpts env (Erased fc Placeholder))
+          False <- concrete defs env sc' | True => pure (Known False, NoContHint)
+          let (ILam _ _ Explicit _ _ (IApp {}), [], [], []) = (arg, expargs, autoargs, namedargs)
+                | _ => pure (Unread, NoContHint)
+          pure (Unread, !(continuation elabinfo expty sc sc' env))
         _ => pure (known, NoContHint)
-      let argInfo = { topLevel := False, contHint := argHint } elabinfo
-      untyped <- if not hasAfter then pure False else case rest of
-                   Known _ => isHoleApp <$> (liftNbE (whnfView defs env !(evalClosure defs aty)))
+      let argInfo = { contHint := hint } elabinfo
+      -- In theory we can check the arguments in any order. But it turns
+      -- out that it's sometimes better to do the rightmost arguments
+      -- first to give ambiguity resolution more to work with. So
+      -- we do that if the target type is unknown, or if we see that
+      -- the raw term is otherwise worth delaying.
+      untyped <- case rest of
+                   Known _ => isHoleApp <$> evalClosure defs aty
                    _ => pure False
-      shouldDelay <- if not hasAfter then pure False
-                     else if untyped then pure True
-                     else needsDelay (elabMode elabinfo) rest arg
-      if shouldDelay
+      if untyped || !(needsDelay (elabMode elabinfo) rest arg)
         then do
           inArg <- newRef CheckingArg False
           res <- attempt [dl, e] $ do
             defs0 <- get Ctxt
             nm <- genMVName x
             metaty <- quoteType defs0 env aty
-            (idx, metaval) <- argVar (getFC arg) argRig env nm metaty
+            (idx, metaval) <- metaVarWithId (getFC arg) argRig env nm metaty
             fnty <- applyScope defs0 sc (toClosure defaultOpts env metaval)
             whole <- checkAppWith (App fc tm metaval) fnty expargs autoargs namedargs
                        (case rest of { Known _ => Known True; _ => rest })
             defs1 <- get Ctxt
-            aty' <- liftNbE (whnfView defs1 env !(nf defs1 env metaty))
+            aty' <- nf defs1 env metaty
+            -- On the LHS, checking an argument can't resolve its own type,
+            -- it must be resolved from elsewhere. Otherwise we might match
+            -- on things which are too specific for their polymorphic type.
             noSolveArg <- case (onLHS (elabMode elabinfo), aty') of
               (True, NApp _ (NMeta _ i _) _) => do
                 Just entry <- lookupMeta i | Nothing => pure Nothing
                 pure (if isErased entry.rig then Just i else Nothing)
               _ => pure Nothing
+            -- a `let` the value has put in is still in the type
             let expected = case metaty of
                              Bind _ _ (Let {}) _ => GlueClosure env (toClosure defaultOpts env metaty)
                              _ => glueBack env aty'
+            -- No later walk of the rest mends a name misused inside
+            -- the argument, so that is no failure of this trial.
             put CheckingArg {ref = inArg} True
             let runCheck = check argRig argInfo nest env arg (Just expected)
             checked <- maybe runCheck (\i => withNoSolve i runCheck) noSolveArg
@@ -421,13 +437,16 @@ parameters {vars : Scope}
           fnty <- applyScope defs' sc (toClosure defaultOpts env argv)
           checkAppWith (App fc tm argv) fnty expargs autoargs namedargs rest
 
+    -- Check an application of 'fntm', with type 'fnty' to the given list
+    -- of explicit and implicit arguments.
+    -- Returns the checked term and its (weakly) normalised type. On the LHS, an
+    -- under-applied constructor ought to be forced by another pattern: this is
+    -- asked last, since what is asked outlives an application that then fails.
     checkAppWith, checkAppWith' : (fntm : Term vars) -> (fnty : NF vars) ->
                                   (expargs, autoargs : List RawImp) ->
                                   (namedargs : List (Name, RawImp)) -> Rest ->
                                   Core (Spine vars)
-    checkAppWith tm tyRaw expargs autoargs namedargs rest = do
-      defs <- get Ctxt
-      ty <- liftNbE (whnfView defs env tyRaw)
+    checkAppWith tm ty expargs autoargs namedargs rest = do
       result@(Applied tm' _ _) <- checkAppWith' tm ty expargs autoargs namedargs rest
       let (True, Ref _ t _, args) = (onLHS (elabMode elabinfo), getFnArgs tm')
             | _ => pure result
@@ -446,20 +465,18 @@ parameters {vars : Scope}
         (Nothing, Just arg) =>
           checkRestApp (rigMult rig rigb) tm x aty sc arg [] autoargs namedargs rest
         (Nothing, Nothing) => finishApp tm ty autoargs namedargs rest
-    checkAppWith' tm (NDelayed dfc r tyInner) expargs autoargs namedargs rest = do
-      defs <- get Ctxt
-      tyForced <- liftNbE (whnfView defs env tyInner)
-      case tyForced of
-        ty@(NBind _ _ (Pi _ _ i _) _) =>
-          if onLHS (elabMode elabinfo)
-            then do
-              when (isImplicit i) (throw (LazyImplicitFunction fc))
-              unless (isNil expargs && isNil autoargs && isNil namedargs) (throw (LazyPatternVar fc))
-              Applied tm' gfty pending <- checkAppWith' tm ty expargs autoargs namedargs rest
-              fty <- getTerm gfty
-              pure (Applied tm' (gnf env (TDelayed dfc r fty)) pending)
-            else checkAppWith' (TForce dfc r tm) ty expargs autoargs namedargs rest
-        _ => finishApp tm (NDelayed dfc r tyForced) autoargs namedargs rest
+    -- Function type is delayed:
+    --   RHS: force the term
+    --   LHS: strip off delay but only for explicit functions and disallow any further patterns
+    checkAppWith' tm (NDelayed dfc r ty@(NBind _ _ (Pi _ _ i _) _)) expargs autoargs namedargs rest =
+      if onLHS (elabMode elabinfo)
+        then do
+          when (isImplicit i) (throw (LazyImplicitFunction fc))
+          unless (isNil expargs && isNil autoargs && isNil namedargs) (throw (LazyPatternVar fc))
+          Applied tm' gfty pending <- checkAppWith' tm ty expargs autoargs namedargs rest
+          fty <- getTerm gfty
+          pure (Applied tm' (gnf env (TDelayed dfc r fty)) pending)
+        else checkAppWith' (TForce dfc r tm) ty expargs autoargs namedargs rest
     checkAppWith' tm (NBind _ x (Pi _ rigb AutoImplicit aty) sc) expargs (arg :: autoargs') namedargs rest =
       checkRestApp (rigMult rig rigb) tm x aty sc arg expargs autoargs' namedargs rest
     checkAppWith' tm ty@(NBind _ x (Pi _ rigb Implicit aty) sc) expargs autoargs namedargs rest =
@@ -468,6 +485,8 @@ parameters {vars : Scope}
       checkImplicitApp AutoImplicit IsAuto (rigMult rig rigb) tm ty x aty sc expargs [] namedargs rest
     checkAppWith' tm ty@(NBind _ x (Pi _ rigb pinfo@(DefImplicit _) aty) sc) expargs autoargs namedargs rest =
       checkImplicitApp pinfo IsDef (rigMult rig rigb) tm ty x aty sc expargs autoargs namedargs rest
+    -- Invent a function type if we have extra explicit arguments but type is further unknown,
+    -- and hope that we'll know enough to solve it later when we unify with expty
     checkAppWith' tm ty (arg :: expargs') autoargs namedargs rest = do
       argn <- genName (known KargTy)
       retn <- genName (known KretTy)
@@ -479,8 +498,8 @@ parameters {vars : Scope}
       defs <- get Ctxt
       fnty <- nf defs env retTy
       let expfnty = gnf env (Bind fc argn (Pi fc top Explicit argTy) (weaken retTy))
-      Applied body ty' pending <- checkAppWith fntm fnty expargs' autoargs namedargs rest
-      cres <- Check.convert fc (clearContHint elabinfo) env (glueBack env ty) expfnty
+      Applied body ty' pending <- checkAppWith' fntm fnty expargs' autoargs namedargs rest
+      cres <- Check.convert fc elabinfo env (glueBack env ty) expfnty
       pure (Applied body ty' !(joinPostponed pending (constraints cres)))
     checkAppWith' tm ty [] autoargs namedargs rest =
       finishApp tm ty autoargs namedargs rest
@@ -515,7 +534,6 @@ checkApp : {vars : _} ->
            {auto dl : Ref DLY DelayedElabs} ->
            {auto e : Ref EST EState} ->
            {auto s : Ref Syn SyntaxInfo} ->
-           {auto o : Ref ROpts REPLOpts} ->
            RigCount -> ElabInfo ->
            NestedNames vars -> Env Term vars ->
            FC -> (fn : RawImp) ->
@@ -525,10 +543,12 @@ checkApp : {vars : _} ->
            Maybe (Glued vars) ->
            Core (Term vars, Glued vars)
 
+-- The holes of the type a literal is checked at, and the literal's own for each.
 data OwnHoles : Type where
 
--- W3.1a: O(1) `elaborationHole defs i` (`MetaEntry`) with `origName` kept so
--- `joinHoles` never touches `defs.gamma` (`#522` Catch #2).
+-- A type whose holes are the literal's own, for what the literal's
+-- conversion solves is no pattern the clause writes, and may not decide what
+-- another pattern has. A pattern variable is solved by nothing, so it stands.
 ownHoles : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
            {auto own : Ref OwnHoles (List (MetaId, Name, MetaId))} -> Term vars -> Core (Term vars)
 ownHoles = mapTermM ownHole
@@ -544,70 +564,69 @@ ownHoles = mapTermM ownHole
       defs <- get Ctxt
       Just entry <- elaborationHole defs i | Nothing => pure hole
       let False = isPV entry.name | True => pure hole
-      let True = isUnsolvedMeta entry | False => pure hole
       nm <- genMVName (dropNS entry.name)
-      (idx, _) <- newMeta fc entry.rig Env.empty nm (metaEntryTypeTerm entry) entry.kind entry.noCycles
+      (idx, _) <- newMeta fc entry.rig Env.empty nm entry.type entry.kind entry.noCycles
       update OwnHoles ((i, entry.name, idx) ::)
       pure (Meta fc nm idx args)
     ownHole tm = pure tm
 
+-- The literal's holes that its conversion left open stand for the clause's.
 joinHoles : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> FC -> List (MetaId, Name, MetaId) -> Core ()
 joinHoles fc = traverse_ $ \(i, origName, idx) =>
   ignore (publishHoleAlias fc idx origName i)
 
+-- The pattern a literal's value is, checked as a clause that writes it out
+-- is, with `_` in the places erased: no clause can name what stands there,
+-- so its type says nothing of it. Nothing, if the value is neither a
+-- constructor's nor a constant. A part that is neither may be one once the
+-- other patterns are known (`waited`); then it is a dot, which they decide.
 valuePattern : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
                {auto e : Ref EST EState} ->
                (waited : Bool) -> (undecided : Error) -> RigCount -> ElabInfo -> Env Term vars -> FC ->
                NF vars -> (expected : Glued vars) -> Core (Maybe (Term vars, Glued vars))
-valuePattern waited undecided rig elabinfo env fc valRaw exp = do
-  defs <- get Ctxt
-  val <- liftNbE (whnfView defs env valRaw)
+valuePattern waited undecided rig elabinfo env fc val exp =
   case val of
-    NDelay _ _ _ v => valuePattern waited undecided rig elabinfo env fc !(evalClosure defs v) exp
-    NPrimVal {} => constant val
-    NType {} => constant val
+    NDelay _ _ _ v => valuePattern waited undecided rig elabinfo env fc !(evalClosure !(get Ctxt) v) exp
+    NPrimVal {} => constant
+    NType {} => constant
     NDCon _ n t a args => do
       AsCount <- literalFormOf !(getNF exp)
         | _ => constructor (DataCon t a) n a args
+      defs <- get Ctxt
       Nothing <- literalCountIn defs !(quote defs env val)
-        | Just _ => constant val
+        | Just _ => constant
       constructor (DataCon t a) n a args
     NTCon _ n a args => constructor (TyCon a) n a args
     _ => pure Nothing
   where
-    constant : NF vars -> Core (Maybe (Term vars, Glued vars))
-    constant val = do
+    constant : Core (Maybe (Term vars, Glued vars))
+    constant = do
       tm <- quote !(get Ctxt) env val
       let cty : Glued vars = case val of
             NPrimVal _ c => gnf env (primValType fc c)
             NType _ _ => gType fc (MN (known Ktop) 0)
             _ => exp
-      Just <$> checkExp rig (clearContHint elabinfo) env fc tm cty (Just exp)
+      Just <$> checkExp rig elabinfo env fc tm cty (Just exp)
 
     applied : Term vars -> NF vars -> List (Closure vars) -> Core (Spine vars)
-    applied tm tyRaw (arg :: args) = do
+    applied tm (NBind _ x (Pi _ r _ aty) sc) (arg :: args) = do
       defs <- get Ctxt
-      ty <- liftNbE (whnfView defs env tyRaw)
-      case ty of
-        NBind _ x (Pi _ r _ aty) sc => do
-          let argRig = rigMult rig r
-          if isErased argRig && maybe False (not . isErased) (isLHS (elabMode elabinfo))
-            then do
-              p <- mkImplicitMeta elabinfo env fc defs Implicit argRig tm x aty
-              applied (App fc tm p) !(applyScope defs sc (toClosure defaultOpts env p)) args
-            else do
-              (idx, hole) <- argVar fc argRig env !(genMVName x) !(quoteType defs env aty)
-              res <- applied (App fc tm hole) !(applyScope defs sc (toClosure defaultOpts env hole)) args
-              defs' <- get Ctxt
-              let gAty = GlueClosure env aty
-              v <- evalClosure defs' arg
-              Nothing <- valuePattern waited undecided argRig elabinfo env fc v gAty
-                | Just (p, _) => settleArg elabinfo env fc idx hole p res
-              unless waited (throw undecided)
-              (p, _) <- registerDot argRig env fc NotConstructor !(quote defs' env v) gAty
-              settleArg elabinfo env fc idx hole p res
-        _ => ready <$> checkExp rig (clearContHint elabinfo) env fc tm (glueBack env ty) (Just exp)
-    applied tm ty _ = ready <$> checkExp rig (clearContHint elabinfo) env fc tm (glueBack env ty) (Just exp)
+      let argRig = rigMult rig r
+      let False = isErased argRig && maybe False (not . isErased) (isLHS (elabMode elabinfo))
+            | True => do
+                p <- mkImplicitMeta elabinfo env fc defs Implicit argRig tm x aty
+                applied (App fc tm p) !(applyScope defs sc (toClosure defaultOpts env p)) args
+      (idx, hole) <- metaVarWithId fc argRig env !(genMVName x) !(quoteType defs env aty)
+      res <- applied (App fc tm hole) !(applyScope defs sc (toClosure defaultOpts env hole)) args
+      defs <- get Ctxt
+      let ty = GlueClosure env aty
+      v <- evalClosure defs arg
+      Nothing <- valuePattern waited undecided argRig elabinfo env fc v ty
+        | Just (p, _) => settleArg elabinfo env fc idx hole p res
+      unless waited (throw undecided)
+      (p, _) <- registerDot argRig env fc NotConstructor !(quote defs env v) ty
+      settleArg elabinfo env fc idx hole p res
+    applied tm ty _ = ready <$> checkExp rig elabinfo env fc tm (glueBack env ty) (Just exp)
 
     constructor : NameType -> Name -> Nat -> List (FC, Closure vars) -> Core (Maybe (Term vars, Glued vars))
     constructor nt n a args = do
@@ -617,9 +636,13 @@ valuePattern waited undecided rig elabinfo env fc valRaw exp = do
         then Just <$> guardSpine rig env fc !(applied (Ref fc nt n) !(nfClosed defs env ty) (map snd args))
         else pure Nothing
 
+-- A literal on a left-hand side is the pattern its value is
+-- (`valuePattern`), the value of its conversion, `call`, elaborated at a type
+-- whose holes are its own. A value that needs what another pattern decides
+-- (a `Fin`'s bound) is `undecided` until that is known.
 literalPattern : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
                  {auto dl : Ref DLY DelayedElabs} -> {auto e : Ref EST EState} ->
-                 {auto s : Ref Syn SyntaxInfo} -> {auto o : Ref ROpts REPLOpts} ->
+                 {auto s : Ref Syn SyntaxInfo} ->
                  RigCount -> ElabInfo -> NestedNames vars -> Env Term vars -> FC ->
                  (call : (RawImp, List RawImp, List (Name, RawImp))) -> Constant ->
                  (undecided : Error) -> (waited : Bool) -> Glued vars -> Core (Term vars, Glued vars)
@@ -629,22 +652,21 @@ literalPattern rig elabinfo nest env fc (fn, autoargs, namedargs) v undecided wa
   defs <- get Ctxt
   ty0 <- normaliseHoles defs env !(quoteCleared defs env !(getNF exp))
   ty <- ownHoles (case ty0 of { TDelayed _ _ t => t; _ => ty0 })
-  (tm, _) <- checkApp rig ({ elabMode := InExpr, contHint := NoContHint } elabinfo) nest env fc fn
+  (tm, _) <- checkApp rig ({ elabMode := InExpr } elabinfo) nest env fc fn
                       [IPrimVal fc v] autoargs namedargs (Just (gnf env ty))
   solveConstraintsAfter start inLHS Normal
   val <- nfOpts ({ running := RunsSharedPrimitives } withAll) !(get Ctxt) env tm
+  -- What the conversion solves of its own, it solves before its holes
+  -- stand for the clause's.
   solveConstraintsAfter start inLHS Defaults
   joinHoles fc !(get OwnHoles)
   Just pat <- valuePattern waited undecided rig elabinfo env fc val exp
-    | Nothing => do
-        defs' <- get Ctxt
-        expNF <- liftNbE (whnfView defs' env !(getNF exp))
-        throw $ case expNF of
-          NApp _ (NMeta {}) _ =>
-            if waited
-              then GenericMsg fc "Can't match on the literal \{show v}: its type is not known from the clause"
-              else undecided
-          _ => undecided
+    | Nothing => throw $ case !(getNF exp) of
+        NApp _ (NMeta {}) _ =>
+          if waited
+            then GenericMsg fc "Can't match on the literal \{show v}: its type is not known from the clause"
+            else undecided
+        _ => undecided
   pure pat
 
 checkApp rig elabinfo nest env fc (IApp fc' fn arg) expargs autoargs namedargs exp =

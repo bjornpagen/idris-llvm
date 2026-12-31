@@ -7,7 +7,6 @@ import public Core.Name
 import public Core.Name.Scoped
 
 import Data.Maybe
-import Data.Nat
 
 import Libraries.Data.NameMap
 import Libraries.Text.PrettyPrint.Prettyprinter
@@ -455,16 +454,6 @@ foldDependencies meta slot = go
 export
 foldMetas : (Name -> Int -> acc -> acc) -> acc -> Term vars -> acc
 foldMetas meta = foldDependencies meta (\_ => id) 0
-
-||| The unknowns a term holds, added to a map by their names.
-export
-addMetas : NameMap Bool -> Term vars -> NameMap Bool
-addMetas = foldMetas (\n, _, ns => insert n False ns)
-
--- Get the metavariable names in a term
-export
-getMetas : Term vars -> NameMap Bool
-getMetas tm = addMetas empty tm
 
 ||| Case metadata participates in admission and proof closure, but matching
 ||| a constructor does not call it. A leaf can name the same definition both

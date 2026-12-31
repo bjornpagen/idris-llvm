@@ -7,7 +7,6 @@ module Libraries.Data.NameMap
 -- (`DN _ n` ignores its display identifier).
 
 import Core.Name
-import Data.List
 import Libraries.Data.IntMap
 
 %default total
@@ -49,8 +48,8 @@ bucketDelete _ [] = []
 bucketDelete k ((k', v') :: rest) =
   if k == k' then rest else (k', v') :: bucketDelete k rest
 
-bucketMerge : (v -> v -> v) -> List (Name, v) -> List (Name, v) -> List (Name, v)
-bucketMerge f xs ys = foldl (\acc, (k, v) => bucketPut f k v acc) ys xs
+bucketMerge : List (Name, v) -> List (Name, v) -> List (Name, v)
+bucketMerge xs ys = foldl (\acc, (k, v) => bucketPut const k v acc) ys xs
 
 export
 data NameMap : Type -> Type where
@@ -120,20 +119,8 @@ foldlNames : (acc -> Name -> v -> acc) -> acc -> NameMap v -> acc
 foldlNames f z m = foldl (\st, (k, v) => f st k v) z (NameMap.toList m)
 
 export
-merge : Semigroup v => NameMap v -> NameMap v -> NameMap v
-merge (MkNM x) (MkNM y) = MkNM (IntMap.mergeWith (bucketMerge (<+>)) x y)
-
-export
 mergeLeft : NameMap v -> NameMap v -> NameMap v
-mergeLeft (MkNM x) (MkNM y) = MkNM (IntMap.mergeWith (bucketMerge const) x y)
-
-export
-Semigroup v => Semigroup (NameMap v) where
-  (<+>) = merge
-
-export
-Semigroup v => Monoid (NameMap v) where
-  neutral = empty
+mergeLeft (MkNM x) (MkNM y) = MkNM (IntMap.mergeWith bucketMerge x y)
 
 export
 mapMaybeM : Monad m => (Name -> m (Maybe a)) -> NameMap v -> m (NameMap a)

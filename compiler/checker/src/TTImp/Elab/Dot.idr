@@ -6,7 +6,6 @@ module TTImp.Elab.Dot
 import Core.Env
 import Core.UnifyState
 
-import Idris.REPL.Opts
 import Idris.Syntax
 
 import TTImp.Elab.Check
@@ -40,7 +39,6 @@ checkDot : {vars : _} ->
            {auto dl : Ref DLY DelayedElabs} ->
            {auto e : Ref EST EState} ->
            {auto s : Ref Syn SyntaxInfo} ->
-           {auto o : Ref ROpts REPLOpts} ->
            RigCount -> ElabInfo ->
            NestedNames vars -> Env Term vars ->
            FC -> DotReason -> RawImp -> Maybe (Glued vars) ->
@@ -50,7 +48,7 @@ checkDot _ _ _ _ fc _ tm Nothing =
 checkDot rig elabinfo nest env fc reason tm (Just gexpty) =
   case elabMode elabinfo of
     InLHS _ => do
-      (wantedTm, _) <- check rig ({ elabMode := InExpr, contHint := NoContHint } elabinfo)
+      (wantedTm, _) <- check rig ({ elabMode := InExpr } elabinfo)
                              nest env tm (Just gexpty)
       registerDot rig env fc reason wantedTm gexpty
     _ => throw (GenericMsg fc ("Dot pattern not valid here (Not LHS) " ++ rawImpKey tm))

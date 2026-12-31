@@ -55,6 +55,10 @@ stillOpen store (Both xs ys)
            (xs', Nothing) => xs'
            (Nothing, ys') => ys'
 
+-- a constraint on the LHS arising from checking an argument in a position
+-- where we expect a polymorphic type. If, in the end, the expected type is
+-- polymorphic but the argument is concrete, then the pattern match is too
+-- specific
 public export
 data PolyConstraint : Type where
      MkPolyConstraint : {vars : _} ->
@@ -63,23 +67,26 @@ data PolyConstraint : Type where
                         (expty : NF vars) ->
                         (argty : NF vars) -> PolyConstraint
 
-||| Pending definitional equality obligation deferred only when an open
-||| metavariable blocks pure conversion during solution QTT checking.
+||| What the check of a solution could not decide because a metavariable is
+||| still open.
 public export
 data TypeObligation : Type where
+  ||| Two types that have to convert.
   MkTypeObligation : {vars : Scope} -> FC -> Env Term vars ->
                      (got : NF vars) -> (expected : NF vars) -> TypeObligation
+  ||| The type of a spine's head is itself open: nothing is known of its
+  ||| arguments or of how often it uses them, so the whole solution is checked
+  ||| again once that type is known.
+  UnknownHead : FC -> TypeObligation
 
-||| Deferred boundary QTT verification entry for non-linear `FromHole` /
-||| `FromRevision` solves whose `FinalAdmit` 0/1 usage succeeded, but emitted
-||| open-meta `TypeObligation`s. Drained at the declaration boundary after
-||| `solveConstraintsAfter ... LastChance` instead of entering `transact` per meta.
+||| A committed solution whose check waits for open metavariables. The queue
+||| is emptied before the declaration ends, and a solution still undecided
+||| then is refused.
 public export
 record PendingQtt where
   constructor MkPendingQtt
   loc         : FC
   metaId      : MetaId
-  isRevision  : Bool
   ambient     : Nat
   rhs         : ClosedTerm
   checkedTy   : ClosedTerm
@@ -118,6 +125,10 @@ data WaitHome = ParkWaiting | ParkDetermined
 stripTok : (FC, Name, Int) -> (FC, Name)
 stripTok (fc, nm, _) = (fc, nm)
 
+||| Pending guesses partitioned across three disjoint maps (`ready`, `waiting`,
+||| `determined`) with exact `guessesHeld` count. `waiting` and `determined`
+||| stamp each entry with a monotonic `nextWait` epoch so stale memberships in
+||| `Waits` from earlier waits, cancellations, or resolved guesses are ignored.
 export
 record Guesses where
   constructor MkGuesses
@@ -220,6 +231,20 @@ Monoid Held where
 heldOne : Int -> Int -> Held
 heldOne g tok = MkHeld (singleton g tok) 1
 
+||| What a class of unknowns holds back, by what a change of it does to
+||| each search. `carried`: the searches that failed on a determining
+||| argument the class's unsolved unknown heads. The determining check
+||| reads that head alone (`AutoSearch.concrete`): an unsolved unknown that
+||| is no implicitly bound hole fails it, and the failure's one effect makes
+||| the unknown invertible. So an alias, the unknown solved as an
+||| application of another unsolved unknown that is no implicitly bound hole
+||| and is invertible already, leaves them failing the same way at the same
+||| position (the positions before it stay concrete, and every reduction
+||| stuck on the one is stuck on the other): they go on waiting, on the
+||| class the two make one, and only a solution that is no alias retries
+||| them. `woken`: every other wait, whose retry runs the unifier, where the
+||| alias's spine, invertibility or exclusion from solving may differ from
+||| the unknown's: any change to the class retries them.
 export
 record Waits where
   constructor MkWaits
@@ -234,6 +259,9 @@ export
 Monoid Waits where
   neutral = MkWaits neutral neutral
 
+||| Active no-solve guards storing extra nesting depth (`Z` = 1 active owner,
+||| `S k` = `S (S k)` active owners). Presence in the map is equivalent to
+||| being guarded, so a stale zero-count entry is unrepresentable.
 export
 data NoSolve : Type where
   MkNoSolve : IntMap Nat -> NoSolve
@@ -287,6 +315,14 @@ initUState = MkUState
 export
 data UST : Type where
 
+-- Elaborators which we need to try again later, because we didn't have
+-- enough type information to elaborate successfully yet, live in a cell of
+-- their own, beside the unification state and saved and restored with it.
+-- A delayed elaborator is a function given that cell when it is retried,
+-- since retrying it may delay more: if it captured the cell instead, the
+-- cell would hold closures that hold the cell, and the cell's type would
+-- reach itself. Nothing else in the cell or in what its closures capture
+-- leads back to it.
 export
 data DLY : Type where
 
@@ -385,6 +421,11 @@ release h gs
 takeWoken : Int -> UnionFind Waits -> (Held, UnionFind Waits)
 takeWoken = takeWith (\w => (w.woken, { woken := neutral } w))
 
+-- One state transition per true event on an unknown:
+-- - `UnknownSolved`: wakes both `woken` and `carried` in the class.
+-- - `UnknownAliased v`: carries `carried` onto `v`'s class and wakes `woken`.
+-- - `UnknownChanged`: wakes `woken` alone (`carried` stays), used when an
+--   unknown becomes invertible or leaves `noSolve`.
 data WakeEvent = UnknownSolved | UnknownAliased Int | UnknownChanged
 
 wake : Int -> WakeEvent -> UState -> UState
@@ -463,16 +504,6 @@ aliasHole : {auto u : Ref UST UState} ->
 aliasHole n v = update UST (wake n (UnknownAliased v) . dropHoleTables n)
 
 export
-removeHoleName : {auto c : Ref Ctxt Defs} ->
-                 {auto u : Ref UST UState} ->
-                 Name -> Core ()
-removeHoleName n
-    = do defs <- get Ctxt
-         case !(coreLift (lookupGoal defs.metas n)) of
-              Just mid => removeHole mid
-              Nothing  => whenJust (getNameID n defs.gamma) removeHole
-
-export
 isNoSolve : Int -> UState -> Bool
 isNoSolve i ust = let MkNoSolve m = ust.noSolve in isJust (lookup i m)
 
@@ -504,6 +535,8 @@ releaseOne i ust =
 releaseNoSolves : {auto u : Ref UST UState} -> List Int -> Core ()
 releaseNoSolves ids = update UST (\ust => foldl (\acc, i => releaseOne i acc) ust ids)
 
+||| Release exactly the layers acquired here, even on failure.
+||| Only the outermost release wakes blocked guesses.
 withNoSolves : {auto u : Ref UST UState} ->
                List Int -> Core a -> Core a
 withNoSolves [] act = act
@@ -548,6 +581,9 @@ removeGuess n
     = update UST (\ust =>
         wake n UnknownSolved ({ guesses $= deleteGuess n, openDots $= map (n ::) } ust))
 
+-- A dot is its pattern's. Types and solutions made while the pattern is
+-- checked keep it, and an outer definition may read them, or a guess may
+-- still wait, so once the pattern is read its dots go from all of them.
 export
 closeDots : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> (outer : Maybe (List Int)) -> Core ()
 closeDots outer
@@ -556,24 +592,18 @@ closeDots outer
          traverse_ close (fromMaybe [] noted)
   where
     close : MetaId -> Core ()
-    close mid = do
-      defs <- get Ctxt
-      whenJust !(lookupMeta mid) $ \entry => do
-        mty <- coreLift (materializeMetaType defs.metas mid entry)
-        ty' <- undotted mty
-        when (ty' /= mty) $
-          ignore $ coreLift (reviseMetaType (metaUndoLogger defs) defs.metas mid ty')
-        case entry.state of
-          Solved _ rhs _ deps => do
-            rhs' <- undotted rhs
-            when (rhs' /= rhs) $
-              solveMetaCtxt mid rhs' Nothing deps entry.transparent
-          Unsolved _ => case entry.kind of
-            MetaGuess tm cs deps => do
-              tm' <- undotted tm
-              when (tm' /= tm) $
-                ignore $ coreLift (updateMetaGuess (metaUndoLogger defs) defs.metas mid tm' cs deps)
-            _ => pure ()
+    close mid = whenJust !(lookupMeta mid) $ \entry => do
+      ty <- undotted entry.type
+      when (ty /= entry.type) $ reviseMetaTyCtxt mid ty
+      case entry.state of
+        Solved rhs deps => do
+          rhs' <- undotted rhs
+          when (rhs' /= rhs) $ solveMetaCtxt mid rhs' deps entry.transparent
+        Unsolved => case entry.kind of
+          MetaGuess tm cs deps => do
+            tm' <- undotted tm
+            when (tm' /= tm) $ updateMetaGuessCtxt mid tm' cs deps
+          _ => pure ()
 
 export
 getHoles : {auto u : Ref UST UState} ->
@@ -627,6 +657,8 @@ data EntryKind = HoleEntry | GuessEntry
 
 data ScopeBind = DropLets | SearchLets | KeepLets
 
+-- The environment visits the innermost binder first. Consing its local
+-- directly gives application order. Even an omitted let occupies a slot.
 scopeArgs : {0 vars : Scope} -> ScopeBind -> FC -> Env Term vars -> List (Term vars)
 scopeArgs bind fc env = go [<] env []
   where
@@ -655,32 +687,46 @@ applyToFull : {vars : _} ->
               FC -> Term vars -> Env Term vars -> Term vars
 applyToFull fc tm env = apply fc tm (scopeArgs KeepLets fc env)
 
+||| A new metavariable, and its entry in the unification state.
+newEntry : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+           EntryKind -> MetaEntry -> Core MetaId
+newEntry kind entry = do
+  idx <- allocMeta entry
+  let at = (entry.loc, entry.name)
+  case kind of
+    HoleEntry => update UST { holes $= insert idx at, currentHoles $= insert idx at }
+    GuessEntry => update UST { guesses $= insertReady idx at }
+  update UST { openDots $= map (idx ::) }
+  pure idx
+
+export
+newHole : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> MetaEntry -> Core MetaId
+newHole = newEntry HoleEntry
+
+-- `ambient` counts the leading binders of a solution that stand for its
+-- environment, whose linear variables it may leave to others. An omitted
+-- refinement must never grant that affine use to the first lambda of the
+-- answer, so it counts what is abstracted: a hole's arguments, and for a
+-- search, whose type keeps the lets it is not applied to, those lets too.
 registerEntry : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-                EntryKind -> ScopeBind -> (noCyc : Bool) -> Maybe Nat ->
+                EntryKind -> ScopeBind -> (noCyc : Bool) -> (ambient : Maybe Nat) ->
                 FC -> RigCount -> Env Term vars -> Name -> Term vars -> MetaKind ->
-                Core (MetaId, ClosedTerm, Term vars)
-registerEntry kind bind nocyc mAmb fc rig env n ty mkind
-    = do let hty = case bind of
-                        KeepLets => abstractFullEnvType fc env ty
-                        SearchLets => abstractEnvType fc env ty
-                        DropLets => abstractEnvTypePruned fc env ty
-         let args = scopeArgs bind fc env
-             amb  = fromMaybe (length args) mAmb
-             mentry = MkMetaEntry fc n rig amb nocyc False False mkind (Unsolved (MetaTyTerm hty))
-         idx <- allocMeta mentry
-         case kind of
-              HoleEntry => update UST { holes $= insert idx (fc, n), openDots $= map (idx ::),
-                                        currentHoles $= insert idx (fc, n) }
-              GuessEntry => update UST { guesses $= insertReady idx (fc, n), openDots $= map (idx ::) }
-         pure (idx, hty, Meta fc n idx args)
+                Core (MetaId, Term vars)
+registerEntry kind bind nocyc amb fc rig env n ty mkind = do
+  let args = scopeArgs bind fc env
+      hty  = case bind of
+               KeepLets => abstractFullEnvType fc env ty
+               SearchLets => abstractEnvType fc env ty
+               DropLets => abstractEnvTypePruned fc env ty
+  idx <- newEntry kind (MkMetaEntry fc n rig hty (fromMaybe (length args) amb) nocyc False False mkind Unsolved)
+  pure (idx, Meta fc n idx args)
 
 export
 newMetaLets : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
               FC -> RigCount -> Env Term vars -> Name -> Term vars -> MetaKind ->
               Bool -> Bool -> Core (MetaId, Term vars)
 newMetaLets fc rig env n ty mkind nocyc lets
-    = do (idx, _, tm) <- registerEntry HoleEntry (if lets then KeepLets else DropLets) nocyc Nothing fc rig env n ty mkind
-         pure (idx, tm)
+    = registerEntry HoleEntry (if lets then KeepLets else DropLets) nocyc Nothing fc rig env n ty mkind
 
 export
 newMeta : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
@@ -688,6 +734,9 @@ newMeta : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
           Bool -> Core (MetaId, Term vars)
 newMeta fc r env n ty mkind cyc = newMetaLets fc r env n ty mkind cyc False
 
+-- A refinement in a clause is a definition, so closing a term keeps any let
+-- it mentions, matching abstractEnvTypePruned and the arguments supplied by
+-- scopeArgs, and drops unused lets so nested scopes do not blow up.
 export
 mkConstantCount : {vars : _} -> FC -> Env Term vars -> Term vars -> (ClosedTerm, Nat)
 mkConstantCount fc env tm = go Z env tm
@@ -712,7 +761,7 @@ newConstant fc rig env tm ty constrs
              cids = postponedIds constrs
              guessDeps = IntMap.keys (termMetas IntMap.empty closedTm)
              mkind = MetaGuess closedTm cids guessDeps
-         (idx, _, res) <- registerEntry GuessEntry DropLets False (Just amb) fc rig env cn ty mkind
+         (idx, res) <- registerEntry GuessEntry DropLets False (Just amb) fc rig env cn ty mkind
          update Ctxt { frontiers $= onGuessWritten idx [] guessDeps }
          pure res
 
@@ -721,17 +770,18 @@ newSearch : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} 
             FC -> RigCount -> Name -> Env Term vars -> Name -> Term vars ->
             Core (MetaId, Term vars)
 newSearch fc rig def env n ty
-    = do (idx, _, tm) <- registerEntry GuessEntry SearchLets False Nothing fc rig env n ty (MetaSearch rig def)
-         pure (idx, tm)
+    = registerEntry GuessEntry SearchLets False (Just (length env)) fc rig env n ty (MetaSearch rig def)
 
 export
 newDelayed : {vars : _} -> {auto u : Ref UST UState} -> {auto c : Ref Ctxt Defs} ->
              FC -> RigCount -> Env Term vars -> Name -> (ty : Term vars) ->
              Core (MetaId, Term vars)
 newDelayed fc rig env n ty
-    = do (idx, _, tm) <- registerEntry HoleEntry DropLets False Nothing fc rig env n ty MetaDelayed
-         pure (idx, tm)
+    = registerEntry HoleEntry DropLets False Nothing fc rig env n ty MetaDelayed
 
+||| The references a trial may write beside the unification state and the
+||| context, which are always put back: one left out keeps what a failed trial
+||| wrote to it.
 public export
 data Ledger : List Type -> Type where
   Nil : Ledger []
@@ -745,7 +795,7 @@ record Moment (ts : List Type) where
   atUnify : UState
   atCtxt  : Defs
   atRefs  : All (\ty => ty) ts
-  atDelta : TrailDelta ContextSlot ClosedNF
+  atDelta : TrailDelta ContextSlot
 
 private
 record Checkpoint (ts : List Type) where
@@ -793,6 +843,38 @@ restoreCheckpoint ledger cp = do
   put UST cp.atUnify
   writeBack ledger cp.atRefs
 
+||| An error read after its trial is taken back. The unknowns the trial
+||| solved are open again then, so what they were solved to is written into
+||| the error first; one that solved none leaves its error as it is. Nothing
+||| thrown here may keep the trial from being taken back.
+settled : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+          (solvedBefore : Int) -> Error -> Core Error
+settled before err = do
+  ust <- get UST
+  if ust.solvedCount == before then pure err
+     else catch (go !(get Ctxt) err) (\_ => pure err)
+  where
+    go : Defs -> Error -> Core Error
+    go defs (Fatal err) = Fatal <$> go defs err
+    go defs (CantConvert fc gam env x y) = CantConvert fc gam env <$> fillHoles defs env x <*> fillHoles defs env y
+    go defs (CantSolveEq fc gam env x y) = CantSolveEq fc gam env <$> fillHoles defs env x <*> fillHoles defs env y
+    go defs (WhenUnifying fc gam env x y err)
+        = WhenUnifying fc gam env <$> fillHoles defs env x <*> fillHoles defs env y <*> go defs err
+    go defs (PatternVariableUnifies fc at env n x) = PatternVariableUnifies fc at env n <$> fillHoles defs env x
+    go defs (CyclicMeta fc env n x) = CyclicMeta fc env n <$> fillHoles defs env x
+    go defs (CantSolveGoal fc gam env x err)
+        = CantSolveGoal fc gam env <$> fillHoles defs env x <*> traverseOpt (go defs) err
+    go defs (InType fc n err) = InType fc n <$> go defs err
+    go defs (InCon n err) = InCon n <$> go defs err
+    go defs (InLHS fc n err) = InLHS fc n <$> go defs err
+    go defs (InRHS fc n err) = InRHS fc n <$> go defs err
+    go _ err = pure err
+
+||| Runs a trial and puts the state back as it was before it, however the
+||| trial went, giving back the moment it ended: the one bracket in which
+||| every choice that may be taken back is made. The moment holds what the
+||| trial wrote, so it can be taken up later (`adopt`), as a choice among
+||| alternatives takes up the one that worked after trying them all.
 export
 speculate : {auto c : Ref Ctxt Defs} ->
             {auto u : Ref UST UState} ->
@@ -802,7 +884,8 @@ speculate ledger trial = do
   ignore branch
   outcome <- catch (Right <$> trial) (pure . Left)
   case outcome of
-    Left err => do
+    Left thrown => do
+      err <- settled start.atUnify.solvedCount thrown
       restoreCheckpoint ledger start
       pure (Threw err)
     Right res => do
@@ -811,35 +894,30 @@ speculate ledger trial = do
       restoreCheckpoint ledger start
       pure (Gave res end)
 
+-- Writes again what a trial left, over the state it started from.
+takeUp : {auto c : Ref Ctxt Defs} ->
+         {auto u : Ref UST UState} ->
+         Ledger ts -> Moment ts -> Core ()
+takeUp ledger end = do
+  enclosing <- (.gamma.branchDepth) <$> get Ctxt
+  put UST end.atUnify
+  put Ctxt end.atCtxt
+  writeBack ledger end.atRefs
+  replayCtxtDelta enclosing end.atDelta
+
+||| Takes up the moment a trial ended, as part of the enclosing branch.
 export
 adopt : {auto c : Ref Ctxt Defs} ->
         {auto u : Ref UST UState} ->
         Ledger ts -> Moment ts -> Core ()
-adopt ledger end = do
-  enclosingDepth <- (.gamma.branchDepth) <$> get Ctxt
-  put UST end.atUnify
-  put Ctxt end.atCtxt
-  writeBack ledger end.atRefs
-  replayCtxtDelta enclosingDepth end.atDelta
-  commit
+adopt ledger end = takeUp ledger end *> commit
 
+||| Reads something at the moment a trial ended, and puts the state back.
 export
 withMoment : {auto c : Ref Ctxt Defs} ->
              {auto u : Ref UST UState} ->
              Ledger ts -> Moment ts -> Core a -> Core a
-withMoment ledger end act = do
-  saved <- checkpoint ledger
-  ignore branch
-  put UST end.atUnify
-  put Ctxt end.atCtxt
-  writeBack ledger end.atRefs
-  enclosing <- (.gamma.branchDepth) <$> get Ctxt
-  replayCtxtDelta (max 1 enclosing) end.atDelta
-  catch (do x <- act
-            restoreCheckpoint ledger saved
-            pure x)
-        (\err => do restoreCheckpoint ledger saved
-                    throw err)
+withMoment ledger end act = given !(speculate ledger (takeUp ledger end *> act))
 
 export
 attempt : {auto c : Ref Ctxt Defs} ->
@@ -851,9 +929,13 @@ attempt ledger trial = do
   catch (do res <- trial
             commit
             pure (Right res))
-        (\err => do restoreCheckpoint ledger start
-                    pure (Left err))
+        (\thrown => do
+            err <- settled start.atUnify.solvedCount thrown
+            restoreCheckpoint ledger start
+            pure (Left err))
 
+||| A trial kept where it gives a result; where it throws, taken back and
+||| its error handled.
 export
 recover : {auto c : Ref Ctxt Defs} ->
           {auto u : Ref UST UState} ->
@@ -864,7 +946,7 @@ recover ledger trial handler
          pure res
 
 ------------------------------------------------------------------------------
--- W3.2a: Boundary QTT obligation queue (`UST.pendingQtt`)
+-- The queue of solutions still to be checked
 ------------------------------------------------------------------------------
 
 export
@@ -915,6 +997,8 @@ assertNoPendingQttAfter base = do
 isWritten : {auto c : Ref Ctxt Defs} -> (Int, (FC, Name)) -> Core Bool
 isWritten (i, _) = maybe False isOpenWrittenGoal <$> lookupMeta i
 
+-- An unsolved implicit is an error once no written hole left with it is
+-- open: until then, filling that hole may still solve it.
 export
 checkDelayedHoles : {auto u : Ref UST UState} -> {auto c : Ref Ctxt Defs} ->
                     Core (Maybe Error)
@@ -947,9 +1031,7 @@ checkUserHolesAfter base now
     checkValid ust defs (idx, (fc, _)) = when (idx >= base) $ do
       Just entry <- lookupMeta idx | Nothing => pure ()
       when (isUnsolvedMeta entry) $ case entry.kind of
-           MetaSearch {} => do
-             mty <- coreLift (materializeMetaType defs.metas idx entry)
-             throw (CantSolveGoal fc (gamma defs) Env.empty mty Nothing)
+           MetaSearch {} => throw (CantSolveGoal fc (gamma defs) Env.empty entry.type Nothing)
            MetaGuess _ (con :: _) _ =>
              case lookup con (constraints ust) of
                   Nothing => pure ()

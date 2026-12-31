@@ -1,8 +1,8 @@
 -- SPDX-License-Identifier: BSD-3-Clause
 -- Copyright (c) 2026 Bjorn Pagen
-||| Dependency-scoped metavariable frontier graph and `O(1)` backward cycle
-||| check, eliminating global `Defs.frontiers := IntMap.empty` wipes and
-||| `O(N^2)` per-solve `SolutionGraph` AST traversals.
+||| Which open unknowns each solution reaches, and which unknowns name which,
+||| kept as solutions are written: a write drops the frontiers it changes and
+||| no other, and a cyclic solution is found from what already names its hole.
 module Core.Meta.Frontier
 
 import Core.Meta.Store
@@ -13,32 +13,22 @@ import Libraries.Data.IntMap
 
 %default total
 
-||| Abstract dependency view of a `MetaEntry nf` slot.
+||| What an entry is to a dependency query.
 public export
 data MetaNodeView : Type where
   NodeSolved : (directDeps : List MetaId) -> MetaNodeView
   NodeOpen   : MetaNodeView
   NodeClosed : MetaNodeView
 
-||| Classify a `Core.Meta.Store.MetaEntry` in `O(1)` with zero AST traversal.
-public export %inline
-classifyMetaEntry : MetaEntry nf -> MetaNodeView
-classifyMetaEntry e = case (e.kind, e.state) of
-  (_, Solved _ _ _ deps) => NodeSolved deps
-  (MetaImpBind, _)       => NodeClosed
-  _                      => NodeOpen
-
-export %inline
-readMetaNodeView : HasIO io => MetaStore nf -> MetaId -> io MetaNodeView
-readMetaNodeView store mid =
-  maybe NodeClosed classifyMetaEntry <$> readMeta store mid
-
+||| An implicitly bound name is no unknown: nothing will solve it.
 export
-readMetaTypeSeeds : HasIO io => (ClosedTerm -> IntMap ()) ->
-                    MetaStore nf -> MetaId -> io (IntMap ())
-readMetaTypeSeeds extract store mid = do
-  Just e <- readMeta store mid | Nothing => pure IntMap.empty
-  pure (if isUnsolvedMeta e then extract (metaEntryTypeTerm e) else IntMap.empty)
+readMetaNodeView : HasIO io => MetaStore -> MetaId -> io MetaNodeView
+readMetaNodeView store mid = do
+  Just e <- readMeta store mid | Nothing => pure NodeClosed
+  pure $ case (e.kind, e.state) of
+    (_, Solved _ deps) => NodeSolved deps
+    (MetaImpBind, _)     => NodeClosed
+    _                    => NodeOpen
 
 ||| Pure work counters reported back to `Core.Trace.WorkDone`.
 public export
@@ -78,10 +68,6 @@ record FrontierGraph where
 export
 emptyFrontierGraph : FrontierGraph
 emptyFrontierGraph = MkFrontierGraph IntMap.empty 0 IntMap.empty IntMap.empty
-
-export %inline
-lookupCachedFrontier : MetaId -> FrontierGraph -> Maybe (IntMap ())
-lookupCachedFrontier i fg = IntMap.lookup i fg.cached
 
 private
 predNat : Nat -> Nat
@@ -250,13 +236,17 @@ checkCycleAndRev fg mref directRhs True =
                   hit = any (\v => isJust (IntMap.lookup v revClose)) (IntMap.keys directRhs)
               in MkCycleCheck hit revClose steps
 
+||| `mref` is no open unknown any more: every frontier that names it is stale.
+export
+onMetaBound : MetaId -> FrontierGraph -> (Nat, FrontierGraph)
+onMetaBound mref fg =
+  evictFrontiers (maybe [mref] (\b => mref :: IntMap.keys b) (IntMap.lookup mref fg.revFront)) fg
+
 export
 onMetaSolved : MetaId -> (oldDeps, newDeps : List MetaId) ->
                FrontierGraph -> (Nat, FrontierGraph)
 onMetaSolved mref oldDeps newDeps fg0 =
-  let fg1 = setDirectDeps mref oldDeps newDeps fg0
-      deps = maybe [mref] (\b => mref :: IntMap.keys b) (IntMap.lookup mref fg1.revFront)
-  in evictFrontiers deps fg1
+  onMetaBound mref (setDirectDeps mref oldDeps newDeps fg0)
 
 export
 onMetaRevised : MetaId -> (oldDeps, newDeps : List MetaId) ->
@@ -264,13 +254,6 @@ onMetaRevised : MetaId -> (oldDeps, newDeps : List MetaId) ->
 onMetaRevised mref oldDeps newDeps revClose fg0 =
   let (evicted, fg1) = evictFrontiers (mref :: IntMap.keys revClose) fg0
   in (evicted, setDirectDeps mref oldDeps newDeps fg1)
-
-export
-onMetaBound : MetaId -> FrontierGraph -> (Nat, FrontierGraph)
-onMetaBound mref fg0 =
-  let fg1 = setDirectDeps mref [] [] fg0
-      deps = maybe [mref] (\b => mref :: IntMap.keys b) (IntMap.lookup mref fg1.revFront)
-  in evictFrontiers deps fg1
 
 export %inline
 onGuessWritten : MetaId -> (oldDeps, newDeps : List MetaId) ->

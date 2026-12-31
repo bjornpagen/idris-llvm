@@ -26,7 +26,6 @@ import Idris.CommandLine
 import Idris.Error
 import Idris.Snapshot
 import Idris.ProcessIdr
-import Idris.REPL.Common
 import Idris.SetOptions
 import Idris.Syntax
 
@@ -325,7 +324,6 @@ internModule (fc, parts)
 
 addField : {auto c : Ref Ctxt Defs} ->
            {auto s : Ref Syn SyntaxInfo} ->
-           {auto o : Ref ROpts REPLOpts} ->
            {auto p : Ref ParsedMods (List (FC, ModuleIdent))} ->
            {auto m : Ref MainMod (Maybe (FC, ModuleIdent))} ->
            DescField -> PkgDesc -> Core PkgDesc
@@ -352,7 +350,6 @@ addField (PUnsupported fc r) pkg = pure $ { unsupported $= (:< (fc, r)) } pkg
 
 addFields : {auto c : Ref Ctxt Defs} ->
             {auto s : Ref Syn SyntaxInfo} ->
-            {auto o : Ref ROpts REPLOpts} ->
             (setSrc : Bool) ->
             List DescField -> PkgDesc -> Core PkgDesc
 addFields setSrc xs desc = do
@@ -381,7 +378,6 @@ refuseUnsupported pkg = case pkg.unsupported <>> [] of
 
 parsePkgFile : {auto c : Ref Ctxt Defs} ->
                {auto s : Ref Syn SyntaxInfo} ->
-               {auto o : Ref ROpts REPLOpts} ->
                (setSrc : Bool) -> -- parse package file as a dependency
                String -> Core PkgDesc
 parsePkgFile setSrc file = do
@@ -412,7 +408,6 @@ data Conflicts : Type where
 addDeps :
     {auto c : Ref Ctxt Defs} ->
     {auto s : Ref Syn SyntaxInfo} ->
-    {auto o : Ref ROpts REPLOpts} ->
     PkgDesc ->
     Core ()
 addDeps pkg = do
@@ -521,7 +516,6 @@ processPackageOptions pkg = case pkg.options of
 ||| codepath later).
 withWarnings : Ref Ctxt Defs =>
                Ref Syn SyntaxInfo =>
-               Ref ROpts REPLOpts =>
                Core a -> Core a
 withWarnings op = do o <- catch op $ \err =>
                            do emit
@@ -556,7 +550,6 @@ packageModules pkg = maybe pkg.modules (:: pkg.modules) pkg.mainmod
 export
 buildPackage : {auto c : Ref Ctxt Defs} ->
                {auto s : Ref Syn SyntaxInfo} ->
-               {auto o : Ref ROpts REPLOpts} ->
                String -> Core () -> Core (PkgDesc, Maybe PackageProgram)
 buildPackage file bindings = do
   let Just (dir, filename) = splitParent file

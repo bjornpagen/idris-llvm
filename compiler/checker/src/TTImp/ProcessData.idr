@@ -8,7 +8,6 @@ import Core.Env
 import Core.UnifyState
 import Core.Value
 
-import Idris.REPL.Opts
 import Idris.Syntax
 
 import TTImp.BindImplicits
@@ -41,18 +40,14 @@ processDataOpt fc ndef NoNewtype
 checkIsType : {auto c : Ref Ctxt Defs} -> {vars : _} ->
               FC -> Name -> Env Term vars -> NF vars -> Core ()
 checkIsType loc n env nf
-    = do defs <- get Ctxt
-         ret <- liftNbE (whnfView defs env (snd !(signature defs env nf)))
-         case ret of
+    = case snd !(signature !(get Ctxt) env nf) of
            NType {} => pure ()
            _ => throw $ BadTypeConType loc n
 
 checkFamily : {auto c : Ref Ctxt Defs} -> {vars : _} ->
               FC -> Name -> Name -> Env Term vars -> NF vars -> Core ()
 checkFamily loc cn tn env nf
-    = do defs <- get Ctxt
-         ret <- liftNbE (whnfView defs env (snd !(signature defs env nf)))
-         case ret of
+    = case snd !(signature !(get Ctxt) env nf) of
            NType {} => throw $ BadDataConType loc cn tn
            NTCon _ n' _ _ =>
                  if tn == n'
@@ -71,7 +66,6 @@ checkCon : {vars : _} ->
            {auto u : Ref UST UState} ->
            {auto dl : Ref DLY DelayedElabs} ->
            {auto s : Ref Syn SyntaxInfo} ->
-           {auto o : Ref ROpts REPLOpts} ->
            List ElabOpt -> NestedNames vars ->
            Env Term vars -> Visibility -> (orig : Name) -> (resolved : Name) ->
            ImpTy -> Core Constructor
@@ -93,7 +87,6 @@ checkCon {vars} opts nest env vis tn_in tn ty_raw
          checkFamily fc cn tn env !(nf !(get Ctxt) env ty)
          let fullty = abstractFullEnvType fc env ty
 
-         traverse_ addToSave (keys (getMetas ty))
          addToSave cn
 
          pure (MkWithFCNameArity fc (NoFC cn) !(getArity !(get Ctxt) Env.empty fullty) fullty)
@@ -106,8 +99,7 @@ relevantArgs : {auto c : Ref Ctxt Defs} ->
                Defs -> ClosedNF -> Core (List ClosedNF)
 relevantArgs defs ty
     = do (params, _) <- signature defs Env.empty ty
-         traverse (\b => evalClosure defs (binderType b) >>= liftNbE . whnfView defs Env.empty)
-                  (filter (not . isErased . multiplicity) (map binder params))
+         traverse (evalClosure defs . binderType) (filter (not . isErased . multiplicity) (map binder params))
 
 -- The family a type's head form names.
 headFamily : ClosedNF -> Maybe Name
@@ -153,7 +145,6 @@ processDataLater : {vars : _} ->
                    {auto u : Ref UST UState} ->
                    {auto dl : Ref DLY DelayedElabs} ->
                    {auto s : Ref Syn SyntaxInfo} ->
-                   {auto o : Ref ROpts REPLOpts} ->
                    List ElabOpt -> NestedNames vars ->
                    Env Term vars -> FC ->
                    WithDefault Visibility Private -> Maybe TotalReq ->
@@ -181,7 +172,6 @@ processDataLater {vars} eopts nest env fc def_vis mbtot dfc n_in ty_raw
          defs <- get Ctxt
          traverse_ (\n => setMutWith fc n (mutData defs)) (mutData defs)
 
-         traverse_ addToSave (keys (getMetas ty))
          addToSave n
 
          whenJust mbtot $ \ tot => do
@@ -196,7 +186,6 @@ processDataDef : {vars : _} ->
                  {auto u : Ref UST UState} ->
                  {auto dl : Ref DLY DelayedElabs} ->
                  {auto s : Ref Syn SyntaxInfo} ->
-                 {auto o : Ref ROpts REPLOpts} ->
                  List ElabOpt -> NestedNames vars ->
                  Env Term vars -> FC ->
                  WithDefault Visibility Private -> Maybe TotalReq ->
@@ -206,7 +195,7 @@ processDataDef {vars} eopts nest env fc def_vis mbtot dfc n_in mty_raw opts cons
     = do n <- inCurrentNS n_in
 
 
-         mmetasfullty <- flip traverseOpt mty_raw $ \ ty_raw => do
+         mfullty <- flip traverseOpt mty_raw $ \ ty_raw => do
            ty_raw <- bindTypeNames fc [] (toList vars) ty_raw
 
            u <- uniVar
@@ -217,10 +206,7 @@ processDataDef {vars} eopts nest env fc def_vis mbtot dfc n_in mty_raw opts cons
                                 (Just (gType dfc u))
            checkIsType fc n env !(nf !(get Ctxt) env ty)
 
-           pure (keys (getMetas ty), abstractFullEnvType dfc env ty)
-
-         let metas = maybe empty fst mmetasfullty
-         let mfullty = map snd mmetasfullty
+           pure (abstractFullEnvType dfc env ty)
 
          -- If n exists, check it's the same type as we have here, is
          -- a type constructor, and has either the same visibility and totality
@@ -290,7 +276,6 @@ processDataDef {vars} eopts nest env fc def_vis mbtot dfc n_in mty_raw opts cons
          traverse_ (processDataOpt fc (Resolved tidx)) opts
          dropMutData (Resolved tidx)
 
-         traverse_ addToSave metas
          addToSave n
 
          let connames = map (.name.val) cons
@@ -310,7 +295,6 @@ processData : {vars : _} ->
               {auto u : Ref UST UState} ->
               {auto dl : Ref DLY DelayedElabs} ->
               {auto s : Ref Syn SyntaxInfo} ->
-              {auto o : Ref ROpts REPLOpts} ->
               List ElabOpt -> NestedNames vars ->
               Env Term vars -> FC ->
               WithDefault Visibility Private -> Maybe TotalReq ->

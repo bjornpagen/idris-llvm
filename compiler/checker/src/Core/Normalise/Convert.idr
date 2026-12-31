@@ -20,22 +20,23 @@ import Libraries.Data.List.SizeOf
 
 %default covering
 
+||| How far two local functions are compared: at the arguments of two calls, or
+||| at any arguments, their own calls being taken to convert where the arguments
+||| of those do.
 data Compared = AtCalls | AtAll
 
+||| What a conversion is asked: which definitions it may look up, and which
+||| pairs of local functions it is inside the bodies of. Under an `Inf` it reads
+||| no local function's body: `Nothing`.
 export
 record Comparison where
   constructor MkComparison
   scope  : LookupScope
   within : Maybe (List ((Name, Name), Compared))
 
-public export
-data ConvMode = ConvApprox | ConvFull
-
-anyNbE : (a -> NbE Bool) -> List a -> NbE Bool
-anyNbE _ [] = pure False
-anyNbE f (x :: xs) = if !(f x) then pure True else anyNbE f xs
-
 mutual
+  -- The mark of what a closure stands for: a variable stands for what its own
+  -- environment holds, and a closure already read for what was applied.
   markOf : Closure free -> Maybe Int
   markOf (MkMarkedClosure mark _) = Just mark
   markOf (MkReadClosure applied _ _ _) = markOf applied
@@ -44,468 +45,411 @@ mutual
 
   markIn : Int -> LocalEnv free vs -> Maybe Int
   markIn _ EmptyL = Nothing
-  markIn i (ConsL x locs) = if i <= 0 then markOf x else markIn (i - 1) locs
+  markIn i (ConsL x locs) = if i == 0 then markOf x else markIn (i - 1) locs
 
-eqUnfoldHeadAtom : UnfoldHead vars -> UnfoldHead vars -> Bool
-eqUnfoldHeadAtom (UHTopVar n) (UHTopVar n') = n == n'
-eqUnfoldHeadAtom (UHSolved _ i []) (UHSolved _ i' []) = i == i'
-eqUnfoldHeadAtom _ _ = False
-
-canEtaOrUnfold : NF vars -> Bool
-canEtaOrUnfold (VGlue {}) = True
-canEtaOrUnfold (NBind _ _ (Lam {}) _) = True
-canEtaOrUnfold (NApp _ (NRef (StuckOn _) _) _) = True
-canEtaOrUnfold (NApp _ (NMeta {}) _) = True
-canEtaOrUnfold (NForce {}) = True
-canEtaOrUnfold (NErased {}) = True
-canEtaOrUnfold (NAs {}) = True
-canEtaOrUnfold _ = False
-
-||| Pure, infallible structural fast path (`0` `NbE`, `0` `IORef` reads/writes,
-||| `0` unfolding; directly callable from `AutoSearch`, `CaseBuilder.saysBeyond`,
-||| `Unify.fastConvert`, and inner `convNF`):
-||| - `Just True`: identical without unfolding.
-||| - `Just False`: rigid head mismatch (never returned on `VGlue`, `NMeta`,
-|||   stuck `NRef`, `NBind` `Lam`, `NForce`, or `NErased`).
-||| - `Nothing`: requires `convNF` unfolding / binder stepping.
-export
-approxConv : (lvl : Int) -> NF vars -> NF vars -> Maybe Bool
-approxConv lvl (NErased _ (Dotted t)) u = approxConv lvl t u
-approxConv lvl t (NErased _ (Dotted u)) = approxConv lvl t u
-approxConv _ (NErased {}) _ = Just True
-approxConv _ _ (NErased {}) = Just True
-approxConv lvl (NAs _ _ _ t) u = approxConv lvl t u
-approxConv lvl t (NAs _ _ _ u) = approxConv lvl t u
-approxConv _ (NPrimVal _ c) (NPrimVal _ c') = Just (c == c')
-approxConv _ (NType _ _) (NType _ _) = Just True
-approxConv _ (NApp _ (NLocal _ l _) []) (NApp _ (NLocal _ l' _) []) = Just (l == l')
-approxConv _ (NApp _ (NRef BoundName n) []) (NApp _ (NRef BoundName n') []) =
-  if n == n' then Just True else Nothing
-approxConv _ (VGlue _ h [] _) (VGlue _ h' [] _) =
-  if eqUnfoldHeadAtom h h' then Just True else Nothing
-approxConv _ (NDCon _ n tag _ []) (NDCon _ n' tag' _ []) = Just (tag == tag' && n == n')
-approxConv _ (NTCon _ n _ []) (NTCon _ n' _ []) = Just (n == n')
-approxConv _ (NDCon _ n tag _ xs) (NDCon _ n' tag' _ ys) =
-  if tag /= tag' || n /= n' || length xs /= length ys then Just False else Nothing
-approxConv _ (NTCon _ n _ xs) (NTCon _ n' _ ys) =
-  if n /= n' || length xs /= length ys then Just False else Nothing
-approxConv lvl (NDelayed _ r a) (NDelayed _ r' b) =
-  if not (compatible r r') then Just False else approxConv lvl a b
-approxConv _ x y =
-  if canEtaOrUnfold x || canEtaOrUnfold y then Nothing else Just False
-
-approxClosure : Closure vars -> Closure vars -> Maybe Bool
-approxClosure (MkNatClosure _ a) (MkNatClosure _ b) = Just (a == b)
-approxClosure (MkSharedClosure _ a) b = approxClosure a b
-approxClosure a (MkSharedClosure _ b) = approxClosure a b
-approxClosure x y = case (markOf x, markOf y) of
-  (Just mx, Just my) => if mx == my then Just True else approxNF x y
-  _ => approxNF x y
+-- What two closures are with nothing run. Two counts of naturals are decided
+-- by the counts, never by peeling one successor at a time. Otherwise only a
+-- sure yes is given: one mark, or one variable that is no `let`'s.
+decided : Closure vars -> Closure vars -> Maybe Bool
+decided x y = case (heldCount x, heldCount y) of
+  (Just i, Just j) => Just (i == j)
+  _ => if same (markOf x) (markOf y) || same (variableOf x) (variableOf y) then Just True else Nothing
   where
-    outerLocalIx : Outer vars ext -> Int -> Maybe Int
-    outerLocalIx Whole ix = Just ix
-    outerLocalIx (Tail shift _) ix = Just (shift.sizeInt + ix)
-    outerLocalIx Leaf _ = Nothing
+    same : Eq a => Maybe a -> Maybe a -> Bool
+    same (Just a) (Just b) = a == b
+    same _ _ = False
 
-    approxNF : Closure vars -> Closure vars -> Maybe Bool
-    approxNF (MkClosure ox _ EmptyL _ (Local _ (Just False) ix))
-             (MkClosure oy _ EmptyL _ (Local _ (Just False) iy)) =
-      (==) <$> outerLocalIx ox ix.unIx <*> outerLocalIx oy iy.unIx
-    approxNF (MkNFClosure _ _ vx) (MkNFClosure _ _ vy) = approxConv 0 vx vy
-    approxNF (MkReadClosure _ _ _ vx) (MkReadClosure _ _ _ vy) = approxConv 0 vx vy
-    approxNF _ _ = Nothing
+    heldCount : Closure vars -> Maybe Integer
+    heldCount (MkNatClosure _ i) = Just i
+    heldCount (MkSharedClosure _ val) = heldCount val
+    heldCount (MkMarkedClosure _ val) = heldCount val
+    heldCount _ = Nothing
 
-rezipEvaluated : Stack vars -> List (NF vars) -> Env Term vars -> Stack vars
-rezipEvaluated [] _ _ = []
-rezipEvaluated stk [] _ = stk
-rezipEvaluated ((fc, cl) :: cls) (v :: vs) env =
-  (fc, readClosure defaultOpts env cl v) :: rezipEvaluated cls vs env
+    variableOf : Closure vars -> Maybe Lvl
+    variableOf (MkClosure Leaf _ _ _ _) = Nothing
+    variableOf (MkClosure o _ EmptyL _ (Local _ (Just False) ix)) = Just (outerLvl 0 o ix)
+    variableOf (MkSharedClosure _ val) = variableOf val
+    variableOf (MkMarkedClosure _ val) = variableOf val
+    variableOf _ = Nothing
 
-export
+||| The pairs of two spines left to compare once those decided without
+||| running the evaluator are, or nothing where the spines differ.
+undecided : List (Closure vars) -> List (Closure vars) -> Maybe (List (Closure vars, Closure vars))
+undecided [] [] = Just []
+undecided (x :: xs) (y :: ys) = case decided x y of
+  Just False => Nothing
+  Just True => undecided xs ys
+  Nothing => ((x, y) ::) <$> undecided xs ys
+undecided _ _ = Nothing
+
+sameLength : List a -> List b -> Bool
+sameLength [] [] = True
+sameLength (_ :: xs) (_ :: ys) = sameLength xs ys
+sameLength _ _ = False
+
+allNbE : (a -> NbE Bool) -> List a -> NbE Bool
+allNbE _ [] = pure True
+allNbE f (x :: xs) = if !(f x) then allNbE f xs else pure False
+
+anyNbE : (a -> NbE Bool) -> List a -> NbE Bool
+anyNbE _ [] = pure False
+anyNbE f (x :: xs) = if !(f x) then pure True else anyNbE f xs
+
+-- The full names of two functions that stand inside definitions: case
+-- blocks, `with` blocks and functions declared locally. One written type
+-- elaborated twice makes two of each, so they are compared by what they hold.
 bothLocalNbE : Defs -> Name -> Name -> NbE (Maybe (Name, Name))
 bothLocalNbE defs n n' = do
   fn  <- fullNameNbE defs.gamma n
   fn' <- fullNameNbE defs.gamma n'
-  pure ((fn, fn') <$ guard (isLocal fn && isLocal fn'))
+  pure ((fn, fn') <$ guard (local fn && local fn'))
   where
-    isLocal : Name -> Bool
-    isLocal (NS _ nm) = isLocal nm
-    isLocal (Nested {}) = True
-    isLocal (CaseBlock {}) = True
-    isLocal (WithBlock {}) = True
-    isLocal _ = False
+    local : Name -> Bool
+    local (NS _ nm) = local nm
+    local (Nested {}) = True
+    local (CaseBlock {}) = True
+    local (WithBlock {}) = True
+    local _ = False
 
 export
-bothLocal : {auto c : Ref Ctxt Defs} -> Defs -> Name -> Name -> Core (Maybe (Name, Name))
+bothLocal : Defs -> Name -> Name -> Core (Maybe (Name, Name))
 bothLocal defs n n' = liftNbE (bothLocalNbE defs n n')
 
-freshLevels : (lvl : Int) -> Env Term vars -> List Name -> (Int, List (Closure vars))
-freshLevels lvl _ [] = (lvl, [])
-freshLevels lvl env (nm :: xs) =
-  let (lvl', rest) = freshLevels (lvl + 1) env xs
-  in (lvl', freshLvlClosure nm EmptyFC env (MkLvl lvl) :: rest)
-
-goalMatchesRef : Defs -> Int -> Name -> NbE Bool
-goalMatchesRef defs mid n = do
+-- Whether a name is that of the written goal `mid`.
+namesGoal : Defs -> Int -> Name -> NbE Bool
+namesGoal defs mid n = do
   fn <- fullNameNbE defs.gamma n
-  mg <- liftIO (lookupGoal defs.metas fn)
-  pure (mg == Just mid)
+  (== Just mid) <$> liftIO (lookupGoal defs.metas fn)
 
-sameGlueHead : Defs -> UnfoldHead vars -> Stack vars ->
-               UnfoldHead vars -> Stack vars ->
-               NbE (Maybe (List (Closure vars), List (Closure vars)))
-sameGlueHead _ (UHTopVar n) sp (UHTopVar n') sp' =
-  pure (if n == n' then Just (map snd sp, map snd sp') else Nothing)
-sameGlueHead _ (UHSolved _ i ma) sp (UHSolved _ i' ma') sp' =
-  pure (if i == i' then Just (ma ++ map snd sp, ma' ++ map snd sp') else Nothing)
-sameGlueHead defs (UHSolved _ i ma) sp (UHTopVar n') sp' =
-  (\ok => if ok then Just (ma ++ map snd sp, map snd sp') else Nothing) <$> goalMatchesRef defs i n'
-sameGlueHead defs (UHTopVar n) sp (UHSolved _ i' ma') sp' =
-  (\ok => if ok then Just (map snd sp, ma' ++ map snd sp') else Nothing) <$> goalMatchesRef defs i' n
+-- `lvl` is the next level nothing in either value names. A binder crossed
+-- takes it for its variable, and a pair of split values for its mark.
+parameters {0 vars : Scope} (defs : Defs) (env : Env Term vars)
+  freshLevels : (lvl : Int) -> List Name -> (Int, Stack vars)
+  freshLevels lvl [] = (lvl, [])
+  freshLevels lvl (n :: ns) =
+    let (next, rest) = freshLevels (lvl + 1) ns
+    in (next, (EmptyFC, freshLvlClosure n EmptyFC env (MkLvl lvl)) :: rest)
 
-mutual
-  convClosures : {0 vars : Scope} ->
-                 ConvMode -> (lvl : Int) -> Comparison -> Defs -> Env Term vars ->
-                 Closure vars -> Closure vars -> NbE Bool
-  convClosures mode lvl ask defs env x y = case approxClosure x y of
-    Just res => pure res
-    Nothing => convNF mode lvl ask defs env !(evalClosureGlued ask.scope defs x)
-                                            !(evalClosureGlued ask.scope defs y)
+  mutual
+    convClosures : (lvl : Int) -> Comparison -> Closure vars -> Closure vars -> NbE Bool
+    convClosures lvl ask x y = case decided x y of
+      Just answer => pure answer
+      Nothing => convNF lvl ask !(evalClosureGlued ask.scope defs x) !(evalClosureGlued ask.scope defs y)
 
-  convClosureList : {0 vars : Scope} ->
-                    ConvMode -> (lvl : Int) -> Comparison -> Defs -> Env Term vars ->
-                    List (Closure vars) -> List (Closure vars) -> NbE Bool
-  convClosureList _ _ _ _ _ [] [] = pure True
-  convClosureList mode lvl ask defs env (x :: xs) (y :: ys) =
-    if !(convClosures mode lvl ask defs env x y)
-       then convClosureList mode lvl ask defs env xs ys
-       else pure False
-  convClosureList _ _ _ _ _ _ _ = pure False
+    -- Inspect heads in argument order. A mismatch ends the comparison
+    -- before forcing later arguments. Deep conversion then consumes the
+    -- same values in the opposite order.
+    convPending : (lvl : Int) -> Comparison -> Maybe (List (Closure vars, Closure vars)) -> NbE Bool
+    convPending _ _ Nothing = pure False
+    convPending lvl ask (Just pending) = heads [] pending
+      where
+        quickConvHead : NHead vars -> NHead vars -> NbE Bool
+        quickConvHead (NLocal _ l _) (NLocal _ l' _) = pure (l == l')
+        quickConvHead (NRef _ n) (NRef _ n') =
+          if n == n' then pure True else isJust <$> bothLocalNbE defs n n'
+        quickConvHead (NMeta _ i _) (NMeta _ i' _) = pure (i == i')
+        quickConvHead (NMeta _ i _) (NRef _ n) = namesGoal defs i n
+        quickConvHead (NRef _ n) (NMeta _ i _) = namesGoal defs i n
+        quickConvHead _ _ = pure False
 
-  approxSpineEval : {0 vars : Scope} ->
-                    (lvl : Int) -> Comparison -> Defs -> Env Term vars ->
-                    List (Closure vars) -> List (Closure vars) ->
-                    NbE (Bool, List (NF vars), List (NF vars))
-  approxSpineEval _ _ _ _ [] [] = pure (True, [], [])
-  approxSpineEval _ _ _ _ [] (_ :: _) = pure (False, [], [])
-  approxSpineEval _ _ _ _ (_ :: _) [] = pure (False, [], [])
-  approxSpineEval lvl ask defs env (a :: as) (b :: bs) = case approxClosure a b of
-    Just True => do
-      (ok, vas, vbs) <- approxSpineEval lvl ask defs env as bs
-      if ok then pure (True, [], [])
-         else (\va, vb => (False, va :: vas, vb :: vbs))
-                <$> evalClosureGlued ask.scope defs a <*> evalClosureGlued ask.scope defs b
-    Just False =>
-      (\va, vb => (False, [va], [vb]))
-        <$> evalClosureGlued ask.scope defs a <*> evalClosureGlued ask.scope defs b
-    Nothing => do
-      va <- evalClosureGlued ask.scope defs a
-      vb <- evalClosureGlued ask.scope defs b
-      if !(convNF ConvApprox lvl ask defs env va vb)
-         then do
-           (ok, vas, vbs) <- approxSpineEval lvl ask defs env as bs
-           pure (ok, if ok then [] else va :: vas, if ok then [] else vb :: vbs)
-         else pure (False, [va], [vb])
+        quickConvArg : NF vars -> NF vars -> NbE Bool
+        quickConvArg (NBind {}) _ = pure True -- let's not worry about eta here...
+        quickConvArg _ (NBind {}) = pure True
+        quickConvArg (NApp _ h _) (NApp _ h' _) = quickConvHead h h'
+        quickConvArg (NDCon _ n _ _ xs) (NDCon _ n' _ _ ys) = pure (n == n' && sameLength xs ys)
+        quickConvArg (NTCon _ n _ xs) (NTCon _ n' _ ys) = pure (n == n' && sameLength xs ys)
+        quickConvArg (NAs _ _ _ t) (NAs _ _ _ t') = quickConvArg t t'
+        quickConvArg (NDelayed _ r t) (NDelayed _ r' t') =
+          if compatible r r' then quickConvArg t t' else pure False
+        quickConvArg (NDelay _ d _ _) (NDelay _ d' _ _) = pure (compatible d.reason d'.reason)
+        quickConvArg (NForce _ r t xs) (NForce _ r' t' ys) =
+          if compatible r r' && sameLength xs ys then quickConvArg t t' else pure False
+        quickConvArg (NPrimVal _ c) (NPrimVal _ c') = pure (c == c')
+        quickConvArg (NType {}) (NType {}) = pure True
+        quickConvArg (NErased {}) _ = pure True
+        quickConvArg _ (NErased {}) = pure True
+        quickConvArg _ _ = pure False
 
-  convEvaluatedPrefix : {0 vars : Scope} ->
-                        (lvl : Int) -> Comparison -> Defs -> Env Term vars ->
-                        List (NF vars) -> List (NF vars) ->
-                        List (Closure vars) -> List (Closure vars) -> NbE Bool
-  convEvaluatedPrefix lvl ask defs env (vx :: vxs) (vy :: vys) (_ :: xs) (_ :: ys) =
-    if !(convNF ConvFull lvl ask defs env vx vy)
-       then convEvaluatedPrefix lvl ask defs env vxs vys xs ys
-       else pure False
-  convEvaluatedPrefix lvl ask defs env _ _ xs ys =
-    convClosureList ConvFull lvl ask defs env xs ys
+        read : Closure vars -> NbE (NF vars)
+        read cl = evalClosureGlued ask.scope defs cl >>= forceWHNF defs ask.scope
 
-  convTree : {0 held, held' : Scoped} -> {0 args, args', vars : Scope} ->
-             Leaves held -> Leaves held' -> (inside : Comparison) ->
-             Comparison -> (lvl : Int) -> Defs -> Env Term vars ->
-             LocalEnv vars args -> LocalEnv vars args' ->
-             CaseTree' held args -> CaseTree' held' args' -> NbE (Maybe Bool)
-  convTree lv lv' inside ask lvl defs env loc loc' (Case idx p _ alts) (Case idx' p' _ alts') =
-    let x  = argumentAt idx p loc
-        x' = argumentAt idx' p' loc'
-    in case approxClosure x x' of
-         Just True => convAlts lvl loc loc' alts alts'
-         Just False => pure (Just False)
-         Nothing =>
-           if !(convClosures ConvFull lvl ask defs env x x')
-              then convAlts (lvl + 1)
-                            (withArgument idx p (MkMarkedClosure lvl x) loc)
-                            (withArgument idx' p' (MkMarkedClosure lvl x') loc')
-                            alts alts'
-              else pure (Just False)
-    where
-      under : Int -> LocalEnv vars args -> LocalEnv vars args' -> (xs, xs' : List Name) ->
-              CaseTree' held (Scope.addInner args xs) ->
-              CaseTree' held' (Scope.addInner args' xs') -> NbE (Maybe Bool)
-      under curLvl l l' xs xs' t t' =
-        let (nextLvl, fresh) = freshLevels curLvl env xs
-            stk = map (EmptyFC,) fresh
-        in case (caseBound defaultOpts env stk xs l, caseBound defaultOpts env stk xs' l') of
-             (Just inner, Just inner') => convTree lv lv' inside ask nextLvl defs env inner inner' t t'
-             _ => pure Nothing
+        heads : List (NF vars, NF vars) -> List (Closure vars, Closure vars) -> NbE Bool
+        heads ready [] = allNbE (\(x, y) => convWHNF lvl ask x y) ready
+        heads ready ((a, b) :: rest) = do
+          -- Compare arguments as written before unfolding their definitions.
+          -- An erased index can name a list too large to ever materialise.
+          False <- case ask.scope of
+                     ReturnsEvery => convClosures lvl ({ scope := ReturnsReducing } ask) a b
+                     ReturnsReducing => pure False
+            | True => heads ready rest
+          x <- read a
+          y <- read b
+          if !(quickConvArg x y) then heads ((x, y) :: ready) rest else pure False
 
-      convAlt : Int -> LocalEnv vars args -> LocalEnv vars args' ->
-                CaseAlt' held args -> CaseAlt' held' args' -> NbE (Maybe Bool)
-      convAlt curLvl l l' (ConCase n _ xs t) (ConCase n' _ xs' t') =
-        if n == n' then under curLvl l l' xs xs' t t' else pure Nothing
-      convAlt curLvl l l' (DelayCase ty x t) (DelayCase ty' x' t') =
-        under curLvl l l' [ty, x] [ty', x'] t t'
-      convAlt curLvl l l' (ConstCase k t) (ConstCase k' t') =
-        if k == k' then under curLvl l l' [] [] t t' else pure Nothing
-      convAlt curLvl l l' (DefaultCase t) (DefaultCase t') =
-        under curLvl l l' [] [] t t'
-      convAlt _ _ _ _ _ = pure Nothing
+    convAll : (lvl : Int) -> Comparison -> List (Closure vars) -> List (Closure vars) -> NbE Bool
+    convAll lvl ask xs ys = convPending lvl ask (undecided xs ys)
 
-      convAlts : Int -> LocalEnv vars args -> LocalEnv vars args' ->
-                 List (CaseAlt' held args) -> List (CaseAlt' held' args') -> NbE (Maybe Bool)
-      convAlts _ _ _ [] [] = pure (Just True)
-      convAlts curLvl l l' (a :: as) (a' :: as') = do
-        Just True <- convAlt curLvl l l' a a' | answer => pure answer
-        convAlts curLvl l l' as as'
-      convAlts _ _ _ _ _ = pure Nothing
-  convTree lv lv' inside _ lvl defs env loc loc' (STerm _ x) (STerm _ x') = do
-    same <- convClosures ConvFull lvl inside defs env
-                         (MkClosure Leaf defaultOpts loc env !(lv.leafTermNbE x))
-                         (MkClosure Leaf defaultOpts loc' env !(lv'.leafTermNbE x'))
-    pure (True <$ guard same)
-  convTree _ _ _ _ _ _ _ _ _ Unmatched Unmatched = pure (Just True)
-  convTree _ _ _ _ _ _ _ _ _ Impossible Impossible = pure (Just True)
-  convTree _ _ _ _ _ _ _ _ _ _ _ = pure Nothing
+    convSpines : (lvl : Int) -> Comparison -> Stack vars -> Stack vars -> NbE Bool
+    convSpines lvl ask xs ys = convAll lvl ask (map snd xs) (map snd ys)
 
-  chkConvCaseBlock : {0 vars : Scope} ->
-                     (lvl : Int) -> Comparison -> Defs -> Env Term vars ->
-                     Name -> List (Closure vars) ->
-                     Name -> List (Closure vars) -> NbE (Maybe Bool)
-  chkConvCaseBlock lvl ask defs env n nargs n' nargs' = do
-    let Just pairs = ask.within | Nothing => pure Nothing
-    Just pair <- bothLocalNbE defs n n' | Nothing => pure Nothing
-    let same = fst pair == snd pair
-    True <- pure (not !(if same
-                           then convClosureList ConvApprox lvl (MkComparison ReturnsReducing Nothing) defs env nargs nargs'
-                           else pure False))
-      | False => pure (Just True)
-    False <- if same then anyNbE holdsUnknown (nargs ++ nargs') else pure False
-      | True => pure Nothing
-    Just (PMDef _ args body) <- lookupDefNbE (fst pair) defs.gamma | _ => pure Nothing
-    Just (PMDef _ args' body') <- lookupDefNbE (snd pair) defs.gamma | _ => pure Nothing
-    let bodies : Int -> Compared -> List (Closure vars) -> List (Closure vars) -> NbE (Maybe Bool)
-        bodies curLvl reading xs ys = do
-          let Just (loc, rest) = bound args xs | Nothing => pure Nothing
-          let Just (loc', rest') = bound args' ys | Nothing => pure Nothing
-          let inside = { within := Just ((pair, reading) :: pairs) } ask
-          Just True <- walkTreeNbE body (\lv, t => walkTreeNbE body' (\lv', t' =>
-                         convTree lv lv' inside ask curLvl defs env loc loc' t t'))
-            | answer => pure answer
-          Just <$> convClosureList ConvFull curLvl ask defs env rest rest'
-    case lookup pair pairs of
-      Nothing => bodies lvl AtCalls nargs nargs'
-      Just AtCalls => do
-        True <- convClosureList ConvFull lvl ask defs env nargs nargs' | False => pure (Just False)
-        if same then pure (Just True)
-           else let (nextLvl, anyArgs) = freshLevels lvl env args
-                in bodies nextLvl AtAll anyArgs anyArgs
-      Just AtAll => Just <$> convClosureList ConvFull lvl ask defs env nargs nargs'
-    where
-      holdsUnknown : Closure vars -> NbE Bool
-      holdsUnknown cl =
-        anyNbE (\mid => maybe False isUnsolvedMeta <$> readMetaNbE defs.metas mid)
-               (IntMap.keys (closureMetas IntMap.empty cl))
+    -- Whether the trees of two functions compute convertible values, each at its
+    -- own call's arguments: they split convertible values alike and end in
+    -- convertible leaves, a pattern's variables being the same fresh levels in
+    -- both. The leaves are asked `inside`. `Just False` where they split values
+    -- that differ, `Nothing` where the shape or a leaf does. Two values split
+    -- are compared once: each environment then holds its own with one new mark,
+    -- which no other closure has, and both end with this walk.
+    convTree : {0 held, held' : Scoped} -> {0 args, args' : Scope} ->
+               Leaves held -> Leaves held' -> (inside, ask : Comparison) -> (lvl : Int) ->
+               LocalEnv vars args -> LocalEnv vars args' ->
+               CaseTree' held args -> CaseTree' held' args' -> NbE (Maybe Bool)
+    convTree lv lv' inside ask lvl loc loc' (Case idx p _ alts) (Case idx' p' _ alts') =
+      let x = argumentAt idx p loc
+          x' = argumentAt idx' p' loc'
+      in case decided x x' of
+           Just True => convAlts lvl loc loc' alts alts'
+           Just False => pure (Just False)
+           Nothing =>
+             if !(convClosures lvl ask x x')
+                then convAlts (lvl + 1) (withArgument idx p (MkMarkedClosure lvl x) loc)
+                              (withArgument idx' p' (MkMarkedClosure lvl x') loc') alts alts'
+                else pure (Just False)
+      where
+        under : (lvl : Int) -> LocalEnv vars args -> LocalEnv vars args' -> (xs, xs' : List Name) ->
+                CaseTree' held (Scope.addInner args xs) ->
+                CaseTree' held' (Scope.addInner args' xs') -> NbE (Maybe Bool)
+        under lvl loc loc' xs xs' t t' =
+          let (next, fresh) = freshLevels lvl xs
+          in case (caseBound defaultOpts env fresh xs loc, caseBound defaultOpts env fresh xs' loc') of
+               (Just inner, Just inner') => convTree lv lv' inside ask next inner inner' t t'
+               _ => pure Nothing
 
-      bound : (as : Scope) -> List (Closure vars) -> Maybe (LocalEnv vars as, List (Closure vars))
-      bound [] xs = Just (EmptyL, xs)
-      bound (_ :: as) (x :: xs) = mapFst (ConsL x) <$> bound as xs
-      bound (_ :: _) [] = Nothing
+        convAlt : (lvl : Int) -> LocalEnv vars args -> LocalEnv vars args' ->
+                  CaseAlt' held args -> CaseAlt' held' args' -> NbE (Maybe Bool)
+        convAlt lvl loc loc' (ConCase n _ xs t) (ConCase n' _ xs' t') =
+          if n == n' then under lvl loc loc' xs xs' t t' else pure Nothing
+        convAlt lvl loc loc' (DelayCase ty x t) (DelayCase ty' x' t') = under lvl loc loc' [ty, x] [ty', x'] t t'
+        convAlt lvl loc loc' (ConstCase k t) (ConstCase k' t') =
+          if k == k' then under lvl loc loc' [] [] t t' else pure Nothing
+        convAlt lvl loc loc' (DefaultCase t) (DefaultCase t') = under lvl loc loc' [] [] t t'
+        convAlt _ _ _ _ _ = pure Nothing
 
-  convHead : {0 vars : Scope} ->
-             ConvMode -> (lvl : Int) -> Comparison -> Defs -> Env Term vars ->
-             NHead vars -> List (FC, Closure vars) ->
-             NHead vars -> List (FC, Closure vars) -> NbE Bool
-  convHead mode lvl ask defs env (NLocal _ l _) sp (NLocal _ l' _) sp' =
-    if l == l' then convClosureList mode lvl ask defs env (map snd sp) (map snd sp') else pure False
-  convHead mode lvl ask defs env (NMeta _ i ma) sp (NMeta _ i' ma') sp' =
-    if i == i' then convClosureList mode lvl ask defs env (ma ++ map snd sp) (ma' ++ map snd sp') else pure False
-  convHead mode lvl ask defs env (NMeta _ i ma) sp (NRef _ n) sp' =
-    if !(goalMatchesRef defs i n) then convClosureList mode lvl ask defs env (ma ++ map snd sp) (map snd sp') else pure False
-  convHead mode lvl ask defs env (NRef _ n) sp (NMeta _ i' ma') sp' =
-    if !(goalMatchesRef defs i' n) then convClosureList mode lvl ask defs env (map snd sp) (ma' ++ map snd sp') else pure False
-  convHead mode lvl ask defs env (NRef _ n) sp (NRef _ n') sp' = do
-    let (args, args') = (map snd sp, map snd sp')
-    if n == n'
-       then do
-         (ok, vx, vy) <- approxSpineEval lvl ask defs env args args'
-         if ok then pure True
-            else case mode of
-              ConvApprox => pure False
-              ConvFull => maybe (convEvaluatedPrefix lvl ask defs env vx vy args args') pure
-                                !(chkConvCaseBlock lvl ask defs env n args n' args')
-       else case mode of
-         ConvApprox => pure False
-         ConvFull => fromMaybe False <$> chkConvCaseBlock lvl ask defs env n args n' args'
-  convHead _ _ _ _ _ _ _ _ _ = pure False
+        convAlts : (lvl : Int) -> LocalEnv vars args -> LocalEnv vars args' ->
+                   List (CaseAlt' held args) -> List (CaseAlt' held' args') -> NbE (Maybe Bool)
+        convAlts _ _ _ [] [] = pure (Just True)
+        convAlts lvl loc loc' (a :: as) (a' :: as') = do
+          Just True <- convAlt lvl loc loc' a a' | answer => pure answer
+          convAlts lvl loc loc' as as'
+        convAlts _ _ _ _ _ = pure Nothing
+    convTree lv lv' inside _ lvl loc loc' (STerm _ x) (STerm _ x') = do
+      same <- convClosures lvl inside (MkClosure Leaf defaultOpts loc env !(lv.leafTermNbE x))
+                                      (MkClosure Leaf defaultOpts loc' env !(lv'.leafTermNbE x'))
+      pure (True <$ guard same)
+    convTree _ _ _ _ _ _ _ Unmatched Unmatched = pure (Just True)
+    convTree _ _ _ _ _ _ _ Impossible Impossible = pure (Just True)
+    convTree _ _ _ _ _ _ _ _ _ = pure Nothing
 
-  convBinders : {0 vars : Scope} ->
-                ConvMode -> (lvl : Int) -> Comparison -> Defs -> Env Term vars ->
-                Binder (Closure vars) -> Binder (Closure vars) -> NbE Bool
-  convBinders mode lvl ask defs env bx by =
-    if sameKind bx by && multiplicity bx == multiplicity by
-       then if !(convPi (piInfo bx) (piInfo by))
-               then convClosures mode lvl ask defs env (binderType bx) (binderType by)
-               else pure False
-       else pure False
-    where
-      sameKind : Binder (Closure vars) -> Binder (Closure vars) -> Bool
-      sameKind (Pi {}) (Pi {}) = True
-      sameKind (Lam {}) (Lam {}) = True
-      sameKind _ _ = False
+    -- Whether two calls of local functions convert. The answer rests on what
+    -- the functions hold and on the arguments, never on where they were written.
+    -- A pair met again inside its own bodies is compared once more at any
+    -- arguments, and from there on by the arguments alone: the pairs are
+    -- finitely many, so walks inside walks end. One function called twice is a
+    -- pair too: arguments that convert with nothing unfolded give one value, so
+    -- its body is not walked; an argument it has no use for is no difference,
+    -- unless it holds an unknown that only the arguments can solve. `Nothing`
+    -- where the bodies do not tell.
+    chkConvCaseBlock : (lvl : Int) -> Comparison -> NHead vars -> List (Closure vars) ->
+                       NHead vars -> List (Closure vars) -> NbE (Maybe Bool)
+    chkConvCaseBlock lvl ask (NRef _ n) nargs (NRef _ n') nargs' = do
+      let Just pairs = ask.within | Nothing => pure Nothing
+      Just pair <- bothLocalNbE defs n n' | Nothing => pure Nothing
+      let same = fst pair == snd pair
+      False <- (if same then convAll lvl (MkComparison ReturnsReducing Nothing) nargs nargs' else pure False)
+        | True => pure (Just True)
+      False <- (if same then anyNbE holdsUnknown (nargs ++ nargs') else pure False)
+        | True => pure Nothing
+      Just (PMDef _ args body) <- lookupDefNbE (fst pair) defs.gamma | _ => pure Nothing
+      Just (PMDef _ args' body') <- lookupDefNbE (snd pair) defs.gamma | _ => pure Nothing
+      let bodies : (lvl : Int) -> Compared -> List (Closure vars) -> List (Closure vars) -> NbE (Maybe Bool)
+          bodies lvl reading xs ys = do
+            let Just (loc, rest) = bound args xs | Nothing => pure Nothing
+            let Just (loc', rest') = bound args' ys | Nothing => pure Nothing
+            let inside = { within := Just ((pair, reading) :: pairs) } ask
+            Just True <- walkTreeNbE body (\lv, t => walkTreeNbE body' (\lv', t' =>
+                           convTree lv lv' inside ask lvl loc loc' t t'))
+              | answer => pure answer
+            Just <$> convAll lvl ask rest rest'
+      case lookup pair pairs of
+        Nothing => bodies lvl AtCalls nargs nargs'
+        Just AtCalls => do
+          True <- convAll lvl ask nargs nargs' | False => pure (Just False)
+          if same then pure (Just True)
+             else let (next, any) = freshLevels lvl args
+                  in bodies next AtAll (map snd any) (map snd any)
+        Just AtAll => Just <$> convAll lvl ask nargs nargs'
+      where
+        -- What an implicitly bound name stands for is no argument's to solve.
+        solvable : Maybe MetaEntry -> Bool
+        solvable Nothing = True
+        solvable (Just entry) = isUnsolvedMeta entry && case entry.kind of
+          MetaImpBind => False
+          _ => True
 
-      convPi : PiInfo (Closure vars) -> PiInfo (Closure vars) -> NbE Bool
-      convPi Implicit Implicit = pure True
-      convPi Explicit Explicit = pure True
-      convPi AutoImplicit AutoImplicit = pure True
-      convPi (DefImplicit x) (DefImplicit y) = convClosures mode lvl ask defs env x y
-      convPi _ _ = pure False
+        holdsUnknown : Closure vars -> NbE Bool
+        holdsUnknown cl = anyNbE (\i => solvable <$> readMetaNbE defs.metas i)
+                                 (IntMap.keys (closureMetas IntMap.empty cl))
 
-  convNF : {0 vars : Scope} ->
-           ConvMode -> (lvl : Int) -> Comparison -> Defs -> Env Term vars ->
-           NF vars -> NF vars -> NbE Bool
-  convNF mode lvl ask defs env x0 y0 = do
-    x <- forceNone defs x0
-    y <- forceNone defs y0
-    case approxConv lvl x y of
-      Just ans => pure ans
-      Nothing => step x y
-    where
-      tryCaseBlocks : UnfoldHead vars -> List (Closure vars) ->
-                      UnfoldHead vars -> List (Closure vars) -> NbE (Maybe Bool)
-      tryCaseBlocks (UHTopVar n) a (UHTopVar n') b = chkConvCaseBlock lvl ask defs env n a n' b
-      tryCaseBlocks _ _ _ _ = pure Nothing
+        -- A function's own arguments, and those its value is applied to
+        bound : (as : Scope) -> List (Closure vars) -> Maybe (LocalEnv vars as, List (Closure vars))
+        bound [] xs = Just (EmptyL, xs)
+        bound (_ :: as) (x :: xs) = mapFst (ConsL x) <$> bound as xs
+        bound (_ :: _) [] = Nothing
+    chkConvCaseBlock _ _ _ _ _ _ = pure Nothing
 
-      step : NF vars -> NF vars -> NbE Bool
-      step (NErased _ (Dotted t)) u = convNF mode lvl ask defs env t u
-      step t (NErased _ (Dotted u)) = convNF mode lvl ask defs env t u
-      step (NErased {}) _ = pure True
-      step _ (NErased {}) = pure True
-      step (NAs _ _ _ t) u = convNF mode lvl ask defs env t u
-      step t (NAs _ _ _ u) = convNF mode lvl ask defs env t u
+    convHead : (lvl : Int) -> Comparison -> NHead vars -> NHead vars -> NbE Bool
+    convHead _ _ (NLocal _ l _) (NLocal _ l' _) = pure (l == l')
+    convHead _ _ (NRef _ n) (NRef _ n') = pure (n == n')
+    convHead lvl ask (NMeta _ i args) (NMeta _ i' args') =
+      if i == i' then convAll lvl ask args args' else pure False
+    convHead _ _ _ _ = pure False
 
-      step gx@(VGlue fc h sp cell) gy@(VGlue fc' h' sp' cell') =
-        case !(sameGlueHead defs h sp h' sp') of
-          Just (argsL, argsR) => do
-            (ok, evalL, evalR) <- approxSpineEval lvl ask defs env argsL argsR
-            if ok then pure True
-               else case mode of
-                 ConvApprox => pure False
-                 ConvFull => do
-                   Nothing <- tryCaseBlocks h argsL h' argsR | Just ans => pure ans
-                   let gx' = case h of { UHTopVar _ => VGlue fc h (rezipEvaluated sp evalL env) cell; UHSolved {} => gx }
-                       gy' = case h' of { UHTopVar _ => VGlue fc' h' (rezipEvaluated sp' evalR env) cell'; UHSolved {} => gy }
-                   mx <- forceStep defs defaultOpts ask.scope env gx'
-                   my <- forceStep defs defaultOpts ask.scope env gy'
-                   case (mx, my) of
-                     (Nothing, Nothing) => convEvaluatedPrefix lvl ask defs env evalL evalR argsL argsR
-                     _ => convNF ConvFull lvl ask defs env (fromMaybe gx' mx) (fromMaybe gy' my)
-          Nothing => case mode of
-            ConvApprox => pure False
-            ConvFull => do
-              Nothing <- tryCaseBlocks h (map snd sp) h' (map snd sp') | Just ans => pure ans
-              mx <- forceStep defs defaultOpts ask.scope env gx
-              my <- forceStep defs defaultOpts ask.scope env gy
-              case (mx, my) of
-                (Nothing, Nothing) => pure False
-                _ => convNF ConvFull lvl ask defs env (fromMaybe gx mx) (fromMaybe gy my)
+    convBinders : (lvl : Int) -> Comparison -> Binder (Closure vars) -> Binder (Closure vars) -> NbE Bool
+    convBinders lvl ask bx by =
+      if sameBinders bx by && multiplicity bx == multiplicity by
+         then if !(convPiInfo (piInfo bx) (piInfo by))
+                 then convClosures lvl ask (binderType bx) (binderType by)
+                 else pure False
+         else pure False
+      where
+        sameBinders : Binder (Closure vars) -> Binder (Closure vars) -> Bool
+        sameBinders (Pi {}) (Pi {}) = True
+        sameBinders (Lam {}) (Lam {}) = True
+        sameBinders _ _ = False
 
-      step gx@(VGlue _ h sp _) y = case (h, y) of
-        (UHSolved _ i ma, NApp _ (NRef _ n) sp') =>
-          if !(goalMatchesRef defs i n)
-             then convClosureList mode lvl ask defs env (ma ++ map snd sp) (map snd sp')
-             else forceLeft
-        _ => forceLeft
-        where
-          forceLeft : NbE Bool
-          forceLeft = case mode of
-            ConvApprox => case y of
-              NBind bfc yn (Lam {}) sc => do
-                let v = freshLvlClosure yn bfc env (MkLvl lvl)
-                convNF ConvApprox (lvl + 1) ask defs env
-                       !(applyToStackGlued defs defaultOpts ask.scope env gx [(bfc, v)])
-                       !(applyScopeGlued ask.scope defs sc v)
-              _ => pure False
-            ConvFull => case !(forceStep defs defaultOpts ask.scope env gx) of
-              Just x' => convNF ConvFull lvl ask defs env x' y
-              Nothing => convNF ConvFull lvl ask defs env (demoteGlueHead gx) y
+        convPiInfo : PiInfo (Closure vars) -> PiInfo (Closure vars) -> NbE Bool
+        convPiInfo Implicit Implicit = pure True
+        convPiInfo Explicit Explicit = pure True
+        convPiInfo AutoImplicit AutoImplicit = pure True
+        convPiInfo (DefImplicit x) (DefImplicit y) = convClosures lvl ask x y
+        convPiInfo _ _ = pure False
 
-      step x gy@(VGlue {}) = convNF mode lvl ask defs env gy x
+    ||| Two values, whose heads may be glued. One call made twice converts
+    ||| where its arguments do as written, and then nothing of it is run. That
+    ||| is only ever a yes: anything else is decided by what the calls run to.
+    convNF : (lvl : Int) -> Comparison -> NF vars -> NF vars -> NbE Bool
+    convNF lvl ask x0 y0 = do
+      x <- forceNone defs defaultOpts ask.scope env x0
+      y <- forceNone defs defaultOpts ask.scope env y0
+      if !(oneCall x y) then pure True
+         else convWHNF lvl ask !(forceWHNF defs ask.scope x) !(forceWHNF defs ask.scope y)
+      where
+        asWritten : List (Closure vars) -> List (Closure vars) -> NbE Bool
+        asWritten = convAll lvl (MkComparison ReturnsReducing Nothing)
 
-      step (NBind fc x b sc) (NBind _ _ b' sc') =
-        if !(convBinders mode lvl ask defs env b b')
-           then let arg = freshLvlClosure x fc env (MkLvl lvl)
-                in convNF mode (lvl + 1) ask defs env
-                          !(applyScopeGlued ask.scope defs sc arg)
-                          !(applyScopeGlued ask.scope defs sc' arg)
-           else pure False
-      step (NBind fc x (Lam {}) sc) tmy =
-        let arg = freshLvlClosure x fc env (MkLvl lvl)
-        in convNF mode (lvl + 1) ask defs env
-                  !(applyScopeGlued ask.scope defs sc arg)
-                  !(applyToStackGlued defs defaultOpts ask.scope env tmy [(fc, arg)])
-      step tmx (NBind fc y (Lam {}) sc') =
-        let arg = freshLvlClosure y fc env (MkLvl lvl)
-        in convNF mode (lvl + 1) ask defs env
-                  !(applyToStackGlued defs defaultOpts ask.scope env tmx [(fc, arg)])
-                  !(applyScopeGlued ask.scope defs sc' arg)
+        -- Not where the scope is as narrow as `asWritten`'s: what it unfolds
+        -- there, a nest of calls would compare again at each.
+        oneCall : NF vars -> NF vars -> NbE Bool
+        oneCall (VGlue _ h xs _) (VGlue _ h' ys _) = case (ask.scope, h, h') of
+          (ReturnsEvery, UHTopVar n, UHTopVar n') =>
+            if n == n' then asWritten (map snd xs) (map snd ys) else pure False
+          (ReturnsEvery, UHSolved _ i margs, UHSolved _ i' margs') =>
+            if i == i' then asWritten (margs ++ map snd xs) (margs' ++ map snd ys) else pure False
+          _ => pure False
+        oneCall _ _ = pure False
 
-      step (NApp _ hd sp) (NApp _ hd' sp') = convHead mode lvl ask defs env hd sp hd' sp'
-      step (NDCon _ nm tag _ sp) (NDCon _ nm' tag' _ sp') =
-        if tag == tag' && nm == nm' then convClosureList mode lvl ask defs env (map snd sp) (map snd sp') else pure False
-      step (NTCon _ nm _ sp) (NTCon _ nm' _ sp') =
-        if nm == nm' then convClosureList mode lvl ask defs env (map snd sp) (map snd sp') else pure False
-      step (NDelayed _ r a) (NDelayed _ r' b) =
-        if compatible r r' then convNF mode lvl ask defs env a b else pure False
-      step (NDelay _ d _ a) (NDelay _ d' _ b) =
-        if compatible d.reason d'.reason
-           then let subAsk = case (d.reason, d'.reason) of
-                               (LLazy, LLazy) => ask
-                               _ => MkComparison ReturnsReducing Nothing
-                in convClosures mode lvl subAsk defs env a b
-           else pure False
-      step (NForce _ r t sp) (NForce _ r' t' sp') =
-        if compatible r r' && !(convNF mode lvl ask defs env t t')
-           then convClosureList mode lvl ask defs env (map snd sp) (map snd sp')
-           else pure False
-      step (NPrimVal _ c) (NPrimVal _ c') = pure (c == c')
-      step (NType _ _) (NType _ _) = pure True
-      step _ _ = pure False
+    -- Two values with no glue at the head.
+    convWHNF : (lvl : Int) -> Comparison -> NF vars -> NF vars -> NbE Bool
+    convWHNF lvl ask (NErased _ (Dotted t)) u = convNF lvl ask t u
+    convWHNF lvl ask t (NErased _ (Dotted u)) = convNF lvl ask t u
+    convWHNF _ _ (NErased {}) _ = pure True
+    convWHNF _ _ _ (NErased {}) = pure True
+    convWHNF lvl ask (NBind fc x b sc) (NBind _ _ b' sc') =
+      if !(convBinders lvl ask b b')
+         then let var = freshLvlClosure x fc env (MkLvl lvl)
+              in convNF (lvl + 1) ask !(applyScopeGlued ask.scope defs sc var)
+                                      !(applyScopeGlued ask.scope defs sc' var)
+         else pure False
+    convWHNF lvl ask (NBind fc x (Lam {}) sc) tmy =
+      let var = freshLvlClosure x fc env (MkLvl lvl)
+      in convNF (lvl + 1) ask !(applyScopeGlued ask.scope defs sc var)
+                              !(applyToStackGlued defs defaultOpts ask.scope env tmy [(fc, var)])
+    convWHNF lvl ask tmx (NBind fc y (Lam {}) sc) =
+      let var = freshLvlClosure y fc env (MkLvl lvl)
+      in convNF (lvl + 1) ask !(applyToStackGlued defs defaultOpts ask.scope env tmx [(fc, var)])
+                              !(applyScopeGlued ask.scope defs sc var)
+    -- A written goal, where it stands and by its name, is one function: the
+    -- variables it was written under are the name's first arguments.
+    convWHNF lvl ask (NApp _ (NMeta _ i under) args) (NApp _ (NRef _ n) args') =
+      if !(namesGoal defs i n) then convAll lvl ask (under ++ map snd args) (map snd args') else pure False
+    convWHNF lvl ask (NApp _ (NRef _ n) args) (NApp _ (NMeta _ i under) args') =
+      if !(namesGoal defs i n) then convAll lvl ask (map snd args) (under ++ map snd args') else pure False
+    convWHNF lvl ask (NApp _ hd sp) (NApp _ hd' sp') = do
+      let (args, args') = (map snd sp, map snd sp')
+      same <- convHead lvl ask hd hd'
+      case (if same then undecided args args' else Nothing) of
+        Just [] => pure True
+        pending => do
+          Nothing <- chkConvCaseBlock lvl ask hd args hd' args' | Just answer => pure answer
+          convPending lvl ask pending
+    convWHNF lvl ask (NDCon _ n _ _ args) (NDCon _ n' _ _ args') =
+      if n == n' then convSpines lvl ask args args' else pure False
+    convWHNF lvl ask (NTCon _ n _ args) (NTCon _ n' _ args') =
+      if n == n' then convSpines lvl ask args args' else pure False
+    convWHNF lvl ask (NAs _ _ _ tm) (NAs _ _ _ tm') = convNF lvl ask tm tm'
+    convWHNF lvl ask (NDelayed _ r arg) (NDelayed _ r' arg') =
+      if compatible r r' then convNF lvl ask arg arg' else pure False
+    -- Where a delay came from is not part of its value: only the reasons
+    -- are compared.
+    convWHNF lvl ask (NDelay _ d _ arg) (NDelay _ d' _ arg') =
+      if compatible d.reason d'.reason
+         then -- if it's codata, don't reduce the argument or we might
+              -- go for ever, if it's infinite
+              let within = case (d.reason, d'.reason) of
+                             (LLazy, LLazy) => ask
+                             _ => MkComparison ReturnsReducing Nothing
+              in convClosures lvl within arg arg'
+         else pure False
+    convWHNF lvl ask (NForce _ r arg args) (NForce _ r' arg' args') =
+      if compatible r r' && !(convNF lvl ask arg arg') then convSpines lvl ask args args' else pure False
+    convWHNF _ _ (NPrimVal _ c) (NPrimVal _ c') = pure (c == c')
+    -- Universes are not stratified: every universe converts with every other.
+    convWHNF _ _ (NType {}) (NType {}) = pure True
+    convWHNF _ _ _ _ = pure False
 
 public export
 interface Convert tm where
-  convGenNbE : {0 vars : Scope} ->
-               Comparison -> (lvl : Int) -> Defs -> Env Term vars ->
-               tm vars -> tm vars -> NbE Bool
-
-  convert : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} ->
-            Defs -> Env Term vars -> tm vars -> tm vars -> Core Bool
-  convert defs env x y =
-    liftNbE (convGenNbE (MkComparison ReturnsEvery (Just [])) (lengthInt env) defs env x y)
-
-  convertCleared : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} ->
-                   Defs -> Env Term vars -> tm vars -> tm vars -> Core Bool
-  convertCleared defs env x y =
-    liftNbE (convGenNbE (MkComparison ReturnsReducing (Just [])) (lengthInt env) defs env x y)
+  convGen : {0 vars : Scope} -> Comparison -> (lvl : Int) -> Defs -> Env Term vars ->
+            tm vars -> tm vars -> NbE Bool
 
 export
 Convert NF where
-  convGenNbE ask lvl defs env x y = convNF ConvFull lvl ask defs env x y
+  convGen ask lvl defs env = convNF defs env lvl ask
 
 export
 Convert Term where
-  convGenNbE ask lvl defs env x y =
+  convGen ask lvl defs env x y =
     if eqTerm x y then pure True
-       else convNF ConvFull lvl ask defs env !(nfGluedWith ask.scope defs env x)
-                                             !(nfGluedWith ask.scope defs env y)
+       else convNF defs env lvl ask !(nfGluedWith ask.scope defs env x) !(nfGluedWith ask.scope defs env y)
 
 export
 Convert Closure where
-  convGenNbE ask lvl defs env x y = convClosures ConvFull lvl ask defs env x y
+  convGen ask lvl defs env = convClosures defs env lvl ask
+
+||| Whether two terms convert whose levels from `lvl` on are free: the binders
+||| crossed since `env` were bound to levels below it.
+export
+convertAt : Convert tm => {0 vars : Scope} -> (lvl : Int) -> Defs -> Env Term vars -> tm vars -> tm vars -> Core Bool
+convertAt lvl defs env x y = liftNbE (convGen (MkComparison ReturnsEvery (Just [])) lvl defs env x y)
+
+||| `convertAt`, seeing only `alwaysReduce` definitions, without copying `Defs`/`Context`.
+export
+convertClearedAt : Convert tm => {0 vars : Scope} -> (lvl : Int) -> Defs -> Env Term vars -> tm vars -> tm vars -> Core Bool
+convertClearedAt lvl defs env x y = liftNbE (convGen (MkComparison ReturnsReducing (Just [])) lvl defs env x y)
+
+export
+convert : Convert tm => {0 vars : Scope} -> Defs -> Env Term vars -> tm vars -> tm vars -> Core Bool
+convert defs env = convertAt (lengthInt env) defs env
+
+export
+convertCleared : Convert tm => {0 vars : Scope} -> Defs -> Env Term vars -> tm vars -> tm vars -> Core Bool
+convertCleared defs env = convertClearedAt (lengthInt env) defs env

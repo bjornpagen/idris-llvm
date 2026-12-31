@@ -9,6 +9,7 @@ import Core.BuildKey
 import Core.Context.Log
 import Core.Directory
 import Core.Env
+import Core.InitPrimitives
 import Core.Name.Naturals
 import Core.Unify
 
@@ -18,8 +19,8 @@ import TTImp.ProcessDecls.Totality
 
 import Idris.Desugar
 import Idris.Desugar.Mutual
+import Idris.Error
 import Idris.Parser
-import Idris.REPL.Common
 import Idris.Syntax.TTC
 import Idris.Pretty
 
@@ -37,14 +38,12 @@ processDecls : {auto c : Ref Ctxt Defs} ->
                {auto u : Ref UST UState} ->
                {auto dl : Ref DLY DelayedElabs} ->
                {auto s : Ref Syn SyntaxInfo} ->
-               {auto o : Ref ROpts REPLOpts} ->
                List PDecl -> Core (List Error)
 
 processDecl : {auto c : Ref Ctxt Defs} ->
               {auto u : Ref UST UState} ->
               {auto dl : Ref DLY DelayedElabs} ->
               {auto s : Ref Syn SyntaxInfo} ->
-              {auto o : Ref ROpts REPLOpts} ->
               PDecl -> Core (List Error)
 
 -- Special cases to avoid treating these big blocks as units
@@ -98,7 +97,7 @@ finishHoles
              when (isUnsolvedMeta entry) $ do
                setNS (fst (splitNS entry.name))
                defs <- get Ctxt
-               ty <- normaliseHoles defs Env.empty (metaEntryTypeTerm entry)
+               ty <- normaliseHoles defs Env.empty entry.type
                reviseMetaTyCtxt i ty
          setNS ns
 
@@ -234,6 +233,17 @@ prelude : Import
 prelude = MkImport (MkFC (Virtual Interactive) (0, 0) (0, 0)) False
                      (nsAsModuleIdent preludeNS) preludeNS
 
+||| The clean context a module is checked or reloaded in: it holds the
+||| primitives alone, and no module's syntax.
+export
+resetContext : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
+               (a -> Name -> (arity : Nat) -> PrimFn arity -> a) -> a -> Core a
+resetContext keep initial = do
+  clearCtxt
+  result <- addPrimitives keep initial
+  put Syn initSyntax
+  pure result
+
 -- Load the root under its own module name, without an alias. A TTC cannot
 -- define a primitive or replace one, so the installed table is already
 -- final when the first module enters the fresh context.
@@ -300,7 +310,6 @@ effectiveImports opts mod
 
 export
 headerFrom : {auto c : Ref Ctxt Defs} ->
-             {auto o : Ref ROpts REPLOpts} ->
              String -> ModuleIdent -> SourceBuf -> Core Module
 headerFrom path origin sb
     = do
@@ -321,7 +330,6 @@ processMod : {auto c : Ref Ctxt Defs} ->
              {auto u : Ref UST UState} ->
              {auto dl : Ref DLY DelayedElabs} ->
              {auto s : Ref Syn SyntaxInfo} ->
-             {auto o : Ref ROpts REPLOpts} ->
              (sourceFileName : String) ->
              (msg : Doc) ->
              (sourcebytes : SourceBuf) ->
@@ -361,9 +369,9 @@ processMod sourceFileName msg sourcebytes origin
            holdProgram mod.headerLoc (map path allImports)
 
         let owner = miAsNamespace origin
-        update Ctxt { currentNS := miAsNamespace ns, ownNS := owner }
         provider <- coreLift (naturalProvider owner sourcebytes)
-        update ROpts { naturalSource := provider }
+        setNS (miAsNamespace ns)
+        update Ctxt { ownNS := owner, naturalSource := provider }
         errs <- logPhase "checker.declarations" 2 "Processing decls" $
                     processDecls (decls mod)
         when (null errs) finishHoles

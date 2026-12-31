@@ -5,6 +5,7 @@ module Core.Termination.Positivity
 import Core.Case.CaseTree
 import Core.Context.Log
 import Core.Env
+import Core.Meta.Store
 import Core.Normalise
 import Core.Value
 
@@ -37,21 +38,24 @@ record Question where
 
 -- The names a definition refers to, once unfolded: those its checked body
 -- recorded (`refersTo`); for a function not yet recorded (one of the block
--- being checked), its body's, read here, the unknowns it holds among them; a
--- type's, its constructors'. None are known of a function or a type still to
--- be given, which may come to refer to any.
+-- being checked), its body's, read here; a type's, its constructors'. None
+-- are known of a function or a type still to be given, which may come to
+-- refer to any; a goal the source leaves open refers to nothing, and is
+-- reported as itself.
 referred : {auto c : Ref Ctxt Defs} -> GlobalDef -> Core (Maybe (List Name))
 referred def = case (definition def, refersToM def) of
-  (None, _) => pure Nothing
+  (None, _) => do
+    goal <- coreLift (lookupGoal (metas !(get Ctxt)) def.fullname)
+    pure ([] <$ goal)
   (_, Just refs) => pure (Just (map fst refs))
   (TCon _ _ _ _ _ cons _, _) => traverseOpt (\cs => concat <$> traverse named cs) cons
-  (PMDef _ _ body, _) => do
-    t <- treeOf body
-    pure (Just (keys (CaseTree.addRefs (UN Underscore) empty t)))
+  (PMDef _ _ body, _) => Just . keys <$> treeRefs (UN Underscore) !(treeOf body)
   _ => pure (Just [])
   where
     named : Name -> Core (List Name)
-    named con = maybe [] (\d => keys (getRefs (UN Underscore) d.type)) <$> lookupReached con
+    named con = do
+      Just d <- lookupReached con | Nothing => pure []
+      keys <$> termRefs (UN Underscore) d.type
 
 -- A function's published edges are fixed, but their destinations may have
 -- acquired bodies. Share only the edges of an entirely read file row. Each
@@ -118,10 +122,10 @@ mayName a (MkMarkedClosure _ val) = mayName a val
 mayName a (MkSharedClosure _ val) = mayName a val
 mayName a (MkNFClosure _ _ _) = pure True
 mayName a (MkClosure _ _ locs _ tm) = do
-  False <- a.reaches (keys (getRefs (UN Underscore) tm)) | True => pure True
+  False <- a.reaches (keys !(termRefs (UN Underscore) tm)) | True => pure True
   case locs of
     EmptyL => pure False
-    _ => locals locs 0 (NatSet.toList (foldDependencies (\_, _ => id) NatSet.insert 0 NatSet.empty tm))
+    _ => locals locs 0 (NatSet.toList (foldDependencies (\_, _ => id) NatSet.insertInt 0 NatSet.empty tm))
   where
     -- A suspended argument shares its whole environment. Follow only free
     -- slots, once each, without running it or expanding unused predecessors.
@@ -220,7 +224,12 @@ mutual
            then pure True
            else nameInClosure defs tyns tm
   nameIn defs tyns (NErased _ (Dotted tm)) = nameIn defs tyns tm
-  nameIn defs tyns _ = pure False
+  nameIn defs tyns (NErased _ _) = pure False
+  nameIn defs tyns (NPrimVal {}) = pure False
+  nameIn defs tyns (NType {}) = pure False
+  -- Only a head is forced: a type under a delay, a dot or an alias may still
+  -- be a definition's application, whose value may name anything.
+  nameIn defs tyns nf@(VGlue {}) = nameIn defs tyns !(continueNF defs Env.empty nf)
 
   -- A closure's value read for the checked names (`nameIn`) where it may
   -- hold one (`mayName`), and never evaluated where it cannot.
@@ -271,6 +280,7 @@ mutual
   posArg defs tyns (NApp _ (NRef BoundName _) args)
     = not <$> anyM (nameInClosure defs tyns . snd) args
   posArg defs tyns (NDelayed fc lr ty) = posArg defs tyns ty
+  posArg defs tyns nf@(VGlue {}) = posArg defs tyns !(continueNF defs Env.empty nf)
   posArg defs tyns nf = not <$> nameIn defs tyns nf
 
   -- Whether a type's constructors use its parameter `i` only positively. A

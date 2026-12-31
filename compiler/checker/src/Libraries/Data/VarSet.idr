@@ -2,24 +2,29 @@
 -- Copyright (c) 2020 Edwin Brady
 module Libraries.Data.VarSet
 
--- If we had defined these functions in the same file as `VarSet`,
--- we would see a lot of unsolved metas because `VarSet` computes
--- away to `NatSet`.
--- Hence the split between (unsafe, bit-manipulating) `.Core`
--- primitive definitions and type-safe derived notions
-
 import Core.Name.Scoped
 import Core.TT.Var
-
-import public Libraries.Data.VarSet.Core as VarSet
+import Libraries.Data.NatSet
 
 %default total
 
+-- Not public: read as a `NatSet` it would leave its scope unsolved.
 export
-fromVarSet : (vars : Scope) -> VarSet vars -> (newvars ** Thin newvars vars)
-fromVarSet [] xs = (Scope.empty ** Refl)
-fromVarSet (n :: ns) xs =
-    let (_ ** svs) = fromVarSet ns (VarSet.dropFirst xs) in
-    if first `VarSet.elem` xs
-      then (_ ** keep svs)
-      else (_ ** Drop svs)
+VarSet : Scoped
+VarSet vars = NatSet
+
+export %inline
+empty : VarSet vs
+empty = NatSet.empty
+
+export %inline
+elem : Var vs -> VarSet vs -> Bool
+elem (MkVar (MkIx ix)) = NatSet.elemInt ix
+
+export %inline
+isEmpty : VarSet vs -> Bool
+isEmpty = NatSet.isEmpty
+
+export %inline
+insert : Var vs -> VarSet vs -> VarSet vs
+insert (MkVar (MkIx ix)) = NatSet.insertInt ix

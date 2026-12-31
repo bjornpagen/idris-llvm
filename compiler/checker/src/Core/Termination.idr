@@ -16,6 +16,7 @@ import Core.Termination.SizeChange
 
 import Data.List
 import Data.Maybe
+import Libraries.Data.IntMap
 import Libraries.Data.NameMap
 
 %default covering
@@ -122,6 +123,7 @@ record UnivGraph where
   constructor MkUnivGraph
   edges : NameMap (List Name)
   visited : NameMap ()
+  solutions : IntMap () -- the unknowns whose solutions are walked
 
 topUniv : Name
 topUniv = MN (known Ktop) 0
@@ -176,6 +178,23 @@ matchSpine defs (NBind _ _ (Pi _ _ _ dom) sc) (a :: as) acc = do
 matchSpine _ _ _ acc = pure (Right acc)
 
 walkTermUniv : {auto c : Ref Ctxt Defs} -> UnivGraph -> Term vars -> Core (Either String UnivGraph)
+
+-- An unknown stands for its solution, which is walked with its type where it
+-- is first met. A proof that holds an open one is not finished.
+walkUnknown : {auto c : Ref Ctxt Defs} ->
+              UnivGraph -> Name -> MetaId -> List (Term vars) -> Core (Either String UnivGraph)
+walkUnknown g n i args = do
+  Just entry <- lookupMeta i | Nothing => pure unsolved
+  let Just soln = metaSolutionTerm entry | Nothing => pure unsolved
+  let unwalked = if isJust (lookup i g.solutions) then [] else [entry.type, soln]
+  Right g1 <- foldlEitherC walkTermUniv ({ solutions $= insert i () } g) unwalked
+    | Left err => pure (Left err)
+  defs <- get Ctxt
+  matchSpine defs !(nf defs Env.empty entry.type) args g1
+  where
+    unsolved : Either String UnivGraph
+    unsolved = Left ("Open hole in proof closure: " ++ show n)
+
 walkTermUniv g tm@(App _ _ _) = do
   let (hd, args) = getFnArgs tm
   Right g1 <- case hd of
@@ -183,13 +202,8 @@ walkTermUniv g tm@(App _ _ _) = do
                      Just fnDef <- lookupReached fn | Nothing => pure (Right g)
                      defs <- get Ctxt
                      matchSpine defs !(nf defs Env.empty fnDef.type) args g
-                   Meta _ _ i margs => do
-                     Right g0 <- case !(lookupReached (Resolved i)) of
-                                      Just mDef => do
-                                        defs <- get Ctxt
-                                        matchSpine defs !(nf defs Env.empty mDef.type) (margs ++ args) g
-                                      Nothing => pure (Right g)
-                       | Left err => pure (Left err)
+                   Meta _ n i margs => do
+                     Right g0 <- walkUnknown g n i (margs ++ args) | Left err => pure (Left err)
                      foldlEitherC walkTermUniv g0 margs
                    _ => walkTermUniv g hd
     | Left err => pure (Left err)
@@ -197,13 +211,8 @@ walkTermUniv g tm@(App _ _ _) = do
 walkTermUniv g (Bind _ _ b sc) = do
   Right g1 <- foldlEitherC walkTermUniv g b | Left err => pure (Left err)
   walkTermUniv g1 sc
-walkTermUniv g (Meta _ _ i args) = do
-  Right g1 <- case !(lookupReached (Resolved i)) of
-                   Just mDef => do
-                     defs <- get Ctxt
-                     matchSpine defs !(nf defs Env.empty mDef.type) args g
-                   Nothing => pure (Right g)
-    | Left err => pure (Left err)
+walkTermUniv g (Meta _ n i args) = do
+  Right g1 <- walkUnknown g n i args | Left err => pure (Left err)
   foldlEitherC walkTermUniv g1 args
 walkTermUniv g (As _ _ a p) = do
   Right g1 <- walkTermUniv g a | Left err => pure (Left err)
@@ -245,7 +254,7 @@ checkProofStratified : {auto c : Ref Ctxt Defs} ->
                        List Name -> Core UniverseStratification
 checkProofStratified roots = do
   atotal <- toResolvedNames (NS builtinNS (knownUN Kassert_total))
-  res <- walkDefs atotal (MkUnivGraph empty empty) roots
+  res <- walkDefs atotal (MkUnivGraph empty empty empty) roots
   pure $ case res of
               Left err => Unstratified err
               Right g => case hasUnivCycle g.edges of
@@ -264,13 +273,9 @@ checkProofStratified roots = do
                  else do
                    let g0 = { visited $= insert key () } g
                    Right g1 <- walkTermUniv g0 def.type | Left err => pure (Left err)
-                   let tyRefs = keys (getRefs atotal def.type)
+                   tyRefs <- keys <$> termRefs atotal def.type
+                   let rest = map fst (refersTo def) ++ tyRefs ++ ns
                    case definition def of
-                        None => pure (Left ("Open definition in proof closure: " ++ show key))
-                        Hole {} => pure (Left ("Open hole in proof closure: " ++ show key))
-                        Guess {} => pure (Left ("Open guess in proof closure: " ++ show key))
-                        BySearch {} => pure (Left ("Open search in proof closure: " ++ show key))
-                        Delayed => pure (Left ("Delayed elaboration in proof closure: " ++ show key))
                         TCon _ _ _ _ _ mcons _ => do
                           let cons = fromMaybe [] mcons
                           defs <- get Ctxt
@@ -284,9 +289,15 @@ checkProofStratified roots = do
                         PMDef _ _ body => do
                           tree <- treeOf body
                           Right g2 <- walkTreeUniv g1 tree | Left err => pure (Left err)
-                          let bodyRefs = maybe (keys (CaseTree.addRefs atotal NameMap.empty tree)) (map fst) (refersToM def)
-                          walkDefs atotal g2 (bodyRefs ++ tyRefs ++ ns)
-                        _ => walkDefs atotal g1 (map fst (refersTo def) ++ tyRefs ++ ns)
+                          bodyRefs <- keys <$> treeRefs atotal tree
+                          walkDefs atotal g2 (bodyRefs ++ rest)
+                        ExternDef {} => walkDefs atotal g1 rest
+                        ForeignDef {} => walkDefs atotal g1 rest
+                        Builtin {} => walkDefs atotal g1 rest
+                        DCon {} => walkDefs atotal g1 rest
+                        UniverseLevel {} => walkDefs atotal g1 rest
+                        -- Declared, and given no meaning here or not yet.
+                        _ => pure (Left ("Open definition in proof closure: " ++ show key))
       where
         checkCtor : Name -> UnivGraph -> Name -> Core (Either String UnivGraph)
         checkCtor tUniv acc cn = do
@@ -304,4 +315,5 @@ checkProofStratified roots = do
             walkAlt a (DelayCase _ _ sc) = walkTreeUniv a sc
             walkAlt a (ConstCase _ sc) = walkTreeUniv a sc
             walkAlt a (DefaultCase sc) = walkTreeUniv a sc
-        walkTreeUniv acc _ = pure (Right acc)
+        walkTreeUniv acc Unmatched = pure (Right acc)
+        walkTreeUniv acc Impossible = pure (Right acc)

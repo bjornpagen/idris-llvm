@@ -2,6 +2,7 @@
 -- Copyright (c) 2020 Edwin Brady
 module TTImp.Impossible
 
+import Core.Context
 import Core.Env
 import Core.Normalise
 import Core.Value
@@ -23,16 +24,12 @@ import Idris.Syntax
 
 match : {auto c : Ref Ctxt Defs} ->
         ClosedNF -> (Name, Int, GlobalDef) -> Core Bool
-match ntyRaw (_, _, gdef)
+match (NApp {}) _ = pure True
+match (NErased {}) _ = pure True
+match nty (_, _, gdef)
     = do defs <- get Ctxt
-         nty <- liftNbE (whnfView defs Env.empty ntyRaw)
-         case nty of
-           NApp {} => pure True
-           NErased {} => pure True
-           _ => do
-             (_, retRaw) <- signature defs Env.empty !(nf defs Env.empty gdef.type)
-             ret <- liftNbE (whnfView defs Env.empty retRaw)
-             pure (sameRet nty ret)
+         (_, ret) <- signature defs Env.empty !(nf defs Env.empty gdef.type)
+         pure (sameRet nty ret)
   where
     sameRet : ClosedNF -> ClosedNF -> Bool
     sameRet _ (NApp {}) = True
@@ -49,6 +46,9 @@ dropNoMatch Nothing ts = pure ts
 dropNoMatch (Just nty) ts
     = -- if the return type of a thing in ts doesn't match nty, drop it
       filterM (match nty) ts
+
+-- The number of the next variable that stands for any value.
+data QVar : Type where
 
 nextVar : {auto q : Ref QVar Int} ->
           FC -> Core ClosedTerm
@@ -85,8 +85,7 @@ constant : {auto c : Ref Ctxt Defs} ->
            Maybe ClosedClosure -> ClosedTerm -> Maybe PrimType -> Core ClosedTerm
 constant mty tm prim
     = do defs <- get Ctxt
-         mtyNF <- traverseOpt (\cl => evalClosure defs cl >>= liftNbE . whnfView defs Env.empty) mty
-         case (prim, mtyNF) of
+         case (prim, !(traverseOpt (evalClosure defs) mty)) of
               (Nothing, Just (NType {})) => pure tm
               (Just t1, Just (NPrimVal _ (PrT t2))) => if t1 == t2 then pure tm else mismatch
               _ => mismatch
@@ -105,47 +104,38 @@ mutual
                 (autoargs : List (WithFC RawImp)) ->
                 (namedargs : List (Name, WithFC RawImp)) ->
                 Core ClosedTerm
-  processArgs nest con fn tyRaw exps autos named = do
-    defs <- get Ctxt
-    ty <- liftNbE (whnfView defs Env.empty tyRaw)
-    processArgsForced nest con fn ty exps autos named
-
-  processArgsForced : {auto c : Ref Ctxt Defs} ->
-                      {auto s : Ref Syn SyntaxInfo} ->
-                      {auto q : Ref QVar Int} ->
-                      NestedNames vars ->
-                      Bool ->
-                      ClosedTerm -> ClosedNF ->
-                      (expargs : List (WithFC RawImp)) ->
-                      (autoargs : List (WithFC RawImp)) ->
-                      (namedargs : List (Name, WithFC RawImp)) ->
-                      Core ClosedTerm
-  processArgsForced nest con fn (NBind _ x (Pi _ _ Explicit ty) sc) (e :: exps) autos named
+  -- unnamed takes priority
+  processArgs nest con fn (NBind _ x (Pi _ _ Explicit ty) sc) (e :: exps) autos named
      = do e' <- mkTerm nest e.val (Just ty)
           defs <- get Ctxt
           processArgs nest con (App e.fc fn e')
                       !(applyScope defs sc (toClosure defaultOpts Env.empty e'))
                       exps autos named
-  processArgsForced nest con fn ty@(NBind _ x (Pi _ _ Explicit _) _) [] autos named
+  processArgs nest con fn ty@(NBind _ x (Pi _ _ Explicit _) _) [] autos named
      = case findNamed x named of
-          Just ((_, e), named') => processArgsForced nest con fn ty [e] autos named'
+          Just ((_, e), named') => processArgs nest con fn ty [e] autos named'
           Nothing =>
+            -- The bind-all pattern supplies a fresh variable at each remaining
+            -- explicit field. Keep it available for the next field as well.
             case (con, findBindAllExpPattern named) of
-              (_, Just e) => processArgsForced nest con fn ty [e] autos named
+              (_, Just e) => processArgs nest con fn ty [e] autos named
               (True, Nothing) => throw $ GenericMsg (getLoc fn) $
                                    "Cannot match on a partially applied constructor: "
                                    ++ show !(toFullNames fn)
               _ => if null autos && null named then pure fn else badClause fn [] autos named
-  processArgsForced nest con fn (NBind bfc x (Pi pfc r AutoImplicit ty) sc) exps (e :: autos) named
-     = processArgsForced nest con fn (NBind bfc x (Pi pfc r Explicit ty) sc) (e :: exps) autos named
-  processArgsForced nest con fn (NBind bfc x (Pi pfc r _ ty) sc) exps autos named
+  -- What stands at any other binder is given as an explicit argument is:
+  -- an unnamed auto first, then the one of its name, or else a variable.
+  processArgs nest con fn (NBind bfc x (Pi pfc r AutoImplicit ty) sc) exps (e :: autos) named
+     = processArgs nest con fn (NBind bfc x (Pi pfc r Explicit ty) sc) (e :: exps) autos named
+  processArgs nest con fn (NBind bfc x (Pi pfc r _ ty) sc) exps autos named
      = let ((_, e), named') = fromMaybe ((x, anything (getLoc fn)), named) (findNamed x named) in
-           processArgsForced nest con fn (NBind bfc x (Pi pfc r Explicit ty) sc) (e :: exps) autos named'
-  processArgsForced _ _ fn _ [] [] [] = pure fn
-  processArgsForced _ _ fn _ [] [] [(UN Underscore, MkFCVal _ (Implicit _ True))] = pure fn
-  processArgsForced _ _ fn _ (x :: _) _ _
+           processArgs nest con fn (NBind bfc x (Pi pfc r Explicit ty) sc) (e :: exps) autos named'
+  processArgs _ _ fn _ [] [] [] = pure fn
+  -- Only the bind-all marker may remain once every argument is given.
+  processArgs _ _ fn _ [] [] [(UN Underscore, MkFCVal _ (Implicit _ True))] = pure fn
+  processArgs _ _ fn _ (x :: _) autos named
      = throw $ GenericMsg x.fc "Too many arguments"
-  processArgsForced _ _ fn _ exps autos named
+  processArgs _ _ fn _ exps autos named
      = badClause fn exps autos named
 
   buildApp : {auto c : Ref Ctxt Defs} ->
@@ -170,7 +160,7 @@ mutual
                         then throw (UndefinedName fc n)
                         else throw $ GenericMsg fc "\{show n} does not match expected type"
               | ts => throw $ AmbiguousName fc (map fst ts)
-           -- #899 type & data constructors are marked as such, so that the
+           -- Type & data constructors are marked as such, so that the
            -- coverage checker splits on them. An argument with any other head
            -- says nothing of its value, so it stands for every value.
            let nameType = getDefNameType gdef

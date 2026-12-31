@@ -102,6 +102,10 @@ public export
 TraceDetails : Type
 TraceDetails = IORef (Integer, List (String, Nat, Integer))
 
+||| Which messages a run prints: errors always, notes and warnings at InfoLvl.
+public export
+data VerbosityLvl = ErrorLvl | InfoLvl
+
 public export
 record Session where
   constructor MkSessionOpts
@@ -116,6 +120,7 @@ record Session where
   -- Warnings
   warningsAsErrors : Bool
   showShadowingWarning : Bool
+  verbosity : VerbosityLvl
   -- Verified Rust package key for TTC invalidation
   nativeSourceKey : Maybe String
 
@@ -144,7 +149,7 @@ defaultPPrint : PPrinter
 defaultPPrint = MkPPOpts { fullNamespace = False }
 
 defaultSession : Session
-defaultSession = MkSessionOpts False CoveringOnly False Nothing Nothing False True Nothing
+defaultSession = MkSessionOpts False CoveringOnly False Nothing Nothing False True ErrorLvl Nothing
 
 defaultElab : ElabDirectives
 defaultElab = MkElabDirectives True True CoveringOnly True

@@ -10,6 +10,8 @@ import public Core.Binary.Prims
 import Core.BuildKey
 import Core.Case.CaseTree
 import Core.Context.Log
+import Core.Env
+import Core.Normalise
 import public Core.Identity
 import Core.Options
 import Core.TTC
@@ -26,7 +28,9 @@ import System.File.Buffer
 import System.File.Process
 
 import Libraries.Data.IntMap
+import Libraries.Data.List.SizeOf
 import Libraries.Data.NameMap
+import Libraries.Data.WithDefault
 
 import public Libraries.Utils.Binary
 
@@ -275,41 +279,124 @@ moduleFile files idents found
          update Files @{files} { images $= insert m.number file }
          pure body
 
--- Explicit save requests can themselves name imported metas. Close only
--- local bindings over their types and all case trees, including private
--- ones. Each file binding already belongs to the producer in its import
--- closure, even if elaboration resolved it to a slot in this context.
-getSaveDefs : {auto sp : Spelling} -> BinCursor -> Defs -> Name -> Core (List SavedDef)
-getSaveDefs scratch defs atotal = collect NameMap.empty (keys defs.toSave) []
-  where
-    save : List GlobalDef -> List SavedDef -> Core (List SavedDef)
-    save [] acc = pure acc
-    save (d :: ds) acc = do
-      range <- captureRange scratch (writeGlobal {b = scratch} defs.gamma d)
-      save ds (MkSavedDef d.fullname range :: acc)
+-- An unknown is this session's own, numbered by it, so a file holds none:
+-- its solution stands in its place, and an open one is a declaration of its
+-- name and type, with no definition (`None`), named where the unknown stood.
 
-    collect : NameMap () -> List Name -> List GlobalDef -> Core (List SavedDef)
-    collect _ [] ds = save (sortBy (\a, b => contentOrder a.fullname b.fullname) ds) []
-    collect seen (n :: ns) ds = do
-      let Nothing = NameMap.lookup n seen | Just _ => collect seen ns ds
-      let more = NameMap.insert n () seen
-      Just (Left d) <- lookupBinding n defs.gamma | _ => collect more ns ds
+||| What a save has made of an unknown it met.
+data Settled = BeingFilled | Filled ClosedTerm | LeftOpen MetaEntry
+
+data Unknowns : Type where
+
+||| A term with every solved unknown's solution in its place.
+withSolutions : IntMap Settled -> Term vs -> Term vs
+withSolutions known tm = fromMaybe tm (mapTermOpt solution tm)
+  where
+    solution : {0 outer : Scope} -> SizeOf outer -> Term (outer ++ vs) -> Maybe (Term (outer ++ vs))
+    solution _ (Meta fc _ i args) = case lookup i known of
+      Just (Filled soln) => Just (expandMeta fc soln (map (withSolutions known) args))
+      _ => Nothing
+    -- A name its clause has bound names nothing outside the clause.
+    solution _ (As _ _ (Meta _ (PV _ _) _ _) p) = Just (withSolutions known p)
+    solution _ _ = Nothing
+
+mutual
+  filled : {auto c : Ref Ctxt Defs} -> {auto k : Ref Unknowns (IntMap Settled)} -> Term vs -> Core (Term vs)
+  filled tm = case foldMetas (\_, i, is => i :: is) (the (List MetaId) []) tm of
+    [] => pure tm
+    is => do
+      traverse_ settle is
+      pure (withSolutions !(get Unknowns) tm)
+
+  settle : {auto c : Ref Ctxt Defs} -> {auto k : Ref Unknowns (IntMap Settled)} -> MetaId -> Core ()
+  settle i = do
+    Nothing <- lookup i <$> get Unknowns
+      | Just BeingFilled => throw (InternalError "an unknown's solution names the unknown")
+      | Just _ => pure ()
+    Just entry <- lookupMeta i
+      | Nothing => throw (InternalError "a saved term names an unknown never made")
+    case metaSolutionTerm entry of
+      Nothing => update Unknowns (insert i (LeftOpen entry))
+      Just soln => do
+        update Unknowns (insert i BeingFilled)
+        soln <- filled soln
+        update Unknowns (insert i (Filled soln))
+
+||| A definition as its file holds it. What it refers to is taken again from
+||| its filled tree, since an unknown may be solved after its tree is made; of
+||| the clauses, only a case block's are written (`frozenClauses`), and an
+||| unknown only another's hold is not the file's.
+filledDef : {auto c : Ref Ctxt Defs} -> {auto k : Ref Unknowns (IntMap Settled)} ->
+            (aTotal : Name) -> GlobalDef -> Core GlobalDef
+filledDef atotal d = do
+  type <- filled d.type
+  covers <- case d.totality.isCovering of
+    MissingCases ts => MissingCases <$> traverse filled ts
+    covers => pure covers
+  let d = { type := type, totality.isCovering := covers } d
+  let PMDef info args body = d.definition | _ => pure d
+  tree <- traverseTerms @{Applicative.CORE} pure filled !(treeOf body)
+  let refs = NameMap.toList (CaseTree.addRefs atotal empty tree)
+  body <- case body of
+    PendingCase _ cs => PendingCase tree <$> traverse filledClause cs
+    LiveBody _ cs => LiveBody tree <$> traverse filledClause (if caseFn d.fullname then cs else [])
+    stored => pure stored
+  pure ({ definition := PMDef info args body, refersToM $= map (const refs) } d)
+  where
+    filledEnv : {0 vs : Scope} -> Env Term vs -> Core (Env Term vs)
+    filledEnv [] = pure Env.empty
+    filledEnv (b :: env) = pure (!(Prelude.traverse @{%search} @{Applicative.CORE} filled b) :: !(filledEnv env))
+
+    filledClause : Clause -> Core Clause
+    filledClause (MkClause env lhs rhs unified)
+      = [| MkClause (filledEnv env) (filled lhs) (filled rhs) (pure unified) |]
+
+-- Only the module's own definitions are saved: a name an import made stays
+-- the import's, though a save asks for it.
+getSaveDefs : {auto c : Ref Ctxt Defs} -> {auto sp : Spelling} -> BinCursor -> Name -> Core (List SavedDef)
+getSaveDefs scratch atotal = do
+  defs <- get Ctxt
+  let gam = defs.gamma
+  k <- newRef Unknowns IntMap.empty
+  own <- catMaybes <$> traverse (ownDef gam) (keys defs.toSave)
+  -- A reader refuses the source's goals by these, so each is saved, whether
+  -- or not a saved term still names it.
+  written <- values <$> coreLift (readIORef defs.metas.goals)
+  traverse_ settle (filter (isLocalMeta defs.metas) written)
+  goals <- openGoals (foldl (\ns, d => insert d.fullname () ns) empty own)
+  save gam (sortBy (\a, b => contentOrder a.fullname b.fullname) (own ++ goals)) []
+  where
+    ownDef : {auto k : Ref Unknowns (IntMap Settled)} -> Context -> Name -> Core (Maybe GlobalDef)
+    ownDef gam n = do
+      Just (Left d) <- lookupBinding n gam | _ => pure Nothing
       case d.definition of
-        Builtin _ => collect more ns ds
-        def => do
-          (saved, inTree) <- case def of
-            PMDef info _ body => do
-              tree <- treeOf body
-              -- A hole reached only through a constructor telescope has no
-              -- enclosing function to record its calls and assertions.
-              let entry = case (isSolution info.holeInfo, d.refersToM) of
-                    (True, Nothing) =>
-                      { refersToM := Just (NameMap.toList (CaseTree.addRefs atotal NameMap.empty tree)) } d
-                    _ => d
-              pure (entry, keys (CaseTree.getMetas tree))
-            _ => pure (d, [])
-          ms <- traverse (full defs.gamma) (keys (getMetas d.type) ++ inTree)
-          collect more (ms ++ ns) (saved :: ds)
+        Builtin _ => pure Nothing
+        _ => Just <$> filledDef atotal d
+
+    goalDef : {auto k : Ref Unknowns (IntMap Settled)} -> MetaEntry -> Core GlobalDef
+    goalDef e = case e.kind of
+      MetaGuess {} => throw (InternalError ("Cannot serialize unresolved Guess for " ++ show e.name))
+      _ => pure (newDef e.loc e.name e.rig Scope.empty !(filled e.type) (specified Public) None)
+
+    -- The type of an open unknown can name another.
+    openGoals : {auto k : Ref Unknowns (IntMap Settled)} -> NameMap () -> Core (List GlobalDef)
+    openGoals declared = do
+      known <- get Unknowns
+      case mapMaybe undeclared (values known) of
+        [] => pure []
+        new => do
+          goals <- traverse goalDef new
+          (goals ++) <$> openGoals (foldl (\ns, d => insert d.fullname () ns) declared goals)
+      where
+        undeclared : Settled -> Maybe MetaEntry
+        undeclared (LeftOpen e) = if isJust (lookup e.name declared) then Nothing else Just e
+        undeclared _ = Nothing
+
+    save : Context -> List GlobalDef -> List SavedDef -> Core (List SavedDef)
+    save _ [] acc = pure acc
+    save gam (d :: ds) acc = do
+      range <- captureRange scratch (writeGlobal {b = scratch} gam d)
+      save gam ds (MkSavedDef d.fullname range :: acc)
 
 -- Stream finalized binary segments to a private sibling temp file and publish
 -- atomically via POSIX rename so aborted writes never leave a partial TTC on disk.
@@ -355,7 +442,7 @@ encodeTTCWithKey extradata bkey depDigs hadWarnings
          sp <- initSpelling
          scratch <- initBinaryS 65536
          atotal <- resolved defs.gamma (NS builtinNS (knownUN Kassert_total))
-         gdefs <- traceCore "checker.ttc.definitions" "checker" [] (getSaveDefs scratch defs atotal)
+         gdefs <- traceCore "checker.ttc.definitions" "checker" [] (getSaveDefs scratch atotal)
          let totalReq = defs.options.session.totalReq
          let scratchExtent = case gdefs of
                                []     => 0
@@ -442,8 +529,7 @@ unionMap base add = foldl (\acc, (k, _) => insert k () acc) base (SortedMap.toLi
 
 -- Adds the names a module's file holds to the session's `holders`, once a
 -- session and after those of the modules it imports. Another module that
--- holds one is read by this one, which defines what that one declares; or
--- both hold a copy of one hole of a module both read; or the
+-- holds one is read by this one, which defines what that one declares; or the
 -- name has two definitions.
 holdNames : {auto c : Ref Ctxt Defs} -> ModuleIdent -> Core ()
 holdNames m
@@ -458,10 +544,10 @@ holdNames m
          after <- get Files @{defs.files}
          let reach = foldl (\acc, imp => insert imp () (unionMap acc (reachOf after imp))) empty imports
          update Files @{defs.files} { reachable $= insert (checkedNumber checked).number reach }
-         traverse_ (\(n, _) => when (isJust (userNameRoot n)) (hold n)) file.definitions
+         traverse_ (\(n, _) => when (isJust (userNameRoot n)) (hold defs n)) file.definitions
   where
-    hold : Name -> Core ()
-    hold n
+    hold : Defs -> Name -> Core ()
+    hold defs n
         = do files <- get Files @{defs.files}
              let others = fromMaybe [] (lookup n files.holders)
                  mReach = reachOf files m

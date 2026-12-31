@@ -10,8 +10,6 @@ import Core.Normalise
 import Core.Value
 
 import Data.DPair
-import Data.String
-import Data.Vect
 import Libraries.Data.IMaybe
 import Libraries.Data.List.SizeOf
 import Libraries.Data.SnocList.SizeOf
@@ -167,16 +165,15 @@ updateColumns : {vars, todo : _} ->
                 {auto c : Ref Ctxt Defs} ->
                 Env Term vars ->
                 NF vars -> ColumnTypes todo vars -> Core (ColumnTypes todo vars)
-updateColumns _ _ [] = pure []
-updateColumns {todo = pvar :: _} env nfRaw (Unknown :: ts)
+updateColumns env nf [] = pure []
+updateColumns {todo = pvar :: ns} env (NBind fc _ (Pi _ c _ farg) fsc) (Unknown :: ts)
     = do defs <- get Ctxt
-         nf <- liftNbE (whnfView defs env nfRaw)
-         case nf of
-           NBind fc _ (Pi _ c _ farg) fsc =>
-             pure (Known c !(quoteType defs env farg)
-                     :: !(updateColumns env !(applyScope defs fsc (toClosure defaultOpts env (Ref fc Bound pvar))) ts))
-           _ => pure (Stuck !(quoteType defs env nf) :: ts)
-updateColumns _ _ ts = pure ts
+         pure (Known c !(quoteType defs env farg)
+                 :: !(updateColumns env !(applyScope defs fsc (toClosure defaultOpts env (Ref fc Bound pvar))) ts))
+updateColumns env nf (Unknown :: ts)
+    = do defs <- get Ctxt
+         pure (Stuck !(quoteType defs env nf) :: ts)
+updateColumns env nf ts = pure ts
 
 -- The columns' types once the tree knows the values of these columns: each
 -- names them no more, and one stuck on a function type that they make a
@@ -196,7 +193,7 @@ refineColumns fc repls ts = if null repls then pure ts else go ts
         = do defs <- get Ctxt
              let env = mkEnv fc vars
              let fty' = substNames repls fty
-             case !(liftNbE (whnfView defs env !(nf defs env fty'))) of
+             case !(nf defs env fty') of
                   NBind pfc _ (Pi _ r _ farg) fsc =>
                      do rest' <- updateColumns env !(applyScope defs fsc (toClosure defaultOpts env (Ref pfc Bound pvar))) rest
                         ty <- quoteType defs env farg
@@ -470,22 +467,18 @@ mutual
   fixedBy : {vars : _} -> {auto c : Ref Ctxt Defs} ->
             Defs -> Env Term vars -> (parts : List Name) ->
             (ret : NF vars) -> (ty : NF vars) -> Core (Fixes vars)
-  fixedBy defs env parts retRaw tyRaw = do
-    ret <- liftNbE (whnfView defs env retRaw)
-    ty <- liftNbE (whnfView defs env tyRaw)
-    case (ret, ty) of
-      (NApp _ (NRef BoundName n) [], _) =>
-        if n `elem` parts
+  fixedBy defs env parts (NApp _ (NRef BoundName n) []) ty
+      = if n `elem` parts
            then pure (MkFixes (insert n !(quoteCleared defs env ty) NameMap.empty) [])
            else pure noFixes
-      (_, NApp _ (NRef BoundName n) []) =>
-        pure (MkFixes NameMap.empty [(n, !(quoteCleared defs env ret))])
-      (NTCon _ n _ rs, NTCon _ n' _ ts) =>
-        if n == n' then fixedByArgs defs env parts rs ts else pure noFixes
-      (NDCon _ n _ _ rs, NDCon _ n' _ _ ts) =>
-        if n == n' then fixedByArgs defs env parts rs ts else pure noFixes
-      (NDelayed _ _ r, NDelayed _ _ t) => fixedBy defs env parts r t
-      _ => pure noFixes
+  fixedBy defs env parts ret (NApp _ (NRef BoundName n) [])
+      = pure (MkFixes NameMap.empty [(n, !(quoteCleared defs env ret))])
+  fixedBy defs env parts (NTCon _ n _ rs) (NTCon _ n' _ ts)
+      = if n == n' then fixedByArgs defs env parts rs ts else pure noFixes
+  fixedBy defs env parts (NDCon _ n _ _ rs) (NDCon _ n' _ _ ts)
+      = if n == n' then fixedByArgs defs env parts rs ts else pure noFixes
+  fixedBy defs env parts (NDelayed _ _ r) (NDelayed _ _ t) = fixedBy defs env parts r t
+  fixedBy defs env parts _ _ = pure noFixes
 
   fixedByArgs : {vars : _} -> {auto c : Ref Ctxt Defs} ->
                 Defs -> Env Term vars -> (parts : List Name) ->
@@ -572,12 +565,11 @@ nextNames fc root un k (p :: pats) fty
      = do defs <- get Ctxt
           n <- nextName root
           let env = mkEnv fc vars
-          ftyForced <- traverseOpt (liftNbE . whnfView defs env) fty
           fa_tys <- the (Core (Maybe (NF vars), ArgType vars)) $
-              case ftyForced of
+              case fty of
                    Nothing => pure (Nothing, Unknown)
                    Just (NBind pfc _ (Pi _ c _ fargc) fsc) =>
-                      do farg <- liftNbE (whnfView defs env !(evalClosure defs fargc))
+                      do farg <- evalClosure defs fargc
                          case farg of
                               NErased {} =>
                                 pure (Just !(applyScope defs fsc (toClosure defaultOpts env (Ref pfc Bound n))),
@@ -699,8 +691,8 @@ groupCons fc pvars scrut (x :: xs) {isCons = p :: ps}
                Core (List01 True (Group todo vars))
     -- In 'As' replace the name on the RHS with a reference to the
     -- variable we're doing the case split on
-    addGroup {idx} sty un (PAs fc n p) pprf pats pid rhs acc
-         = addGroup sty un p pprf pats pid (substName n (Local fc (Just True) (MkIx (cast idx))) rhs) acc
+    addGroup sty un (PAs fc n p) pprf pats pid rhs acc
+         = addGroup sty un p pprf pats pid (substName n (localAt fc (Just True) (MkNVar pprf)) rhs) acc
     addGroup sty un (PCon _ n t a pargs) pprf pats pid rhs acc
          = addConG sty un pargs (ByData n t a) pats pid rhs acc
     addGroup sty un (PTyCon _ n a pargs) pprf pats pid rhs acc
@@ -738,11 +730,7 @@ sameType : {ns : _} ->
            FC -> List01 True (NamedPats (p :: ps) ns) -> Core Bool
 sameType fc (pi :: xs)
     = case argType (colAt First pi) of
-           Known _ t => do
-             let env = mkEnv fc ns
-             defs <- get Ctxt
-             ty0 <- liftNbE (whnfView defs env !(nf defs env t))
-             not <$> anyM (differs env ty0) (forget xs)
+           Known _ t => not <$> anyM (differs !(nf !(get Ctxt) (mkEnv fc ns) t)) (forget xs)
            _ => pure False
   where
     headEq : NF ns -> NF ns -> Bool
@@ -754,12 +742,10 @@ sameType fc (pi :: xs)
     headEq x (NErased _ (Dotted y)) = headEq x y
     headEq _ _ = False
 
-    differs : Env Term ns -> NF ns -> NamedPats (p :: ps) ns -> Core Bool
-    differs env ty pi
+    differs : NF ns -> NamedPats (p :: ps) ns -> Core Bool
+    differs ty pi
         = case argType (colAt First pi) of
-               Known _ t => do
-                 defs <- get Ctxt
-                 not . headEq ty <$> (nf defs env t >>= liftNbE . whnfView defs env)
+               Known _ t => not . headEq ty <$> nf !(get Ctxt) (mkEnv fc ns) t
                _ => pure True
 
 -- Check whether all the initial patterns are the same, or are all a variable.
@@ -814,8 +800,7 @@ waits fc (CompileTime _ CheckingCoverage) ty npss
     = if any (tests . getFirstPat) (forget npss)
          then case ty of
                    Known _ t => do defs <- get Ctxt
-                                   let env = mkEnv fc ns
-                                   pure (not (computed !(liftNbE (whnfView defs env !(nf defs env t)))))
+                                   pure (not (computed !(nf defs (mkEnv fc ns) t)))
                    _ => pure True
          else pure False
   where
@@ -1041,21 +1026,21 @@ agreeing m alts
 -- the same alternative of the tree as of the tree it prunes: a default is
 -- taken only for a constructor none of the others is.
 mutual
-  pruneCase : Var vars -> Matched -> CaseTree vars -> CaseTree vars
+  pruneCase : NVar n vars -> Matched -> CaseTree vars -> CaseTree vars
   pruneCase v m (Case idx el ty alts)
       = let alts' = pruneAlts v m alts in
-            Case idx el ty (if MkVar (MkIx (cast idx)) == v then agreeing m alts' else alts')
+            Case idx el ty (if idx == v.nvarIdx then agreeing m alts' else alts')
   pruneCase v m t = t
 
-  pruneAlts : Var vars -> Matched -> List (CaseAlt vars) -> List (CaseAlt vars)
+  pruneAlts : NVar n vars -> Matched -> List (CaseAlt vars) -> List (CaseAlt vars)
   pruneAlts v m [] = []
   pruneAlts v m (alt :: alts) = pruneAlt v m alt :: pruneAlts v m alts
 
-  pruneAlt : Var vars -> Matched -> CaseAlt vars -> CaseAlt vars
-  pruneAlt v m (ConCase n t args sc)
-      = ConCase n t args (pruneCase (weakenNs (mkSizeOf args) v) m sc)
+  pruneAlt : NVar n vars -> Matched -> CaseAlt vars -> CaseAlt vars
+  pruneAlt v m (ConCase c t args sc)
+      = ConCase c t args (pruneCase (genWeakenNs zero (mkSizeOf args) v) m sc)
   pruneAlt v m (DelayCase t a sc)
-      = DelayCase t a (pruneCase (weakenNs (mkSizeOf [t, a]) v) m sc)
+      = DelayCase t a (pruneCase (genWeakenNs zero (mkSizeOf [t, a]) v) m sc)
   pruneAlt v m (ConstCase c sc) = ConstCase c (pruneCase v m sc)
   pruneAlt v m (DefaultCase sc) = DefaultCase (pruneCase v m sc)
 
@@ -1115,33 +1100,38 @@ mutual
                ColumnTypes todo vars ->
                List01 True (Group todo vars) -> IMaybe ne (CaseTree vars) ->
                Core (CaseTree vars)
-  caseGroups {idx} fc fn phase el ty ts gs errorCase
-      = do let vEl : Var vars = MkVar (MkIx (cast idx))
-           alts <- altGroups vEl gs
-           let other = DefaultCase . pruneCase vEl (NoneOf (mapMaybe keyOf alts)) <$> errorCase
+  caseGroups fc fn phase el ty ts gs errorCase
+      = do alts <- altGroups gs
+           let other = DefaultCase . pruneCase (MkNVar el) (NoneOf (mapMaybe keyOf alts)) <$> errorCase
            pure (Case idx el (resolveNames vars ty) (alts ++ toList other))
     where
-      fallthrough : Var vars -> SizeOf parts -> Either Constant Name -> IMaybe ne (CaseTree (parts ++ vars))
-      fallthrough vEl l key = pruneCase (weakenNs l vEl) (Is key) . weakenNs l <$> errorCase
+      -- The fallthrough tree is copied into every alternative. Each copy is
+      -- reached only with 'el' known to match that alternative (or, for the
+      -- default, none of the others), so its own cases on 'el' keep only the
+      -- alternatives that can still be taken. Without this a function whose
+      -- clauses alternate between a pattern and a wildcard in one argument
+      -- gets a tree exponential in the number of clauses.
+      fallthrough : SizeOf parts -> Either Constant Name -> IMaybe ne (CaseTree (parts ++ vars))
+      fallthrough l key = pruneCase (genWeakenNs zero l (MkNVar el)) (Is key) . weakenNs l <$> errorCase
 
-      altGroups : forall ne. Var vars -> List01 ne (Group todo vars) -> Core (List (CaseAlt vars))
-      altGroups _ [] = pure []
-      altGroups vEl (ConGroup {newargs} kind sp rest :: cs)
+      altGroups : forall ne. List01 ne (Group todo vars) -> Core (List (CaseAlt vars))
+      altGroups [] = pure []
+      altGroups (ConGroup {newargs} kind sp rest :: cs)
           = do let l = mkSizeOf newargs
                let key = case kind of
                               KCon cn _ => cn
                               KDelay => knownUN KDelay
                ts' <- refineAll fc ((pvar, sp.given) :: sp.fixed) (mapCols (weakenNs l) ts)
-               crest <- match fc fn phase (sp.partTypes ++ ts') rest (fallthrough vEl l (Right key))
-               cs' <- altGroups vEl cs
+               crest <- match fc fn phase (sp.partTypes ++ ts') rest (fallthrough l (Right key))
+               cs' <- altGroups cs
                let alt = case kind of
                               KCon cn tag => ConCase cn tag newargs crest
                               KDelay {tyarg} {valarg} => DelayCase tyarg valarg crest
                pure (alt :: cs')
-      altGroups vEl (ConstGroup c rest :: cs)
+      altGroups (ConstGroup c rest :: cs)
           = do ts' <- refineColumns fc (NameMap.singleton pvar (PrimVal fc c)) ts
-               crest <- match fc fn phase ts' rest (pruneCase vEl (Is (Left c)) <$> errorCase)
-               cs' <- altGroups vEl cs
+               crest <- match fc fn phase ts' rest (pruneCase (MkNVar el) (Is (Left c)) <$> errorCase)
+               cs' <- altGroups cs
                pure (ConstCase c crest :: cs')
 
   conRule : {a, vars, todo : _} ->
@@ -1164,14 +1154,13 @@ mutual
            -- clause's pattern variables. The tree is lowered, so its `let`s
            -- are put in.
            defs <- get Ctxt
-           let env = mkEnv fc vars
            tynf <- the (Core (NF vars)) $ case aty of
-                        Known _ t => nfCleared defs env t >>= liftNbE . whnfView defs env
+                        Known _ t => nfCleared defs (mkEnv fc vars) t
                         _ => throw (CaseCompile fc fn UnknownType)
-           ty <- quoteCleared defs env tynf
+           ty <- quoteCleared defs (mkEnv fc vars) tynf
            -- Coverage's own tree would split another column first (`waits`).
            unless (computed tynf) $ update PName { covers := False }
-           groups <- groupCons fc pvars !(continueNF defs env tynf) refinedcs
+           groups <- groupCons fc pvars !(continueNF defs (mkEnv fc vars) tynf) refinedcs
            caseGroups fc fn phase pprf ty ts groups err
 
   varRule : {a, vars, todo : _} ->
@@ -1203,8 +1192,8 @@ mutual
       updateVar : PatClause (a :: todo) vars -> Core (PatClause todo vars)
       -- replace the name with the relevant variable on the rhs, deferring
       -- erased columns when a later runtime column binds the same pattern name
-      updateVar (MkPatClause pvars (MkInfo {idx} (PLoc pfc n) _ fty _ :: pats) pid rhs)
-          = do let val = Local pfc (Just False) (MkIx (cast idx))
+      updateVar (MkPatClause pvars (MkInfo (PLoc pfc n) prf fty _ :: pats) pid rhs)
+          = do let val = localAt pfc (Just False) (MkNVar prf)
                pats' <- substInPats fc a val pats
                if deferErasedBind fty n pats
                   then do update PName { covers := False }
@@ -1212,9 +1201,9 @@ mutual
                   else pure $ MkPatClause (n :: pvars) pats' pid (substName n val rhs)
       -- If it's an as pattern, replace the name with the relevant variable on
       -- the rhs then continue with the inner pattern
-      updateVar (MkPatClause pvars (MkInfo {idx} (PAs pfc n pat) prf fty un :: pats) pid rhs)
+      updateVar (MkPatClause pvars (MkInfo (PAs pfc n pat) prf fty un :: pats) pid rhs)
           = updateVar (MkPatClause pvars (MkInfo pat prf fty un :: pats) pid
-                         (substName n (Local pfc (Just True) (MkIx (cast idx))) rhs))
+                         (substName n (localAt pfc (Just True) (MkNVar prf)) rhs))
       -- match anything, name won't appear in rhs but need to update
       -- LHS pattern types based on what we've learned
       updateVar (MkPatClause pvars (MkInfo pat prf fty _ :: pats) pid rhs)
@@ -1310,6 +1299,11 @@ mkColTypes defs fc args ty
     unknowns [] = []
     unknowns (_ :: todo) = CaseBuilder.Unknown :: unknowns todo
 
+-- The variable past the names `done` puts before a scope.
+0 past : HasLength k done -> IsVar nm i vars -> IsVar nm (k + i) (done <>> vars)
+past Z v = v
+past {k = S k} {i} (S l) v = rewrite plusSuccRightSucc k i in past l (Later v)
+
 mkPatClause : {auto c : Ref Ctxt Defs} ->
               FC -> Name ->
               (args : Scope) -> ColumnTypes args args ->
@@ -1332,7 +1326,7 @@ mkPatClause fc fn args colTys pid un (ps, rhs)
               NamedPats todo (done <>> todo)
     mkNames s [] [] [] NilMatch = []
     mkNames s (arg :: rest) (ty :: tys) (p :: ps) (ConsMatch eq)
-        = MkInfo p (mkIsVarChiply {nm = arg} {outer = rest} (hasLength s))
+        = MkInfo p (past (hasLength s) First)
                  ty (unifiedPart (size s) un)
             :: mkNames (s :< arg) rest tys ps eq
 
@@ -1425,14 +1419,11 @@ getPMDef fc phase fn ty []
          pure (!(getArgs 0 !(nf defs Env.empty ty)) ** (Unmatched, True, []))
   where
     getArgs : Int -> ClosedNF -> Core (List Name)
-    getArgs i nfRaw = do
-      defs <- get Ctxt
-      nfForced <- liftNbE (whnfView defs Env.empty nfRaw)
-      case nfForced of
-        NBind bfc _ (Pi {}) sc => do
-          sc' <- applyScope defs sc (toClosure defaultOpts Env.empty (Erased bfc Placeholder))
-          pure (MN (known Karg) i :: !(getArgs i sc'))
-        _ => pure []
+    getArgs i (NBind fc x (Pi {}) sc)
+        = do defs <- get Ctxt
+             sc' <- applyScope defs sc (toClosure defaultOpts Env.empty (Erased fc Placeholder))
+             pure (MN (known Karg) i :: !(getArgs i sc'))
+    getArgs i _ = pure []
 getPMDef fc phase fn ty clauses@(_ :: _)
     = do defs <- get Ctxt
          labelled <- labelPat 0 (fromList clauses)
@@ -1559,12 +1550,9 @@ forms (PCon fc n t a ps)
     con d = PCon fc d.name d.tag d.arity (replicate d.arity (anyAt fc))
 
     returned : Defs -> ClosedNF -> Core ClosedNF
-    returned defs tyRaw = do
-      tyForced <- liftNbE (whnfView defs Env.empty tyRaw)
-      case tyForced of
-        NBind bfc _ (Pi {}) sc =>
-          returned defs !(applyScope defs sc (toClosure defaultOpts Env.empty (Erased bfc Placeholder)))
-        _ => pure tyForced
+    returned defs (NBind bfc _ (Pi {}) sc)
+        = returned defs !(applyScope defs sc (toClosure defaultOpts Env.empty (Erased bfc Placeholder)))
+    returned _ ty = pure ty
 forms _ = pure Nothing
 
 ||| A clause's patterns that say more than `found`, the pattern its tested
