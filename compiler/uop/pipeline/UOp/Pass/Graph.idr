@@ -163,9 +163,12 @@ public export isNoClauseCrash : UOpNode -> Bool
 isNoClauseCrash nd = case nd.instr of InstCrash CrashNoClauseMatched _ => True; _ => False
 
 public export isBlockOp : Op -> Bool
-isBlockOp op = elem op
-  [ OpRange, OpReduce, OpAlloc, OpArrayBuild, OpArrayUpdate, OpLambda, OpApply
-  , OpMemoDelay, OpHole, OpFrameOp, OpDup, OpDrop, OpReset, OpReuse, OpIsUnique, OpSync ]
+isBlockOp op = case op of
+  OpRange => True; OpReduce => True; OpAlloc => True; OpArrayBuild => True
+  OpArrayUpdate => True; OpLambda => True; OpApply => True; OpMemoDelay => True
+  OpHole => True; OpFrameOp => True; OpDup => True; OpDrop => True
+  OpReset => True; OpReuse => True; OpIsUnique => True; OpSync => True
+  _ => False
 
 public export isCallNode : UOpNode -> Bool
 isCallNode = isJust . directCall

@@ -9,9 +9,9 @@ use core::{mem::size_of, ptr::null_mut};
 struct Chunk { older: *mut Chunk, older_top: *mut u8, end: *mut u8 }
 
 #[repr(C)]
-pub(crate) struct Stack { top: *mut u8, limit: *mut u8, newest: *mut Chunk, spare: *mut Chunk }
+pub(crate) struct Stack { top: *mut u8, limit: *mut u8, first: *mut u8, spare: *mut Chunk }
 
-pub(crate) const EMPTY: Stack = Stack { top: null_mut(), limit: null_mut(), newest: null_mut(), spare: null_mut() };
+pub(crate) const EMPTY: Stack = Stack { top: null_mut(), limit: null_mut(), first: null_mut(), spare: null_mut() };
 
 #[inline(always)]
 unsafe fn active() -> *mut Stack {
@@ -21,7 +21,8 @@ unsafe fn active() -> *mut Stack {
     unsafe { &raw mut (*memory::current()).frames }
 }
 
-unsafe fn capacity(chunk: *mut Chunk) -> usize { unsafe { (*chunk).end.addr() - chunk.addr() } }
+fn newest(s: &Stack) -> *mut Chunk { if s.first.is_null() { null_mut() } else { s.first.cast::<Chunk>().wrapping_sub(1) } }
+unsafe fn capacity(chunk: *mut Chunk) -> usize { unsafe { chunk.as_ref().map_or(0, |c| c.end.addr() - chunk.addr()) } }
 
 #[inline(always)]
 unsafe fn try_push(s: *mut Stack, frame: usize) -> Option<*mut u8> {
@@ -43,15 +44,12 @@ unsafe fn push_slow(frame: usize) -> *mut u8 {
             s.spare = (*spare).older;
             (spare, (*spare).end)
         } else {
-            let older = if s.newest.is_null() { 0 } else { capacity(s.newest) };
-            let (base, bytes) = memory::chunk(older, frame, header);
+            let (base, bytes) = memory::chunk(capacity(newest(s)), frame, header);
             (base.cast(), base.add(bytes))
         };
-        chunk.write(Chunk { older: s.newest, older_top: s.top, end });
-        s.newest = chunk;
-        s.limit = end;
+        chunk.write(Chunk { older: newest(s), older_top: s.top, end });
         let first = chunk.add(1).cast::<u8>();
-        s.top = first.add(frame);
+        *s = Stack { top: first.add(frame), limit: end, first, spare: s.spare };
         first
     }
 }
@@ -60,12 +58,12 @@ unsafe fn push_slow(frame: usize) -> *mut u8 {
 #[inline(never)]
 unsafe fn retire(s: &mut Stack) {
     unsafe {
-        let chunk = s.newest;
-        let older = (*chunk).older;
+        let chunk = newest(s);
+        let Some(&Chunk { older, older_top, .. }) = chunk.as_ref() else { return; };
         if older.is_null() { return; }
-        s.newest = older;
+        s.first = older.add(1).cast();
         s.limit = (*older).end;
-        s.top = (*chunk).older_top;
+        s.top = older_top;
         if cfg!(not(target_arch = "wasm64")) && !s.spare.is_null() {
             memory::release(s.spare.cast());
             s.spare = null_mut();
@@ -103,14 +101,14 @@ pub unsafe extern "C" fn idris_rt_frame_pop(bytes: i64) {
     unsafe {
         let s = &mut *active();
         s.top = s.top.wrapping_sub(bytes as usize);
-        if s.top == s.newest.wrapping_add(1).cast() { retire(s); }
+        if s.top == s.first { retire(s); }
     }
 }
 
 pub(crate) unsafe fn release() {
     unsafe {
         let s = &mut *active();
-        for mut chunk in [s.spare, s.newest] {
+        for mut chunk in [s.spare, newest(s)] {
             while !chunk.is_null() {
                 let older = (*chunk).older;
                 memory::release(chunk.cast());

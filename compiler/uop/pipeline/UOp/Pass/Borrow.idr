@@ -126,8 +126,8 @@ usesOf formals uses callers f = do
         ct <- directCall n
         target <- factAt formals ct.callee
         if length n.src == target.arity then Just target.first else Nothing
-      hasTargetCall = anyList (isJust . dstOf) f.nodes
-  whenST (isJust mRoot || hasTargetCall) $ do
+  mRequired <- ifST (anyList (isJust . dstOf) f.nodes) (map Just (requiredActuals f)) (pure Nothing)
+  whenST (isJust mRoot || isJust mRequired) $ do
     mIds <- case mRoot of
       Nothing => pure Nothing
       Just root => do
@@ -137,9 +137,8 @@ usesOf formals uses callers f = do
           unlessST (omissible a) (setBitST uses k)
           pure (S k)) root.first root.args
         pure (Just ids)
-    mRequired <- ifST hasTargetCall (map Just (requiredActuals f)) (pure Nothing)
     forEachST f.nodes $ \n => do
-      let dst = if hasTargetCall then dstOf n else Nothing
+      let dst = dstOf n
       whenST (isJust mIds || isJust dst) $ do
         _ <- foldListST (\pos, u => do
           whenJustST pos (\j => whenJustST mRequired (\req => whenST !(req u) (setBitST uses j)))

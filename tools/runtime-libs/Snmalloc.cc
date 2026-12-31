@@ -14,7 +14,7 @@ extern "C" size_t idris_rt_thread_identity();
 extern "C" void *idris_rt_heap_take(size_t size);
 extern "C" [[noreturn]] void idris_rt_heap_error(const char *message);
 
-namespace rt::alloc {
+namespace {
 
 struct Pal : snmalloc::DefaultPal {
   static constexpr uint64_t pal_features =
@@ -24,8 +24,7 @@ struct Pal : snmalloc::DefaultPal {
 };
 
 struct SpanRange {
-  static constexpr bool Aligned = true;
-  static constexpr bool ConcurrencySafe = false;
+  enum : bool { Aligned = true, ConcurrencySafe = false };
   using ChunkBounds = snmalloc::capptr::bounds::Arena;
 
   snmalloc::capptr::Arena<void> alloc_range(size_t size) {
@@ -81,7 +80,7 @@ public:
   using GlobalPoolState = snmalloc::PoolState<snmalloc::Allocator<HeapConfig>>;
   SNMALLOC_REQUIRE_CONSTINIT inline static GlobalPoolState allocators;
   static GlobalPoolState &pool() { return allocators; }
-  using Pal = rt::alloc::Pal;
+  using Pal = ::Pal;
   using ClientMeta = snmalloc::NoClientMetaDataProvider;
   using PagemapEntry = snmalloc::DefaultPagemapEntry<ClientMeta>;
   using SecondaryAllocator = snmalloc::DefaultSecondaryAllocator;
@@ -134,7 +133,7 @@ struct TryAlloc {
   static void *failure(size_t) noexcept { return nullptr; }
 };
 
-} // namespace rt::alloc
+} // namespace
 
 static_assert(snmalloc::OS_PAGE_SIZE == IDRIS_RT_PAGE_SIZE);
 static_assert(snmalloc::MIN_CHUNK_SIZE % IDRIS_RT_PAGE_SIZE == 0);
@@ -149,10 +148,10 @@ static_assert([] {
 }(), "each cell cache bin must fit a single physical size class");
 
 extern "C" size_t idris_sn_granule() { return snmalloc::MIN_CHUNK_SIZE; }
-extern "C" size_t idris_sn_entry_size() { return sizeof(rt::alloc::HeapConfig::PagemapEntry); }
+extern "C" size_t idris_sn_entry_size() { return sizeof(HeapConfig::PagemapEntry); }
 
 extern "C" void idris_sn_init(char *base, size_t bytes, size_t limit) {
-  using Config = rt::alloc::HeapConfig;
+  using Config = HeapConfig;
   auto [heap, length] = Config::Pagemap::concretePagemap.init(base, bytes);
   Config::Authmap::arena = snmalloc::capptr::Arena<void>::unsafe_from(heap);
   Config::LocalState::Stats::initial_limit.store(limit);
@@ -162,7 +161,7 @@ extern "C" void idris_sn_init(char *base, size_t bytes, size_t limit) {
 
 // Cold-side chunk commit telemetry (below Local.bins, never mutates fast path).
 extern "C" void idris_sn_commit_stats(size_t *committed, size_t *peak) {
-  using S = rt::alloc::HeapConfig::LocalState::Stats;
+  using S = HeapConfig::LocalState::Stats;
   size_t init = S::initial_limit.load(snmalloc::stl::memory_order_relaxed);
   size_t left = S::available.load(snmalloc::stl::memory_order_relaxed);
   if (committed != nullptr)
@@ -171,16 +170,15 @@ extern "C" void idris_sn_commit_stats(size_t *committed, size_t *peak) {
     *peak = S::peak_committed.load(snmalloc::stl::memory_order_relaxed);
 }
 
-extern "C" rt::alloc::Allocator *idris_sn_acquire() { return rt::alloc::Pool::acquire(); }
-extern "C" void idris_sn_return(rt::alloc::Allocator *local) {
+extern "C" Allocator *idris_sn_acquire() { return Pool::acquire(); }
+extern "C" void idris_sn_return(Allocator *local) {
   local->flush();
-  rt::alloc::Pool::release(local);
+  Pool::release(local);
 }
 
 // Only detached allocators can be extracted. Forwarding may enqueue work
 // on an earlier receiver, so finish the last round before restoring them.
 extern "C" void idris_sn_drain() {
-  using Pool = rt::alloc::Pool;
   auto *first = Pool::extract();
   if (first == nullptr)
     return;
@@ -196,14 +194,15 @@ extern "C" void idris_sn_drain() {
   Pool::restore(first, last);
 }
 
-extern "C" void *idris_sn_try_alloc(rt::alloc::Allocator *local, size_t size) {
-  return local->alloc<rt::alloc::TryAlloc>(size);
+extern "C" void *idris_sn_try_alloc(Allocator *local, size_t size) {
+  return local->alloc<TryAlloc>(size);
 }
-extern "C" void idris_sn_dealloc(rt::alloc::Allocator *local, void *block) {
+extern "C" void idris_sn_dealloc(Allocator *local, void *block) {
+  if (block == nullptr) [[unlikely]] return;
   local->dealloc(block);
 }
 static const auto &entry(const void *block) {
-  return rt::alloc::HeapConfig::Backend::get_metaentry(snmalloc::address_cast(block));
+  return HeapConfig::Backend::get_metaentry(snmalloc::address_cast(block));
 }
 extern "C" bool idris_sn_same_origin(const void *anchor, const void *block) {
   return entry(anchor).get_remote() == entry(block).get_remote();

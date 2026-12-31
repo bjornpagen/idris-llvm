@@ -218,10 +218,10 @@ streamWriteRequest hasher h buf hw src = do
     pushChunk (Left err) _ = pure (Left err)
     pushChunk (Right (used, tot)) bs = pushBytes used tot bs
 
-streamVerifyRequest : File -> Buffer -> (hw : HwTarget) -> (src : SourceGraph hw imports) -> IO (Either FileError Bool)
-streamVerifyRequest h buf hw src = do
+streamVerifyRequest : File -> Buffer -> (hw : HwTarget) -> (src : SourceGraph hw imports) -> (() -> Int) -> IO (Either FileError Bool)
+streamVerifyRequest h buf hw src expected = do
   Right sz <- fileSize h | Left err => pure (Left err)
-  if sz /= cast (requestByteLength hw src) then pure (Right False) else do
+  if sz /= expected () then pure (Right False) else do
     Right state <- foldRequestChunksM checkChunk (the (Either FileError (Maybe (Int, Int))) (Right (Just (0, 0)))) hw src
       | Left err => pure (Left err)
     case state of
@@ -555,17 +555,16 @@ capture : RequestUse -> (hw : HwTarget) -> String -> (source : SourceGraph hw im
 capture use hw path source = do
   preflightPath "request path must not be a symlink" path
   Just buf <- newBuffer (cast streamCap) | Nothing => throwE (NoSpace (cast streamCap))
-  let verifyAt = \file => withFile file Read pure (\h => streamVerifyRequest h buf hw source)
+  let verifyAt = \file, expected, failure => do
+        ok <- onFile (OpenRequest file) (withFile file Read pure (\h => streamVerifyRequest h buf hw source expected))
+        unless ok (throwE failure)
   case use of
-    Revalidate => do
-      ok <- onFile (OpenRequest path) (verifyAt path)
-      unless ok (throwE (StaleRequest path))
+    Revalidate => verifyAt path (\() => cast (requestByteLength hw source)) (StaleRequest path)
     Save => publishBatch [StageFile "request" ".idris-req" (WriteScratch path) path $ \tmp => do
       (res, digest) <- liftIO $ kt128Digest $ \hasher =>
         withFile tmp WriteTruncate pure (\h => streamWriteRequest hasher h buf hw source)
       written <- onFile (WriteScratch tmp) (pure res)
-      ok <- onFile (OpenRequest tmp) (verifyAt tmp)
-      unless ok (throwE (ArtifactWriteFailed tmp))
+      verifyAt tmp (const written) (ArtifactWriteFailed tmp)
       pure (written, digest)]
 
 targetPath : String -> Delivery -> String

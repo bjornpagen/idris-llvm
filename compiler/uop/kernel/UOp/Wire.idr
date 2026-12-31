@@ -992,15 +992,15 @@ decodeResult : Maybe Ty -> List Bits8 -> Either WireError (Ty, List Bits8)
 decodeResult (Just ty) rest = Right (ty, rest)
 decodeResult Nothing   rest = decodeTy rest
 
+-- A body writes each node directly ahead of the remaining nodes and regions.
+encodeNodeOnto : UOpNode -> List Bits8 -> List Bits8
+encodeNodeOnto nd rest =
+  encodeId nd.nodeId ++ opCode nd.op :: (encodeId nd.home ++
+  encodeList encodeId nd.src ++ encodeFields nd.instr ++ encodeResult nd ++ rest)
+
 public export
 encodeNode : UOpNode -> List Bits8
-encodeNode nd =
-     encodeId nd.nodeId
-  ++ [opCode nd.op]
-  ++ encodeId nd.home
-  ++ encodeList encodeId nd.src
-  ++ encodeFields nd.instr
-  ++ encodeResult nd
+encodeNode nd = encodeNodeOnto nd []
 
 public export
 finishNode : UOpId -> RegionId -> List UOpId -> (Instruction, List Bits8) -> Either WireError (UOpNode, List Bits8)
@@ -1063,10 +1063,9 @@ decodeRegion = decodeIso
 
 public export
 encodeFnBody : FnGraph -> List Bits8
-encodeFnBody = encodeIso
-  (\fg => MkPair fg.fnId (MkPair fg.fnName (MkPair fg.retTy (MkPair fg.root (MkPair fg.nodes fg.regions)))))
-  (encodePair encodeId (encodePair encodeString (encodePair encodeTy (encodePair encodeId
-    (encodePair (encodeList encodeNode) (encodeList encodeRegion))))))
+encodeFnBody fg =
+  encodeId fg.fnId ++ encodeString fg.fnName ++ encodeTy fg.retTy ++ encodeId fg.root ++
+  encodeNat (length fg.nodes) ++ foldr encodeNodeOnto (encodeList encodeRegion fg.regions) fg.nodes
 
 public export
 decodeFnBody : List Bits8 -> Either WireError (FnGraph, List Bits8)

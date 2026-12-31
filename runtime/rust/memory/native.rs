@@ -23,10 +23,10 @@ unsafe impl GlobalAlloc for Managed {
 pub(crate) fn class_size(size: usize) -> usize { unsafe { heap::idris_sn_round(size) } }
 
 #[unsafe(export_name = "idris_rt_allocate")]
+#[cold]
 pub(crate) unsafe extern "C" fn allocate(size: usize) -> *mut u8 { unsafe { allocate_on(current(), size) } }
 
-#[inline(never)]
-#[cold]
+#[inline(always)]
 unsafe fn allocate_on(local: *mut Local, size: usize) -> *mut u8 {
     let block = unsafe { heap::idris_sn_try_alloc((*local).allocator, size) };
     if block.is_null() { unsafe { exhausted(size) } } else { block }
@@ -211,7 +211,6 @@ unsafe extern "C" fn idris_rt_caf_enter(cell: *mut u8) -> bool {
 
 #[cfg(not(idris_rt_checked))]
 #[cold]
-#[inline(never)]
 unsafe fn new_block_slow(size: usize) -> *mut u8 {
     unsafe {
         if let Some(local) = crate::platform::local::sole() { return allocate_on(local, size); }

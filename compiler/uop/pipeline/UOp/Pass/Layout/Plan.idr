@@ -12,7 +12,6 @@ import Data.List.Elem
 import Data.List.Quantifiers
 import Data.Nat
 import Data.SortedSet as SS
-import Decidable.Equality
 import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
@@ -183,13 +182,14 @@ verifyInv : {0 lim : Nat} -> {0 xs : List (Fin lim)} ->
 verifyInv _ [] comps = (comps, Right (Element () []))
 verifyInv inv (i :: is) comps = case index1 inv i of
   Nothing => (S comps, Left i)
-  Just (MkSlotWitness j prf) => case decEq j i of
+  Just (MkSlotWitness j prf) => case decNat (finToNat j) (finToNat i) of
     No _ => (S comps, Left i)
     Yes eq =>
-      let (tot, restE) = verifyInv inv is (S comps)
+      let 0 same = homoPointwiseIsEqual (finToNatEqualityAsPointwise j i eq)
+          (tot, restE) = verifyInv inv is (S comps)
       in (tot, case restE of
                  Left m => Left m
-                 Right (Element () rest) => Right (Element () (rewrite sym eq in prf :: rest)))
+                 Right (Element () rest) => Right (Element () (rewrite sym same in prf :: rest)))
 
 markSlotST : {0 lim : Nat} -> STBitSet s -> STVec s (Fin lim) -> Fin lim -> ST s ()
 markSlotST bs touch t = do
