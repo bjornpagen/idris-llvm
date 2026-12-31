@@ -1230,18 +1230,3 @@ settle v h = dropVal VDFull v h >>= \h1 => foldlM root ({ cafs := [] } h1) (map 
   where
     root : Heap -> (e : Ty ** Addr (Arrays e)) -> Either MachineFault Heap
     root h (e ** a) = contents a h >>= \(slots, _) => freeNode a slots h
-
-||| Execute a function, `settle` it, and fault with `FaultMemoryLeak` if any
-||| object, unconsumed TRMC hole or unpopped frame remains.
-public export
-runFnChecked : Nat -> List FnGraph -> FnGraph -> List Val -> Heap -> EvalOutcome
-runFnChecked fuel prog fg args h =
-  case runFn fuel prog fg args h of
-    OutReturned v h1 =>
-      case settle v h1 of
-        Left f => OutFault f h1
-        Right h2 =>
-          case h2.liveAllocCount + length h2.frames of
-            Z => OutReturned v h2
-            leaked@(S _) => OutFault (FaultMemoryLeak leaked) h2
-    other => other

@@ -757,20 +757,31 @@ parameters {auto c : Ref Ctxt Defs} {auto u : Ref UST UState}
     -- variables the metavariable is applied to, the occurs check and pruning
     -- are one pass. An application that can unfold is kept as written where
     -- that is a solution, and unfolded where it is not; inside one kept as
-    -- written nothing unfolds, so each is unfolded once.
+    -- written nothing unfolds, so each is unfolded once. A part is read showing
+    -- only what always reduces, so a call or a solved unknown in it may have
+    -- stopped that this reader unfolds (`woken`).
     renameNF : {0 inVars, outVars : Scope} ->
                Defs -> Env Term inVars -> PartialRenaming -> NF inVars -> Renamed (Term outVars)
     renameNF defs env pren nf0 =
-      inCore (liftNbE (forceNone defs defaultOpts ReturnsEvery env nf0)) >>= \case
-        v@(VGlue fc hd stk _ _) => do
-          Nothing <- inCore (liftNbE (forceStep defs ReturnsReducing v))
-            | Just stepped => renameNF defs env pren stepped
+      inCore (liftNbE (forceNone defs defaultOpts ReturnsEvery env nf0 >>= forceAll defs ReturnsReducing >>= woken)) >>= \case
+        v@(VGlue fc hd stk _ _) =>
           renameFolded defs env (into InCompact pren) fc hd stk `orElse` \err =>
             case pren.place of
               InCompact => refuse err
-              _ => inCore (liftNbE (forceAll defs ReturnsEvery v)) >>= \case
-                VGlue fc hd stk _ _ => renameFolded defs env (into InFunction pren) fc hd stk
-                forced => renameNF defs env pren forced
+              _ => inCore (liftNbE (forceAll defs ReturnsEvery v)) >>= renameRead defs env pren
+        v => renameRead defs env pren v
+      where
+        woken : NF inVars -> NbE (NF inVars)
+        woken v@(NApp _ (NLocal {}) _) = pure v
+        woken v@(NApp {}) = applyToStackGlued defs defaultOpts ReturnsEvery env v []
+        woken v = pure v
+
+    -- A value read to its end: its head is written as it is, whatever stopped
+    -- it, and only its parts are read.
+    renameRead : {0 inVars, outVars : Scope} ->
+                 Defs -> Env Term inVars -> PartialRenaming -> NF inVars -> Renamed (Term outVars)
+    renameRead defs env pren = \case
+        VGlue fc hd stk _ _ => renameFolded defs env (into InFunction pren) fc hd stk
         NErased fc Placeholder => pure (Erased fc Placeholder)
         NErased fc Impossible => pure (Erased fc Impossible)
         NErased fc (Dotted v) =>

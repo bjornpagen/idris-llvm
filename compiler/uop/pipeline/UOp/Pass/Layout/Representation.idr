@@ -350,10 +350,6 @@ enumWidth : Nat -> Width
 enumWidth n = if n <= 256 then W8 else W16
 
 public export
-enumBits : Nat -> Nat
-enumBits = widthBits . enumWidth
-
-public export
 data ScalarDesc : Type where
   SDEnum      : (nicheCount : Nat) ->
                 {auto 0 nonTrivial : LTE 2 nicheCount} ->
@@ -440,11 +436,6 @@ sumHasHeapCell : SumRepr -> Bool
 sumHasHeapCell (HeapCell _ _)                 = True
 sumHasHeapCell (NullablePtr _ _ (PPBoxed _))  = True
 sumHasHeapCell _                              = False
-
-public export
-sumIsInlineAggregate : SumRepr -> Bool
-sumIsInlineAggregate (InlineUnion _ _ _) = True
-sumIsInlineAggregate _                   = False
 
 public export
 sumLayoutKind : SumRepr -> SumLayoutKind

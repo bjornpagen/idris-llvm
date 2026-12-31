@@ -274,14 +274,6 @@ public export
 (.liveAllocCount) : Heap -> Nat
 h.liveAllocCount = owed h.objects
 
-public export
-heapTrace : Heap -> List Event
-heapTrace h = reverse h.traceRev
-
-public export
-heapStdout : Heap -> List String
-heapStdout h = foldl (\out, ev => case ev of EvStdout s => s :: out; _ => out) [] h.traceRev
-
 -- Checked heap primitive operations
 
 public export
