@@ -10,6 +10,7 @@ module Core.Meta.Store
 
 import Array.World
 import Core.Name
+import public Core.Meta.Id
 import Core.TT
 import Data.IORef
 import Data.List
@@ -17,12 +18,6 @@ import Data.Maybe
 import Libraries.Data.NameMap
 
 %default total
-
-||| Dense session-monotonic metavariable identifier (`0 .. nextMeta - 1`),
-||| strictly disjoint from `Context` global `Resolved` definition slots.
-public export
-MetaId : Type
-MetaId = Int
 
 ||| What a metavariable stands for, and so what may solve it.
 public export
@@ -134,7 +129,7 @@ UndoLogger io = MetaId -> MetaEntry -> io ()
 ||| An empty store.
 export
 newMetaStore : HasIO io => io MetaStore
-newMetaStore = pure (MkMetaStore 0 !(Array.World.new 4096) !(newIORef 0) !(newIORef NameMap.empty))
+newMetaStore = pure (MkMetaStore firstMetaId !(Array.World.new 4096) !(newIORef firstMetaId) !(newIORef NameMap.empty))
 
 ||| Advance `firstMeta` at a module boundary so imported metas cannot be assigned.
 export
@@ -146,6 +141,11 @@ export %inline
 getNextMeta : HasIO io => MetaStore -> io MetaId
 getNextMeta store = readIORef store.nextMeta
 
+||| How many unknowns there are, which no path through them is longer than.
+export
+metaCount : HasIO io => MetaStore -> io Nat
+metaCount store = cast . slotOf <$> getNextMeta store
+
 ||| Look up a user-written `?goal` by name (`TTImp.Elab.Hole.checkHole` guard).
 export
 lookupGoal : HasIO io => MetaStore -> Name -> io (Maybe MetaId)
@@ -154,12 +154,12 @@ lookupGoal store nm = NameMap.lookup nm <$> readIORef store.goals
 ||| O(1) array read of `mid` (`Nothing` if `mid < 0` or never allocated).
 export %inline
 readMeta : HasIO io => MetaStore -> MetaId -> io (Maybe MetaEntry)
-readMeta store mid = Array.World.read store.entries mid
+readMeta store mid = Array.World.read store.entries (slotOf mid)
 
 ||| `readMeta` for the evaluator.
 export %inline
 readMetaPrim : MetaStore -> MetaId -> PrimIO (Maybe MetaEntry)
-readMetaPrim store mid = toPrim (Array.World.read store.entries mid)
+readMetaPrim store mid = toPrim (Array.World.read store.entries (slotOf mid))
 
 ||| Allocate and initialize a fresh `MetaEntry` at `nextMeta++`.
 ||| Registers `entry.name` in `store.goals` iff `entry.kind` is `MetaGoal`.
@@ -168,8 +168,8 @@ export
 freshMeta : HasIO io => MetaStore -> MetaEntry -> io (Maybe (MetaId, MetaEntry))
 freshMeta store entry = do
   mid <- readIORef store.nextMeta
-  writeIORef store.nextMeta (mid + 1)
-  Wrote <- Array.World.write store.entries mid entry
+  writeIORef store.nextMeta (nextMetaId mid)
+  Wrote <- Array.World.write store.entries (slotOf mid) entry
     | NoSlot => pure Nothing
   case entry.kind of
     MetaGoal => modifyIORef store.goals (NameMap.insert entry.name mid)
@@ -180,7 +180,7 @@ freshMeta store entry = do
 ||| solved here.
 export %inline
 isLocalMeta : MetaStore -> MetaId -> Bool
-isLocalMeta store mid = mid >= store.firstMeta
+isLocalMeta store mid = slotOf mid >= slotOf store.firstMeta
 
 ||| True iff unification may assign `mid`: a hole of this module, open, or
 ||| solved by unification and so free to be revised. A written goal is its
@@ -199,10 +199,10 @@ export
 modifyMetaSlot : HasIO io => UndoLogger io ->
                  MetaStore -> MetaId -> (MetaEntry -> MetaEntry) -> io Bool
 modifyMetaSlot logPrior store mid f = do
-  Just prior <- Array.World.read store.entries mid
+  Just prior <- Array.World.read store.entries (slotOf mid)
     | Nothing => pure False
   logPrior mid prior
-  Wrote <- Array.World.write store.entries mid (f prior)
+  Wrote <- Array.World.write store.entries (slotOf mid) (f prior)
     | NoSlot => pure False
   pure True
 

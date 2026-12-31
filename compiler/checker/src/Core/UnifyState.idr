@@ -133,19 +133,19 @@ stripTok (fc, nm, _) = (fc, nm)
 export
 record Guesses where
   constructor MkGuesses
-  ready : IntMap (FC, Name)
-  waiting : IntMap (FC, Name, Int)
-  determined : IntMap (FC, Name, Int)
+  ready : MetaMap (FC, Name)
+  waiting : MetaMap (FC, Name, Int)
+  determined : MetaMap (FC, Name, Int)
   guessesHeld : Nat
   nextWait : Int
 
 export
-isGuess : Int -> Guesses -> Bool
+isGuess : MetaId -> Guesses -> Bool
 isGuess i gs = isJust (lookup i gs.ready) || isJust (lookup i gs.waiting)
                  || isJust (lookup i gs.determined)
 
 export
-allGuesses : Guesses -> IntMap (FC, Name)
+allGuesses : Guesses -> MetaMap (FC, Name)
 allGuesses gs = mergeLeft gs.ready
                   (mergeLeft (map stripTok gs.waiting) (map stripTok gs.determined))
 
@@ -153,30 +153,26 @@ export
 guessCount : Guesses -> Nat
 guessCount gs = gs.guessesHeld
 
-nextIn : Maybe Int -> IntMap a -> Maybe (Int, a)
-nextIn Nothing m = leastEntry m
-nextIn (Just k) m = lookupAbove k m
-
-earlierEntry : Maybe (Int, a) -> Maybe (Int, a) -> Maybe (Int, a)
+earlierEntry : Maybe (MetaId, a) -> Maybe (MetaId, a) -> Maybe (MetaId, a)
 earlierEntry Nothing later = later
 earlierEntry first Nothing = first
 earlierEntry (Just (i, x)) (Just (j, y)) = if i <= j then Just (i, x) else Just (j, y)
 
 export
-nextReady : Maybe Int -> Guesses -> Maybe (Int, (FC, Name))
-nextReady after gs = nextIn after gs.ready
+nextReady : MetaId -> Guesses -> Maybe (MetaId, (FC, Name))
+nextReady from gs = lookupFrom from gs.ready
 
 export
-nextForDefaults : Maybe Int -> Guesses -> Maybe (Int, (FC, Name))
-nextForDefaults after gs
-    = earlierEntry (nextIn after gs.ready)
-                   (map (\(i, entry) => (i, stripTok entry)) (nextIn after gs.determined))
+nextForDefaults : MetaId -> Guesses -> Maybe (MetaId, (FC, Name))
+nextForDefaults from gs
+    = earlierEntry (lookupFrom from gs.ready)
+                   (map (\(i, entry) => (i, stripTok entry)) (lookupFrom from gs.determined))
 
 oneTaken : Nat -> Nat
 oneTaken (S n) = n
 oneTaken Z = Z
 
-takeAny : Int -> Guesses -> Maybe ((FC, Name), Guesses)
+takeAny : MetaId -> Guesses -> Maybe ((FC, Name), Guesses)
 takeAny i gs
     = case lookup i gs.ready of
            Just at => Just (at, { ready $= delete i } gs)
@@ -186,17 +182,17 @@ takeAny i gs
                Just entry => Just (stripTok entry, { determined $= delete i } gs)
                Nothing => Nothing
 
-insertReady : Int -> (FC, Name) -> Guesses -> Guesses
+insertReady : MetaId -> (FC, Name) -> Guesses -> Guesses
 insertReady i at gs
     = case takeAny i gs of
            Just (_, rest) => { ready $= insert i at } rest
            Nothing => { ready $= insert i at, guessesHeld $= S } gs
 
-deleteGuess : Int -> Guesses -> Guesses
+deleteGuess : MetaId -> Guesses -> Guesses
 deleteGuess i gs
     = maybe gs (\(_, rest) => { guessesHeld $= oneTaken } rest) (takeAny i gs)
 
-parkGuess : WaitHome -> Int -> Guesses -> Maybe (Int, Guesses)
+parkGuess : WaitHome -> MetaId -> Guesses -> Maybe (Int, Guesses)
 parkGuess home i gs
     = case takeAny i gs of
            Nothing => Nothing
@@ -210,13 +206,13 @@ parkGuess home i gs
 export
 record Held where
   constructor MkHeld
-  searches : IntMap Int
+  searches : MetaMap Int
   count : Nat
 
 joinInto : Held -> Held -> Held
 joinInto from to = foldl add to (IntMap.toList from.searches)
   where
-    add : Held -> (Int, Int) -> Held
+    add : Held -> (MetaId, Int) -> Held
     add h (g, tok) = case lookup g h.searches of
                           Just old => if tok > old then MkHeld (insert g tok h.searches) h.count else h
                           Nothing => MkHeld (insert g tok h.searches) (S h.count)
@@ -229,7 +225,7 @@ export
 Monoid Held where
   neutral = MkHeld IntMap.empty 0
 
-heldOne : Int -> Int -> Held
+heldOne : MetaId -> Int -> Held
 heldOne g tok = MkHeld (singleton g tok) 1
 
 ||| What a class of unknowns holds back, by what a change of it does to
@@ -265,11 +261,11 @@ Monoid Waits where
 ||| being guarded, so a stale zero-count entry is unrepresentable.
 export
 data NoSolve : Type where
-  MkNoSolve : IntMap Nat -> NoSolve
+  MkNoSolve : MetaMap Nat -> NoSolve
 
 export
 data NoSolveGuard : Type where
-  MkNoSolveGuard : List Int -> NoSolveGuard
+  MkNoSolveGuard : List MetaId -> NoSolveGuard
 
 emptyNoSolve : NoSolve
 emptyNoSolve = MkNoSolve empty
@@ -277,19 +273,19 @@ emptyNoSolve = MkNoSolve empty
 public export
 record UState where
   constructor MkUState
-  holes : IntMap (FC, Name)
+  holes : MetaMap (FC, Name)
   guesses : Guesses
-  currentHoles : IntMap (FC, Name)
-  delayedHoles : List (List (Int, (FC, Name)))
+  currentHoles : MetaMap (FC, Name)
+  delayedHoles : List (List (MetaId, (FC, Name)))
   constraints : IntMap Constraint
   noSolve : NoSolve
   polyConstraints : List PolyConstraint
   dotConstraints : List (DotReason, Constraint)
-  openDots : Maybe (List Int)
+  openDots : Maybe (List MetaId)
   nextName : Int
   blockOrdinals : NameMap Nat
   nextConstraint : Int
-  waits : UnionFind Waits
+  waits : UnionFind MetaId Waits
   solvedCount : Int
   pendingQtt : List PendingQtt
 
@@ -329,14 +325,14 @@ data DLY : Type where
 
 public export
 data DelayedElab : Type where
-     MkDelayedElab : (Ref DLY (List (DelayReason, Int, NameMap (), DelayedElab)) ->
+     MkDelayedElab : (Ref DLY (List (DelayReason, MetaId, NameMap (), DelayedElab)) ->
                       (Nat -> ClosedTerm -> Core ()) ->
                       Core (Core ())) ->
                      DelayedElab
 
 public export
 DelayedElabs : Type
-DelayedElabs = List (DelayReason, Int, NameMap (), DelayedElab)
+DelayedElabs = List (DelayReason, MetaId, NameMap (), DelayedElab)
 
 export
 runDelayedElab : {auto dl : Ref DLY DelayedElabs} ->
@@ -405,7 +401,7 @@ release h gs
     = if h.count == 0 then gs
       else foldl wakeEntry gs (IntMap.toList h.searches)
   where
-    wakeEntry : Guesses -> (Int, Int) -> Guesses
+    wakeEntry : Guesses -> (MetaId, Int) -> Guesses
     wakeEntry g (gid, tok)
         = case lookup gid g.waiting of
                Just (fc, nm, cur) =>
@@ -419,7 +415,7 @@ release h gs
                       else g
                  Nothing => g
 
-takeWoken : Int -> UnionFind Waits -> (Held, UnionFind Waits)
+takeWoken : MetaId -> UnionFind MetaId Waits -> (Held, UnionFind MetaId Waits)
 takeWoken = takeWith (\w => (w.woken, { woken := neutral } w))
 
 -- One state transition per true event on an unknown:
@@ -427,9 +423,9 @@ takeWoken = takeWith (\w => (w.woken, { woken := neutral } w))
 -- - `UnknownAliased v`: carries `carried` onto `v`'s class and wakes `woken`.
 -- - `UnknownChanged`: wakes `woken` alone (`carried` stays), used when an
 --   unknown becomes invertible or leaves `noSolve`.
-data WakeEvent = UnknownSolved | UnknownAliased Int | UnknownChanged
+data WakeEvent = UnknownSolved | UnknownAliased MetaId | UnknownChanged
 
-wake : Int -> WakeEvent -> UState -> UState
+wake : MetaId -> WakeEvent -> UState -> UState
 wake n ev ust
     = let (woken, carried, waits') = case ev of
             UnknownSolved =>
@@ -443,18 +439,18 @@ wake n ev ust
         solvedCount $= (+ 1) } ust
 
 export
-madeInvertible : {auto u : Ref UST UState} -> Int -> Core ()
+madeInvertible : {auto u : Ref UST UState} -> MetaId -> Core ()
 madeInvertible n = update UST (wake n UnknownChanged)
 
-wokenBy : (search : Int) -> (tok : Int) -> (unknowns : IntMap ()) ->
-          UnionFind Waits -> UnionFind Waits
+wokenBy : (search : MetaId) -> (tok : Int) -> (unknowns : MetaMap ()) ->
+          UnionFind MetaId Waits -> UnionFind MetaId Waits
 wokenBy g tok ns cls
     = let w = MkWaits neutral (heldOne g tok) in
       foldl (\c, n => addTo n w c) cls (keys ns)
 
 export
 waitOn : {auto u : Ref UST UState} ->
-         (search : Int) -> (unknowns : IntMap ()) -> Core ()
+         (search : MetaId) -> (unknowns : MetaMap ()) -> Core ()
 waitOn g ns
     = update UST $ \ust =>
         case parkGuess ParkWaiting g ust.guesses of
@@ -464,7 +460,7 @@ waitOn g ns
 
 export
 waitDetermined : {auto u : Ref UST UState} ->
-                 (search : Int) -> (i : Int) -> (unknowns : IntMap ()) -> Core ()
+                 (search : MetaId) -> (i : MetaId) -> (unknowns : MetaMap ()) -> Core ()
 waitDetermined g i ns
     = update UST $ \ust =>
         case parkGuess ParkDetermined g ust.guesses of
@@ -488,7 +484,7 @@ clearGuesses = update UST $ \ust =>
       blockOrdinals := ust.blockOrdinals, nextConstraint := ust.nextConstraint,
       solvedCount := ust.solvedCount, pendingQtt := ust.pendingQtt } initUState
 
-dropHoleTables : Int -> UState -> UState
+dropHoleTables : MetaId -> UState -> UState
 dropHoleTables n
     = { holes $= delete n,
         currentHoles $= delete n,
@@ -496,36 +492,36 @@ dropHoleTables n
 
 export
 removeHole : {auto u : Ref UST UState} ->
-             Int -> Core ()
+             MetaId -> Core ()
 removeHole n = update UST (wake n UnknownSolved . dropHoleTables n)
 
 export
 aliasHole : {auto u : Ref UST UState} ->
-            Int -> (v : Int) -> Core ()
+            MetaId -> (v : MetaId) -> Core ()
 aliasHole n v = update UST (wake n (UnknownAliased v) . dropHoleTables n)
 
 export
-isNoSolve : Int -> UState -> Bool
+isNoSolve : MetaId -> UState -> Bool
 isNoSolve i ust = let MkNoSolve m = ust.noSolve in isJust (lookup i m)
 
 export
-noSolveKeys : UState -> List Int
+noSolveKeys : UState -> List MetaId
 noSolveKeys ust = let MkNoSolve m = ust.noSolve in IntMap.keys m
 
 export
-noSolveDepth : Int -> UState -> Nat
+noSolveDepth : MetaId -> UState -> Nat
 noSolveDepth i ust = let MkNoSolve m = ust.noSolve in maybe 0 S (lookup i m)
 
 export
 captureNoSolve : {auto u : Ref UST UState} -> Core NoSolveGuard
 captureNoSolve = MkNoSolveGuard . noSolveKeys <$> get UST
 
-acquireOne : Int -> IntMap Nat -> IntMap Nat
+acquireOne : MetaId -> MetaMap Nat -> MetaMap Nat
 acquireOne i m = case lookup i m of
   Nothing => insert i Z m
   Just k  => insert i (S k) m
 
-releaseOne : Int -> UState -> UState
+releaseOne : MetaId -> UState -> UState
 releaseOne i ust =
   let MkNoSolve m = ust.noSolve in
   case lookup i m of
@@ -533,13 +529,13 @@ releaseOne i ust =
     Just Z     => wake i UnknownChanged ({ noSolve := MkNoSolve (delete i m) } ust)
     Just (S k) => { noSolve := MkNoSolve (insert i k m) } ust
 
-releaseNoSolves : {auto u : Ref UST UState} -> List Int -> Core ()
+releaseNoSolves : {auto u : Ref UST UState} -> List MetaId -> Core ()
 releaseNoSolves ids = update UST (\ust => foldl (\acc, i => releaseOne i acc) ust ids)
 
 ||| Release exactly the layers acquired here, even on failure.
 ||| Only the outermost release wakes blocked guesses.
 withNoSolves : {auto u : Ref UST UState} ->
-               List Int -> Core a -> Core a
+               List MetaId -> Core a -> Core a
 withNoSolves [] act = act
 withNoSolves ids act = do
   update UST $ \ust =>
@@ -559,12 +555,12 @@ withNoSolveGuard (MkNoSolveGuard ids) act = do
 
 export
 withNoSolve : {auto u : Ref UST UState} ->
-              Int -> Core a -> Core a
+              MetaId -> Core a -> Core a
 withNoSolve i = withNoSolves [i]
 
 export
 saveHoles : {auto u : Ref UST UState} ->
-            Core (IntMap (FC, Name))
+            Core (MetaMap (FC, Name))
 saveHoles
     = do ust <- get UST
          put UST ({ currentHoles := empty } ust)
@@ -572,12 +568,12 @@ saveHoles
 
 export
 restoreHoles : {auto u : Ref UST UState} ->
-               IntMap (FC, Name) -> Core ()
+               MetaMap (FC, Name) -> Core ()
 restoreHoles hs = update UST { currentHoles := hs }
 
 export
 removeGuess : {auto u : Ref UST UState} ->
-              Int -> Core ()
+              MetaId -> Core ()
 removeGuess n
     = update UST (\ust =>
         wake n UnknownSolved ({ guesses $= deleteGuess n, openDots $= map (n ::) } ust))
@@ -586,7 +582,7 @@ removeGuess n
 -- checked keep it, and an outer definition may read them, or a guess may
 -- still wait, so once the pattern is read its dots go from all of them.
 export
-closeDots : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> (outer : Maybe (List Int)) -> Core ()
+closeDots : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> (outer : Maybe (List MetaId)) -> Core ()
 closeDots outer
     = do noted <- openDots <$> get UST
          update UST { openDots := outer }
@@ -608,22 +604,22 @@ closeDots outer
 
 export
 getHoles : {auto u : Ref UST UState} ->
-           Core (IntMap (FC, Name))
+           Core (MetaMap (FC, Name))
 getHoles = holes <$> get UST
 
 export
 getGuesses : {auto u : Ref UST UState} ->
-           Core (IntMap (FC, Name))
+           Core (MetaMap (FC, Name))
 getGuesses = (allGuesses . guesses) <$> get UST
 
 export
 getCurrentHoles : {auto u : Ref UST UState} ->
-                  Core (IntMap (FC, Name))
+                  Core (MetaMap (FC, Name))
 getCurrentHoles = currentHoles <$> get UST
 
 export
 isCurrentHole : {auto u : Ref UST UState} ->
-                Int -> Core Bool
+                MetaId -> Core Bool
 isCurrentHole i = isJust . lookup i <$> getCurrentHoles
 
 export
@@ -746,7 +742,7 @@ newConstant fc rig env tm ty constrs
              guessDeps = IntMap.keys (termMetas IntMap.empty closedTm)
              mkind = MetaGuess closedTm cids guessDeps
          (idx, res) <- registerEntry GuessEntry (Just amb) fc rig env cn (abstractEnvTypePruned fc env ty) mkind
-         update Ctxt { frontiers $= onGuessWritten idx [] guessDeps }
+         update Ctxt { frontiers $= setDirectDeps idx [] guessDeps }
          pure res
 
 export
@@ -969,7 +965,7 @@ assertNoPendingQttAfter base = do
     Nothing => pure ()
     Just p  => throw (GenericMsg p.loc "Undrained pending QTT obligation at elaboration boundary")
 
-isWritten : {auto c : Ref Ctxt Defs} -> (Int, (FC, Name)) -> Core Bool
+isWritten : {auto c : Ref Ctxt Defs} -> (MetaId, (FC, Name)) -> Core Bool
 isWritten (i, _) = maybe False isOpenWrittenGoal <$> lookupMeta i
 
 -- An unsolved implicit is an error once no written hole left with it is
@@ -987,7 +983,7 @@ checkDelayedHoles
 
 export
 checkUserHolesAfter : {auto u : Ref UST UState} -> {auto c : Ref Ctxt Defs} ->
-                      Int -> Bool -> Core ()
+                      MetaId -> Bool -> Core ()
 checkUserHolesAfter base now
     = do when now $ assertNoPendingQttAfter base
          ust <- get UST

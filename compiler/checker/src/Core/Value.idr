@@ -82,7 +82,7 @@ data TableKind = CoercionsOnly | SharedOnly | EveryPrimitive
 public export
 data Wait : Type where
   OnRef        : Asked -> Wait
-  OnUnknown    : Int -> Wait
+  OnUnknown    : MetaId -> Wait
   OnLocalLet   : Wait
   OnAsPattern  : Wait
   OnPrimitives : TableKind -> Wait
@@ -188,7 +188,7 @@ mutual
   data NHead : Scoped where
     NLocal : Maybe Bool -> (lvl : Lvl) -> (0 w : LvlScope lvl vars) -> NHead vars
     NRef   : RefKind -> Name -> NHead vars
-    NMeta  : Name -> Int -> List (Closure vars) -> NHead vars
+    NMeta  : Name -> MetaId -> List (Closure vars) -> NHead vars
 
   ||| Delayable unfolding head (`VGlue`), unifying reducible top-level
   ||| definitions (`UHTopVar`) and solved metavariables (`UHSolved`),
@@ -196,7 +196,7 @@ mutual
   public export
   data UnfoldHead : Scoped where
     UHTopVar : Name -> UnfoldHead vars
-    UHSolved : Name -> (mid : Int) -> (margs : List (Closure vars)) -> UnfoldHead vars
+    UHSolved : Name -> (mid : MetaId) -> (margs : List (Closure vars)) -> UnfoldHead vars
 
   -- Values themselves. 'Closure' is an unevaluated thunk, which means
   -- we can wait until necessary to reduce constructor arguments
@@ -314,7 +314,7 @@ getLoc (NType fc _) = fc
 public export
 record NfSeeds where
   constructor MkNfSeeds
-  metaIds : IntMap ()
+  metaIds : MetaMap ()
   defIds  : IntMap ()
 
 public export
@@ -324,7 +324,7 @@ emptyNfSeeds = MkNfSeeds IntMap.empty IntMap.empty
 -- Metavariable (and optionally stuck-reference) indices syntactically
 -- reachable in a term, value, or closure, without evaluating or quoting.
 export
-termMetas : IntMap () -> Term vs -> IntMap ()
+termMetas : MetaMap () -> Term vs -> MetaMap ()
 termMetas = foldMetas (\_, i => IntMap.insert i ())
 
 askedSeed : Maybe (Name -> Maybe Int) -> NfSeeds -> Asked -> NfSeeds
@@ -426,5 +426,5 @@ closureSeeds : Maybe (Name -> Maybe Int) -> NfSeeds -> Closure vs -> NfSeeds
 closureSeeds mres acc cl = snd (closureMetasSeen mres (IntMap.empty, acc) cl)
 
 export
-closureMetas : IntMap () -> Closure vs -> IntMap ()
+closureMetas : MetaMap () -> Closure vs -> MetaMap ()
 closureMetas acc cl = (closureSeeds Nothing (MkNfSeeds acc IntMap.empty) cl).metaIds

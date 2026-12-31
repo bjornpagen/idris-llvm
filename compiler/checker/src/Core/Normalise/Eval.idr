@@ -192,7 +192,7 @@ parameters {0 free : Scope}
         ShortBy more => pure (stuckTop loc fn (UnderApplied more) stk)
         AllGiven _ _ => pure (VGlue loc (UHTopVar fn) stk topopts env)
 
-    evalMetaRef : FC -> Name -> Int -> List (Closure free) -> Stack free -> NbE (NF free)
+    evalMetaRef : FC -> Name -> MetaId -> List (Closure free) -> Stack free -> NbE (NF free)
     evalMetaRef loc nm idx margs stk = do
       entry <- readMetaNbE defs.metas idx
       pure (if maybe False (metaUnfolds defs topopts scope) entry
@@ -506,7 +506,7 @@ holeView defs env cl v = case v of
   VGlue _ (UHSolved _ i margs) stk _ _ => view i margs stk
   _ => pure WithheldHole
   where
-    view : Int -> List (Closure free) -> Stack free -> Core (HoleView free)
+    view : MetaId -> List (Closure free) -> Stack free -> Core (HoleView free)
     view i margs stk = liftNbE $ do
       Just entry <- readMetaNbE defs.metas i | Nothing => pure WithheldHole
       let ev = askedEvaluation defaultOpts (closureAsked cl)

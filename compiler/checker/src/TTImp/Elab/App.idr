@@ -255,7 +255,7 @@ mkImplicitArg elabinfo _ env fc defs (DefImplicit arg) _ argRig tm x aty =
 -- Keep the checked syntax at its own slot. A later pattern may already
 -- have fixed the hole through its index, using different implicit parts.
 -- The constraint still compares against that original solution.
-checkedArg : Int -> Term vars -> Term vars -> Term vars
+checkedArg : MetaId -> Term vars -> Term vars -> Term vars
 checkedArg i value (App loc f arg@(Meta _ _ j _)) =
   if i == j then App loc f value else App loc (checkedArg i value f) arg
 checkedArg i value (App loc f arg) = App loc (checkedArg i value f) arg

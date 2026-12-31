@@ -9,6 +9,7 @@ import Core.Meta.Store
 import Core.TT
 import Data.List
 import Data.Maybe
+import Data.Nat
 import Libraries.Data.IntMap
 
 %default total
@@ -30,25 +31,6 @@ readMetaNodeView store mid = do
     (MetaImpBind, _)     => NodeClosed
     _                    => NodeOpen
 
-||| Pure work counters reported back to `Core.Trace.WorkDone`.
-public export
-record FrontierStats where
-  constructor MkFrontierStats
-  hits, misses, evictions, cycleSteps : Nat
-
-public export
-emptyFrontierStats : FrontierStats
-emptyFrontierStats = MkFrontierStats 0 0 0 0
-
-public export
-Semigroup FrontierStats where
-  a <+> b = MkFrontierStats (a.hits + b.hits) (a.misses + b.misses)
-                            (a.evictions + b.evictions) (a.cycleSteps + b.cycleSteps)
-
-public export
-Monoid FrontierStats where
-  neutral = emptyFrontierStats
-
 ||| Persistent dependency-scoped frontier cache stored on `Defs` (`O(1)` exact
 ||| rollback & `adopt` via `Moment.atCtxt`, zero `UndoTrail` entries):
 ||| - (I1) `v in directDeps(u) <=> u in revDirect[v]` for `Solved` & `MetaGuess`
@@ -60,19 +42,14 @@ Monoid FrontierStats where
 public export
 record FrontierGraph where
   constructor MkFrontierGraph
-  revDirect : IntMap (IntMap ())
+  revDirect : MetaMap (MetaMap ())
   revNodes  : Nat
-  cached    : IntMap (IntMap ())
-  revFront  : IntMap (IntMap ())
+  cached    : MetaMap (MetaMap ())
+  revFront  : MetaMap (MetaMap ())
 
 export
 emptyFrontierGraph : FrontierGraph
 emptyFrontierGraph = MkFrontierGraph IntMap.empty 0 IntMap.empty IntMap.empty
-
-private
-predNat : Nat -> Nat
-predNat (S k) = k
-predNat Z = Z
 
 private
 addRevDirectOne : MetaId -> MetaId -> FrontierGraph -> FrontierGraph
@@ -91,7 +68,7 @@ delRevDirectOne u v fg = case IntMap.lookup v fg.revDirect of
     Just () =>
       let b' = IntMap.delete u b in
       if IntMap.isEmpty b'
-         then { revDirect $= IntMap.delete v, revNodes $= predNat } fg
+         then { revDirect $= IntMap.delete v, revNodes $= pred } fg
          else { revDirect $= IntMap.insert v b' } fg
 
 export
@@ -102,13 +79,11 @@ setDirectDeps u oldDeps newDeps fg0 =
   in foldl (\g, v => addRevDirectOne u v g) fg1 newDeps
 
 private
-addRevFrontOne : MetaId -> MetaId -> IntMap (IntMap ()) -> IntMap (IntMap ())
-addRevFrontOne i k rf = case IntMap.lookup k rf of
-  Nothing => IntMap.insert k (IntMap.singleton i ()) rf
-  Just b  => IntMap.insert k (IntMap.insert i () b) rf
+addRevFrontOne : MetaId -> MetaId -> MetaMap (MetaMap ()) -> MetaMap (MetaMap ())
+addRevFrontOne i k = IntMap.insertWith IntMap.mergeLeft k (IntMap.singleton i ())
 
 private
-delRevFrontOne : MetaId -> MetaId -> IntMap (IntMap ()) -> IntMap (IntMap ())
+delRevFrontOne : MetaId -> MetaId -> MetaMap (MetaMap ()) -> MetaMap (MetaMap ())
 delRevFrontOne i k rf = case IntMap.lookup k rf of
   Nothing => rf
   Just b  =>
@@ -116,216 +91,105 @@ delRevFrontOne i k rf = case IntMap.lookup k rf of
     if IntMap.isEmpty b' then IntMap.delete k rf else IntMap.insert k b' rf
 
 export
-evictFrontier : MetaId -> FrontierGraph -> (Nat, FrontierGraph)
-evictFrontier i fg = case IntMap.lookup i fg.cached of
-  Nothing => (0, fg)
-  Just fr =>
-    let rf' = foldl (\m, k => delRevFrontOne i k m) fg.revFront (IntMap.keys fr)
-    in (1, { cached $= IntMap.delete i, revFront := rf' } fg)
+evictFrontier : FrontierGraph -> MetaId -> FrontierGraph
+evictFrontier fg i = case IntMap.lookup i fg.cached of
+  Nothing => fg
+  Just fr => { cached $= IntMap.delete i
+             , revFront $= \rf => foldl (\m, k => delRevFrontOne i k m) rf (IntMap.keys fr) } fg
 
 export
-evictFrontiers : List MetaId -> FrontierGraph -> (Nat, FrontierGraph)
-evictFrontiers [] fg = (0, fg)
-evictFrontiers (i :: is) fg =
-  let (c1, fg1) = evictFrontier i fg
-      (c2, fg2) = evictFrontiers is fg1
-  in (c1 + c2, fg2)
-
-export
-cacheFrontier : MetaId -> IntMap () -> FrontierGraph -> FrontierGraph
+cacheFrontier : MetaId -> MetaMap () -> FrontierGraph -> FrontierGraph
 cacheFrontier i fr fg0 =
-  let (_, fg1) = evictFrontier i fg0
+  let fg1 = evictFrontier fg0 i
       rf' = foldl (\m, k => addRevFrontOne i k m) fg1.revFront (IntMap.keys fr)
   in { cached $= IntMap.insert i fr, revFront := rf' } fg1
 
--- Unified total layer-by-layer backward BFS over `revDirect`.
--- Shortest simple path depth `L` satisfies `L <= |dom(revDirect)| == fg.revNodes`
--- because all `L` predecessors have non-empty buckets in `dom(revDirect)`.
-private
-addBfsParents : MetaId -> Maybe (IntMap ()) -> List MetaId ->
-                IntMap () -> List MetaId -> Nat ->
-                (Bool, IntMap (), List MetaId, Nat)
-addBfsParents _ _ [] seen next steps = (False, seen, next, steps)
-addBfsParents origin stopAt (p :: ps) seen next steps =
-  case stopAt of
-    Just targets =>
-      if isJust (IntMap.lookup p targets)
-         then (True, seen, [], S steps)
-         else step p
-    Nothing => step p
+||| Every unknown but `mref` that names it, at once or through others, or
+||| nothing where `stop` holds of one. A shortest path back passes each unknown
+||| something names once, so there are no more layers than `fg.revNodes`.
+export
+reachingBack : FrontierGraph -> MetaId -> (stop : MetaId -> Bool) -> Maybe (MetaMap ())
+reachingBack fg mref stop = IntMap.delete mref <$> layers (S fg.revNodes) (IntMap.singleton mref ()) [mref]
   where
-    step : MetaId -> (Bool, IntMap (), List MetaId, Nat)
-    step q =
-      if q == origin || isJust (IntMap.lookup q seen)
-         then addBfsParents origin stopAt ps seen next (S steps)
-         else addBfsParents origin stopAt ps (IntMap.insert q () seen) (q :: next) (S steps)
+    meet : (MetaMap (), List MetaId) -> MetaId -> Maybe (MetaMap (), List MetaId)
+    meet (seen, next) u =
+      if stop u then Nothing
+      else if isJust (IntMap.lookup u seen) then Just (seen, next)
+      else Just (IntMap.insert u () seen, u :: next)
 
-private
-expandBfsLayer : MetaId -> Maybe (IntMap ()) -> IntMap (IntMap ()) ->
-                 IntMap () -> List MetaId -> Nat -> List MetaId ->
-                 (Bool, IntMap (), List MetaId, Nat)
-expandBfsLayer _ _ _ seen next steps [] = (False, seen, next, steps)
-expandBfsLayer origin stopAt rev seen next steps (cur :: rest) =
-  case IntMap.lookup cur rev of
-    Nothing => expandBfsLayer origin stopAt rev seen next steps rest
-    Just parents =>
-      let (hit, seen', next', steps') =
-            addBfsParents origin stopAt (IntMap.keys parents) seen next steps
-      in if hit
-            then (True, seen', [], steps')
-            else expandBfsLayer origin stopAt rev seen' next' steps' rest
-
-private
-bfsRevLayers : Nat -> MetaId -> Maybe (IntMap ()) -> IntMap (IntMap ()) ->
-               IntMap () -> Nat -> List MetaId -> (Bool, IntMap (), Nat)
-bfsRevLayers Z _ _ _ seen steps _ = (False, seen, steps)
-bfsRevLayers _ _ _ _ seen steps [] = (False, seen, steps)
-bfsRevLayers (S fuel) origin stopAt rev seen steps layer =
-  let (hit, seen', nextLayer, steps') =
-        expandBfsLayer origin stopAt rev seen [] steps layer
-  in if hit
-        then (True, seen', steps')
-        else case nextLayer of
-               [] => (False, seen', steps')
-               _  => bfsRevLayers fuel origin stopAt rev seen' steps' nextLayer
-
-||| Exact reverse-dependency closure `{ u /= mref | u ->+ mref }` (`O(1)` when
-||| `mref` has no reverse dependents).
-export
-revDirectClosure : FrontierGraph -> MetaId -> (IntMap (), Nat)
-revDirectClosure fg mref = case IntMap.lookup mref fg.revDirect of
-  Nothing => (IntMap.empty, 0)
-  Just _  =>
-    let (_, seen, steps) =
-          bfsRevLayers (S fg.revNodes) mref Nothing fg.revDirect IntMap.empty 0 [mref]
-    in (seen, steps)
-
-||| Backward cycle check (`O(1)` whenever `revDirect[mref]` is empty).
-export
-reachesAnyBack : FrontierGraph -> MetaId -> (targets : IntMap ()) -> (Bool, Nat)
-reachesAnyBack fg mref targets =
-  if IntMap.isEmpty targets then (False, 0)
-  else if isJust (IntMap.lookup mref targets) then (True, 0)
-  else case IntMap.lookup mref fg.revDirect of
-         Nothing => (False, 0)
-         Just _  =>
-           let (hit, _, steps) =
-                 bfsRevLayers (S fg.revNodes) mref (Just targets) fg.revDirect IntMap.empty 0 [mref]
-           in (hit, steps)
-
-public export
-record CycleCheck where
-  constructor MkCycleCheck
-  isCyclic   : Bool
-  revClosure : IntMap ()
-  steps      : Nat
-
-export
-checkCycleAndRev : FrontierGraph -> MetaId -> (directRhs : IntMap ()) ->
-                   (isRevision : Bool) -> CycleCheck
-checkCycleAndRev fg mref directRhs False =
-  let (hit, steps) = reachesAnyBack fg mref directRhs
-  in MkCycleCheck hit IntMap.empty steps
-checkCycleAndRev fg mref directRhs True =
-  if isJust (IntMap.lookup mref directRhs)
-     then MkCycleCheck True IntMap.empty 0
-     else case IntMap.lookup mref fg.revDirect of
-            Nothing => MkCycleCheck False IntMap.empty 0
-            Just _  =>
-              let (revClose, steps) = revDirectClosure fg mref
-                  hit = any (\v => isJust (IntMap.lookup v revClose)) (IntMap.keys directRhs)
-              in MkCycleCheck hit revClose steps
+    layers : Nat -> MetaMap () -> List MetaId -> Maybe (MetaMap ())
+    layers _ seen [] = Just seen
+    layers Z seen _ = Just seen
+    layers (S fuel) seen layer = do
+      (seen, next) <- foldlM (\met, u => foldlM meet met (maybe [] IntMap.keys (IntMap.lookup u fg.revDirect)))
+                             (seen, []) layer
+      layers fuel seen next
 
 ||| `mref` is no open unknown any more: every frontier that names it is stale.
 export
-onMetaBound : MetaId -> FrontierGraph -> (Nat, FrontierGraph)
+onMetaBound : MetaId -> FrontierGraph -> FrontierGraph
 onMetaBound mref fg =
-  evictFrontiers (maybe [mref] (\b => mref :: IntMap.keys b) (IntMap.lookup mref fg.revFront)) fg
+  foldl evictFrontier fg (maybe [mref] (\b => mref :: IntMap.keys b) (IntMap.lookup mref fg.revFront))
 
 export
-onMetaSolved : MetaId -> (oldDeps, newDeps : List MetaId) ->
-               FrontierGraph -> (Nat, FrontierGraph)
-onMetaSolved mref oldDeps newDeps fg0 =
-  onMetaBound mref (setDirectDeps mref oldDeps newDeps fg0)
+onMetaSolved : MetaId -> (oldDeps, newDeps : List MetaId) -> FrontierGraph -> FrontierGraph
+onMetaSolved mref oldDeps newDeps fg = onMetaBound mref (setDirectDeps mref oldDeps newDeps fg)
 
 export
 onMetaRevised : MetaId -> (oldDeps, newDeps : List MetaId) ->
-                (revClose : IntMap ()) -> FrontierGraph -> (Nat, FrontierGraph)
-onMetaRevised mref oldDeps newDeps revClose fg0 =
-  let (evicted, fg1) = evictFrontiers (mref :: IntMap.keys revClose) fg0
-  in (evicted, setDirectDeps mref oldDeps newDeps fg1)
-
-export %inline
-onGuessWritten : MetaId -> (oldDeps, newDeps : List MetaId) ->
-                 FrontierGraph -> FrontierGraph
-onGuessWritten = setDirectDeps
-
-export %inline
-onGuessCleared : MetaId -> (oldDeps : List MetaId) -> FrontierGraph -> FrontierGraph
-onGuessCleared hid oldDeps = setDirectDeps hid oldDeps []
-
-private
-data FrState = FrExact (IntMap ()) | FrCyclic
-
-private
-addFr : FrState -> FrState -> FrState
-addFr FrCyclic _ = FrCyclic
-addFr _ FrCyclic = FrCyclic
-addFr (FrExact a) (FrExact b) = FrExact (IntMap.mergeLeft a b)
+                (revClose : MetaMap ()) -> FrontierGraph -> FrontierGraph
+onMetaRevised mref oldDeps newDeps revClose fg =
+  setDirectDeps mref oldDeps newDeps (foldl evictFrontier fg (mref :: IntMap.keys revClose))
 
 private
 record WalkState where
   constructor MkWalkState
   fg       : FrontierGraph
-  visiting : IntMap ()
-  done     : IntMap ()
-  openSet  : IntMap ()
-  hits     : Nat
-  misses   : Nat
+  visiting : MetaMap ()
+  done     : MetaMap ()
+  openSet  : MetaMap ()
 
+-- What a node reaches is nothing where it reaches itself.
 private
-foldChildren : Monad m => (WalkState -> MetaId -> m (WalkState, FrState)) ->
-               WalkState -> FrState -> List MetaId -> m (WalkState, FrState)
+foldChildren : Monad m => (WalkState -> MetaId -> m (WalkState, Maybe (MetaMap ()))) ->
+               WalkState -> Maybe (MetaMap ()) -> List MetaId -> m (WalkState, Maybe (MetaMap ()))
 foldChildren _ st acc [] = pure (st, acc)
 foldChildren step st acc (j :: js) = do
   (st', out) <- step st j
-  foldChildren step st' (addFr acc out) js
+  foldChildren step st' [| IntMap.mergeLeft acc out |] js
 
 private
 visitNode : Monad m => Nat -> (MetaId -> m MetaNodeView) ->
-            WalkState -> MetaId -> m (WalkState, FrState)
+            WalkState -> MetaId -> m (WalkState, Maybe (MetaMap ()))
 visitNode fuel classify st i =
   if isJust (IntMap.lookup i st.openSet)
-     then pure (st, FrExact (IntMap.singleton i ()))
+     then pure (st, Just (IntMap.singleton i ()))
      else if isJust (IntMap.lookup i st.visiting)
-             then pure (st, FrCyclic)
+             then pure (st, Nothing)
              else case IntMap.lookup i st.fg.cached of
                     Just fr =>
                       let st' = if IntMap.isEmpty fr || isJust (IntMap.lookup i st.done)
-                                   then { hits $= S } st
+                                   then st
                                    else { done $= IntMap.insert i ()
-                                        , openSet $= (\os => IntMap.mergeLeft os fr)
-                                        , hits $= S } st
-                      in pure (st', FrExact fr)
+                                        , openSet $= (\os => IntMap.mergeLeft os fr) } st
+                      in pure (st', Just fr)
                     Nothing => do
                       case !(classify i) of
-                        NodeClosed => pure (st, FrExact IntMap.empty)
+                        NodeClosed => pure (st, Just IntMap.empty)
                         NodeOpen =>
                           pure ({ openSet $= IntMap.insert i (), done $= IntMap.insert i () } st,
-                                FrExact (IntMap.singleton i ()))
-                        NodeSolved [] => pure ({ hits $= S } st, FrExact IntMap.empty)
+                                Just (IntMap.singleton i ()))
+                        NodeSolved [] => pure (st, Just IntMap.empty)
                         NodeSolved deps@(_ :: _) => case fuel of
-                          Z => pure (st, FrCyclic)
+                          Z => pure (st, Nothing)
                           S remFuel => do
                             (st1, acc) <- foldChildren (visitNode remFuel classify)
                                             ({ visiting $= IntMap.insert i () } st)
-                                            (FrExact IntMap.empty) deps
+                                            (Just IntMap.empty) deps
                             let st2 = { visiting $= IntMap.delete i } st1
                             pure $ case acc of
-                              FrCyclic   => (st2, FrCyclic)
-                              FrExact fr => ({ fg $= cacheFrontier i fr
-                                             , done $= IntMap.insert i ()
-                                             , misses $= S } st2, FrExact fr)
+                              Nothing => (st2, Nothing)
+                              Just fr => ({ fg $= cacheFrontier i fr, done $= IntMap.insert i () } st2, Just fr)
 
 private
 walkSeedsM : Monad m => Nat -> (MetaId -> m MetaNodeView) ->
@@ -337,20 +201,20 @@ walkSeedsM fuel classify st (i :: is) = do
 
 export
 collectBareFrontierM : Monad m => (fuel : Nat) -> (MetaId -> m MetaNodeView) ->
-                       FrontierGraph -> IntMap () ->
-                       m (FrontierGraph, FrontierStats, IntMap ())
+                       FrontierGraph -> MetaMap () ->
+                       m (FrontierGraph, MetaMap ())
 collectBareFrontierM fuel classify fg0 seeds =
   if IntMap.isEmpty seeds
-     then pure (fg0, emptyFrontierStats, IntMap.empty)
+     then pure (fg0, IntMap.empty)
      else do
        st <- walkSeedsM fuel classify
-               (MkWalkState fg0 IntMap.empty IntMap.empty IntMap.empty 0 0)
+               (MkWalkState fg0 IntMap.empty IntMap.empty IntMap.empty)
                (IntMap.keys seeds)
-       pure (st.fg, MkFrontierStats st.hits st.misses 0 0, st.openSet)
+       pure (st.fg, st.openSet)
 
 private
-expandTypeSeedsM : Monad m => (MetaId -> m (IntMap ())) ->
-                   IntMap () -> List MetaId -> m (IntMap ())
+expandTypeSeedsM : Monad m => (MetaId -> m (MetaMap ())) ->
+                   MetaMap () -> List MetaId -> m (MetaMap ())
 expandTypeSeedsM _ acc [] = pure acc
 expandTypeSeedsM typeSeedsOf acc (k :: ks) = do
   seeds <- typeSeedsOf k
@@ -358,30 +222,30 @@ expandTypeSeedsM typeSeedsOf acc (k :: ks) = do
 
 private
 typeDepRoundsM : Monad m => Nat -> Nat -> (MetaId -> m MetaNodeView) ->
-                 (MetaId -> m (IntMap ())) -> IntMap () ->
-                 FrontierGraph -> FrontierStats -> IntMap () ->
-                 m (FrontierGraph, FrontierStats, IntMap ())
-typeDepRoundsM Z _ _ _ _ fg stats openSet = pure (fg, stats, openSet)
-typeDepRoundsM (S r) walkFuel classify typeSeedsOf typedSeen fg stats openSet =
+                 (MetaId -> m (MetaMap ())) -> MetaMap () ->
+                 FrontierGraph -> MetaMap () ->
+                 m (FrontierGraph, MetaMap ())
+typeDepRoundsM Z _ _ _ _ fg openSet = pure (fg, openSet)
+typeDepRoundsM (S r) walkFuel classify typeSeedsOf typedSeen fg openSet =
   let fresh = filter (\k => isNothing (IntMap.lookup k typedSeen)) (IntMap.keys openSet) in
   case fresh of
-    [] => pure (fg, stats, openSet)
+    [] => pure (fg, openSet)
     _  => do
       let typedSeen' = foldl (\m, k => IntMap.insert k () m) typedSeen fresh
       tSeeds <- expandTypeSeedsM typeSeedsOf IntMap.empty fresh
       if IntMap.isEmpty tSeeds
-         then pure (fg, stats, openSet)
+         then pure (fg, openSet)
          else do
-           (fg', stats2, more) <- collectBareFrontierM walkFuel classify fg tSeeds
+           (fg', more) <- collectBareFrontierM walkFuel classify fg tSeeds
            typeDepRoundsM r walkFuel classify typeSeedsOf typedSeen'
-                          fg' (stats <+> stats2) (IntMap.mergeLeft openSet more)
+                          fg' (IntMap.mergeLeft openSet more)
 
 export
 collectWithTypeDepsM : Monad m => (fuel : Nat) -> (MetaId -> m MetaNodeView) ->
-                       (MetaId -> m (IntMap ())) -> FrontierGraph -> IntMap () ->
-                       m (FrontierGraph, FrontierStats, IntMap ())
+                       (MetaId -> m (MetaMap ())) -> FrontierGraph -> MetaMap () ->
+                       m (FrontierGraph, MetaMap ())
 collectWithTypeDepsM fuel classify typeSeedsOf fg0 seeds = do
-  (fg1, stats1, open1) <- collectBareFrontierM fuel classify fg0 seeds
+  (fg1, open1) <- collectBareFrontierM fuel classify fg0 seeds
   if IntMap.isEmpty open1
-     then pure (fg1, stats1, open1)
-     else typeDepRoundsM fuel fuel classify typeSeedsOf IntMap.empty fg1 stats1 open1
+     then pure (fg1, open1)
+     else typeDepRoundsM fuel fuel classify typeSeedsOf IntMap.empty fg1 open1

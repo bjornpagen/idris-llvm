@@ -193,63 +193,20 @@ convertErrorS Swapped loc env x y = convertError loc env y x
 -- The open metavariables terms and constraints depend on
 ------------------------------------------------------------------------
 
-public export
-data DepDemand = BareFrontier | WithTypeDeps
-
-metaTypeSeeds : MetaStore -> MetaId -> IO (IntMap ())
-metaTypeSeeds store mid = do
-  Just entry <- readMeta store mid | Nothing => pure IntMap.empty
-  pure (if isUnsolvedMeta entry then termMetas IntMap.empty entry.type else IntMap.empty)
-
-chargeFrontierStats : {auto c : Ref Ctxt Defs} -> FrontierStats -> Core ()
-chargeFrontierStats st =
-  when (st.hits > 0 || st.misses > 0 || st.evictions > 0 || st.cycleSteps > 0) $
-    countWork { frontierHits      $= (+ st.hits)
-              , frontierMisses    $= (+ st.misses)
-              , frontierEvictions $= (+ st.evictions)
-              , cycleBackWalks    $= (+ st.cycleSteps) }
-
-collectDeps : {auto c : Ref Ctxt Defs} -> DepDemand -> IntMap () -> Core (IntMap ())
-collectDeps demand seeds =
-  if IntMap.isEmpty seeds
-     then pure IntMap.empty
-     else do
-       defs <- get Ctxt
-       nextM <- coreLift (getNextMeta defs.metas)
-       let fuel = S (cast (max 0 nextM))
-       (fg', stats, openSet) <- coreLift $ case demand of
-         BareFrontier => collectBareFrontierM fuel (readMetaNodeView defs.metas) defs.frontiers seeds
-         WithTypeDeps => collectWithTypeDepsM fuel (readMetaNodeView defs.metas) (metaTypeSeeds defs.metas)
-                                              defs.frontiers seeds
-       put Ctxt ({ frontiers := fg' } defs)
-       chargeFrontierStats stats
-       pure openSet
-
-unknownsOf : {auto c : Ref Ctxt Defs} -> DepDemand -> Term vars -> Core (IntMap ())
+unknownsOf : {auto c : Ref Ctxt Defs} -> DepDemand -> Term vars -> Core (MetaMap ())
 unknownsOf demand tm = collectDeps demand (termMetas IntMap.empty tm)
 
-envMetas : IntMap () -> Env Term vs -> IntMap ()
+envMetas : MetaMap () -> Env Term vs -> MetaMap ()
 envMetas acc [] = acc
 envMetas acc (b :: bs) = envMetas (foldr (flip termMetas) acc b) bs
 
-export
-expandDefBodyMetas : Context -> List Int -> Core (IntMap ())
-expandDefBodyMetas _ [] = pure IntMap.empty
-expandDefBodyMetas gam (did :: dids) = do
-  rest <- expandDefBodyMetas gam dids
-  Just (PMDef _ _ body) <- lookupDefExact (Resolved did) gam | _ => pure rest
-  ms <- walkTree body $ \leaf, tree => case tree of
-          STerm _ x => termMetas IntMap.empty <$> leafTerm leaf x
-          _ => pure IntMap.empty
-  pure (IntMap.mergeLeft ms rest)
-
 unknownsOfConstraints : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-                        List Int -> Core (IntMap ())
+                        List Int -> Core (MetaMap ())
 unknownsOfConstraints cids = do
   ust <- get UST
   defs <- get Ctxt
   let seeds = foldl (addConstr (gamma defs) ust.constraints) emptyNfSeeds cids
-  extra <- expandDefBodyMetas (gamma defs) (IntMap.keys seeds.defIds)
+  extra <- expandDefSeeds (gamma defs) (IntMap.keys seeds.defIds)
   collectDeps WithTypeDeps (IntMap.mergeLeft seeds.metaIds extra)
   where
     addConstr : Context -> IntMap Constraint -> NfSeeds -> Int -> NfSeeds
@@ -484,7 +441,7 @@ record PartialRenaming where
   opened : Int
   ren    : IntMap Int
   ||| The metavariable being solved, and all whose solutions reach it.
-  occurs : Maybe (MetaId, IntMap ())
+  occurs : Maybe (MetaId, MetaMap ())
   dots   : Bool
   prunes : Bool
   place  : Place
@@ -524,7 +481,7 @@ Pruning = List Bool
 ||| A renaming in progress, with the metavariables the result names so far.
 record Renamed a where
   constructor MkRenamed
-  rename : IntMap () -> Core (Either RenameErr (IntMap (), a))
+  rename : MetaMap () -> Core (Either RenameErr (MetaMap (), a))
 
 Functor Renamed where
   map f ra = MkRenamed $ \ms => map (map (map f)) (ra.rename ms)
@@ -562,7 +519,7 @@ orElse ra other = MkRenamed $ \ms => do
 ||| The body of a solution, the metavariables it names, and the one it is an
 ||| application of.
 Solution : Scoped
-Solution vars = (Term vars, IntMap (), Maybe MetaId)
+Solution vars = (Term vars, MetaMap (), Maybe MetaId)
 
 ||| The lambdas of a solution over the first binders of its type.
 wrapAbstracted : {vars : Scope} -> Nat -> Abstracted vars -> Env Term vars ->
@@ -995,10 +952,9 @@ parameters {auto c : Ref Ctxt Defs} {auto u : Ref UST UState}
       Just pren <- invertSpine defs env lvl (margs ++ margs')
         | Nothing => pure (NotAPattern entry.invertible)
       dots <- isJust . openDots <$> get UST
-      let (reaching, steps) = revDirectClosure defs.frontiers mref
+      let reaching = fromMaybe IntMap.empty (reachingBack defs.frontiers mref (const False))
           arity = cast pren.dom
           num = length margs
-      when (steps > 0) $ countWork { cycleBackWalks $= (+ steps) }
       solution <- wrapAbstracted arity !(abstractedBy defs entry.ambient arity entry.type) Env.empty $ \_ => do
         Right (deps, tm) <- (renameNF defs env ({ occurs := Just (mref, reaching), dots := dots
                                                 , prunes := umode mode == InTerm } pren) tmnf).rename IntMap.empty
@@ -1376,12 +1332,12 @@ parameters {auto c : Ref Ctxt Defs} {auto u : Ref UST UState}
       checkSolutionQTT loc (if isErased entry.rig then erased else linear) ambient rhs entry.type
 
     -- What reaches a metavariable, unless it can be reached from `deps`.
-    acyclic : MetaId -> (deps : IntMap ()) -> (revises : Bool) -> Core (Maybe (IntMap ()))
+    acyclic : MetaId -> (deps : MetaMap ()) -> (revises : Bool) -> Core (Maybe (MetaMap ()))
     acyclic mid deps revises = do
-      defs <- get Ctxt
-      let found = checkCycleAndRev defs.frontiers mid deps revises
-      when (found.steps > 0) $ countWork { cycleBackWalks $= (+ found.steps) }
-      pure (if found.isCyclic then Nothing else Just found.revClosure)
+      let names = \u => isJust (IntMap.lookup u deps)
+          False = IntMap.isEmpty deps && not revises | True => pure (Just IntMap.empty)
+          False = names mid | True => pure Nothing
+      pure (reachingBack (!(get Ctxt)).frontiers mid names)
 
     -- Writes a solution that is well typed, uses its variables as often as the
     -- metavariable may, and does not reach the metavariable. What the check
@@ -1390,7 +1346,7 @@ parameters {auto c : Ref Ctxt Defs} {auto u : Ref UST UState}
     -- Only where a head's type is open is the solution written and its check
     -- queued; the queue is emptied before the declaration ends.
     admitAndCommitWith : FC -> MetaId -> SolutionKind -> ClosedTerm ->
-                         Maybe (IntMap ()) -> Maybe MetaId -> Core AdmitResult
+                         Maybe (MetaMap ()) -> Maybe MetaId -> Core AdmitResult
     admitAndCommitWith loc mref kind rhs knownDeps aliasCand = do
       defs <- get Ctxt
       ust <- get UST
@@ -1425,7 +1381,7 @@ parameters {auto c : Ref Ctxt Defs} {auto u : Ref UST UState}
             pure ()
           commitWrite now reaching
       where
-        deps : IntMap ()
+        deps : MetaMap ()
         deps = fromMaybe (termMetas IntMap.empty rhs) knownDeps
 
         -- A solution unification found, not one a search or elaborator made.
@@ -1449,7 +1405,7 @@ parameters {auto c : Ref Ctxt Defs} {auto u : Ref UST UState}
           Just ve <- lookupMeta v | Nothing => pure Nothing
           pure (v <$ guard (aliasableMeta ve))
 
-        commitWrite : MetaEntry -> IntMap () -> Core ()
+        commitWrite : MetaEntry -> MetaMap () -> Core ()
         commitWrite cur reaching = do
           clearPendingQttFor mref
           aliasOpt <- if inferred then maybe (pure Nothing) resolveAlias aliasCand else pure Nothing
@@ -1463,12 +1419,11 @@ parameters {auto c : Ref Ctxt Defs} {auto u : Ref UST UState}
               newDeps = IntMap.keys deps
           solveMetaCtxt mref rhs newDeps transparent
           defs <- get Ctxt
-          let (evicted, frontiers') =
+          let frontiers' =
                 if isRevisionKind kind
                    then onMetaRevised mref (directDepsOf cur) newDeps reaching defs.frontiers
                    else onMetaSolved mref (directDepsOf cur) newDeps defs.frontiers
           put Ctxt ({ frontiers := frontiers' } defs)
-          when (evicted > 0) $ countWork { frontierEvictions $= (+ evicted) }
           if isGuessKind kind
              then removeGuess mref
              else maybe (removeHole mref) (aliasHole mref) aliasOpt
@@ -1674,7 +1629,7 @@ retryGuess mode smode (hid, (loc, hname)) = do
                    _ => do
                      when (tm' /= tm) $ do
                        updateMetaGuessCtxt hid tm' [] newDeps
-                       update Ctxt { frontiers $= onGuessWritten hid oldDeps newDeps }
+                       update Ctxt { frontiers $= setDirectDeps hid oldDeps newDeps }
                      u1 <- unknownsOf WithTypeDeps tm'
                      u2 <- unknownsOf WithTypeDeps mty
                      waitOn hid (IntMap.mergeLeft u1 u2)
@@ -1683,7 +1638,7 @@ retryGuess mode smode (hid, (loc, hname)) = do
            Just newcs => do
              let cids = postponedIds newcs
              updateMetaGuessCtxt hid tm' cids newDeps
-             when (tm' /= tm) $ update Ctxt { frontiers $= onGuessWritten hid oldDeps newDeps }
+             when (tm' /= tm) $ update Ctxt { frontiers $= setDirectDeps hid oldDeps newDeps }
              let made = holesSolved cs || scAfter /= scBefore
              unless made $ waitGuess cids
              pure made
@@ -1786,21 +1741,22 @@ retryGuess mode smode (hid, (loc, hname)) = do
 
 -- First round retries every non-determined guess (`retryAll`); each subsequent
 -- round semi-naively retries only guesses woken by a changed unknown or created
--- mid-round, walking past `past` in ascending ID order.
-solveConstraintsFrom : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-                       Maybe Int -> UnifyInfo -> (smode : SolveMode) -> Core ()
-solveConstraintsFrom past umode smode = retryAll *> rounds smode
+-- mid-round, from `first` in ascending order.
+export
+solveConstraintsAfter : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+                        MetaId -> UnifyInfo -> (smode : SolveMode) -> Core ()
+solveConstraintsAfter first umode smode = retryAll *> rounds smode
   where
     retryRound : SolveMode -> Core Bool
-    retryRound mode = go !(guesses <$> get UST) past False
+    retryRound mode = go !(guesses <$> get UST) first False
       where
-        next : Maybe Int -> Guesses -> Maybe (Int, (FC, Name))
-        next after gs = case mode of Defaults => nextForDefaults after gs; _ => nextReady after gs
+        next : MetaId -> Guesses -> Maybe (MetaId, (FC, Name))
+        next from gs = case mode of Defaults => nextForDefaults from gs; _ => nextReady from gs
 
-        go : Guesses -> Maybe Int -> Bool -> Core Bool
-        go began after progress = do
+        go : Guesses -> MetaId -> Bool -> Core Bool
+        go began from progress = do
           ust <- get UST
-          case next after (guesses ust) of
+          case next from (guesses ust) of
             Nothing => pure progress
             Just g  =>
               if isGuess (fst g) began
@@ -1808,8 +1764,8 @@ solveConstraintsFrom past umode smode = retryAll *> rounds smode
                    let scBefore = solvedCount ust
                    made <- retryGuess umode mode g
                    scAfter <- solvedCount <$> get UST
-                   go began (Just (fst g)) (progress || made || scAfter /= scBefore)
-                 else go began (Just (fst g)) True
+                   go began (nextMetaId (fst g)) (progress || made || scAfter /= scBefore)
+                 else go began (nextMetaId (fst g)) True
 
     rounds : SolveMode -> Core ()
     rounds mode = do
@@ -1819,12 +1775,7 @@ solveConstraintsFrom past umode smode = retryAll *> rounds smode
 export
 solveConstraints : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
                    UnifyInfo -> (smode : SolveMode) -> Core ()
-solveConstraints = solveConstraintsFrom Nothing
-
-export
-solveConstraintsAfter : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-                        Int -> UnifyInfo -> (smode : SolveMode) -> Core ()
-solveConstraintsAfter start = solveConstraintsFrom (Just (start - 1))
+solveConstraints = solveConstraintsAfter firstMetaId
 
 -- Checks a written solution again. Nothing had been learnt of one whose head's
 -- type was open, so all it leaves to convert is new. Answers whether that
@@ -1855,7 +1806,7 @@ drainPendingQttAfter base = do
 
 export
 drainAllPendingQtt : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> Core ()
-drainAllPendingQtt = drainPendingQttAfter 0
+drainAllPendingQtt = drainPendingQttAfter firstMetaId
 
 export
 giveUpConstraints : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> Core ()
@@ -1872,7 +1823,7 @@ giveUpConstraints = do
         MetaSearch {} => clearMetaGuessCtxt hid
         MetaGuess _ _ oldDeps => do
           clearMetaGuessCtxt hid
-          update Ctxt { frontiers $= onGuessCleared hid oldDeps }
+          update Ctxt { frontiers $= setDirectDeps hid oldDeps [] }
         _ => pure ()
 
 export

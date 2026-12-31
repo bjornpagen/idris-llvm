@@ -6,6 +6,7 @@ module Core.TT.Term
 
 import Algebra
 import Core.FC
+import public Core.Meta.Id
 import Core.Name.Scoped
 import Core.TT.Binder
 import Core.TT.Primitive
@@ -100,7 +101,7 @@ public export
 data Term : Scoped where
   Local    : FC -> (isLet : Maybe Bool) -> (ix : Ix) -> Term vars
   Ref      : FC -> NameType -> (name : Name) -> Term vars
-  Meta     : FC -> Name -> Int -> List (Term vars) -> Term vars
+  Meta     : FC -> Name -> MetaId -> List (Term vars) -> Term vars
   Bind     : FC -> (x : Name) -> (b : Binder (Term vars)) ->
              (scope : Term (Scope.bind vars x)) -> Term vars
   App      : FC -> (fn : Term vars) -> (arg : Term vars) -> Term vars

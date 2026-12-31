@@ -56,7 +56,7 @@ throughUnknowns : {auto c : Ref Ctxt Defs} -> (aTotal : Name) ->
                   NameMap RefUse -> List (Name, MetaId) -> Core (NameMap RefUse)
 throughUnknowns at = go empty
   where
-    go : IntMap (Name, RefUse) -> NameMap RefUse -> List (Name, MetaId) -> Core (NameMap RefUse)
+    go : MetaMap (Name, RefUse) -> NameMap RefUse -> List (Name, MetaId) -> Core (NameMap RefUse)
     go read refs [] = pure (foldl (\left, solved => delete (fst solved) left) refs (values read))
     go read refs ((n, i) :: rest)
         = do let use = fromMaybe PatternOnly (lookup n refs)

@@ -269,7 +269,7 @@ searchType : {vars : _} ->
 public export
 record ArgInfo (vars : Scope) where
   constructor MkArgInfo
-  holeID : Int
+  holeID : MetaId
   argRig : RigCount
   plicit : PiInfo (Closure vars)
   metaApp : Term vars

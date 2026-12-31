@@ -25,34 +25,34 @@ import Libraries.Data.IntMap
 
 ||| A class with more than its root, or a payload: its other members and how
 ||| many keys it holds.
-record Class p where
+record Class k p where
   constructor MkClass
-  others : List Int
+  others : List k
   size : Nat
   payload : p
 
 export
-record UnionFind p where
+record UnionFind k p where
   constructor MkUnionFind
   -- each merged key that is not its class's root, to that root
-  rootOf : IntMap Int
+  rootOf : KeyMap k k
   -- each root with other members or a payload, to its class
-  classes : IntMap (Class p)
+  classes : KeyMap k (Class k p)
 
 export
-empty : UnionFind p
+empty : UnionFind k p
 empty = MkUnionFind IntMap.empty IntMap.empty
 
 -- The root of a key's class: itself when no merge has reached it.
-root : Int -> UnionFind p -> Int
+root : (0 _ : IntKey k) => k -> UnionFind k p -> k
 root k uf = fromMaybe k (lookup k uf.rootOf)
 
-classAt : Monoid p => Int -> UnionFind p -> Class p
+classAt : (0 _ : IntKey k) => Monoid p => k -> UnionFind k p -> Class k p
 classAt r uf = fromMaybe (MkClass [] 1 neutral) (lookup r uf.classes)
 
 ||| Adds to the payload of a key's class.
 export
-addTo : Monoid p => Int -> p -> UnionFind p -> UnionFind p
+addTo : (0 _ : IntKey k) => Monoid p => k -> p -> UnionFind k p -> UnionFind k p
 addTo k x uf
     = let r = root k uf
           c = classAt r uf in
@@ -62,7 +62,7 @@ addTo k x uf
 ||| taken out, the second left in the class. A class the structure holds
 ||| nothing for keeps holding nothing.
 export
-takeWith : Monoid p => (p -> (q, p)) -> Int -> UnionFind p -> (q, UnionFind p)
+takeWith : (0 _ : IntKey k) => Monoid p => (p -> (q, p)) -> k -> UnionFind k p -> (q, UnionFind k p)
 takeWith split k uf
     = let r = root k uf in
           case lookup r uf.classes of
@@ -73,7 +73,7 @@ takeWith split k uf
 ||| Makes the classes of two keys one, their payloads joined. The smaller
 ||| class's members are renamed to the larger's root.
 export
-merge : Monoid p => Int -> Int -> UnionFind p -> UnionFind p
+merge : (0 _ : IntKey k) => Eq k => Monoid p => k -> k -> UnionFind k p -> UnionFind k p
 merge a b uf
     = let ra = root a uf
           rb = root b uf in
@@ -86,7 +86,7 @@ merge a b uf
                          else into rb cb ra ca
   where
     -- The class at the root `src` joins the class at the root `dst`.
-    into : Int -> Class p -> Int -> Class p -> UnionFind p
+    into : k -> Class k p -> k -> Class k p -> UnionFind k p
     into src csrc dst cdst
         = let moved = src :: csrc.others in
               MkUnionFind

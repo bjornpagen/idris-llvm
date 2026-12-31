@@ -80,18 +80,18 @@ nodeLeast : Node v -> (Key, v)
 nodeLeast (Leaf k v) = (k, v)
 nodeLeast (Branch _ _ l _) = nodeLeast l
 
--- Entry of the least key strictly greater than `k` within one sign half.
-nodeLookupAbove : Key -> Node v -> Maybe (Key, v)
-nodeLookupAbove k (Leaf lk v) = if k < lk then Just (lk, v) else Nothing
-nodeLookupAbove k (Branch p b l r) =
+-- Entry of the least key from `k` on within one sign half.
+nodeLookupFrom : Key -> Node v -> Maybe (Key, v)
+nodeLookupFrom k (Leaf lk v) = if k <= lk then Just (lk, v) else Nothing
+nodeLookupFrom k (Branch p b l r) =
   let mp = maskPrefix k b in
   if mp < p then Just (nodeLeast l)
   else if mp > p then Nothing
   else if prim__and_Int k b == 0
-         then case nodeLookupAbove k l of
+         then case nodeLookupFrom k l of
                 Just res => Just res
                 Nothing  => Just (nodeLeast r)
-         else nodeLookupAbove k r
+         else nodeLookupFrom k r
 
 -- Insert only when `k` is absent (used by `mergeLeft` via `mergeWith const`).
 nodeInsertWith : (v -> v -> v) -> Key -> v -> Node v -> Node v
@@ -160,90 +160,87 @@ nodeMergeWith f t1@(Branch p1 b1 l1 r1) t2@(Branch p2 b2 l2 r2) =
                          else Branch p2 b2 l2 (nodeMergeWith f t1 r2)
                   else join p1 t1 p2 t2
 
-export
-data IntMap : Type -> Type where
-  Empty  : IntMap v
-  Neg    : Node v -> IntMap v
-  NonNeg : Node v -> IntMap v
-  Both   : (neg : Node v) -> (nonNeg : Node v) -> IntMap v
+||| A type whose values are `Int`s, though only the module that made it may see
+||| that. Two such types cannot share a map, and neither costs anything.
+public export
+data IntKey : Type -> Type where
+  IsInt : IntKey Int
 
 export
-empty : IntMap v
+data KeyMap : (0 key : Type) -> Type -> Type where
+  Empty  : KeyMap k v
+  Neg    : Node v -> KeyMap k v
+  NonNeg : Node v -> KeyMap k v
+  Both   : (neg : Node v) -> (nonNeg : Node v) -> KeyMap k v
+
+public export
+IntMap : Type -> Type
+IntMap = KeyMap Int
+
+export
+empty : KeyMap k v
 empty = Empty
 
 export
-isEmpty : IntMap v -> Bool
+isEmpty : KeyMap k v -> Bool
 isEmpty Empty = True
 isEmpty _ = False
 
 export
-lookup : Int -> IntMap v -> Maybe v
-lookup _ Empty = Nothing
-lookup k (Neg n) = if k < 0 then nodeLookup k n else Nothing
-lookup k (NonNeg p) = if k < 0 then Nothing else nodeLookup k p
-lookup k (Both n p) = if k < 0 then nodeLookup k n else nodeLookup k p
+lookup : (0 _ : IntKey k) => k -> KeyMap k v -> Maybe v
+lookup @{IsInt} _ Empty = Nothing
+lookup @{IsInt} k (Neg n) = if k < 0 then nodeLookup k n else Nothing
+lookup @{IsInt} k (NonNeg p) = if k < 0 then Nothing else nodeLookup k p
+lookup @{IsInt} k (Both n p) = if k < 0 then nodeLookup k n else nodeLookup k p
 
-||| The entry of the least key greater than `k`.
+||| The entry of the least key from `k` on.
 export
-lookupAbove : Int -> IntMap v -> Maybe (Int, v)
-lookupAbove _ Empty = Nothing
-lookupAbove k (Neg n) = if k < 0 then nodeLookupAbove k n else Nothing
-lookupAbove k (NonNeg p) = if k < 0 then Just (nodeLeast p) else nodeLookupAbove k p
-lookupAbove k (Both n p) =
+lookupFrom : (0 _ : IntKey k) => k -> KeyMap k v -> Maybe (k, v)
+lookupFrom @{IsInt} _ Empty = Nothing
+lookupFrom @{IsInt} k (Neg n) = if k < 0 then nodeLookupFrom k n else Nothing
+lookupFrom @{IsInt} k (NonNeg p) = if k < 0 then Just (nodeLeast p) else nodeLookupFrom k p
+lookupFrom @{IsInt} k (Both n p) =
   if k < 0
-    then case nodeLookupAbove k n of
+    then case nodeLookupFrom k n of
            Just res => Just res
            Nothing  => Just (nodeLeast p)
-    else nodeLookupAbove k p
-
-||| The entry of the least key.
-export
-leastEntry : IntMap v -> Maybe (Int, v)
-leastEntry Empty = Nothing
-leastEntry (Neg n) = Just (nodeLeast n)
-leastEntry (NonNeg p) = Just (nodeLeast p)
-leastEntry (Both n _) = Just (nodeLeast n)
+    else nodeLookupFrom k p
 
 ||| Bind `k` to `v`, or to `f v old` where `k` is already bound to `old`.
 export
-insertWith : (v -> v -> v) -> Int -> v -> IntMap v -> IntMap v
-insertWith _ k v Empty = if k < 0 then Neg (Leaf k v) else NonNeg (Leaf k v)
-insertWith f k v (Neg n) = if k < 0 then Neg (nodeInsertWith f k v n) else Both n (Leaf k v)
-insertWith f k v (NonNeg p) = if k < 0 then Both (Leaf k v) p else NonNeg (nodeInsertWith f k v p)
-insertWith f k v (Both n p) =
+insertWith : (0 _ : IntKey k) => (v -> v -> v) -> k -> v -> KeyMap k v -> KeyMap k v
+insertWith @{IsInt} _ k v Empty = if k < 0 then Neg (Leaf k v) else NonNeg (Leaf k v)
+insertWith @{IsInt} f k v (Neg n) = if k < 0 then Neg (nodeInsertWith f k v n) else Both n (Leaf k v)
+insertWith @{IsInt} f k v (NonNeg p) = if k < 0 then Both (Leaf k v) p else NonNeg (nodeInsertWith f k v p)
+insertWith @{IsInt} f k v (Both n p) =
   if k < 0
     then Both (nodeInsertWith f k v n) p
     else Both n (nodeInsertWith f k v p)
 
 export
-insert : Int -> v -> IntMap v -> IntMap v
+insert : (0 _ : IntKey k) => k -> v -> KeyMap k v -> KeyMap k v
 insert = insertWith const
 
 export
-singleton : Int -> v -> IntMap v
-singleton k v = if k < 0 then Neg (Leaf k v) else NonNeg (Leaf k v)
+singleton : (0 _ : IntKey k) => k -> v -> KeyMap k v
+singleton @{IsInt} k v = if k < 0 then Neg (Leaf k v) else NonNeg (Leaf k v)
 
 export
-insertFrom : List (Int, v) -> IntMap v -> IntMap v
-insertFrom [] m = m
-insertFrom ((k, v) :: xs) m = insertFrom xs (insert k v m)
-
-export
-delete : Int -> IntMap v -> IntMap v
-delete _ Empty = Empty
-delete k m@(Neg n) =
+delete : (0 _ : IntKey k) => k -> KeyMap k v -> KeyMap k v
+delete @{IsInt} _ Empty = Empty
+delete @{IsInt} k m@(Neg n) =
   if k >= 0 then m
   else case nodeDelete k n of
          DelUnchanged => m
          DelEmpty     => Empty
          DelNode n'   => Neg n'
-delete k m@(NonNeg p) =
+delete @{IsInt} k m@(NonNeg p) =
   if k < 0 then m
   else case nodeDelete k p of
          DelUnchanged => m
          DelEmpty     => Empty
          DelNode p'   => NonNeg p'
-delete k m@(Both n p) =
+delete @{IsInt} k m@(Both n p) =
   if k < 0
     then case nodeDelete k n of
            DelUnchanged => m
@@ -255,34 +252,34 @@ delete k m@(Both n p) =
            DelNode p'   => Both n p'
 
 export
-fromList : List (Int, v) -> IntMap v
-fromList xs = insertFrom xs empty
+fromList : (0 _ : IntKey k) => List (k, v) -> KeyMap k v
+fromList = foldl (\m, (k, v) => insert k v m) empty
 
 export
-toList : IntMap v -> List (Int, v)
-toList Empty = []
-toList (Neg n) = nodeToList n []
-toList (NonNeg p) = nodeToList p []
-toList (Both n p) = nodeToList n (nodeToList p [])
+toList : (0 _ : IntKey k) => KeyMap k v -> List (k, v)
+toList @{IsInt} Empty = []
+toList @{IsInt} (Neg n) = nodeToList n []
+toList @{IsInt} (NonNeg p) = nodeToList p []
+toList @{IsInt} (Both n p) = nodeToList n (nodeToList p [])
 
 ||| Gets the Keys of the map.
 export
-keys : IntMap v -> List Int
-keys Empty = []
-keys (Neg n) = nodeKeys n []
-keys (NonNeg p) = nodeKeys p []
-keys (Both n p) = nodeKeys n (nodeKeys p [])
+keys : (0 _ : IntKey k) => KeyMap k v -> List k
+keys @{IsInt} Empty = []
+keys @{IsInt} (Neg n) = nodeKeys n []
+keys @{IsInt} (NonNeg p) = nodeKeys p []
+keys @{IsInt} (Both n p) = nodeKeys n (nodeKeys p [])
 
 ||| Gets the values of the map. Could contain duplicates.
 export
-values : IntMap v -> List v
+values : KeyMap k v -> List v
 values Empty = []
 values (Neg n) = nodeValues n []
 values (NonNeg p) = nodeValues p []
 values (Both n p) = nodeValues n (nodeValues p [])
 
 export
-implementation Functor IntMap where
+implementation Functor (KeyMap k) where
   map _ Empty = Empty
   map f (Neg n) = Neg (nodeMap f n)
   map f (NonNeg p) = NonNeg (nodeMap f p)
@@ -291,7 +288,7 @@ implementation Functor IntMap where
 ||| Merge two maps. When encountering duplicate keys, using a function to combine the values.
 ||| Uses the ordering of the first map given.
 export
-mergeWith : (v -> v -> v) -> IntMap v -> IntMap v -> IntMap v
+mergeWith : (v -> v -> v) -> KeyMap k v -> KeyMap k v -> KeyMap k v
 mergeWith _ Empty y = y
 mergeWith _ x Empty = x
 mergeWith f (Neg n1) (Neg n2) = Neg (nodeMergeWith f n1 n2)
@@ -306,5 +303,5 @@ mergeWith f (Both n1 p1) (Both n2 p2) = Both (nodeMergeWith f n1 n2) (nodeMergeW
 
 ||| Left-biased merge, also keeps the ordering specified by the left map.
 export
-mergeLeft : IntMap v -> IntMap v -> IntMap v
+mergeLeft : KeyMap k v -> KeyMap k v -> KeyMap k v
 mergeLeft = mergeWith const

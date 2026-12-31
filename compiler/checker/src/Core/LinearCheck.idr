@@ -297,29 +297,43 @@ applyUses i es (Bind fc n (Pi loc Rig1 info dom) sc) (ErasePi rest) =
 -- One indexed bidirectional QTT kernel (`OpenElab` and read-only `FinalAdmit`)
 ------------------------------------------------------------------------------
 
-expandDefSeeds : Context -> List Int -> Core (IntMap ())
-expandDefSeeds _ [] = pure IntMap.empty
-expandDefSeeds gam (did :: dids) = do
-  rest <- expandDefSeeds gam dids
-  Just (PMDef _ _ body) <- lookupDefExact (Resolved did) gam | _ => pure rest
+export
+expandDefSeeds : Context -> List Int -> Core (MetaMap ())
+expandDefSeeds gam = flip foldlC IntMap.empty $ \seen, did => do
+  Just (PMDef _ _ body) <- lookupDefExact (Resolved did) gam | _ => pure seen
   ms <- walkTree body $ \leaf, tree => case tree of
           STerm _ x => termMetas IntMap.empty <$> leafTerm leaf x
           _ => pure IntMap.empty
-  pure (IntMap.mergeLeft ms rest)
+  pure (IntMap.mergeLeft ms seen)
+
+public export
+data DepDemand = BareFrontier | WithTypeDeps
+
+metaTypeSeeds : MetaStore -> MetaId -> IO (MetaMap ())
+metaTypeSeeds store mid = do
+  Just entry <- readMeta store mid | Nothing => pure IntMap.empty
+  pure (if isUnsolvedMeta entry then termMetas IntMap.empty entry.type else IntMap.empty)
+
+||| The open unknowns the seeds reach through solutions, and on demand those
+||| that their types reach.
+export
+collectDeps : {auto c : Ref Ctxt Defs} -> DepDemand -> MetaMap () -> Core (MetaMap ())
+collectDeps demand seeds = do
+  let False = IntMap.isEmpty seeds | True => pure IntMap.empty
+  defs <- get Ctxt
+  fuel <- S <$> coreLift (metaCount defs.metas)
+  (fg', openSet) <- coreLift $ case demand of
+    BareFrontier => collectBareFrontierM fuel (readMetaNodeView defs.metas) defs.frontiers seeds
+    WithTypeDeps => collectWithTypeDepsM fuel (readMetaNodeView defs.metas) (metaTypeSeeds defs.metas)
+                                         defs.frontiers seeds
+  put Ctxt ({ frontiers := fg' } defs)
+  pure openSet
 
 hasOpenMeta : {auto c : Ref Ctxt Defs} -> Defs -> NF vars -> Core Bool
 hasOpenMeta defs nf = do
   let seeds = nfSeeds (Just (\n => getNameID n defs.gamma)) emptyNfSeeds nf
   extra <- expandDefSeeds defs.gamma (IntMap.keys seeds.defIds)
-  let merged = IntMap.mergeLeft seeds.metaIds extra
-  if IntMap.isEmpty merged
-     then pure False
-     else do
-       nextM <- coreLift (getNextMeta defs.metas)
-       let fuel = S (cast (max 0 nextM))
-       (fg', _, openSet) <- coreLift (collectBareFrontierM fuel (readMetaNodeView defs.metas) defs.frontiers merged)
-       update Ctxt { frontiers := fg' }
-       pure (not (IntMap.isEmpty openSet))
+  not . IntMap.isEmpty <$> collectDeps BareFrontier (IntMap.mergeLeft seeds.metaIds extra)
 
 unwindApp : List (FC, Term vars) -> Term vars -> (Term vars, List (FC, Term vars))
 unwindApp acc (App afc g a) = unwindApp ((afc, a) :: acc) g

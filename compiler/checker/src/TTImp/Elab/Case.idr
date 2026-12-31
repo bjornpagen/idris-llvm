@@ -103,16 +103,16 @@ stillHole mid = do
   Just entry <- lookupMeta mid | Nothing => pure False
   pure (isUnsolvedMeta entry && case entry.kind of { MetaImpBind => False; _ => True })
 
-openHoles : {auto c : Ref Ctxt Defs} -> Term vs -> Core (IntMap ())
+openHoles : {auto c : Ref Ctxt Defs} -> Term vs -> Core (MetaMap ())
 openHoles tm = go IntMap.empty (IntMap.keys (termMetas IntMap.empty tm))
   where
-    go : IntMap () -> List MetaId -> Core (IntMap ())
+    go : MetaMap () -> List MetaId -> Core (MetaMap ())
     go acc [] = pure acc
     go acc (i :: is) = go (if !(stillHole i) then IntMap.insert i () acc else acc) is
 
 -- A variable replaced by another in the arguments of every unsolved
 -- metavariable, and nowhere else.
-changeInHoles : {0 vs : Scope} -> IntMap () -> (old : Var vs) -> (new : Var vs) ->
+changeInHoles : {0 vs : Scope} -> MetaMap () -> (old : Var vs) -> (new : Var vs) ->
                 Term vs -> Term vs
 changeInHoles holes old new tm = fromMaybe tm (mapTermOpt step tm)
   where

@@ -111,7 +111,7 @@ rigTag r = if isErased r then "0" else if isLinear r then "1" else "w"
 -- Meta, which carries its own length. A match of one whole tree inside
 -- another is therefore a subterm, even for indices and string literals.
 public export
-data KeyNode = Form String | Bound Nat | GlobalRef Name NameType | MetaHead Name Int Nat | Literal Constant | Level Name
+data KeyNode = Form String | Bound Nat | GlobalRef Name NameType | MetaHead Name MetaId Nat | Literal Constant | Level Name
 
 export
 refRole : NameType -> Either Bool (Maybe Int, Nat)

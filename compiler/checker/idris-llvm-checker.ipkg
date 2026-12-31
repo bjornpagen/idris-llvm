@@ -37,6 +37,7 @@ modules =
     Core.InitPrimitives,
     Core.LinearCheck,
     Core.Meta.Frontier,
+    Core.Meta.Id,
     Core.Meta.Store,
     Core.Meta.Undo,
     Core.Name,

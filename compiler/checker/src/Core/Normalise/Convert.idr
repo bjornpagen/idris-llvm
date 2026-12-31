@@ -116,7 +116,7 @@ bothLocal : Defs -> Name -> Name -> Core (Maybe (Name, Name))
 bothLocal defs n n' = liftNbE (bothLocalNbE defs n n')
 
 -- Whether a name is that of the written goal `mid`.
-namesGoal : Defs -> Int -> Name -> NbE Bool
+namesGoal : Defs -> MetaId -> Name -> NbE Bool
 namesGoal defs mid n = do
   fn <- fullNameNbE defs.gamma n
   (== Just mid) <$> liftIO (lookupGoal defs.metas fn)

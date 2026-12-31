@@ -294,7 +294,7 @@ data Settled = BeingFilled | StoodForBy ClosedTerm
 
 record Filling where
   constructor MkFilling
-  settled : IntMap Settled
+  settled : MetaMap Settled
   -- What the file declares for unknowns, by name.
   declared : NameMap GlobalDef
   -- Those of them whose types may still name unknowns.
@@ -316,7 +316,7 @@ isAtom _ (Erased {}) = True
 isAtom _ _ = False
 
 ||| A term with what stands for each settled unknown in its place.
-withSolutions : IntMap Settled -> Term vs -> Term vs
+withSolutions : MetaMap Settled -> Term vs -> Term vs
 withSolutions known tm = fromMaybe tm (mapTermOpt solution tm)
   where
     solution : {0 outer : Scope} -> SizeOf outer -> Term (outer ++ vs) -> Maybe (Term (outer ++ vs))

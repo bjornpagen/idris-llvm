@@ -85,12 +85,12 @@ constIntDef n rhs = mkDef n intTy (PMDef defaultPI [] (LiveBody (STerm 0 rhs) []
 
 covering
 meta0 : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-        Name -> ClosedTerm -> Core (Int, ClosedTerm)
+        Name -> ClosedTerm -> Core (MetaId, ClosedTerm)
 meta0 n ty = newMeta EmptyFC top Env.empty n ty MetaInfer
 
 covering
 metaE : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-        RigCount -> Env Term vars -> Name -> Term vars -> Core (Int, Term vars)
+        RigCount -> Env Term vars -> Name -> Term vars -> Core (MetaId, Term vars)
 metaE r env n ty = newMeta EmptyFC r env n ty MetaInfer
 
 closed : ClosedTerm -> ClosedClosure
@@ -122,13 +122,13 @@ data Watched = Unknown MetaId | Defined Int
 
 record SolverSnap where
   constructor MkSolverSnap
-  holeIds     : List Int
-  guessIds    : List Int
+  holeIds     : List MetaId
+  guessIds    : List MetaId
   constrIds   : List Int
-  noSolveIds  : List Int
+  noSolveIds  : List MetaId
   solvedCnt   : Int
-  frontierIds : List Int
-  pendingIds  : List Int
+  frontierIds : List MetaId
+  pendingIds  : List MetaId
   entries     : List (Maybe (List String))
 
 Eq SolverSnap where
@@ -215,7 +215,7 @@ inFreshWorld act = do
 
 covering
 withWorldMeta : String -> ClosedTerm ->
-                ({auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> Int -> ClosedTerm -> Core a) ->
+                ({auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> MetaId -> ClosedTerm -> Core a) ->
                 Core a
 withWorldMeta tag ty k = inFreshWorld $ do
   n <- intern tag
@@ -550,7 +550,7 @@ witnessAppLinear stem boolNm pairNm mkPairNm trueNm bx linBoolToPair = do
 
 covering
 assertGuarded : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-                String -> Int -> Nat -> ClosedTerm -> Core ()
+                String -> MetaId -> Nat -> ClosedTerm -> Core ()
 assertGuarded label i depth tm = do
   ust <- get UST
   require (label ++ ": missing from noSolve") (isNoSolve i ust)
@@ -559,7 +559,7 @@ assertGuarded label i depth tm = do
 
 covering
 parkGuessOn : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-              String -> Name -> Int -> Core Int
+              String -> Name -> MetaId -> Core MetaId
 parkGuessOn label nm targetId = do
   cid <- addConstraint (MkConstraint EmptyFC False Nothing Env.empty
            (NApp EmptyFC (NMeta nm targetId []) []) (NPrimVal EmptyFC (I 0)))
@@ -567,7 +567,7 @@ parkGuessOn label nm targetId = do
     | _ => throw (InternalError (label ++ ": missing guess"))
   waitOn gid (IntMap.insert targetId () IntMap.empty)
   require (label ++ ": guess started ready instead of waiting")
-    (isNothing (nextReady Nothing (guesses !(get UST))))
+    (isNothing (nextReady firstMetaId (guesses !(get UST))))
   pure gid
 
 covering
@@ -617,7 +617,7 @@ witnessNoSolveNesting stem = inFreshWorld $ do
     require "28a inner wrong return" (res == 42)
     assertGuarded "28a after inner ok" iId 1 iTm
     require "28a inner ok bumped solvedCount" (!(solvedCount <$> get UST) == scIn)
-    require "28a inner ok woke waiting guess" (isNothing (nextReady Nothing (guesses !(get UST))))
+    require "28a inner ok woke waiting guess" (isNothing (nextReady firstMetaId (guesses !(get UST))))
     withNoSolve jId $ do
       assertGuarded "28a disjoint j" jId 1 jTm
       assertGuarded "28a disjoint keeps i" iId 1 iTm
@@ -626,7 +626,7 @@ witnessNoSolveNesting stem = inFreshWorld $ do
     solvedCount <$> get UST
   require "28a outer ok leaked" (not (isNoSolve iId !(get UST)) && noSolveDepth iId !(get UST) == 0)
   require "28a outer ok did not bump solvedCount" (!(solvedCount <$> get UST) == scBeforeOuter + 1)
-  require "28a outer ok did not wake waiting guess" (map fst (nextReady Nothing (guesses !(get UST))) == Just gId)
+  require "28a outer ok did not wake waiting guess" (map fst (nextReady firstMetaId (guesses !(get UST))) == Just gId)
   require "28a i unsolvable after outer ok" !(solveIfUndefined Env.empty iTm (iLit 7))
   removeGuess gId
 
@@ -639,16 +639,16 @@ witnessNoSolveNesting stem = inFreshWorld $ do
     require "28b inner throw not observed" threwIn
     assertGuarded "28b after inner throw" kId 1 kTm
     require "28b inner throw bumped solvedCount" (!(solvedCount <$> get UST) == scIn)
-    require "28b inner throw woke waiting guess" (isNothing (nextReady Nothing (guesses !(get UST))))
+    require "28b inner throw woke waiting guess" (isNothing (nextReady firstMetaId (guesses !(get UST))))
     withNoSolve jId (assertGuarded "28b disjoint j keeps k" kId 1 kTm)
     assertGuarded "28b disjoint j released k" kId 1 kTm
-    let ghostId : Int = 999999
+    ghostId <- getNextMetaCtxt
     withNoSolve ghostId (assertGuarded "28b ghost keeps k" kId 1 kTm)
     require "28b ghost leaked" (not (isNoSolve ghostId !(get UST)))
     assertGuarded "28b ghost released k" kId 1 kTm
   require "28b clean outer exit leaked" (null (noSolveKeys !(get UST)))
   waitOn g2Id (IntMap.insert kId () IntMap.empty)
-  require "28b re-parked guess still ready" (isNothing (nextReady Nothing (guesses !(get UST))))
+  require "28b re-parked guess still ready" (isNothing (nextReady firstMetaId (guesses !(get UST))))
   scOut <- solvedCount <$> get UST
   threwOut <- catch
     (withNoSolve kId (do assertGuarded "28b before outer throw" kId 1 kTm
@@ -657,7 +657,7 @@ witnessNoSolveNesting stem = inFreshWorld $ do
   require "28b outer throw not observed" threwOut
   require "28b outer throw leaked" (null (noSolveKeys !(get UST)) && noSolveDepth kId !(get UST) == 0)
   require "28b outer throw did not bump solvedCount" (!(solvedCount <$> get UST) == scOut + 1)
-  require "28b outer throw did not wake waiting guess" (map fst (nextReady Nothing (guesses !(get UST))) == Just g2Id)
+  require "28b outer throw did not wake waiting guess" (map fst (nextReady firstMetaId (guesses !(get UST))) == Just g2Id)
   require "28b k unsolvable after outer throw" !(solveIfUndefined Env.empty kTm (iLit 8))
 
 -- 28c-e. Delayed-retry failures, success under outer guard, and LIFO multi-item EST undo.
@@ -716,16 +716,16 @@ witnessNoSolveDelayed stem = do
         require "28d lost EST.linearUsed" (usedBinders !(get EST) == [True])
         require "28d captured m leaked" (not (isNoSolve mId !(get UST)))
         assertGuarded "28d outer n preserved after retryDelayed" nId 1 nTm
-        require "28d outer n guess woken prematurely" (isNothing (nextReady Nothing (guesses !(get UST))))
+        require "28d outer n guess woken prematurely" (isNothing (nextReady firstMetaId (guesses !(get UST))))
         eEmpty <- newRef EST (initEStateSub 0 Env.empty Env.empty Refl)
         runDelays (const True) $
           ignore $ delayElab {e = eEmpty} EmptyFC top Env.empty (Just (gnf Env.empty intTy)) CaseBlock $ \_, _ => do
             assertGuarded "28d runDelays keeps n" nId 1 nTm
             pure (iLit 5, gnf Env.empty intTy)
         assertGuarded "28d outer n preserved after runDelays" nId 1 nTm
-        require "28d runDelays woke n guess prematurely" (isNothing (nextReady Nothing (guesses !(get UST))))
+        require "28d runDelays woke n guess prematurely" (isNothing (nextReady firstMetaId (guesses !(get UST))))
       require "28d outer n leaked" (null (noSolveKeys !(get UST)))
-      require "28d outer n guess not woken on exit" (map fst (nextReady Nothing (guesses !(get UST))) == Just g3Id)
+      require "28d outer n guess not woken on exit" (map fst (nextReady firstMetaId (guesses !(get UST))) == Just g3Id)
 
       -- 28e. Multi-item rollback: d1 succeeds mutating EST, d2 throws fatally -> d1's EST undone.
       put EST (initEStateSub 0 linEnv linEnv Refl)
@@ -807,9 +807,9 @@ exercise = do
     | _ => throw (InternalError "missing guess")
   solveConstraints inTerm Normal
   setInvertible EmptyFC dead
-  require "unused hole woke the guess" (isNothing (nextReady Nothing (guesses !(get UST))))
+  require "unused hole woke the guess" (isNothing (nextReady firstMetaId (guesses !(get UST))))
   setInvertible EmptyFC live
-  require "live hole failed to wake the guess" (map fst (nextReady Nothing (guesses !(get UST))) == Just guess)
+  require "live hole failed to wake the guess" (map fst (nextReady firstMetaId (guesses !(get UST))) == Just guess)
 
   require "self-assignment discharged a hole" (not !(solveIfUndefined Env.empty d d) && !(isCurrentHole dead))
   require "acyclic dependency rejected" !(solveIfUndefined Env.empty d l)

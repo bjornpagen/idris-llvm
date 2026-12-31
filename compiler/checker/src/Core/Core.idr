@@ -204,7 +204,7 @@ data Error : Type where
                      FC -> Context -> Env Term vars -> Term vars ->
                      Maybe Error -> Error
      DeterminingArg : {vars : _} ->
-                      FC -> Name -> Int -> Env Term vars -> Term vars -> Error
+                      FC -> Name -> MetaId -> Env Term vars -> Term vars -> Error
      ||| The refusal of a program whose automatic search grows: a later goal
      ||| of one of its paths embeds an earlier goal of the same type
      ||| constructor, and no later round of elaboration can change that. A

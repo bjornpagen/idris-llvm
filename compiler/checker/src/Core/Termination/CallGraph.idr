@@ -86,7 +86,7 @@ data SizeMemo : Type where
 -- A step from a term into one of its parts: into the term a dotted pattern
 -- holds, into either side of an as pattern, into a metavariable's
 -- solution, or into an application's argument, by its position.
-data Step = Undotted | AsPattern | AsTerm | Solution Int | Argument Nat
+data Step = Undotted | AsPattern | AsTerm | Solution MetaId | Argument Nat
 
 stepOrder : Step -> Step -> Ordering
 stepOrder (Solution i) (Solution j) = compare i j

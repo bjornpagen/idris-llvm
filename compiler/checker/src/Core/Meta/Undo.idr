@@ -124,8 +124,8 @@ captureDelta trail slots metas mark = do
     HeldMeta i . fromMaybe prior <$> readMeta metas i
   pure (MkTrailDelta (heldDefs ++ heldMetas) !(readIORef metas.goals))
   where
-    distinct : (IntMap slot, IntMap MetaEntry) -> Held slot ->
-               (IntMap slot, IntMap MetaEntry)
+    distinct : (IntMap slot, MetaMap MetaEntry) -> Held slot ->
+               (IntMap slot, MetaMap MetaEntry)
     distinct seen (HeldDef i prior)  = mapFst (IntMap.insert i prior) seen
     distinct seen (HeldMeta i prior) = mapSnd (IntMap.insert i prior) seen
 

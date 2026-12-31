@@ -123,7 +123,7 @@ record UnivGraph where
   constructor MkUnivGraph
   edges : NameMap (List Name)
   visited : NameMap ()
-  solutions : IntMap () -- the unknowns whose solutions are walked
+  solutions : MetaMap () -- the unknowns whose solutions are walked
 
 topUniv : Name
 topUniv = MN (known Ktop) 0

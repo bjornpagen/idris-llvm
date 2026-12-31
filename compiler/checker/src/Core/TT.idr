@@ -419,7 +419,7 @@ substNames repls tm = if null repls then tm else fromMaybe tm (mapTermOpt step t
 -- The unresolved heads and the slots a term actually reads. A binder's
 -- annotation is outside its own scope, its body one level deeper.
 export
-foldDependencies : (Name -> Int -> acc -> acc) -> (Int -> acc -> acc) ->
+foldDependencies : (Name -> MetaId -> acc -> acc) -> (Int -> acc -> acc) ->
                    Int -> acc -> Term vars -> acc
 foldDependencies meta slot = go
   where
@@ -452,7 +452,7 @@ foldDependencies meta slot = go
     go _ ns _ = ns
 
 export
-foldMetas : (Name -> Int -> acc -> acc) -> acc -> Term vars -> acc
+foldMetas : (Name -> MetaId -> acc -> acc) -> acc -> Term vars -> acc
 foldMetas meta = foldDependencies meta (\_ => id) 0
 
 ||| Case metadata participates in admission and proof closure, but matching

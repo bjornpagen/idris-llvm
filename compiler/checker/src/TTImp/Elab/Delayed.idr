@@ -230,12 +230,12 @@ needsType _ = False
 record Failed where
   constructor MkFailed
   solvedThen  : Int
-  noSolveThen : List Int
+  noSolveThen : List MetaId
   failure     : Error
 
 -- The delayed elaborators that failed recoverably, by their holes.
 Failures : Type
-Failures = IntMap Failed
+Failures = MetaMap Failed
 
 -- How a delayed elaborator's attempt would end, where that is known without
 -- running it: an attempt that begins at the same solvedCount and noSolve
@@ -246,7 +246,7 @@ Failures = IntMap Failed
 -- costs time exponential in the nesting before the same error is reported.
 -- Any progress since, by another elaborator or by solving constraints between
 -- passes, runs it again.
-knownFailure : Failures -> Int -> Int -> List Int -> Maybe Failed
+knownFailure : Failures -> MetaId -> Int -> List MetaId -> Maybe Failed
 knownFailure fs i now nos = do
   f <- lookup i fs
   if f.solvedThen == now && f.noSolveThen == nos then Just f else Nothing

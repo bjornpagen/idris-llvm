@@ -185,7 +185,7 @@ implicitBind mid = do
   defs <- get Ctxt
   Just _ <- elaborationHole defs mid | Nothing => pure ()
   bindImplicitMetaCtxt mid
-  update Ctxt { frontiers $= snd . onMetaBound mid }
+  update Ctxt { frontiers $= onMetaBound mid }
   removeHole mid
 
 -- 'toBind' are the names which are to be implicitly bound (pattern bindings and
@@ -223,7 +223,7 @@ getToBind {vars} fc elabmode impmode env excepts = do
     bindingTermHere (NameBinding _ _ _ _ tm _) = tm
     bindingTermHere (AsBinding _ _ _ tm _ _) = tm
 
-    bindingMetasHere : ImplBindingAt vars -> IntMap ()
+    bindingMetasHere : ImplBindingAt vars -> MetaMap ()
     bindingMetasHere (NameBinding _ _ _ _ _ ty) = termMetas IntMap.empty ty
     bindingMetasHere (AsBinding _ _ _ _ ty pat) = termMetas (termMetas IntMap.empty ty) pat
 
@@ -249,7 +249,7 @@ getToBind {vars} fc elabmode impmode env excepts = do
       Just _ <- elaborationHole defs i | Nothing => pure Nothing
       pure (Just (n', i))
 
-    normImps : Defs -> IntMap () -> List (Name, ImplBinding) ->
+    normImps : Defs -> MetaMap () -> List (Name, ImplBinding) ->
                Core (List (Name, MetaId, ImplBindingAt vars))
     normImps _ _ [] = pure []
     normImps defs seen ((nm, ib) :: ts) = do
@@ -267,17 +267,17 @@ getToBind {vars} fc elabmode impmode env excepts = do
     depSort : List (Name, MetaId, ImplBindingAt vars) -> List (Name, MetaId, ImplBindingAt vars)
     depSort bs = map fst (sorted (map (\b@(_, _, ib) => (b, bindingMetasHere ib)) bs))
       where
-        ins : ((Name, MetaId, ImplBindingAt vars), IntMap ()) ->
-              List ((Name, MetaId, ImplBindingAt vars), IntMap ()) ->
-              List ((Name, MetaId, ImplBindingAt vars), IntMap ())
+        ins : ((Name, MetaId, ImplBindingAt vars), MetaMap ()) ->
+              List ((Name, MetaId, ImplBindingAt vars), MetaMap ()) ->
+              List ((Name, MetaId, ImplBindingAt vars), MetaMap ())
         ins h [] = [h]
         ins h@((_, mid, _), _) (e :: rest) =
           case IntMap.lookup mid (snd e) of
             Just _  => h :: e :: rest
             Nothing => e :: ins h rest
 
-        sorted : List ((Name, MetaId, ImplBindingAt vars), IntMap ()) ->
-                 List ((Name, MetaId, ImplBindingAt vars), IntMap ())
+        sorted : List ((Name, MetaId, ImplBindingAt vars), MetaMap ()) ->
+                 List ((Name, MetaId, ImplBindingAt vars), MetaMap ())
         sorted [] = []
         sorted (h :: hs) = ins h (sorted hs)
 
@@ -378,7 +378,7 @@ unifiedIn : {auto c : Ref Ctxt Defs} ->
 unifiedIn [] _ _ = pure noneUnified
 unifiedIn marks top tm = go IntMap.empty top tm
   where
-    go : {0 vs : Scope} -> IntMap () -> Bool -> Term vs -> Core Unified
+    go : {0 vs : Scope} -> MetaMap () -> Bool -> Term vs -> Core Unified
     go seen isTop (Meta fc n i args) = do
       let False = n `elem` marks | True => pure Entirely
       let Nothing = IntMap.lookup i seen | Just () => pure noneUnified
