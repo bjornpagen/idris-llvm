@@ -5,7 +5,7 @@ module Libraries.Data.IntMap
 -- Persistent big-endian binary PATRICIA trie over signed 64-bit Int keys.
 --
 -- Negative (< 0) and non-negative (>= 0) keys live in separate sub-tries so:
---   1. Signed order (`Neg < NonNeg`) holds by construction at the root, and
+--   1. Signed order (negative first) holds by construction at the root, and
 --      within each half two's-complement bit order equals signed `Int` order.
 --   2. Every `Branch` has exactly two immutable children (`left` and `right`)
 --      by construction — no bitmap/length convention, no `Vect` scan, no
@@ -48,11 +48,12 @@ maskPrefix k b = prim__and_Int k (prim__xor_Int (b + (b - 1)) (-1))
 matchPrefix : Int -> Int -> Int -> Bool
 matchPrefix k p b = prim__shr_Int (prim__xor_Int k p) 1 < b
 
--- Non-empty same-sign binary PATRICIA node. Every `Branch` splits on
--- `branchBit = 2^m` (`0 <= m <= 62`) with `left` holding bit `m = 0` and
--- `right` holding bit `m = 1`; `prefixBits` holds the shared bits above `m`.
+-- Same-sign binary PATRICIA node. Every `Branch` splits on `branchBit = 2^m`
+-- (`0 <= m <= 62`) with `left` holding bit `m = 0` and `right` holding bit
+-- `m = 1`, neither of them `Nil`; `prefixBits` holds the shared bits above `m`.
 private
 data Node : Type -> Type where
+  Nil    : Node v
   Leaf   : (key : Key) -> v -> Node v
   Branch : (prefixBits : Int) -> (branchBit : Int) ->
            (left : Node v) -> (right : Node v) -> Node v
@@ -67,6 +68,7 @@ join p1 t1 p2 t2 =
        else Branch p b t2 t1
 
 nodeLookup : Key -> Node v -> Maybe v
+nodeLookup _ Nil = Nothing
 nodeLookup k (Leaf lk v) = if k == lk then Just v else Nothing
 nodeLookup k (Branch p b l r) =
   if matchPrefix k p b
@@ -75,26 +77,27 @@ nodeLookup k (Branch p b l r) =
            else nodeLookup k r
     else Nothing
 
--- Least entry in a non-empty subtree: always down the left spine.
-nodeLeast : Node v -> (Key, v)
-nodeLeast (Leaf k v) = (k, v)
+-- Least entry of a subtree: always down the left spine.
+nodeLeast : Node v -> Maybe (Key, v)
+nodeLeast Nil = Nothing
+nodeLeast (Leaf k v) = Just (k, v)
 nodeLeast (Branch _ _ l _) = nodeLeast l
 
 -- Entry of the least key from `k` on within one sign half.
 nodeLookupFrom : Key -> Node v -> Maybe (Key, v)
+nodeLookupFrom _ Nil = Nothing
 nodeLookupFrom k (Leaf lk v) = if k <= lk then Just (lk, v) else Nothing
 nodeLookupFrom k (Branch p b l r) =
   let mp = maskPrefix k b in
-  if mp < p then Just (nodeLeast l)
+  if mp < p then nodeLeast l
   else if mp > p then Nothing
   else if prim__and_Int k b == 0
-         then case nodeLookupFrom k l of
-                Just res => Just res
-                Nothing  => Just (nodeLeast r)
+         then nodeLookupFrom k l <|> nodeLeast r
          else nodeLookupFrom k r
 
 -- Insert only when `k` is absent (used by `mergeLeft` via `mergeWith const`).
 nodeInsertWith : (v -> v -> v) -> Key -> v -> Node v -> Node v
+nodeInsertWith _ k val Nil = Leaf k val
 nodeInsertWith f k val leaf@(Leaf lk lv) =
   if k == lk
     then Leaf k (f val lv)
@@ -106,45 +109,46 @@ nodeInsertWith f k val node@(Branch p b l r) =
            else Branch p b l (nodeInsertWith f k val r)
     else join k (Leaf k val) p node
 
-private
-data DelRes : Type -> Type where
-  DelUnchanged : DelRes v
-  DelEmpty     : DelRes v
-  DelNode      : Node v -> DelRes v
+-- A branch, or the child that is left.
+branch : Int -> Int -> Node v -> Node v -> Node v
+branch _ _ Nil r = r
+branch _ _ l Nil = l
+branch p b l r = Branch p b l r
 
-nodeDelete : Key -> Node v -> DelRes v
-nodeDelete k (Leaf lk _) = if k == lk then DelEmpty else DelUnchanged
-nodeDelete k (Branch p b l r) =
+nodeDelete : Key -> Node v -> Node v
+nodeDelete _ Nil = Nil
+nodeDelete k leaf@(Leaf lk _) = if k == lk then Nil else leaf
+nodeDelete k node@(Branch p b l r) =
   if matchPrefix k p b
     then if prim__and_Int k b == 0
-           then case nodeDelete k l of
-                  DelUnchanged => DelUnchanged
-                  DelEmpty     => DelNode r
-                  DelNode l'   => DelNode (Branch p b l' r)
-           else case nodeDelete k r of
-                  DelUnchanged => DelUnchanged
-                  DelEmpty     => DelNode l
-                  DelNode r'   => DelNode (Branch p b l r')
-    else DelUnchanged
+           then branch p b (nodeDelete k l) r
+           else branch p b l (nodeDelete k r)
+    else node
 
 nodeToList : Node v -> List (Key, v) -> List (Key, v)
+nodeToList Nil acc = acc
 nodeToList (Leaf k v) acc = (k, v) :: acc
 nodeToList (Branch _ _ l r) acc = nodeToList l (nodeToList r acc)
 
 nodeKeys : Node v -> List Key -> List Key
+nodeKeys Nil acc = acc
 nodeKeys (Leaf k _) acc = k :: acc
 nodeKeys (Branch _ _ l r) acc = nodeKeys l (nodeKeys r acc)
 
 nodeValues : Node v -> List v -> List v
+nodeValues Nil acc = acc
 nodeValues (Leaf _ v) acc = v :: acc
 nodeValues (Branch _ _ l r) acc = nodeValues l (nodeValues r acc)
 
 nodeMap : (a -> b) -> Node a -> Node b
+nodeMap _ Nil = Nil
 nodeMap f (Leaf k v) = Leaf k (f v)
 nodeMap f (Branch p b l r) = Branch p b (nodeMap f l) (nodeMap f r)
 
 -- Unified merge for two same-sign tries, skipping disjoint subtrees in O(1).
 nodeMergeWith : (v -> v -> v) -> Node v -> Node v -> Node v
+nodeMergeWith _ Nil t2 = t2
+nodeMergeWith _ t1 Nil = t1
 nodeMergeWith f (Leaf k1 v1) t2 = nodeInsertWith f k1 v1 t2
 nodeMergeWith f t1 (Leaf k2 v2) = nodeInsertWith (\newV, oldV => f oldV newV) k2 v2 t1
 nodeMergeWith f t1@(Branch p1 b1 l1 r1) t2@(Branch p2 b2 l2 r2) =
@@ -166,12 +170,10 @@ public export
 data IntKey : Type -> Type where
   IsInt : IntKey Int
 
+||| A map: its negative keys' trie and the others'.
 export
 data KeyMap : (0 key : Type) -> Type -> Type where
-  Empty  : KeyMap k v
-  Neg    : Node v -> KeyMap k v
-  NonNeg : Node v -> KeyMap k v
-  Both   : (neg : Node v) -> (nonNeg : Node v) -> KeyMap k v
+  Halves : (neg, nonNeg : Node v) -> KeyMap k v
 
 public export
 IntMap : Type -> Type
@@ -179,43 +181,28 @@ IntMap = KeyMap Int
 
 export
 empty : KeyMap k v
-empty = Empty
+empty = Halves Nil Nil
 
 export
 isEmpty : KeyMap k v -> Bool
-isEmpty Empty = True
+isEmpty (Halves Nil Nil) = True
 isEmpty _ = False
 
 export
 lookup : (0 _ : IntKey k) => k -> KeyMap k v -> Maybe v
-lookup @{IsInt} _ Empty = Nothing
-lookup @{IsInt} k (Neg n) = if k < 0 then nodeLookup k n else Nothing
-lookup @{IsInt} k (NonNeg p) = if k < 0 then Nothing else nodeLookup k p
-lookup @{IsInt} k (Both n p) = if k < 0 then nodeLookup k n else nodeLookup k p
+lookup @{IsInt} k (Halves n p) = nodeLookup k (if k < 0 then n else p)
 
 ||| The entry of the least key from `k` on.
 export
 lookupFrom : (0 _ : IntKey k) => k -> KeyMap k v -> Maybe (k, v)
-lookupFrom @{IsInt} _ Empty = Nothing
-lookupFrom @{IsInt} k (Neg n) = if k < 0 then nodeLookupFrom k n else Nothing
-lookupFrom @{IsInt} k (NonNeg p) = if k < 0 then Just (nodeLeast p) else nodeLookupFrom k p
-lookupFrom @{IsInt} k (Both n p) =
-  if k < 0
-    then case nodeLookupFrom k n of
-           Just res => Just res
-           Nothing  => Just (nodeLeast p)
-    else nodeLookupFrom k p
+lookupFrom @{IsInt} k (Halves n p) =
+  if k < 0 then nodeLookupFrom k n <|> nodeLeast p else nodeLookupFrom k p
 
 ||| Bind `k` to `v`, or to `f v old` where `k` is already bound to `old`.
 export
 insertWith : (0 _ : IntKey k) => (v -> v -> v) -> k -> v -> KeyMap k v -> KeyMap k v
-insertWith @{IsInt} _ k v Empty = if k < 0 then Neg (Leaf k v) else NonNeg (Leaf k v)
-insertWith @{IsInt} f k v (Neg n) = if k < 0 then Neg (nodeInsertWith f k v n) else Both n (Leaf k v)
-insertWith @{IsInt} f k v (NonNeg p) = if k < 0 then Both (Leaf k v) p else NonNeg (nodeInsertWith f k v p)
-insertWith @{IsInt} f k v (Both n p) =
-  if k < 0
-    then Both (nodeInsertWith f k v n) p
-    else Both n (nodeInsertWith f k v p)
+insertWith @{IsInt} f k v (Halves n p) =
+  if k < 0 then Halves (nodeInsertWith f k v n) p else Halves n (nodeInsertWith f k v p)
 
 export
 insert : (0 _ : IntKey k) => k -> v -> KeyMap k v -> KeyMap k v
@@ -223,33 +210,11 @@ insert = insertWith const
 
 export
 singleton : (0 _ : IntKey k) => k -> v -> KeyMap k v
-singleton @{IsInt} k v = if k < 0 then Neg (Leaf k v) else NonNeg (Leaf k v)
+singleton k v = insert k v empty
 
 export
 delete : (0 _ : IntKey k) => k -> KeyMap k v -> KeyMap k v
-delete @{IsInt} _ Empty = Empty
-delete @{IsInt} k m@(Neg n) =
-  if k >= 0 then m
-  else case nodeDelete k n of
-         DelUnchanged => m
-         DelEmpty     => Empty
-         DelNode n'   => Neg n'
-delete @{IsInt} k m@(NonNeg p) =
-  if k < 0 then m
-  else case nodeDelete k p of
-         DelUnchanged => m
-         DelEmpty     => Empty
-         DelNode p'   => NonNeg p'
-delete @{IsInt} k m@(Both n p) =
-  if k < 0
-    then case nodeDelete k n of
-           DelUnchanged => m
-           DelEmpty     => NonNeg p
-           DelNode n'   => Both n' p
-    else case nodeDelete k p of
-           DelUnchanged => m
-           DelEmpty     => Neg n
-           DelNode p'   => Both n p'
+delete @{IsInt} k (Halves n p) = if k < 0 then Halves (nodeDelete k n) p else Halves n (nodeDelete k p)
 
 export
 fromList : (0 _ : IntKey k) => List (k, v) -> KeyMap k v
@@ -257,49 +222,27 @@ fromList = foldl (\m, (k, v) => insert k v m) empty
 
 export
 toList : (0 _ : IntKey k) => KeyMap k v -> List (k, v)
-toList @{IsInt} Empty = []
-toList @{IsInt} (Neg n) = nodeToList n []
-toList @{IsInt} (NonNeg p) = nodeToList p []
-toList @{IsInt} (Both n p) = nodeToList n (nodeToList p [])
+toList @{IsInt} (Halves n p) = nodeToList n (nodeToList p [])
 
 ||| Gets the Keys of the map.
 export
 keys : (0 _ : IntKey k) => KeyMap k v -> List k
-keys @{IsInt} Empty = []
-keys @{IsInt} (Neg n) = nodeKeys n []
-keys @{IsInt} (NonNeg p) = nodeKeys p []
-keys @{IsInt} (Both n p) = nodeKeys n (nodeKeys p [])
+keys @{IsInt} (Halves n p) = nodeKeys n (nodeKeys p [])
 
 ||| Gets the values of the map. Could contain duplicates.
 export
 values : KeyMap k v -> List v
-values Empty = []
-values (Neg n) = nodeValues n []
-values (NonNeg p) = nodeValues p []
-values (Both n p) = nodeValues n (nodeValues p [])
+values (Halves n p) = nodeValues n (nodeValues p [])
 
 export
 implementation Functor (KeyMap k) where
-  map _ Empty = Empty
-  map f (Neg n) = Neg (nodeMap f n)
-  map f (NonNeg p) = NonNeg (nodeMap f p)
-  map f (Both n p) = Both (nodeMap f n) (nodeMap f p)
+  map f (Halves n p) = Halves (nodeMap f n) (nodeMap f p)
 
 ||| Merge two maps. When encountering duplicate keys, using a function to combine the values.
 ||| Uses the ordering of the first map given.
 export
 mergeWith : (v -> v -> v) -> KeyMap k v -> KeyMap k v -> KeyMap k v
-mergeWith _ Empty y = y
-mergeWith _ x Empty = x
-mergeWith f (Neg n1) (Neg n2) = Neg (nodeMergeWith f n1 n2)
-mergeWith _ (Neg n1) (NonNeg p2) = Both n1 p2
-mergeWith f (Neg n1) (Both n2 p2) = Both (nodeMergeWith f n1 n2) p2
-mergeWith _ (NonNeg p1) (Neg n2) = Both n2 p1
-mergeWith f (NonNeg p1) (NonNeg p2) = NonNeg (nodeMergeWith f p1 p2)
-mergeWith f (NonNeg p1) (Both n2 p2) = Both n2 (nodeMergeWith f p1 p2)
-mergeWith f (Both n1 p1) (Neg n2) = Both (nodeMergeWith f n1 n2) p1
-mergeWith f (Both n1 p1) (NonNeg p2) = Both n1 (nodeMergeWith f p1 p2)
-mergeWith f (Both n1 p1) (Both n2 p2) = Both (nodeMergeWith f n1 n2) (nodeMergeWith f p1 p2)
+mergeWith f (Halves n1 p1) (Halves n2 p2) = Halves (nodeMergeWith f n1 n2) (nodeMergeWith f p1 p2)
 
 ||| Left-biased merge, also keeps the ordering specified by the left map.
 export

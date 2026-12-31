@@ -3,7 +3,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module TTImp.Elab.Term
 
-import Libraries.Data.UserNameMap
+import Libraries.Data.NameMap
 
 import Core.Context
 import Core.Env
@@ -252,7 +252,7 @@ checkTerm rig elabinfo nest env (IWithUnambigNames fc ns rhs) exp = do
   update EST { unambiguousNames := est.unambiguousNames }
   pure result
   where
-    resolveNames : FC -> List (FC, Name) -> Core (UserNameMap (Name, Int, GlobalDef))
+    resolveNames : FC -> List (FC, Name) -> Core (NameMap (Name, Int, GlobalDef))
     resolveNames _ [] = pure empty
     resolveNames loc ((nfc, n) :: rest) = case userNameRoot n of
       -- The parser writes a user's name here; a name that is no user's
@@ -264,7 +264,7 @@ checkTerm rig elabinfo nest env (IWithUnambigNames fc ns rhs) exp = do
         ctxt <- get Ctxt
         rns <- lookupCtxtName n (gamma ctxt)
         case rns of
-          [rn] => insert nRoot rn <$> resolveNames loc rest
+          [rn] => insert (UN nRoot) rn <$> resolveNames loc rest
           many => ambiguousName loc n (map fst many)
 
 -- Declared in TTImp.Elab.Check

@@ -36,7 +36,6 @@ import public Idris.Snapshot
 import public Idris.Syntax
 import Libraries.Data.ANameMap
 import Libraries.Data.IntMap
-import Libraries.Data.StringMap
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
 import UOp.Arena
@@ -491,7 +490,7 @@ record LowerState (0 world : CheckedWorld) where
   layoutPath  : (NameMap (List LayoutVisit), NameMap (List LayoutVisit))
   closTable   : ClosTable
   nextFn      : Bound Functions
-  fnMap       : StringMap SpecStatus
+  fnMap       : SortedMap String SpecStatus
   instances   : Specializations
   operandMap  : SortedMap Operand Operand
   actionFlows : SortedMap FnId ActionFlow
@@ -529,7 +528,7 @@ initialLowerState : (world : CheckedWorld) -> Buffer -> List ModuleIdent -> Bool
                     (imports : RustRegistry) -> Providers KnownFn world imports ->
                     (BuiltBody -> Core ()) -> LowerState world
 initialLowerState world buf mods tracing imports providers installSupport =
-  MkLowerState world Refl buf emptySumRegistry (NameMap.empty, NameMap.empty) emptyClosTable emptyBound StringMap.empty NameMap.empty
+  MkLowerState world Refl buf emptySumRegistry (NameMap.empty, NameMap.empty) emptyClosTable emptyBound SortedMap.empty NameMap.empty
     empty empty installSupport NameMap.empty (SSet.fromList mods) (MkFnScope Nothing True False Nothing Nothing Nothing [] 0 [])
     NameMap.empty NameMap.empty NameMap.empty NameMap.empty empty emptyClosureLedger tracing
     empty empty empty [] SSet.empty
@@ -669,19 +668,19 @@ withMemoFn : {0 world : CheckedWorld} -> {auto ls : Ref LSt (LowerState world)} 
              (FnInfo -> Core (Either FrontErr ())) -> Core (Either FrontErr FnInfo)
 withMemoFn key stem params retTy build = do
   st <- get LSt
-  case StringMap.lookup key st.fnMap of
+  case SortedMap.lookup key st.fnMap of
     Just (SpecResolved info) => pure (Right info)
     Just (SpecPending info)  => pure (Right info)
     Just (SpecRejected err)  => pure (Left err)
     Nothing => do
       info <- newFn stem params retTy
-      update LSt { fnMap $= StringMap.insert key (SpecPending info) }
+      update LSt { fnMap $= SortedMap.insert key (SpecPending info) }
       case !(build info) of
         Left err => do
-          update LSt { fnMap $= StringMap.insert key (SpecRejected err) }
+          update LSt { fnMap $= SortedMap.insert key (SpecRejected err) }
           pure (Left err)
         Right () => do
-          update LSt { fnMap $= StringMap.insert key (SpecResolved info) }
+          update LSt { fnMap $= SortedMap.insert key (SpecResolved info) }
           pure (Right info)
 
 ||| Reserve a worker `FnInfo` via `Front.Builder.reserveWorker`.

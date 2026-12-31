@@ -12,7 +12,6 @@ depends = typecomb, idris-linear, idris-array, idris-hash, idris-contrib
 modules =
     Algebra,
     Algebra.SizeChange,
-    Algebra.ZeroOneOmega,
     Core.AutoSearch,
     Core.Binary,
     Core.Binary.Prims,
@@ -108,9 +107,7 @@ modules =
     Libraries.Data.NatSet,
     Libraries.Data.SnocList.SizeOf,
     Libraries.Data.SparseMatrix,
-    Libraries.Data.StringMap,
     Libraries.Data.UnionFind,
-    Libraries.Data.UserNameMap,
     Libraries.Data.VarSet,
     Libraries.Data.WithDefault,
     Libraries.Text.Bounded,

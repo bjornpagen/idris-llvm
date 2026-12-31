@@ -40,7 +40,6 @@ import Libraries.Data.List.Extra
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
 import Array.World
-import Libraries.Data.UserNameMap
 import Libraries.Data.VarSet
 import Libraries.Data.WithDefault
 import Libraries.Text.PrettyPrint.Prettyprinter
@@ -91,11 +90,11 @@ initCtxt ids work
             }
 
 addPossible : PossibleName ->
-              UserNameMap (List PossibleName) -> UserNameMap (List PossibleName)
+              NameMap (List PossibleName) -> NameMap (List PossibleName)
 addPossible p ps
     = case userNameRoot p.spelled of
            Nothing => ps
-           Just nr => UserNameMap.insertWith (\new, old => new ++ old) nr [p] ps
+           Just nr => NameMap.insertWith (\new, old => new ++ old) (UN nr) [p] ps
 
 ||| `slot` written at `idx`. The context numbers its entries from 0 up, so
 ||| every index it writes has a slot; an index with none is a broken
@@ -404,7 +403,7 @@ lookupWithout without n ctxt
            Nothing => do Just (i, res) <- lookupCtxtExactI n ctxt
                               | Nothing => pure []
                          pure [(n, i, res)]
-           Just r => go IntMap.empty (fromMaybe [] (lookup r (possibles ctxt)))
+           Just r => go IntMap.empty (fromMaybe [] (lookup (UN r) (possibles ctxt)))
   where
     go : IntMap () -> List PossibleName -> Core (List (Name, Int, GlobalDef))
     go seen [] = pure []
@@ -1239,7 +1238,7 @@ aliasName fulln
     = do defs <- get Ctxt
          let Just r = userNameRoot fulln
                 | Nothing => pure fulln
-         let Just ps = lookup r (possibles (gamma defs))
+         let Just ps = lookup (UN r) (possibles (gamma defs))
                 | Nothing => pure fulln
          -- An entry's own name is spelled as it is named: no alias.
          pure (maybe fulln spelled (find (\p => p.named == fulln && p.spelled /= fulln) ps))
@@ -1269,7 +1268,7 @@ addContextAlias alias full
          (idx, gam) <- getPosition full (gamma defs)
          let already = case userNameRoot alias of
                             Nothing => True
-                            Just nr => case UserNameMap.lookup nr (possibles gam) of
+                            Just nr => case NameMap.lookup (UN nr) (possibles gam) of
                                             Nothing => False
                                             Just ps => any (\p => p.spelled == alias && p.named == full && p.position == idx) ps
          unless already $

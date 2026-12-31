@@ -14,7 +14,7 @@ import System
 import System.Escape
 import System.File
 
-import Libraries.Data.StringMap
+import Data.SortedMap
 import Libraries.Data.WithDefault
 import Libraries.Text.Bounded
 import Libraries.Text.PrettyPrint.Prettyprinter
@@ -424,7 +424,7 @@ addDeps pkg = do
 
     -- The shortest way from the package to one that asks for `want`, each
     -- package on it above the one that asks for it.
-    route : (want : Depends) -> (seen : StringMap ()) -> List (List PackageDir, Depends) -> Core (List PackageDir)
+    route : (want : Depends) -> (seen : SortedMap String ()) -> List (List PackageDir, Depends) -> Core (List PackageDir)
     route want seen [] = pure []
     route want seen ((via, dep) :: queue) =
       if dep.pkgname == want.pkgname && show dep.pkgbounds == show want.pkgbounds then pure via else do
@@ -440,9 +440,9 @@ addDeps pkg = do
     -- package that asks for it, none for the one being built. A conflict
     -- is found once and remembered.
     resolve : {auto k : Ref Conflicts (List Conflict)} ->
-              List (List PackageDir, Depends) -> (done : StringMap PackageDir) ->
+              List (List PackageDir, Depends) -> (done : SortedMap String PackageDir) ->
               Core (Either Conflict (List PackageDir))
-    resolve [] done = pure . Right $ snd <$> StringMap.toList done
+    resolve [] done = pure . Right $ snd <$> SortedMap.toList done
     resolve ((by, dep) :: deps) done =
       case lookup dep.pkgname done of
         Just pkg =>

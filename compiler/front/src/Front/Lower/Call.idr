@@ -47,7 +47,6 @@ import Front.Prims.Types
 import Idris.Snapshot
 import Libraries.Data.IntMap
 import Libraries.Data.NatSet
-import Libraries.Data.StringMap
 import System.Path
 import Data.SortedMap
 import System.File
@@ -222,11 +221,11 @@ mutual
             :: pairFields ss ds fs'
         pairFields _ _ _ = []
     -- An unseen recursive obligation does not prove the premise false.
-    False <- pure (isJust (StringMap.lookup building st.fnMap) && isNothing (StringMap.lookup key st.fnMap))
+    False <- pure (isJust (SortedMap.lookup building st.fnMap) && isNothing (SortedMap.lookup key st.fnMap))
       | True => failE (refuse RefType fc "recursive transport changes its index obligations"
                          "transport the elements before building the recursive value")
     withMemoFn key "idr___transport_sum" [(TSum srcInfo.sumId, Owned)] (TSum dstInfo.sumId) $ \fnI => do
-      update LSt { fnMap $= StringMap.insert building (SpecPending fnI) }
+      update LSt { fnMap $= SortedMap.insert building (SpecPending fnI) }
       res <- buildSumTransport loc fnI srcInfo dstInfo $
         \sCtor, dCtor => do
           Right (AvailableFields srcFlds) <- transportFields fc srcTyTm sCtor
@@ -242,7 +241,7 @@ mutual
                              pure (if sameFam then unchangedCtorFieldMask unchanged cTy else [])
                            _ => pure []
           ok (ArmFields (pairFields srcFlds dstFlds fixedMask))
-      update LSt { fnMap $= StringMap.delete building }
+      update LSt { fnMap $= SortedMap.delete building }
       case res of
         Left err => failE err
         Right body => do

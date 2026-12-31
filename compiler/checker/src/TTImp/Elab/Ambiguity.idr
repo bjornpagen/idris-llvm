@@ -16,7 +16,7 @@ import TTImp.Elab.Check
 import TTImp.Elab.Delayed
 import TTImp.TTImp
 
-import Libraries.Data.UserNameMap
+import Libraries.Data.NameMap
 
 %default covering
 
@@ -44,7 +44,7 @@ expandAmbigName {vars} mode nest _ orig args (IVar fc x) _ =
           primApp <- if onLHS mode
                        then isPrimName (primNamesToList !getPrimNames) <$> getFullName x
                        else pure False
-          let Nothing = lookupUN (userNameRoot x) est.unambiguousNames
+          let Nothing = (userNameRoot x >>= \n => lookup (UN n) est.unambiguousNames)
                 | Just xr => pure (mkAlt primApp est xr)
           ns <- lookupCtxtName x (gamma defs)
           case filter (\(_, _, def) => isNothing (checkVisibility defs fc def)) ns of
@@ -52,10 +52,6 @@ expandAmbigName {vars} mode nest _ orig args (IVar fc x) _ =
             [nalt] => pure (mkAlt primApp est nalt)
             nalts => pure (IAlternative fc (uniqType args !getPrimNames) (map (mkAlt primApp est) nalts))
   where
-    lookupUN : Maybe UserName -> UserNameMap a -> Maybe a
-    lookupUN Nothing _ = Nothing
-    lookupUN (Just n) sm = lookup n sm
-
     -- If there's multiple alternatives and all else fails, resort to using
     -- the primitive directly
     -- The order of the arguments have a big effect on case-tree size

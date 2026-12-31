@@ -18,11 +18,6 @@ record Bounds where
   endCol : Int
 
 export
-Show Bounds where
-  showPrec d (MkBounds sl sc el ec) =
-    showCon d "MkBounds" (concat [showArg sl, showArg sc, showArg el, showArg ec])
-
-export
 startBounds : Bounds -> (Int, Int)
 startBounds b = (b.startLine, b.startCol)
 
@@ -56,14 +51,6 @@ namespace Located
     bounds : Bounds
 
 export
-Eq ty => Eq (Located ty) where
-  (MkLocated val bd) == (MkLocated val' bd') = val == val' && bd == bd'
-
-export
-Show ty => Show (Located ty) where
-  showPrec d (MkLocated val bd) = showCon d "MkLocated" (concat [showArg val, showArg bd])
-
-export
 Functor Located where
   map f (MkLocated val bd) = MkLocated (f val) bd
 
@@ -92,27 +79,6 @@ namespace WithBounds
   (.bounds) (Relevant _ bd) = Just bd
 
 export
-Eq ty => Eq (WithBounds ty) where
-  (Irrelevant v) == (Irrelevant v') = v == v'
-  (Relevant v bd) == (Relevant v' bd') = v == v' && bd == bd'
-  _ == _ = False
-
-export
-Show ty => Show (WithBounds ty) where
-  showPrec d (Irrelevant v) = showCon d "Irrelevant" (showArg v)
-  showPrec d (Relevant v bd) = showCon d "Relevant" (concat [showArg v, showArg bd])
-
-export
 Functor WithBounds where
   map f (Irrelevant v) = Irrelevant (f v)
   map f (Relevant v bd) = Relevant (f v) bd
-
-export
-Foldable WithBounds where
-  foldr c n b = c (val b) n
-
-export
-Traversable WithBounds where
-  traverse f (Irrelevant v) = Irrelevant <$> f v
-  traverse f (Relevant v bd) = (\ v => Relevant v bd) <$> f v
-

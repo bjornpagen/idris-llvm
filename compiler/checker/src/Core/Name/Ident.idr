@@ -17,7 +17,7 @@ module Core.Name.Ident
 
 import public Core.Name.Known
 
-import Libraries.Data.StringMap
+import Data.SortedMap
 import Libraries.Text.PrettyPrint.Prettyprinter
 
 import Array
@@ -382,7 +382,7 @@ newSessionIdents = do
 export
 record Idents where
   constructor MkIdents
-  byText : StringMap Ident
+  byText : SortedMap String Ident
   next : Int
   pending : List Ident
   session : Maybe SessionIdents

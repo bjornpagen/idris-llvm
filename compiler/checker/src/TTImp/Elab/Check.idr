@@ -16,7 +16,6 @@ import Data.Either
 import Libraries.Data.IntMap
 import Libraries.Data.List.SizeOf
 import Libraries.Data.NameMap
-import Libraries.Data.UserNameMap
 import Libraries.Data.WithDefault
 
 %default covering
@@ -185,7 +184,7 @@ record EState where
   unified          : (Bool, Unified)
   -- What a user name is known to be, with no disambiguation: used in
   -- with-expressions
-  unambiguousNames : UserNameMap (Name, Int, GlobalDef)
+  unambiguousNames : NameMap (Name, Int, GlobalDef)
 
 export
 data EST : Type where

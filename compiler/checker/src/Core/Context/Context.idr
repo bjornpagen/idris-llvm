@@ -27,7 +27,6 @@ import public Hash.KT128
 import Libraries.Data.IntMap
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
-import Libraries.Data.UserNameMap
 import Libraries.Data.WithDefault
 import Libraries.Data.SparseMatrix
 import Array.World
@@ -474,7 +473,7 @@ record Context where
     -- Restoring a context restores exactly the names bound at that point.
     resolvedAs : NameMap Int
     -- Map from usernames to all the possible names in all namespaces
-    possibles : UserNameMap (List PossibleName)
+    possibles : NameMap (List PossibleName)
     -- Each position's slot (`ContextSlot`), below `nextEntry`.
     content : WorldArray ContextSlot
     -- Branching depth, in a backtracking elaborator: 0 is top level, below

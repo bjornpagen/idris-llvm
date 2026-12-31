@@ -55,9 +55,3 @@ Eq a => Eq (WithDefault a def) where
   SpecifiedValue _ == DefaultedValue   = False
   SpecifiedValue x == SpecifiedValue y = x == y
 
-public export
-Ord a => Ord (WithDefault a def) where
-  compare DefaultedValue   DefaultedValue       = EQ
-  compare DefaultedValue   (SpecifiedValue _)   = LT
-  compare (SpecifiedValue _) DefaultedValue     = GT
-  compare (SpecifiedValue x) (SpecifiedValue y) = compare x y

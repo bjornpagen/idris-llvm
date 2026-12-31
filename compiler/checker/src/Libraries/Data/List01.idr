@@ -32,10 +32,6 @@ Functor (List01 ne) where
   map f (x :: xs) = f x :: map f xs
 
 export
-Show a => Show (List01 ne a) where
-    show = show . forget
-
-export
 Foldable (List01 ne) where
   foldr c n [] = n
   foldr c n (x :: xs) = c x (foldr c n xs)

@@ -16,12 +16,6 @@ Semigroup SizeChange where
   Smaller <+> _ = Smaller
 
 export
-Show SizeChange where
-  show Smaller = "Smaller"
-  show Same = "Same"
-  show Unknown = "Unknown"
-
-export
 Eq SizeChange where
   Smaller == Smaller = True
   Same == Same = True

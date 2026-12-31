@@ -39,15 +39,6 @@ wordOf n = cast (prim__shr_Bits64 (cast n) 6)
 placeOf : Nat -> Bits64
 placeOf n = prim__and_Bits64 (cast n) 63
 
-export
-elem : Nat -> NatSet -> Bool
-elem n (MkNatSet w ws) = prim__and_Bits64 (prim__shr_Bits64 (at (wordOf n) w ws) (placeOf n)) 1 /= 0
-  where
-    at : Nat -> Bits64 -> List Bits64 -> Bits64
-    at Z w _ = w
-    at (S k) _ (w :: ws) = at k w ws
-    at (S _) _ [] = 0
-
 ||| Zero-allocation unboxed-`Int` membership test (`O(1)` bit test for `0 <= i < 64`;
 ||| safe `False` on `i < 0`; zero Peano `Nat` conversion on hot local-scope paths).
 export
@@ -64,6 +55,10 @@ elemInt i (MkNatSet w ws) =
     atHigh Z bit (v :: _) = prim__and_Bits64 v bit /= 0
     atHigh (S k) bit (_ :: vs) = atHigh k bit vs
     atHigh _ _ [] = False
+
+export
+elem : Nat -> NatSet -> Bool
+elem n = elemInt (cast n)
 
 export
 size : NatSet -> Nat
@@ -116,10 +111,6 @@ union (MkNatSet x xs) (MkNatSet y ys) = MkNatSet (prim__or_Bits64 x y) (both xs 
     both xs [] = xs
     both (x :: xs) (y :: ys) = prim__or_Bits64 x y :: both xs ys
 
-export
-insert : Nat -> NatSet -> NatSet
-insert n ns = union (addNs n (MkNatSet 1 [])) ns
-
 ||| Unboxed-`Int` insertion (`O(1)` scalar bitwise-OR for `0 <= i < 64`; no-op
 ||| on `i < 0`; preserves canonical non-zero trailing word invariant).
 export
@@ -137,6 +128,10 @@ insertInt i ns@(MkNatSet w ws) =
     setHigh Z bit (v :: vs) = prim__or_Bits64 v bit :: vs
     setHigh (S k) bit [] = 0 :: setHigh k bit []
     setHigh (S k) bit (v :: vs) = v :: setHigh k bit vs
+
+export
+insert : Nat -> NatSet -> NatSet
+insert n = insertInt (cast n)
 
 export
 intersection : NatSet -> NatSet -> NatSet
