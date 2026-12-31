@@ -17,7 +17,6 @@ import UOp.Bits
 import UOp.BoundsCheck
 import UOp.Check
 import UOp.Codec
-import UOp.Eval
 import UOp.ExtSym
 import UOp.Id.Numbered
 import UOp.Literal
@@ -30,9 +29,11 @@ import UOp.Pass.OptNotes
 import UOp.Pass.Pipeline.Steps
 import UOp.Pass.Rewrite.Search
 import UOp.Props
+import UOp.Run
 import UOp.Target
 import UOp.TargetProofs
 import UOp.Types
+import UOp.Value
 import UOp.Wire
 
 %default total
@@ -136,9 +137,8 @@ runHardwareChecks : Tested (List String)
 runHardwareChecks = do
   let mxf4BlockTy : Ty = TVec 16 (TPacked4 P4E2M1)
   r72i <- assertEq "TVec 16 (TPacked4 P4E2M1) layout == 16 bytes" (the Nat 16) (tySizeAlign mxf4BlockTy).byteSize
-  v72j <- assertOk "AluLop3 0xEA eval"
-            (evalPure 0 (TInt W32 Unsigned) (InstAlu (AluLop3 0xEA)) (map (mkVBits W32 Unsigned) [0xF0F0, 0xCCCC, 0x00FF]))
-  r72j <- assertEq "AluLop3 0xEA eval ((a & b) | c)" (the Integer 0xC0FF) (number v72j)
+  r72j <- assertEq "AluLop3 0xEA eval ((a & b) | c)" True
+            (foldAlu (AluLop3 0xEA) (TInt W32 Unsigned) (map (CBits W32 Unsigned) [0xF0F0, 0xCCCC, 0x00FF]) == Just (CBits W32 Unsigned 0xC0FF))
   r72k <- assertEq "shuffle and sync stay scheduled" True
             (all (\op => opRole op == RoleStmt && not (opCanHashCons op)) [OpShuffle, OpSync])
   let hwFn = MkFnGraph 0 "hardware_wire" TF32 0
@@ -257,7 +257,7 @@ checkInlineIncremental = do
   hAfter <- evalSumFn "hold after" done10.inlinedModule 3 0 11
   iBefore <- evalSumFn "island_0 before" m10 5 0 7
   iAfter <- evalSumFn "island_0 after" done10.inlinedModule 5 0 7
-  r6 <- assertEq "UOp.Eval semantic equivalence (entry=251, hold=111, island_0=107)"
+  r6 <- assertEq "semantic equivalence (entry=251, hold=111, island_0=107)"
           (the (List Integer) [251, 251, 251, 111, 111, 107, 107])
           [eBefore, eAfter10, eAfter200, hBefore, hAfter, iBefore, iAfter]
   Right [r1, r2, r3, r4, r5, r6]
@@ -359,35 +359,31 @@ checkInlineIncremental = do
                 doneM = replace {p = \rs => Inlined noImports rs} (trans (sym (programRoots prog)) (cong (.roots) eqM)) done
             Right (okM, doneM)
 
-    evalI64 : String -> List FnGraph -> FnGraph -> List Val -> Heap -> Tested Integer
-    evalI64 lbl fns fn args h = case runFn 1000 fns fn args h of
-      OutReturned (TInt W64 Signed ** v) _ => Right (number v)
-      OutReturned _ _ => Left (Broken (lbl ++ ": unexpected return type"))
-      OutFault _ _ => Left (Broken (lbl ++ ": machine fault"))
-      OutCrashed _ _ _ => Left (Broken (lbl ++ ": crash"))
-      OutExited _ _ => Left (Broken (lbl ++ ": exited"))
+    evalI64 : String -> List FnGraph -> FnGraph -> List Val -> Tested Integer
+    evalI64 lbl fns fn args = case run 1000 fns fn args of
+      Right (Scalar (CBits W64 Signed n)) => Right n
+      _ => Left (Broken (lbl ++ ": no 64-bit answer"))
 
     evalEntry : String -> UIRModule -> Tested Integer
     evalEntry lbl m = do
       fn <- entryGraph m
-      evalI64 lbl m.fns fn [] emptyHeap
+      evalI64 lbl m.fns fn []
 
     evalSumFn : String -> UIRModule -> FnId -> Nat -> Integer -> Tested Integer
     evalSumFn lbl m fid cid x = do
       Just fn <- pure (find (\f => f.fnId == fid) m.fns) | Nothing => Left (Broken (lbl ++ ": missing fn"))
-      let (addr, h0) = allocCell 1 cid [mkVBits W64 Signed x] emptyHeap
-      evalI64 lbl m.fns fn [(TSum 1 ** VCell addr)] h0
+      evalI64 lbl m.fns fn [Built cid [Scalar (CBits W64 Signed x)]]
 
-run : Maybe Nat -> List (Lazy (Tested (List String))) -> IO ()
-run Nothing [] = exitFailure
-run (Just count) [] = putStrLn ("ALL " ++ show count ++ " UOP CONTRACT CHECKS PASSED")
-run count (group :: groups) = case force group of
+report : Maybe Nat -> List (Lazy (Tested (List String))) -> IO ()
+report Nothing [] = exitFailure
+report (Just count) [] = putStrLn ("ALL " ++ show count ++ " UOP CONTRACT CHECKS PASSED")
+report count (group :: groups) = case force group of
   Left err => do
     ignore (fPutStrLn stderr (show err))
-    run Nothing groups
+    report Nothing groups
   Right reports => do
     traverse_ putStrLn reports
-    run (map (+ length reports) count) groups
+    report (map (+ length reports) count) groups
 
 covering
 main : IO ()
@@ -397,7 +393,7 @@ main = do
   let policy = case breaches of
         [] => Right ["PASS: core String and Nat ceilings, and no text errors in any source"]
         _ => Left (Broken (unlines ("what sources may not say" :: map show breaches)))
-  run (Just 0)
+  report (Just 0)
     [ Delay policy
     , Delay checkPrimitives
     , Delay checkWire

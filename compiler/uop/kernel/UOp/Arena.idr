@@ -376,9 +376,6 @@ checkDeclarationsExtension up imports (MkUIRModule oldRoots oldNext oldSums oldC
         afterRoots afterNext afterFns delta
     _ => checkLinked ph1 imports (MkUIRModule afterRoots afterNext afterSums afterClosures afterFns)
 
-checkDeclaredSignatures : Declarations -> List FnSig -> Either VerifyError ()
-checkDeclaredSignatures ds = traverse_ (\sig => traverse_ (declaredTy ds) (sig.retTy :: map Builtin.fst sig.params))
-
 ||| Linkage certifies the exact signatures and graph list. Entry selection
 ||| is specific to an executable or library and belongs to lowering.
 public export

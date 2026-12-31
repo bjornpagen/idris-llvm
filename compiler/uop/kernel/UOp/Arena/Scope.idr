@@ -739,12 +739,6 @@ schedulePosition : Schedule g -> UOpId -> Bool
 schedulePosition (Scheduled _ _ slots _) u = isJust (atId u slots)
 
 export
-scheduleVisible : Schedule g -> (siteR, ownerR : RegionId) -> Maybe Point
-scheduleVisible (Scheduled _ _ _ scopes) siteR ownerR = do
-  scope <- SM.lookup siteR scopes
-  visibleAt scope AtExit ownerR
-
-export
 argumentOrdinals : FnGraph -> ById UOpId Nat
 argumentOrdinals fg =
   let rows = numberRows (.args) (\_, a, i => (a.argId, i)) fg.regions

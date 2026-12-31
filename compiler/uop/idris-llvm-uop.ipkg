@@ -12,4 +12,4 @@ main = UOp.Main
 executable = uop-check
 opts = "--total"
 
-modules = UOp.Check, UOp.Pass.Pipeline.Steps, UOp.Pass.Rewrite.Search, UOp.BoundsCheck, UOp.Main
+modules = UOp.Check, UOp.Run, UOp.Pass.Pipeline.Steps, UOp.Pass.Rewrite.Search, UOp.BoundsCheck, UOp.Main

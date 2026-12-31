@@ -181,13 +181,6 @@ checkNodePhase ph nd =
     then checkPhaseGate ph nd (phaseGate nd.instr)
     else Left (ErrPhaseViolation ph nd.op nd.nodeId)
 
-0 boolMonoRight : (b0, b1 : Bool) -> (0 e0, e1 : VerifyError) ->
-                  (0 step : b0 = True -> b1 = True) ->
-                  the (Either VerifyError ()) (if b0 then Right () else Left e0) = the (Either VerifyError ()) (Right ()) ->
-                  the (Either VerifyError ()) (if b1 then Right () else Left e1) = the (Either VerifyError ()) (Right ())
-boolMonoRight True  _ _ _ step _ = rewrite step Refl in Refl
-boolMonoRight False _ _ _ _    h = case h of {}
-
 0 checkPhaseGateUpgrade : {0 ph0, ph1 : Phase} -> PhaseUpgrade ph0 ph1 -> (nd : UOpNode) -> (g : PhaseGate) ->
                           checkPhaseGate ph0 nd g = Right () -> checkPhaseGate ph1 nd g = Right ()
 checkPhaseGateUpgrade (UpgradeRefl _) _ _ eq = eq

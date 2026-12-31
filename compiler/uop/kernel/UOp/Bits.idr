@@ -238,11 +238,6 @@ export
 rawBits : {0 w : Width} -> BitsWord w -> Integer
 rawBits (MkBitsWord r) = r
 
-||| Interpret a normalized word as a two's-complement signed integer.
-export
-toSignedWord : (w : Width) -> BitsWord w -> Integer
-toSignedWord w (MkBitsWord r) = toSignedNorm w r
-
 ||| Interpret a normalized word according to signedness.
 export
 interpWord : (w : Width) -> Signedness -> BitsWord w -> Integer
@@ -678,10 +673,6 @@ public export
 f64NegInfBits : Bits64
 f64NegInfBits = 0xFFF0000000000000
 
-public export
-f64QuietNaNBits : Bits64
-f64QuietNaNBits = 0x7FF8000000000000
-
 ||| A binary format: its stored fraction bits, its sign bit, and the unit
 ||| `2^-unit`, its least subnormal, of which each finite value is a multiple.
 export
@@ -691,23 +682,11 @@ record Format where
   sign : Integer
 
 export
-binary16, bfloat16, binary32, binary64 : Format
-binary16 = MkFormat 10   24 0x8000
-bfloat16 = MkFormat  7  133 0x8000
-binary32 = MkFormat 23  149 0x80000000
+binary64 : Format
 binary64 = MkFormat 52 1074 0x8000000000000000
 
 infOf : Format -> Integer
 infOf f = f.sign - shiftL 1 f.frac
-
-export
-unitsOf : Format -> Integer -> Integer
-unitsOf f x =
-  let size = x `mod` f.sign
-      one = shiftL 1 f.frac
-      scale = integerToNat (shiftR size f.frac)
-      n = if scale == 0 then size else shiftL (size `mod` one + one) (minus scale 1)
-  in if x >= f.sign then negate n else n
 
 ||| The bits of `n / 2^scale`, rounded once with a tie to even. `below` is
 ||| the sign of a zero `n`. Consecutive patterns are consecutive values, so
@@ -723,23 +702,6 @@ roundBits f below n scale =
       odd = shiftR size (S cut) `mod` 2
       near = shiftR (size + shiftL 1 cut - 1 + odd) (S cut) + shiftL (natToInteger (minus cut scale)) f.frac
   in (if n < 0 || (n == 0 && below) then f.sign else 0) + min (infOf f) near
-
-||| `a * b + c` rounded once.
-export
-fusedBits : Format -> (a, b, c : Integer) -> Integer
-fusedBits f a b c =
-  let inf = infOf f
-      nan = inf + shiftL 1 (minus f.frac 1)
-      size : Integer -> Integer
-      size x = x `mod` f.sign
-      flips = (a >= f.sign) /= (b >= f.sign)
-      units = unitsOf f
-  in if size a > inf || size b > inf || size c > inf then nan
-     else if size a == inf || size b == inf then
-       if size a == 0 || size b == 0 || (size c == inf && (c >= f.sign) /= flips) then nan
-       else if flips then f.sign + inf else inf
-     else if size c == inf then c
-     else roundBits f (flips && c >= f.sign) (units a * units b + shiftL (units c) f.unit) (f.unit + f.unit)
 
 public export
 0 maskZero : (w : Width) -> maskBits w 0 = 0

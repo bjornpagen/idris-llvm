@@ -169,21 +169,6 @@ data MemEffectClass
   | MemFull
 
 public export
-memAllocates : MemEffectClass -> Bool
-memAllocates MemAlloc        = True
-memAllocates MemAllocBarrier = True
-memAllocates MemAllocWrite   = True
-memAllocates MemFull         = True
-memAllocates _               = False
-
-public export
-memReadsMutable : MemEffectClass -> Bool
-memReadsMutable MemReadMut   = True
-memReadsMutable MemReadWrite = True
-memReadsMutable MemFull      = True
-memReadsMutable _            = False
-
-public export
 memWritesMemory : MemEffectClass -> Bool
 memWritesMemory MemWrite      = True
 memWritesMemory MemReadWrite  = True
@@ -200,15 +185,6 @@ memInvalidatesHeapReads MemReadWrite    = True
 memInvalidatesHeapReads MemAllocWrite   = True
 memInvalidatesHeapReads MemFull         = True
 memInvalidatesHeapReads _               = False
-
-public export
-memMutatesRc : MemEffectClass -> Bool
-memMutatesRc MemRcOnly     = True
-memMutatesRc MemWrite      = True
-memMutatesRc MemReadWrite  = True
-memMutatesRc MemAllocWrite = True
-memMutatesRc MemFull       = True
-memMutatesRc _             = False
 
 public export
 memMayHaveEffect : MemEffectClass -> Bool

@@ -60,9 +60,6 @@ public export
 instrProps : Instruction -> InstrProps
 instrProps ins = payloadProps (instrPayload ins)
 
-public export localEffects : Instruction -> Effects
-localEffects ins = (instrProps ins).effects
-
 public export instrInvalidatesHeapReads : Instruction -> Bool
 instrInvalidatesHeapReads ins = (instrProps ins).invalidatesHeapReads
 
@@ -72,19 +69,11 @@ instrRetainsInSlot ins = ownershipRetainsSlot (instrProps ins).ownership
 public export instrMustKeep : Instruction -> Bool
 instrMustKeep ins = (instrProps ins).mustKeep
 
-public export instrDroppable : Instruction -> Bool
-instrDroppable ins = not (instrProps ins).mustKeep
-
 public export instrLlvmAttrs : Instruction -> LlvmInstrAttrs
 instrLlvmAttrs ins = (instrProps ins).llvm
 
 public export instrMustProgress : Instruction -> Bool
 instrMustProgress ins = (instrProps ins).llvm.mustProgress
-
-public export
-payloadCastOp : InstrPayload -> Maybe CastOp
-payloadCastOp (PCast op) = Just op
-payloadCastOp _          = Nothing
 
 public export
 payloadIsFinNarrow : InstrPayload -> Ty -> Bool

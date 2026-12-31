@@ -68,7 +68,6 @@ core =
   , ("Wire", 2, 15)
   , ("Codec", 10, 2)
   , ("Value", 0, 3)
-  , ("Eval", 3, 43)
   , ("Props", 0, 0)
   , ("TargetProofs", 10, 48)
   ]
@@ -142,7 +141,7 @@ family name path =
   (elem name ["Arena", "Op"] && isPrefixOf ("compiler/uop/kernel/UOp/" ++ name ++ "/") path)
   where
     layer : String
-    layer = if elem name ["Codec", "Eval"] then "pipeline" else "kernel"
+    layer = if name == "Codec" then "pipeline" else "kernel"
 
 record Census where
   constructor Counted

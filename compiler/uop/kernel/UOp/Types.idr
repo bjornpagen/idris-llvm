@@ -502,11 +502,6 @@ listNth _ [] = Nothing
 listNth Z (x :: _) = Just x
 listNth (S k) (_ :: xs) = listNth k xs
 
-||| Lookup the field type list of constructor `cid` of sum `sid`.
-public export
-lookupCtorFields : TypeEnv -> (sid : Nat) -> (cid : Nat) -> Maybe (List Ty)
-lookupCtorFields env sid cid = lookupSum sid env.sums >>= \sm => listNth cid sm.ctors
-
 -- A rewrite may inspect an array's elements. Sharing a call result
 -- would also share the container and therefore needs a stronger law.
 public export

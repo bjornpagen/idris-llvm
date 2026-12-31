@@ -15,7 +15,6 @@ import UOp.Arena
 import UOp.Bits
 import UOp.Check
 import UOp.Codec
-import UOp.Eval
 import UOp.ExtSym
 import UOp.Id.Numbered
 import UOp.Literal
@@ -23,8 +22,8 @@ import UOp.Module
 import UOp.Op
 import UOp.Pass.Rewrite.Engine
 import UOp.Pass.Rewrite.Rules
+import UOp.Run
 import UOp.Types
-import UOp.Value
 
 %default total
 
@@ -241,39 +240,24 @@ function loop = do
         _ => do n <- fresh; add (allocatedNode n i64 0 [s] (InstExtCall (BuiltinCall SymStrLength)))
                 u <- ext 0 TBig "idris_rt_big_from_int_s" [n]; pure ([n, u], u)
 
-data Seen = Value Integer | Crash String | Other
+data Seen = Value Integer | Crash Loc | Other
+
+Eq Seen where
+  Value a == Value b = a == b
+  Crash a == Crash b = a == b
+  Other == Other = True
+  _ == _ = False
 
 Show Seen where
   show (Value n) = show n
-  show (Crash l) = "crash " ++ l
+  show (Crash l) = "crash " ++ show l
   show Other = "no answer"
 
-big : (t : Ty) -> Integer -> Heap -> Either EvalStop (Value t, Heap)
-big TBig n h = Right (VBig n, h)
-big _ _ h = Left (StopFault FaultNoTeam h)
-
-host : HostOracle
-host (OpqExt (RustCall f)) [(TBig ** VBig a), (TBig ** VBig b)] t h = case f of
-  "idris_rt_big_and" => big t (a .&. b) h
-  "idris_rt_big_or"  => big t (a .|. b) h
-  "idris_rt_big_xor" => big t (xor a b) h
-  "idris_rt_big_div" => big t (div a b) h
-  "idris_rt_big_mod" => big t (mod a b) h
-  _ => Left (StopFault FaultNoTeam h)
-host op vs t h = noHostOracle op vs t h
-
-run : Nat -> FnGraph -> List Val -> Seen
-run fuel g vs = case runFnWith host fuel [g] g vs emptyHeap of
-  OutReturned (TBig ** VBig n) _ => Value n
-  OutCrashed _ l _ => Crash (show l)
+seen : Nat -> FnGraph -> List Val -> Seen
+seen fuel g vs = case run fuel [g] g vs of
+  Right (Scalar (CBig n)) => Value n
+  Left (Crashed l) => Crash l
   _ => Other
-
--- An answer that changed. A run that ended without one says nothing.
-differs : Seen -> Seen -> Bool
-differs Other _ = False
-differs (Value a) (Value b) = a /= b
-differs (Crash a) (Crash b) = a /= b
-differs _ _ = True
 
 -- Zero, words and their edges, and one past them.
 inputs : List (String, List Val)
@@ -282,7 +266,7 @@ inputs = do
        , 9223372036854775807, 9223372036854775808, -9223372036854775808, 18446744073709551616]
   q <- [0, 2, 4611686018427387904]
   (x, s) <- the (List (Integer, String)) [(3, "abc"), (-9223372036854775808, ""), (9223372036854775807, "abcdef")]
-  pure (joinBy ", " [show p, show q, show x, show s], [(TBig ** VBig p), (TBig ** VBig q), mkVBits W64 Signed x, (TStr ** VStr (unpack s))])
+  pure (joinBy ", " [show p, show q, show x, show s], map Scalar [CBig p, CBig q, CBits W64 Signed x, CStr s])
 
 -- How many functions changed, and how many of their runs ended.
 record Tally where
@@ -296,8 +280,8 @@ search (seed :: seeds) t =
       out = demoteSmallNats (MkUIRModule (0 ::: []) (boundAt 1) [] [] [fg])
   in if out.stats == zeroSmallNatStats then search seeds t else do
     [fg'] <- pure out.outFns | _ => Left (Broken ("seed " ++ show seed ++ ": not one function"))
-    let runs = [(at, before, run 600 fg' vs) | (at, vs) <- inputs, before <- [run 60 fg vs], before `differs` Other]
-    case find (\(_, before, after) => before `differs` after) runs of
+    let runs = [(at, before, seen 600 fg' vs) | (at, vs) <- inputs, before <- [seen 60 fg vs], before /= Other]
+    case find (\(_, before, after) => before /= after) runs of
       Just (at, before, after) => Left (Broken ("seed " ++ show seed ++ " at " ++ at ++ ": " ++ show before
                                     ++ " became " ++ show after ++ "\n" ++ printFn fg ++ printFn fg'))
       Nothing => search seeds ({ changed $= S, ended $= (+ length runs) } t)

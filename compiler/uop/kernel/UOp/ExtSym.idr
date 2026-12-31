@@ -185,11 +185,6 @@ Eq External where
   _             == _             = False
 
 public export
-externalName : External -> String
-externalName (BuiltinCall s) = symName s
-externalName (RustCall name) = name
-
-public export
 data CheckedExtCall = CheckedBuiltin BuiltinSym | CheckedRust RustLeaf
 
 export

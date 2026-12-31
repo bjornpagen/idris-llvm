@@ -398,9 +398,6 @@ hwHasAsyncCopy hw = maybe False (.hasAsyncCopy) (gpuCapsOf (hwCaps hw))
 
 -- Named sealed hardware targets
 
-export targetWasm64 : HwTarget
-targetWasm64 = targetHardware TgtWasm64
-
 -- Total boundary display & LLVM descriptor functions (NEVER stored in HwTarget)
 
 public export
