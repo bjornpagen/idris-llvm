@@ -69,13 +69,6 @@ releaseFnTier _          = OptSize
 releaseDeclAttrs : FnOptTier -> String
 releaseDeclAttrs tier = fmtAttrs ((True, "nounwind") :: tierFnAttrs tier True)
 
-declareChildReleaseExtern : ModCtx s -> Nat -> ST s ()
-declareChildReleaseExtern mod sid = do
-  fresh <- claimSymbol mod mod.sumReleaseChildDone sid
-  whenST fresh $ do
-    let (cc, args) = releaseABI RelAcyclic
-    ignore (declareHiddenExtern mod (MkExternDecl (sumReleaseChildName sid) (plainAbi lVoid) args (releaseDeclAttrs OptColdSize) True cc))
-
 callRelease : EmitCtx s -> Nat -> ReleaseKind -> LlvmVal -> ST s ()
 callRelease ctx sid kind val = do
   whenST (ctx.mod.shardRole /= ShardSingle) $ do
@@ -680,22 +673,19 @@ emitSumReleases : ModCtx s -> ST s ()
 emitSumReleases mod = do
   let groups = mod.shard.releases
   forEachST groups (\g => forEachST (forget g.members) (\fi => ignore (claimSymbol mod mod.sumReleaseKnown (index1 mod.layouts.bySlot fi).sumId)))
-  let defs = case mod.shardRole of ShardSingle => mod; _ => hiddenHelpers mod
   case mod.shardRole of
     ShardMultiLeaf => whenST (any needsSharedPop groups) $
       ignore (declareHiddenExtern mod (MkExternDecl sccPopName (plainAbi lVoid) popParams (releaseDeclAttrs OptHot) True CCTail))
-    _ => whenST mod.sharedPop (emitSccPop defs)
+    _ => whenST mod.sharedPop (emitSccPop mod)
   forEachST groups (\g => forEachST (forget g.members) (\fi => do
     let si = index1 mod.layouts.bySlot fi
         (cc, params) = releaseABI g.releaseKind
-    ignore $ emitHelperFn defs (sumReleaseName si.sumId) lVoid "" params cc (releaseFnTier g.releaseKind) True (\ctx, _, args =>
+    ignore $ emitHelperFn mod (sumReleaseName si.sumId) lVoid "" params cc (releaseFnTier g.releaseKind) True (\ctx, _, args =>
       case (g.releaseKind, args) of
         (RelAcyclic, [cell])       => emitSumRelease si ctx cell
-        (RelSpine _, [cell])       => emitSumSpineRelease defs si ctx cell
-        (RelStepped c, [cell, dp]) => emitSumSccStep defs c (stepShape mod.layouts g) si ctx cell dp
-        _ => recordHelperError mod (sumReleaseName si.sumId))
-    whenST (mod.shardRole /= ShardSingle && si.releasesFields) $
-      ensureSumReleaseChildrenHelper defs si))
+        (RelSpine _, [cell])       => emitSumSpineRelease mod si ctx cell
+        (RelStepped c, [cell, dp]) => emitSumSccStep mod c (stepShape mod.layouts g) si ctx cell dp
+        _ => recordHelperError mod (sumReleaseName si.sumId))))
 
 public export emitReset : EmitCtx s -> LlvmVal -> Ty -> ST s LlvmVal
 emitReset ctx cell (TSum sid) = do
@@ -704,9 +694,8 @@ emitReset ctx cell (TSum sid) = do
     uniq <- emitIsUniqueFast ctx cell
     emitIfElseValue ctx uniq "reset"
       (do whenST si.releasesFields $ do
-            case ctx.mod.shardRole of
-              ShardSingle => ensureSumReleaseChildrenHelper ctx.mod si
-              _ => declareChildReleaseExtern ctx.mod si.sumId
+            -- Every resetting shard derives the same body from the shared layout.
+            ensureSumReleaseChildrenHelper (resetHelpers ctx.mod) si
             emitReleaseCall ctx (ChildRelease si.sumId) cell
           pure cell)
       (emitUnshareFast ctx cell >> pure nullPtr)

@@ -389,12 +389,13 @@ llvmGlobalRef s = "@" ++ llvmIdent s
 -- 3. Conventions, Extern Declarations & Function Signature Summary
 
 public export
-data FnLinkage = LinkInternal | LinkHidden | LinkExported
+data FnLinkage = LinkInternal | LinkHidden | LinkOnceODR | LinkExported
 
 public export
 showLinkage : FnLinkage -> Bool -> String
 showLinkage LinkInternal dso = if dso then "internal dso_local " else "internal "
 showLinkage LinkHidden   dso = if dso then "dso_local hidden " else "hidden "
+showLinkage LinkOnceODR  dso = if dso then "linkonce_odr dso_local hidden " else "linkonce_odr hidden "
 showLinkage LinkExported dso = if dso then "dso_local " else ""
 
 ||| Required C-ABI attributes. Kept separate from declaration-only
@@ -852,8 +853,9 @@ data ModCtx : (0 s : Type) -> Type where
              (0 assigned : Elem shard (codeUnits (partitionPlan work))) -> FnLinkage -> Buffers s -> ModCtx s
 
 export
-hiddenHelpers : ModCtx s -> ModCtx s
-hiddenHelpers (MkModCtx opts image ix sh atSh _ buf) = MkModCtx opts image ix sh atSh LinkHidden buf
+resetHelpers : ModCtx s -> ModCtx s
+resetHelpers (MkModCtx opts image ix sh atSh LinkHidden buf) = MkModCtx opts image ix sh atSh LinkOnceODR buf
+resetHelpers mod = mod
 
 buffers : ModCtx s -> Buffers s
 buffers (MkModCtx _ _ _ _ _ _ buf) = buf
