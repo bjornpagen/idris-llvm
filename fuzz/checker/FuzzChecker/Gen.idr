@@ -4,7 +4,6 @@
 module FuzzChecker.Gen
 
 import Core.ParallelCheck
-import Data.Bits
 import Data.Fin
 import Data.List
 import Data.Maybe
@@ -27,21 +26,19 @@ genBudget sw = do
 genCost : Swarm ParFeat -> Gen Nat
 genCost sw = do
   if !(swarmKeep sw pfZeroCost) then pure 0
-  else if !(swarmKeep sw pfTiedCosts) then map (\i => index i [10, 50, 200]) (genFin 3)
-  else pickNatRange 1 5000
+    else if !(swarmKeep sw pfTiedCosts) then map (\i => index i [10, 50, 200]) (genFin 3)
+    else pickNatRange 1 5000
 
 pickSubset : List a -> Gen (List a)
 pickSubset [] = pure []
 pickSubset (x :: xs) = do keep <- genBool; rest <- pickSubset xs; pure (if keep then x :: rest else rest)
 
-genAcyclicUnits : Swarm ParFeat -> Nat -> Gen (List RawUnit)
-genAcyclicUnits _ Z = pure []
-genAcyclicUnits sw n = do
-  names <- map toList (genShuffle (map (unitName . finToNat) (range {len = n})))
-  shape <- swarmChoice sw [pfChain, pfDiamond, pfWideLayer, pfDupDeps, pfExtDeps]
+genAcyclicUnits : Swarm ParFeat -> ParFeat -> (n : Nat) -> Gen (Vect n RawUnit)
+genAcyclicUnits sw shape n = do
+  names <- genShuffle (map (unitName . finToNat) (range {len = n}))
   go 0 names [] shape !(swarmKeep sw pfDupDeps) !(swarmKeep sw pfExtDeps)
   where
-    go : Nat -> List String -> List String -> ParFeat -> Bool -> Bool -> Gen (List RawUnit)
+    go : Nat -> Vect m String -> List String -> ParFeat -> Bool -> Bool -> Gen (Vect m RawUnit)
     go _ [] _ _ _ _ = pure []
     go idx (nm :: rest) prev shape addDups addExt = do
       c <- genCost sw
@@ -61,22 +58,22 @@ genParallelCase : Gen ParallelCase
 genParallelCase = do
   sw <- genSwarm {f = ParFeat}
   budget <- genBudget sw
-  wantEmpty <- swarmKeep sw pfEmpty
-  wantCycle <- swarmKeep sw pfCycle
-  wantSelf  <- swarmKeep sw pfSelfDep
-  if wantCycle && not wantEmpty then do
-    k <- pickNatRange 0 4
-    costs <- genVect (S (S k)) (genCost sw)
-    let cycUnits = zipWith (\i, c => MkRawUnit (unitName i) ModuleUnit c [unitName (modNatNZ (S i) (S (S k)) ItIsSucc)]) [0 .. S k] (toList costs)
-    pure (MkParallelCase DagCycle budget cycUnits cycUnits [] [])
-  else if wantSelf && not wantEmpty then do
-    c <- genCost sw
-    let u0 = MkRawUnit "Mod_self" ModuleUnit c ["Mod_self"]
-    pure (MkParallelCase DagSelfDep budget [u0] [u0] [] [])
-  else do
-    n <- if wantEmpty then pure 0 else pickNatRange 1 14
-    units <- genAcyclicUnits sw n
-    shuf <- map toList (genShuffle (fromList units))
-    arrPerm <- map toList (genShuffle (map finToNat (range {len = n})))
-    digests <- map toList (genVect n pickBits64)
-    pure (MkParallelCase DagAcyclic budget units shuf arrPerm digests)
+  let refused = \why, units => MkParallelCase (Just why) budget units units
+  shape <- swarmChoice sw [pfChain, pfDiamond, pfWideLayer, pfDupDeps, pfExtDeps, pfEmpty, pfCycle, pfSelfDep, pfDuplicate]
+  case finToNat shape.idx of
+    10 => do
+      k <- pickNatRange 0 4
+      costs <- genVect (S (S k)) (genCost sw)
+      pure (refused shape (zipWith (\i, c => MkRawUnit (unitName i) ModuleUnit c [unitName (modNatNZ (S i) (S (S k)) ItIsSucc)]) [0 .. S k] (toList costs)))
+    11 => pure (refused shape [MkRawUnit "Mod_self" ModuleUnit !(genCost sw) ["Mod_self"]])
+    12 => do
+      m <- pickNatRange 0 13
+      units <- genAcyclicUnits sw pfDupDeps (S m)
+      cost <- genCost sw
+      shuffled <- genShuffle ({ cost := cost } (head units) :: units)
+      pure (refused shape (toList shuffled))
+    _ => do
+      n <- if shape == pfEmpty then pure 0 else pickNatRange 1 14
+      units <- genAcyclicUnits sw shape n
+      shuffled <- genShuffle units
+      pure (MkParallelCase Nothing budget (toList units) (toList shuffled))

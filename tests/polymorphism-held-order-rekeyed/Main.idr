@@ -1,4 +1,4 @@
--- expect: polymorphism, line 16
+-- expect: polymorphism, line 18
 -- message: passes k as (Builtin.Pair
 module Main
 

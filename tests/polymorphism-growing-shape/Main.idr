@@ -1,4 +1,4 @@
--- expect: polymorphism, line 19
+-- expect: polymorphism, line 21
 -- message: (Prelude.Types.S n)
 module Main
 

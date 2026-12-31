@@ -1,4 +1,4 @@
--- expect: escape hatch, line 63
+-- expect: escape hatch, line 64
 -- message: Builtin.assert_smaller
 -- A view of terms and its helper for applications, in the shape of base's
 -- Deriving.Traversable (typeView, typeAppView): a clause names its argument

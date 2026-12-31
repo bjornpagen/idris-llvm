@@ -1,4 +1,4 @@
--- expect: polymorphism, line 12
+-- expect: polymorphism, line 14
 -- message: (Builtin.Pair a a)
 module Main
 

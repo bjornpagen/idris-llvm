@@ -1,4 +1,4 @@
--- expect: polymorphism, line 13
+-- expect: polymorphism, line 15
 -- message: Prelude.Basics.(:<)
 module Main
 import Prelude

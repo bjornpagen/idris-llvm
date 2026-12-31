@@ -104,15 +104,15 @@ runCases tools budget tmp (spec :: cases) = do
 
 -- Exit 3 without a declared refusal stays visible in the summary.
 complete : Tools -> Budget -> String -> Expectation -> Step -> IO Outcome
-complete tools budget tmp (Refuse kind msg) res = do
-  if !(exists (tmp ++ "/prog"))
-    then pure (Failed "refusal emitted unexpected executable prog")
-    else pure (refusal kind msg res.status !(diagnostic res))
+complete tools budget tmp (Refuse kind place msg) res = do
+  False <- exists (tmp ++ "/prog") | True => pure (Failed "refusal emitted unexpected executable prog")
+  said <- diagnostic res
+  Passed _ <- pure (refusal kind msg res.status said) | wrong => pure wrong
+  pure (maybe (Passed "") (`located` said) place)
 complete tools budget tmp expected res = do
   0 <- pure res.status
-    | 3 => do line :: _ <- lines <$> diagnostic res | [] => pure (Unsupported "unsupported")
-              pure (Unsupported line)
-    | code => pure (Failed ("compiler exit " ++ show code ++ ": " ++ substr 0 200 !(diagnostic res)))
+    | 3 => pure (Unsupported (substr 0 600 !(diagnostic res)))
+    | code => pure (Failed ("compiler exit " ++ show code ++ ": " ++ substr 0 600 !(diagnostic res)))
   case expected of
     Run cases => runCases tools budget tmp cases
     CompileOnly => pure (Compiled "not run, as its compile-only mark says")

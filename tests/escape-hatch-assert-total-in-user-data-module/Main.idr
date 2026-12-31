@@ -1,8 +1,6 @@
--- expect: escape hatch, line 7
--- message: Data/Evil.idr:7:
+-- expect: escape hatch, line 7 of Data/Evil.idr
 -- A totality assertion in a user module named like a module of base: it is
--- the user's escape hatch, not a trusted library's. The line is
--- Data/Evil.idr's, which the message pins.
+-- the user's escape hatch, not a trusted library's.
 module Main
 
 import Prelude

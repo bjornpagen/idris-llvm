@@ -1,5 +1,5 @@
--- expect: elaboration, line 24
--- message: verbos is not a valid argument in MkOptions
+-- expect: elaboration, line 12
+-- message: While processing right hand side of none. verbos is not a valid argument in MkOptions
 module Main
 
 -- `[]` is a list or a vector, so it is checked after the rest, which fails on

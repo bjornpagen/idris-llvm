@@ -7,9 +7,9 @@ brief = "Swarm-driven generative fuzzer for Core.ParallelCheck"
 authors = "idris-llvm"
 license = "0BSD"
 
-depends = base, contrib, test, idris-test, idris-llvm-checker, idris-linear, idris-array
+depends = base, contrib, test, idris-test, idris-linear, idris-array
 
-prebuild = "../../.toolchain/idris2/bin/idris2 --source-dir ../../tools/idris --build-dir build -p idris-linear -p idris-array -c ../../tools/idris/Core/ParallelCheck.idr"
+prebuild = "../../.toolchain/idris2/bin/idris2 --source-dir ../../tools/idris --build-dir build -c ../../tools/idris/Core/ParallelCheck.idr"
 
 modules
   = FuzzChecker.AST

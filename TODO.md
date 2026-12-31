@@ -86,9 +86,7 @@ Compile `compiler/checker/idris-llvm-checker.ipkg` first (with stock `idris2`), 
 
 | File & Lines | Axis | Required Fix |
 | --- | --- | --- |
-| `compiler/checker/src/Libraries/Data/VarSet/Core.idr:23,31` | **W3.3a** | Update `MkVar {varIdx} _` pattern matches to 1-arg `MkVar ix` (`Ix = Int`) if `Core/Covered.idr` is retained (or delete `VarSet/Core.idr` under W3.5 §3.2). |
 | `compiler/checker/src/Idris/Snapshot.idr:343-351` | **W3.1a** | Update `reportGoals` from `lookupCtxtExact (Resolved i)` matching `Hole _ WrittenGoal` to `lookupMeta i` matching `isOpenWrittenGoal e` (`metaEntryTypeTerm e`). *(Invariant: `CheckedWorld`/`SlotTable`/`decodeFrozenEntry` only ever touch committed `GlobalDef`s — 0 metas enter snapshots.)* |
-| `compiler/checker/src/Idris/Elab/Interface.idr:152` | **W3.3a** | Replace `Local _ _ Z First` / `S` Peano index with `Local _ _ 0` (`Ix = Int`). |
 | `compiler/checker/src/Core/Context/Context.idr` | **W3.1a** | Once `Idris/Snapshot.idr` and `Front/Lower.idr` no longer match `Def.{Hole,BySearch,Guess,ImpBind,Delayed}` / `HoleInfo`, delete those retired constructors. |
 | `compiler/front/src/Front/Lower.idr:189-215, 407` | **W3.1a** | Delete `isSolution info.holeInfo` `expose` rewrite (`GlobalDef` has no solved holes) and dead `Hole {}` arm. |
 | `compiler/front/src/Front/Lower/State.idr:813-868` | **W3.4a/b** | Single 55L chokepoint for all **91** `readTypeBy` / `normaliseHead` calls across `Front/`: force `VGlue` via `whnfView` here (`0` edits needed in the 91 callers). |
@@ -146,7 +144,7 @@ Inject each defect sequentially on a clean tree, rebuild only the mutated crate/
 
 ---
 
-## 3. WAVE 3 — Benchmarks, 59-Verdict Hostile Soundness & Complete `≤ 40,000 LOC` Checker Shrink
+## 3. WAVE 3 — Benchmarks, 60-Verdict Hostile Soundness & Complete `≤ 40,000 LOC` Checker Shrink
 
 ### 3.1 Kovács `bench/elaborator/` Baseline vs Targets (All 4 Must Exit `0`)
 Wave 2 pre-transplant baseline (measured against `build/hosted/run.ubpvGbop`, 60s timeout):
@@ -159,13 +157,11 @@ Wave 2 pre-transplant baseline (measured against `build/hosted/run.ubpvGbop`, 60
 | `bench/elaborator/stlc_lessimpl10k.idr` | `52.03s` | `48.550s` (`rc=3`) | **≤ 2.50s** | Same. |
 | **Asymptotic Scaling Law** | — | — | **`t(10k) / t(5k) ≤ 2.4`** | Proves near-linear scaling (no hidden quadratic blowup). |
 
-### 3.2 Hostile Soundness 59-Verdict Suite (`tests/checker-w3-*`)
-Pre-W3 baseline matched `48/59` exact (`56/59` polarity). Close all 11 items without weakening any refusal:
-1. **Fix `#13 qtt-0-auto-search-erased-ok` fixture syntax typo:** `{0 auto w : Witness}` → valid Idris 2 `{auto 0 w : Witness}`.
-2. **Verify `#12 qtt-0-leak-via-auto-search` is REFUSED (`rc=3`):** Wave 2 `AutoSearch` falsely accepted solving runtime `{auto w : Witness}` with erased `(0 w : Witness)`. Closed by `AutoSearch.localCandidates` multiplicity check + W3.2a `admitAndCommit` (`fastCheckQTT`).
-3. **Verify `#7 qtt-1-consistent-case-ok` is ACCEPTED (`rc=0`):** `False => S (consume tok)` inside `case id b`.
-4. **Align 8 negative diagnostic substrings** (`#3`, `#15`, `#16`, `#20`, `#27`, `#33`, `occurs-escape-refused`, `elab-op-refused`) — all 8 already refuse `rc=3`, differing only in error text (`renameNF` `StrongCycle` emits `CyclicMeta` directly for `#15`/`#16`/`#20`/`occurs-escape-refused`).
-5. Run a **5-mutant soundness check** confirming weakened QTT / occurs-check / auto-search / coverage checks fail the suite.
+### 3.2 Hostile Soundness 60-Verdict Suite (`tests/checker-w3-*`)
+Written against the language's rules: 54 suite verdicts plus 6 programs in the three small folders.
+1. **Every verdict must hold on the merged checker.** The compiler of `ee9a1379` gives all 60, so any difference is a regression of the merge.
+2. **Two verdicts of the first draft were wrong and are corrected, not weakened:** `S (consume tok)` is refused, because the field of `S` is unrestricted (`qtt-1-in-unrestricted-field`); and a runtime `auto` search refuses an erased local only where no constructor can build the witness (`[noHints]`).
+3. Run a **5-mutant soundness check** confirming weakened QTT / occurs-check / auto-search / coverage checks fail the suite.
 
 ### 3.3 W3.5 Structural Shrink Roadmap (`compiler/checker/**/*.idr` incl. `known/`: `56,829L → ≤ 39,180L`)
 *(Honest whole-glob budget — zero comment/blank-line gaming; `Core/ParallelCheck.idr` already relocated to `tools/idris/` as `0L` repo net.)*
@@ -177,7 +173,7 @@ Pre-W3 baseline matched `48/59` exact (`56/59` polarity). Close all 11 items wit
 | **S4** | `Core/Unify*` + `Context*` + `Meta/*` | Complete `MetaStore` + `UndoTrail` + `FrontierGraph` + fused `rename` cleanup (deleting dead `Covered`/`cover`/`shrinkType`/`closed`/`PatternVars`/`abstractLocals` + `Def.{Hole,BySearch,Guess,ImpBind,Delayed}`). | **−1,364 / −1,084** |
 | **S5** | `Core/Normalise/*` + `Value` + `NbE` | Merge `Evaluation.idr` into `Value.idr`, streamline `Run.idr` (`943→560L`). | **−1,014 / −833** |
 | **S6** | `Stored` + `TTC` + `Binary/*` + `*/TTC.idr` | Unindexed `RawTerm` kills 478L `Root`/`Rest`/`inScope` proof tower in `Stored.idr` (`788→290L`); `putSum`/`getSum`/product combinators in `Core/Binary.idr` shrink `Core/TTC.idr` (`1,320→690L`) & `TTImp/TTC.idr` (`411→195L`); merge `Libraries/Utils/Binary.idr`, `Core/Binary/{Checked,Tables}.idr`, `Idris/Syntax/TTC.idr` (`-4f`). | **−2,073 / −1,700** |
-| **S7** | `Case/*` + `Coverage` + `AutoSearch` + `LinearCheck` | Retire dead `RunTime` phase in `CaseBuilder.idr` (`1,601→960L`, since `Front/Lower/Case.idr` lowers `PMDef` directly); merge `Case/Util.idr` into `Coverage.idr` (`771→540L`); unindex `AutoSearch`/`LinearCheck`. | **−1,237 / −950** |
+| **S7** | `Case/*` + `Coverage` + `AutoSearch` + `LinearCheck` | Drop the scope indices of `NamedPats` in `CaseBuilder.idr` (`1,604L`), and with them `List.LengthMatch` and `List01.Quantifiers`; there is no dead `RunTime` phase to retire, so the net below is unproven; merge `Case/Util.idr` into `Coverage.idr` (`771→540L`); unindex `AutoSearch`/`LinearCheck`. | **−1,237 / −950** |
 | **S8** | `TTImp/**` (`36f → 20f`) | Bundle `ElabCtx` + `ElabRefs` (`−540L` sig tax); merge 16 0-external-caller satellites (`Elab/{As,Hole,Dot,Quote,Rewrite,RunElab,Lazy,Local,Binders,Utils}`, `Process{Transform,Params,Builtin,FnOpt}`, `ProcessDecls/Totality`, `BindImplicits` — keeping `%macro`, `%transform`, and `%runElab` refusal 100%); deduplicate `Process{Data,Record,Def}`. | **−3,654 / −2,873** |
 | **S9** | `Idris/**` (`16f → 10f`) | Merge `Desugar/Mutual`, `Syntax/{Builtin,Pragmas}`, `Package/Types`, `CommandLine`, `Pretty`+`Resugar`; deduplicate `Desugar`, `Error`, `Package`+`SetOptions`, `Elab/{Interface,Implementation}`. | **−2,198 / −1,811** |
 | **S10** | `Parser/*` + `Idris/Parser/*` (`14f → 10f`) | Table-driven token/keyword dispatch in `Parser/Lex.idr` (`992→690L`) + `Reserved.idr` (`667→380L` via S12 `knowngen`); merge `Parser/{Warning,Support/Escaping}`, `Lexer/{Property,Tables}`, `Idris/Parser.idr`. | **−1,607 / −1,415** |
@@ -186,7 +182,7 @@ Pre-W3 baseline matched `48/59` exact (`56/59` polarity). Close all 11 items wit
 
 ### Hard Exit Gates for Section 3 (ALL Required)
 - [ ] All 4 `bench/elaborator/` benchmarks exit `0` within limits (`stlc ≤ 0.15s`, `stlc5k ≤ 1.50s`, `stlc10k ≤ 3.50s`, `stlc_lessimpl10k ≤ 2.50s`, `t(10k)/t(5k) ≤ 2.4`).
-- [ ] `tests/checker-w3-*` **59/59** exact match + 5-mutant soundness check catching regressions.
+- [ ] `tests/checker-w3-*` **60/60** exact match + 5-mutant soundness check catching regressions.
 - [ ] Stage 2 typecheck of `idris-llvm-checker` **≥ 3.0× faster** than Wave 2 baseline with strictly lower peak physical memory footprint.
 - [ ] `compiler/checker/**/*.idr` **≤ 40,000 LOC** (both LOC and SLOC); `compiler/**/*.idr` **≤ 105,000 LOC**.
 - [ ] `./dev self` (`stage 2 == stage 3`), `./dev build`, `./dev uop-check`, `./dev check-archive`, `./dev devices`, `./dev test`, `./dev wasm-test`, `sh tools/licenses.sh` ALL exit `0`.
@@ -234,5 +230,5 @@ Pre-W3 baseline matched `48/59` exact (`56/59` polarity). Close all 11 items wit
 | W2 Ckpt #1 | `ee9a1379` | 135,002 (110,796S, 329f) | −35,957L (−30,413S, −73f) | −27,467L (−22,710S, −44f) | 9,173L (7,801 core + 1,372 `limbs.rs`, **0 GMP**) | 1,637 (−3,393f) | `>60s` timeout (baseline) | Pre-self | `build (489s)`, `uop-check (37/37)`, `check-archive (28)`, `devices`, `runtime-limbs` (arm64 Darwin + aarch64 Linux + 3/3 mutants), `runtime-bigs` |
 | W2+W3 Merge | `0311c67a` | 135,676 (112,872S, 332f) | −35,283L (−28,337S, −70f) | −26,793L (−20,634S, −41f) | 9,194L (**0 GMP**) | incl. `checker-w3-*` | pending | pending | Unbuilt merged checkpoint; `licenses.sh` `rc=0`, `ipkg` `162/162` |
 | README | `74cd03a5` | unchanged | unchanged | unchanged | unchanged | unchanged | pending | pending | Evergreen `README.md` |
-| Wave 3 Final | *pending* | *target ≤ 105,000* (checker ≤ 40k) | *target ≤ −66k* | *pending* | — | — | *≤ 3.5s* | *checker ≥ 3× + s2==s3* | + 4 `stlc*` (`t10k/t5k ≤ 2.4`), 59/59 hostile soundness + 5 mutants |
+| Wave 3 Final | *pending* | *target ≤ 105,000* (checker ≤ 40k) | *target ≤ −66k* | *pending* | — | — | *≤ 3.5s* | *checker ≥ 3× + s2==s3* | + 4 `stlc*` (`t10k/t5k ≤ 2.4`), 60/60 hostile soundness + 5 mutants |
 | Wave 4 Final | *pending* | *target ≤ 85,000* (`uop` ≤ 28k) | **≥ −50.3%** | *pending* | — | — | *≤ 3.5s* | *≥ 4× + s2==s3* | + U-Net, 4096³ GEMM ≥75%, FlashAttn O(N), LLM train, `gpucc` ≥3×, PTX runner, **W4.5 Bazel+BLAKE3** |

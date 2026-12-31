@@ -1,4 +1,4 @@
--- expect: program, line 1
+-- expect: program, line 12
 -- message: Helper.main
 module Main
 

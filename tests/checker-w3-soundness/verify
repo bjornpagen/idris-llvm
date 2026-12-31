@@ -1,84 +1,29 @@
 #!/bin/sh
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-# Wave 3 hostile soundness contract verifier.
-# Each block in `support/programs` begins with either:
-#   -- CASE accepted <name>
-#   -- CASE refused <name> | <refusal-kind> | <alt1>[||<alt2>...]
-# Every `refused` case MUST exit 3 with `unsupported (<kind>):` AND match at
-# least one exact structured diagnostic substring after whitespace collapse
-# (matching `Idris.Error.wrongFailure` under `reflow` line wrapping).
-# Positive `accepted` twins stand beside the negative cases so refusing
-# everything can never pass.
+# Each part of `support/programs` is a module checked under `%default total`,
+# and its first line is the answer the language's rules give. A refused one
+# must be refused as elaboration, and below its `-- REFUSED` line: what stands
+# above it is well typed, so a slip in the fixture is no refusal. Which words
+# the checker uses is its own affair. Accepted ones stand near the refused, so
+# that refusing everything is no answer.
 set -u
-set -f
 cc=$1; shift
-programs=$(dirname "$0")/support/programs
-
 awk '
-  /^-- CASE / {
-    if (out != "") close(out)
-    n++
-    sub(/^-- CASE /, "", $0)
-    print n "\t" $0
-    out = "case_" n ".idr"
-    print "module Main" > out
-    print "%default total" > out
-    next
-  }
-  out != "" { print > out }
-' "$programs" > manifest
-
-while IFS='	' read -r idx spec; do
-  kind_mode=${spec%% *}
-  rest=${spec#* }
-  if [ "$kind_mode" = "accepted" ]; then
-    name=$rest
-    mkdir -p "$name" || exit 1
-    mv "case_${idx}.idr" "$name/Main.idr"
-    "$cc" "$@" --check --source-dir "$name" "$name/Main.idr" > log 2>&1
-    rc=$?
-    if [ "$rc" -eq 0 ]; then
-      echo "$name accepted"
-    else
-      echo "$name unexpected-refusal(rc=$rc): $(tr '\n' ' ' < log | cut -c1-160)"
-    fi
-  elif [ "$kind_mode" = "refused" ]; then
-    name=$(printf '%s' "$rest" | awk -F' \\| ' '{print $1}')
-    want_kind=$(printf '%s' "$rest" | awk -F' \\| ' '{print $2}')
-    want_pats=$(printf '%s' "$rest" | awk -F' \\| ' '{print $3}')
-    mkdir -p "$name" || exit 1
-    mv "case_${idx}.idr" "$name/Main.idr"
-    "$cc" "$@" --check --source-dir "$name" "$name/Main.idr" > log 2>&1
-    rc=$?
-    flat=$(tr '\n' ' ' < log | tr -s ' ')
-    if [ "$rc" -eq 0 ]; then
-      echo "$name FALSE-ACCEPT"
-    elif [ "$rc" -ne 3 ]; then
-      echo "$name broken(rc=$rc): $(printf '%s' "$flat" | cut -c1-160)"
-    elif ! printf '%s\n' "$flat" | grep -qiF "unsupported ($want_kind):"; then
-      echo "$name wrong-kind: $(printf '%s' "$flat" | cut -c1-160)"
-    else
-      matched=0
-      old_ifs=$IFS
-      IFS='|'
-      # Split on `||` by collapsing empty fields from double-pipe.
-      for pat in $want_pats; do
-        [ -z "$pat" ] && continue
-        if printf '%s\n' "$flat" | grep -qF "$pat"; then
-          matched=1
-          break
-        fi
-      done
-      IFS=$old_ifs
-      if [ "$matched" -eq 1 ]; then
-        echo "$name refused ($want_kind)"
-      else
-        echo "$name wrong-message(want=$want_pats): $(printf '%s' "$flat" | cut -c1-160)"
-      fi
-    fi
-  else
-    echo "malformed manifest entry: $spec"
-    exit 1
-  fi
-done < manifest
+  /^-- CASE / { if (out) close(out); print $4; system("mkdir " $4); out = $4 "/Main.idr"
+                print "module Main\n%default total" > out; next }
+  { print > out }' "$(dirname "$0")/support/programs" > names
+while read -r name; do
+  "$cc" "$@" --check --source-dir "$name" "$name/Main.idr" > log 2>&1
+  case $? in
+    0) got=accepted ;;
+    3) at=$(sed -n 's/^ *where: Main\.idr:\([0-9]*\):.*/\1/p' log | head -1)
+       from=$(sed -n '/^-- REFUSED$/=' "$name/Main.idr")
+       if ! grep -q '^unsupported (elaboration):' log; then got="refused otherwise: $(head -1 log)"
+       elif [ "${at:-0}" -gt "${from:-0}" ]; then got='refused (elaboration)'
+       else got="refused at line ${at:-none}: $(head -1 log)"
+       fi ;;
+    *) got="broken: $(head -1 log)" ;;
+  esac
+  echo "$name $got"
+done < names

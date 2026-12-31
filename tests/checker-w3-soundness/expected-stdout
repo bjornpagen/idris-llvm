@@ -5,6 +5,7 @@ qtt-1-case-both-arms-zero refused (elaboration)
 qtt-1-case-inconsistent-arms refused (elaboration)
 qtt-1-case-arm-two-uses refused (elaboration)
 qtt-1-consistent-case-ok accepted
+qtt-1-in-unrestricted-field refused (elaboration)
 qtt-1-captured-in-omega-closure refused (elaboration)
 qtt-0-leak-via-runtime-meta refused (elaboration)
 qtt-0-leak-via-linear-meta refused (elaboration)

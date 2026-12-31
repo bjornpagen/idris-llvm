@@ -1,5 +1,5 @@
 -- expect: unsupported, line 16
--- message: unsupported elaborator operation
+-- message: Language.Reflection.LogMsg
 module Main
 
 import Prelude

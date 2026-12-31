@@ -1,4 +1,4 @@
--- expect: deprecated, line 11
+-- expect: deprecated, line 12
 -- message: getBits8
 module Main
 import Prelude

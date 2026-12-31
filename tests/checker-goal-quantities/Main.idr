@@ -1,4 +1,4 @@
--- expect: escape hatch, line 9 of Goal.idr, which is checked first
+-- expect: escape hatch, line 9 of Goal.idr
 -- message: unsolved hole ?there
 module Main
 

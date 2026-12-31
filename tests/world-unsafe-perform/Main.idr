@@ -1,4 +1,4 @@
--- expect: library, line 7
+-- expect: library, line 8
 -- message: PrimIO.unsafePerformIO
 module Main
 

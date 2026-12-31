@@ -1,5 +1,5 @@
--- CASE refused qtt-1-zero-via-postponed-meta | elaboration | There are 0 uses of linear name tok
--- W3.2a: quantity-1 variable dropped across a postponed ambiguous call.
+-- CASE refused qtt-1-zero-via-postponed-meta
+-- quantity-1 variable dropped across a postponed ambiguous call.
 data Tok : Type where
   MkTok : Nat -> Tok
 
@@ -13,6 +13,7 @@ namespace B
   wrap : String -> String
   wrap s = s
 
+-- REFUSED
 bad : (1 tok : Tok) -> Nat
 bad tok = the Nat (wrap 7)
 
@@ -34,8 +35,8 @@ namespace B
 ok : (1 tok : Tok) -> Nat
 ok (MkTok n) = the Nat (wrap 7) + n
 
--- CASE refused qtt-1-two-via-postponed-meta | elaboration | There are 2 uses of linear name tok
--- W3.2a: quantity-1 variable used once inside a delayed overloaded call and once outside.
+-- CASE refused qtt-1-two-via-postponed-meta
+-- quantity-1 variable used once inside a delayed overloaded call and once outside.
 data Tok : Type where
   MkTok : Nat -> Tok
 
@@ -57,37 +58,53 @@ namespace BoxB
   wrap : String -> BoxB.Box
   wrap = BoxB.MkBox
 
-useBoth : BoxA.Box -> (1 _ : Tok) -> Nat
+useBoth : (1 _ : BoxA.Box) -> (1 _ : Tok) -> Nat
 useBoth (BoxA.MkBox a) (MkTok b) = a + b
 
+ok : (1 tok : Tok) -> Nat
+ok tok = useBoth (wrap tok) (MkTok 1)
+
+-- REFUSED
 bad : (1 tok : Tok) -> Nat
 bad tok = useBoth (wrap tok) tok
 
--- CASE refused qtt-1-case-both-arms-zero | elaboration | There are 0 uses of linear name tok
--- W3.2a: quantity-1 variable dropped in every arm of a case block.
+-- CASE refused qtt-1-case-both-arms-zero
+-- quantity-1 variable dropped in every arm of a case block.
 data Tok : Type where
   MkTok : Nat -> Tok
 
+ok : Bool -> (1 tok : Tok) -> Nat
+ok b (MkTok n) = case id b of
+  True => n
+  False => 2
+
+-- REFUSED
 bad : Bool -> (1 tok : Tok) -> Nat
 bad b tok = case id b of
   True => 1
   False => 2
 
--- CASE refused qtt-1-case-inconsistent-arms | elaboration | Inconsistent usage of tok||There are 0 uses of linear name tok
--- W3.2a: PendingCase arm 1 consumes linear tok once, arm 2 drops it.
+-- CASE refused qtt-1-case-inconsistent-arms
+-- PendingCase arm 1 consumes linear tok once, arm 2 drops it.
 data Tok : Type where
   MkTok : Nat -> Tok
 
 consume : (1 _ : Tok) -> Nat
 consume (MkTok n) = n
 
+ok : Bool -> (1 tok : Tok) -> Nat
+ok b tok = case id b of
+  True => consume tok
+  False => consume tok
+
+-- REFUSED
 bad : Bool -> (1 tok : Tok) -> Nat
 bad b tok = case id b of
   True => consume tok
   False => 0
 
--- CASE refused qtt-1-case-arm-two-uses | elaboration | There are 2 uses of linear name tok
--- W3.2a: PendingCase arm 2 consumes linear tok twice.
+-- CASE refused qtt-1-case-arm-two-uses
+-- PendingCase arm 2 consumes linear tok twice.
 data Tok : Type where
   MkTok : Nat -> Tok
 
@@ -97,6 +114,12 @@ consume (MkTok n) = n
 pairTok : (1 _ : Tok) -> (1 _ : Tok) -> Nat
 pairTok (MkTok a) (MkTok b) = a + b
 
+ok : Bool -> (1 tok : Tok) -> Nat
+ok b tok = case id b of
+  True => consume tok
+  False => consume tok
+
+-- REFUSED
 bad : Bool -> (1 tok : Tok) -> Nat
 bad b tok = case id b of
   True => consume tok
@@ -110,13 +133,32 @@ data Tok : Type where
 consume : (1 _ : Tok) -> Nat
 consume (MkTok n) = n
 
+again : (1 _ : Tok) -> Tok
+again (MkTok n) = MkTok (S n)
+
 ok : Bool -> (1 tok : Tok) -> Nat
 ok b tok = case id b of
   True => consume tok
-  False => S (consume tok)
+  False => consume (again tok)
 
--- CASE refused qtt-1-captured-in-omega-closure | elaboration | is not accessible in this context||Trying to use linear name tok||There are 0 uses of linear name tok
--- W3.2a: quantity-1 variable captured inside an unrestricted closure.
+-- CASE refused qtt-1-in-unrestricted-field
+-- a constructor field declared without a quantity is unrestricted, so S
+-- may not hold what consumes a linear variable.
+data Tok : Type where
+  MkTok : Nat -> Tok
+
+consume : (1 _ : Tok) -> Nat
+consume (MkTok n) = n
+
+ok : (tok : Tok) -> Nat
+ok tok = S (consume tok)
+
+-- REFUSED
+bad : (1 tok : Tok) -> Nat
+bad tok = S (consume tok)
+
+-- CASE refused qtt-1-captured-in-omega-closure
+-- quantity-1 variable captured inside an unrestricted closure.
 data Tok : Type where
   MkTok : Nat -> Tok
 
@@ -126,22 +168,34 @@ consume (MkTok n) = n
 applyTwice : (Nat -> Nat) -> Nat
 applyTwice f = f 0 + f 1
 
+ok : (tok : Tok) -> Nat
+ok tok = applyTwice (\_ => consume tok)
+
+-- REFUSED
 bad : (1 tok : Tok) -> Nat
 bad tok = applyTwice (\_ => consume tok)
 
--- CASE refused qtt-0-leak-via-runtime-meta | elaboration | is not accessible in this context||Can't solve constraint between
--- W3.2a: erased (0 x) leaked into runtime (omega) implicit meta {y} via Refl.
+-- CASE refused qtt-0-leak-via-runtime-meta
+-- erased (0 x) leaked into runtime (omega) implicit meta {y} via Refl.
 takeRuntime : {y : Nat} -> (0 _ : x = y) -> Nat
 takeRuntime {y} _ = y
 
+ok : (x : Nat) -> Nat
+ok x = takeRuntime {x} Refl
+
+-- REFUSED
 bad : (0 x : Nat) -> Nat
 bad x = takeRuntime {x} Refl
 
--- CASE refused qtt-0-leak-via-linear-meta | elaboration | is not accessible in this context||Can't solve constraint between
--- W3.2a: erased (0 x) leaked into linear (1) implicit meta {1 y} via Refl.
+-- CASE refused qtt-0-leak-via-linear-meta
+-- erased (0 x) leaked into linear (1) implicit meta {1 y} via Refl.
 takeLinear : {1 y : Nat} -> (0 _ : x = y) -> Nat
 takeLinear {y} _ = y
 
+ok : (x : Nat) -> Nat
+ok x = takeLinear {x} Refl
+
+-- REFUSED
 bad : (0 x : Nat) -> Nat
 bad x = takeLinear {x} Refl
 
@@ -153,55 +207,68 @@ keepErased _ = 0
 ok : (0 x : Nat) -> Nat
 ok x = keepErased {x} Refl
 
--- CASE refused qtt-0-leak-via-auto-search | elaboration | Can't find an implementation||is not accessible in this context
--- W3.2a + W3.1a: AutoSearch must not solve runtime {auto} meta with erased (0 t).
+-- CASE refused qtt-0-leak-via-auto-search
+-- a search for a runtime witness must not take the erased local. The
+-- constructor is no hint, or the search would build a witness without it.
 data Witness : Type where
+  [noHints]
   MkWitness : Nat -> Witness
 
 needRuntime : {auto w : Witness} -> Nat
 needRuntime {w = MkWitness n} = n
 
+ok : (w : Witness) -> Nat
+ok w = needRuntime
+
+-- REFUSED
 bad : (0 w : Witness) -> Nat
 bad w = needRuntime
 
 -- CASE accepted qtt-0-auto-search-erased-ok
--- Positive twin: erased {0 auto w} may use erased (0 w).
+-- Positive twin: erased {auto 0 w} may use erased (0 w).
 data Witness : Type where
+  [noHints]
   MkWitness : Nat -> Witness
 
-needErased : {0 auto w : Witness} -> Nat
+needErased : {auto 0 w : Witness} -> Nat
 needErased = 1
 
 ok : (0 w : Witness) -> Nat
 ok w = needErased
 
--- CASE refused qtt-deferred-pending-type-obligation | elaboration | is not accessible in this context||Can't solve constraint between
--- W3.2a drainPendingQtt: erased (0 x) unified with runtime {v : Pick ?b} while
+-- CASE refused qtt-deferred-pending-type-obligation
+-- erased (0 x) unified with runtime {v : Pick ?b} while
 -- ?b is still unsolved (producing a TypeObligation), then ?b settles to True.
 Pick : Bool -> Type
 Pick True = Nat
 Pick False = Unit
 
-extractLater : {b : Bool} -> {v : Pick b} -> (0 _ : x = v) -> (0 _ : b = True) -> Nat
+extractLater : {b : Bool} -> {0 x : Pick b} -> {v : Pick b} -> (0 _ : x = v) -> (0 _ : b = True) -> Nat
 extractLater {b = True} {v} _ Refl = v
 
+ok : (x : Nat) -> Nat
+ok x = extractLater {x} Refl Refl
+
+-- REFUSED
 bad : (0 x : Nat) -> Nat
 bad x = extractLater {x} Refl Refl
 
--- CASE refused occurs-rigid-under-pi | elaboration | Cycle detected in solution of metavariable
--- W3.1a + W3.3b: strong-rigid cyclic occurs-check under Pi binder.
+-- CASE refused occurs-rigid-under-pi
+-- strong-rigid cyclic occurs-check under Pi binder.
 unifyUnderPi : {0 f : Nat -> Type} -> ((n : Nat) -> f n = List (f n)) -> Nat
 unifyUnderPi _ = 0
 
+-- REFUSED
 bad : Nat
 bad = unifyUnderPi (\_ => Refl)
 
--- CASE refused occurs-rigid-under-lam | elaboration | Cycle detected in solution of metavariable
--- W3.3a + W3.3b: strong-rigid cyclic occurs-check under two nested Lam binders.
+-- CASE refused occurs-rigid-under-lam
+-- strong-rigid cyclic occurs-check under two nested Lam binders.
 unifyUnderLam : {0 f : Nat -> Nat -> Nat} ->
                 ((\x, y : Nat => f x y) = (\x, y : Nat => S (f x y))) -> Nat
 unifyUnderLam _ = 0
 
+-- REFUSED
 bad : Nat
 bad = unifyUnderLam Refl
 
@@ -214,18 +281,19 @@ unifyUnderLam _ = 0
 ok : Nat
 ok = unifyUnderLam Refl
 
--- CASE refused occurs-flexible-2hop-under-pi | elaboration | Cycle detected in solution of metavariable||Can't solve constraint between
--- W3.1a + W3.3b + W3.4a: 2-meta indirect flexible cycle under Pi (?f <-> ?g).
+-- CASE refused occurs-flexible-2hop-under-pi
+-- 2-meta indirect flexible cycle under Pi (?f <-> ?g).
 mutualCycle : {0 f, g : Nat -> Type} ->
               ((x : Nat) -> f x = List (g x)) ->
               ((x : Nat) -> g x = Maybe (f x)) -> Nat
 mutualCycle _ _ = 0
 
+-- REFUSED
 bad : Nat
 bad = mutualCycle (\_ => Refl) (\_ => Refl)
 
--- CASE refused occurs-flexible-3hop-cache-invalidation | elaboration | Cycle detected in solution of metavariable||Can't solve constraint between
--- W3.3b + smalltt approxOccursInSolution cache trap:
+-- CASE refused occurs-flexible-3hop-cache-invalidation
+-- a cached answer that ?a does not reach ?c goes stale when ?b is solved:
 -- ?a := Maybe ?b, then ?c := (?a, ?d), then ?b := List ?c closes ?c -> ?a -> ?b -> ?c.
 threeHop : {0 a, b, c, d : Nat -> Type} ->
            ((x : Nat) -> a x = Maybe (b x)) ->
@@ -233,17 +301,19 @@ threeHop : {0 a, b, c, d : Nat -> Type} ->
            ((x : Nat) -> b x = List (c x)) -> Nat
 threeHop _ _ _ = 0
 
+-- REFUSED
 bad : Nat
 bad = threeHop (\_ => Refl) (\_ => Refl) (\_ => Refl)
 
--- CASE refused occurs-vglue-transparent-synonym | elaboration | Cycle detected in solution of metavariable
--- W3.4a VGlue + W3.3b rename: glued type synonym Wrap unfolds to List, exposing cycle.
+-- CASE refused occurs-vglue-transparent-synonym
+-- glued type synonym Wrap unfolds to List, exposing cycle.
 Wrap : Type -> Type
 Wrap a = List a
 
 unifyGlued : {0 f : Nat -> Type} -> ((x : Nat) -> f x = Wrap (f x)) -> Nat
 unifyGlued _ = 0
 
+-- REFUSED
 bad : Nat
 bad = unifyGlued (\_ => Refl)
 
@@ -259,7 +329,7 @@ ok : Nat
 ok = unifyConst (\_ => Refl)
 
 -- CASE accepted occurs-weak-rigid-postponed-ok
--- W3.3b + W3.2b positive guard: weak-rigid `?n =?= S (g ?n)` under function var `g`
+-- weak-rigid `?n =?= S (g ?n)` under function var `g`
 -- MUST postpone (not throw CyclicMeta), succeeding once `g := const 0` settles `?n := 1`.
 weakRigid : {0 g : Nat -> Nat} -> {0 n : Nat} ->
             (0 _ : n = S (g n)) -> (0 _ : g = (\_ => Z)) -> (0 _ : n = 1) -> Nat
@@ -268,19 +338,21 @@ weakRigid _ _ _ = 0
 ok : Nat
 ok = weakRigid Refl Refl Refl
 
--- CASE refused escape-local-under-lam | elaboration | Can't solve constraint between
--- W3.3a + W3.3b: meta created outside Lam unified with bound variable x.
+-- CASE refused escape-local-under-lam
+-- meta created outside Lam unified with bound variable x.
 holdLam : {0 m : Nat} -> ((x : Nat) -> m = x) -> Nat
 holdLam _ = 0
 
+-- REFUSED
 bad : Nat
 bad = holdLam (\x => Refl)
 
--- CASE refused escape-nested-lam-inner | elaboration | Can't solve constraint between
--- W3.3a lvlToIx offset guard: ?m x =?= y under two nested Lambdas must fail.
+-- CASE refused escape-nested-lam-inner
+-- ?m x =?= y under two nested Lambdas must fail.
 hold2 : {0 m : Nat -> Nat} -> ((x, y : Nat) -> m x = y) -> Nat
 hold2 _ = 0
 
+-- REFUSED
 bad : Nat
 bad = hold2 (\x, y => Refl)
 
@@ -292,8 +364,8 @@ hold2 _ = 0
 ok : Nat
 ok = hold2 (\x, y => Refl)
 
--- CASE refused escape-local-under-pi-dependent | elaboration | Can't solve constraint between
--- W3.3b pruneTy: meta outside Pi unified with dependent family mentioning Pi var n.
+-- CASE refused escape-local-under-pi-dependent
+-- meta outside Pi unified with dependent family mentioning Pi var n.
 data Vec : Nat -> Type -> Type where
   VNil  : Vec Z a
   VCons : a -> Vec n a -> Vec (S n) a
@@ -301,11 +373,12 @@ data Vec : Nat -> Type -> Type where
 holdPi : {0 m : Type} -> ((n : Nat) -> m = Vec n Nat) -> Nat
 holdPi _ = 0
 
+-- REFUSED
 bad : Nat
 bad = holdPi (\n => Refl)
 
--- CASE refused escape-pruned-case-dependent-pair | elaboration | Can't solve constraint between
--- W3.3b pruneTy + case block: clause pair mentions dependent index n bound in clause.
+-- CASE refused escape-pruned-case-dependent-pair
+-- clause pair mentions dependent index n bound in clause.
 data Vec : Nat -> Type -> Type where
   VNil  : Vec Z a
   VCons : a -> Vec n a -> Vec (S n) a
@@ -313,19 +386,25 @@ data Vec : Nat -> Type -> Type where
 data Box : Type where
   MkBox : (n : Nat) -> Vec n Nat -> Box
 
+first : Box -> Nat
+first b = case b of
+  MkBox n xs => n
+
+-- REFUSED
 size : Box -> Nat
 size b =
   let (k, v) = case b of
                  MkBox n xs => (n, xs)
   in k
 
--- CASE refused escape-pruned-vflex-under-lam | elaboration | Can't solve constraint between
--- W3.3b pruneVFlex: ?m1 =?= ?m2 x prunes x from ?m2, so ?m2 x =?= x must fail.
+-- CASE refused escape-pruned-vflex-under-lam
+-- ?m1 =?= ?m2 x prunes x from ?m2, so ?m2 x =?= x must fail.
 pruneConflict : {0 m1 : Nat} -> {0 m2 : Nat -> Nat} ->
                 ((x : Nat) -> m1 = m2 x) ->
                 ((x : Nat) -> m2 x = x) -> Nat
 pruneConflict _ _ = 0
 
+-- REFUSED
 bad : Nat
 bad = pruneConflict (\x => Refl) (\x => Refl)
 
@@ -339,22 +418,24 @@ pruneConflict _ _ = 0
 ok : Nat
 ok = pruneConflict (\x => Refl) (\x => Refl)
 
--- CASE refused escape-local-under-nested-let | elaboration | Can't solve constraint between
--- Wave 1 nested-Let + W3.3a/b + W3.4c inScope: local let-binder y escapes into outer ?m.
+-- CASE refused escape-local-under-nested-let
+-- local let-binder y escapes into outer ?m.
 holdLet : {0 m : Nat} -> ((x : Nat) -> let y : Nat = S x in m = y) -> Nat
 holdLet _ = 0
 
+-- REFUSED
 bad : Nat
 bad = holdLet (\x => Refl)
 
--- CASE refused escape-local-via-vglue-fn | elaboration | Can't solve constraint between
--- W3.4a VGlue + smalltt flexQuote->fullCheckRhs: keepSecond retains out-of-scope y.
+-- CASE refused escape-local-via-vglue-fn
+-- keepSecond retains out-of-scope y.
 keepSecond : Nat -> Nat -> Nat
 keepSecond _ y = y
 
 holdGlued : {0 m : Nat -> Nat} -> ((x, y : Nat) -> m x = keepSecond x y) -> Nat
 holdGlued _ = 0
 
+-- REFUSED
 bad : Nat
 bad = holdGlued (\x, y => Refl)
 
@@ -369,13 +450,14 @@ holdGlued _ = 0
 ok : Nat
 ok = holdGlued (\x, y => Refl)
 
--- CASE refused escape-nonlinear-intersect | elaboration | Can't solve constraint between
--- W3.3b intersect: ?m x y =?= ?m x z prunes 2nd arg, so ?m x y =?= y must fail.
+-- CASE refused escape-nonlinear-intersect
+-- ?m x y =?= ?m x z prunes 2nd arg, so ?m x y =?= y must fail.
 interConflict : {0 m : Nat -> Nat -> Nat} ->
                 ((x, y, z : Nat) -> m x y = m x z) ->
                 ((x, y : Nat) -> m x y = y) -> Nat
 interConflict _ _ = 0
 
+-- REFUSED
 bad : Nat
 bad = interConflict (\x, y, z => Refl) (\x, y => Refl)
 
@@ -389,8 +471,8 @@ interOk _ _ = 0
 ok : Nat
 ok = interOk (\x, y, z => Refl) (\x, y => Refl)
 
--- CASE refused frontier-two-hop-stale-conflict | elaboration | Mismatch between||Can't solve constraint between
--- W3.2b dependency-scoped frontier invalidation: 2-hop ?a -> ?c := 2 conflicts with ?b := 3.
+-- CASE refused frontier-two-hop-stale-conflict
+-- 2-hop ?a -> ?c := 2 conflicts with ?b := 3.
 data Tag : Nat -> Type where
   MkTag : (n : Nat) -> Tag n
 
@@ -399,6 +481,7 @@ link2 : {0 a, b, c : Nat} ->
         (0 _ : c = 2) -> (0 _ : b = 3) -> Nat
 link2 _ _ _ _ = 0
 
+-- REFUSED
 bad : Nat
 bad = link2 Refl Refl Refl Refl
 
@@ -415,8 +498,8 @@ link2 _ _ _ _ = 0
 ok : Nat
 ok = link2 Refl Refl Refl Refl
 
--- CASE refused vglue-stale-epoch-after-solve | elaboration | Mismatch between||Can't solve constraint between
--- W3.4a metaEpoch: Pick ?b is stuck when checked against (the Nat 0), then ?b := False
+-- CASE refused vglue-stale-epoch-after-solve
+-- Pick ?b is stuck when checked against (the Nat 0), then ?b := False
 -- must invalidate the stuck GlueCell and reject Nat vs String.
 Pick : Bool -> Type
 Pick True = Nat
@@ -425,6 +508,7 @@ Pick False = String
 checkLater : {0 b : Bool} -> Pick b -> (0 _ : b = False) -> Nat
 checkLater _ _ = 0
 
+-- REFUSED
 bad : Nat
 bad = checkLater (the Nat 0) Refl
 
@@ -440,16 +524,17 @@ checkLater _ _ = 0
 ok : Nat
 ok = checkLater (the Nat 0) Refl
 
--- CASE refused metastore-duplicate-goal | elaboration | is already defined
--- W3.1a defs.metas.goals duplicate-goal guard (TTImp/Elab/Hole.idr).
+-- CASE refused metastore-duplicate-goal
+-- one name for two written goals.
 f : Nat
 f = ?dup
 
+-- REFUSED
 g : Nat
 g = ?dup
 
--- CASE refused metastore-undo-rollback-conflict | elaboration | Sorry, I can't find any elaboration||Mismatch between
--- W3.1b UndoTrail: overload branch 1 solves outer ?k := 1 then fails, rolls back,
+-- CASE refused metastore-undo-rollback-conflict
+-- overload branch 1 solves outer ?k := 1 then fails, rolls back,
 -- and branch 2 also fails cleanly without corrupting MetaStore.
 data Mark : Nat -> Type where
   MkMark : Mark n
@@ -464,6 +549,7 @@ namespace Alt2
   pick : {k : Nat} -> (0 _ : k = 2) -> Mark k -> Bool
   pick _ _ = True
 
+-- REFUSED
 bad : String
 bad = pick Refl MkMark
 
@@ -486,16 +572,18 @@ namespace Alt2
 ok : String
 ok = pick Refl MkMark
 
--- CASE refused positivity-direct-negative | elaboration | not strictly positive
--- Mandatory TODO.md §4 gate: direct negative self-occurrence.
+-- CASE refused positivity-direct-negative
+-- direct negative self-occurrence.
+-- REFUSED
 data Bad : Type where
   MkBad : (Bad -> Void) -> Bad
 
--- CASE refused positivity-indirect-param-negative | elaboration | not strictly positive
--- Mandatory TODO.md §4 gate: indirect negative occurrence via parameterised data type.
+-- CASE refused positivity-indirect-param-negative
+-- indirect negative occurrence via parameterised data type.
 data Wrap : Type -> Type where
   MkWrap : (a -> Void) -> Wrap a
 
+-- REFUSED
 data Bad : Type where
   MkBad : Wrap Bad -> Bad
 
@@ -505,13 +593,15 @@ data Good : Type where
   Leaf : Good
   Node : (Nat -> Good) -> Good
 
--- CASE refused sct-direct-self-loop | elaboration | possibly not terminating
--- Mandatory TODO.md §4 gate: direct non-decreasing SCT cycle.
+-- CASE refused sct-direct-self-loop
+-- direct non-decreasing SCT cycle.
+-- REFUSED
 spin : Nat -> Nat
 spin n = spin n
 
--- CASE refused sct-mutual-3cycle-diverging | elaboration | possibly not terminating
--- Mandatory TODO.md §4 gate: 3-function mutual non-decreasing SCT cycle.
+-- CASE refused sct-mutual-3cycle-diverging
+-- 3-function mutual non-decreasing SCT cycle.
+-- REFUSED
 mutual
   f : Nat -> Nat -> Nat
   f a b = g b 5
@@ -523,8 +613,9 @@ mutual
   h : Nat -> Nat -> Nat
   h c d = f d c
 
--- CASE refused sct-swap-no-decrease | elaboration | possibly not terminating
--- Mandatory TODO.md §4 gate: argument permutation with no decreasing edge.
+-- CASE refused sct-swap-no-decrease
+-- argument permutation with no decreasing edge.
+-- REFUSED
 swap : Nat -> Nat -> Nat
 swap a b = swap b a
 
@@ -534,13 +625,14 @@ swapDec : Nat -> Nat -> Nat
 swapDec (S a) b = swapDec b a
 swapDec Z _ = 0
 
--- CASE refused coverage-missing-ctor | elaboration | is not covering
--- Mandatory TODO.md §4 gate: missing list constructor case.
+-- CASE refused coverage-missing-ctor
+-- missing list constructor case.
+-- REFUSED
 firstNat : List Nat -> Nat
 firstNat (x :: _) = x
 
--- CASE refused coverage-missing-erased-index | elaboration | is not covering
--- Mandatory TODO.md §4 gate: missing case under erased index refinement.
+-- CASE refused coverage-missing-erased-index
+-- missing case under erased index refinement.
 data Sing : Bool -> Type where
   STrue  : Sing True
   SFalse : Sing False
@@ -549,15 +641,17 @@ T : Bool -> Type
 T True = Bool
 T False = Nat
 
+-- REFUSED
 f : (0 b : Bool) -> (x : T b) -> Sing b -> Nat
 f True True STrue = 1
 
--- CASE refused coverage-calls-noncovering | elaboration | is not covering
--- Mandatory TODO.md §4 gate: total function calling a non-covering function.
+-- CASE refused coverage-calls-noncovering
+-- total function calling a non-covering function.
 partial
 bad : Nat -> Nat
 bad (S k) = k
 
+-- REFUSED
 caller : Nat -> Nat
 caller n = bad n
 
@@ -577,7 +671,7 @@ f True False STrue = 2
 f False _ SFalse = 0
 
 -- CASE accepted logging-pragma-noop-ok
--- W3.5 compatibility guard: %logging pragma stays a harmless no-op.
+-- %logging pragma stays a harmless no-op.
 %logging 5
 
 ok : Nat

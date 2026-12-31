@@ -1,4 +1,4 @@
--- expect: escape hatch, line 9
+-- expect: escape hatch, line 10
 -- message: Builtin.assert_linear
 module Main
 

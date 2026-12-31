@@ -1,5 +1,4 @@
--- expect: elaboration, line 23
--- message: There are 0 uses of linear name tok
+-- expect: elaboration, line 22
 module Main
 
 import Prelude

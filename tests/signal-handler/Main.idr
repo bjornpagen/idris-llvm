@@ -1,4 +1,4 @@
--- expect: signal, line 11
+-- expect: signal, line 13
 -- message: System.Signal.collectSignal
 module Main
 

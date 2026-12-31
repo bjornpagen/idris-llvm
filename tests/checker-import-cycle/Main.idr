@@ -1,4 +1,4 @@
--- expect: cycle: A -> B -> A
--- message: where: B.idr:2:1
+-- expect: cycle, line 2 of B.idr
+-- message: A -> B -> A
 module Main
 import A

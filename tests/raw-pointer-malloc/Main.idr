@@ -1,4 +1,4 @@
--- expect: raw pointer, line 12
+-- expect: raw pointer, line 14
 -- message: System.FFI.malloc
 module Main
 

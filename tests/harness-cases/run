@@ -64,20 +64,23 @@ fixture unread cases
 : > "$work/unread/cases/a-file"
 fixture none cases
 case_of holds-output/near 5 expected-stdout 21
-mkdir "$work/typo-header"
-printf '%s\n' '-- expect: cycle' '-- mesage: loop' 'module Main' 'main : IO ()' 'main = pure ()' > "$work/typo-header/Main.idr"
+# The fourth line of each is refused, as no `absent` is in scope.
+refused() {
+  mkdir "$work/$1"
+  printf '%s\n' "-- expect: $2" "${3:-module Main}" 'main : IO ()' 'main = absent' > "$work/$1/Main.idr"
+}
+refused typo-header cycle '-- mesage: loop'
+refused place-holds 'elaboration, line 4'
+refused place-wrong 'elaboration, line 3'
+refused place-elsewhere 'elaboration, line 4 of Goal.idr'
+refused place-unread 'elaboration, line four'
+refused place-unknown 'elaboration, near line 4'
 
 inline_of() {
   name=$1
   mkdir -p "$work/$name"
   shift
-  {
-    while [ "$#" -gt 0 ]; do
-      printf '%s\n' "$1"
-      shift
-    done
-    cat "$here/Main.idr"
-  } > "$work/$name/Main.idr"
+  { printf '%s\n' "$@"; cat "$here/Main.idr"; } > "$work/$name/Main.idr"
 }
 inline_of inline-flat-holds '-- stdin: 5\n' '-- expect-stdout: 20\n'
 inline_of inline-flat-wrong '-- stdin: 4\n' '-- expect-stdout: 20\n'

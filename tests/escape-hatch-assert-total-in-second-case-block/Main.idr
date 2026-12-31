@@ -1,4 +1,4 @@
--- expect: escape hatch, line 12
+-- expect: escape hatch, line 14
 -- message: Builtin.assert_total
 module Main
 

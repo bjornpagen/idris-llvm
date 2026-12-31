@@ -4,7 +4,6 @@
 module FuzzChecker.RefEval
 
 import Core.ParallelCheck
-import Data.Bits
 import Data.Fin
 import Data.List
 import Data.Maybe

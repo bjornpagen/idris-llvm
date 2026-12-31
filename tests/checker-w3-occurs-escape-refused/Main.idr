@@ -1,5 +1,4 @@
--- expect: elaboration, line 16
--- message: Cycle detected in solution of metavariable
+-- expect: elaboration, line 15
 module Main
 
 import Prelude

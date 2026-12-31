@@ -1,8 +1,6 @@
--- expect: pragma, line 6
--- message: Data/Evil.idr:6:
+-- expect: pragma, line 6 of Data/Evil.idr
 -- A user module named like a module of base is still the user's: trust
--- follows the package Idris loaded a module from, never its name. The
--- line is Data/Evil.idr's, which the message pins.
+-- follows the package Idris loaded a module from, never its name.
 module Main
 
 import Prelude

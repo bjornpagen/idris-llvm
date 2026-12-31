@@ -1,4 +1,4 @@
--- expect: escape hatch, line 24
+-- expect: escape hatch, line 25
 -- message: Builtin.believe_me
 module Main
 

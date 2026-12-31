@@ -21,6 +21,11 @@
 [FAILED] no-crash -- case input: expected exit 1, got 0 (stderr="")
 [FAILED] no-ending -- case input: unrecognized expected-ending "ended somehow\n"
 [FAILED] none -- empty cases directory
+[FAILED] place-elsewhere -- refused at Main.idr:4:8, want Goal.idr:4
+[PASSED] place-holds
+[FAILED] place-unknown -- place-unknown/Main.idr: unreadable refusal place: ", near line 4"
+[FAILED] place-unread -- place-unread/Main.idr: invalid refusal line: "four"
+[FAILED] place-wrong -- refused at Main.idr:4:8, want Main.idr:3
 [UNSUPPORTED] script-elsewhere/run -- needs another machine
 [FAILED] script-exit/run -- exit 9: yes
 [PASSED] script-holds/run
@@ -38,4 +43,4 @@
 [FAILED] wrong-output -- case input: stdout mismatch (got "25\n", want "20\n")
 [FAILED] wrong-site -- case input: stderr mismatch (got "prog: fatal: Main.idr:15:12: division by zero\n", want "prog: fatal: Main.idr:16:3: division by zero\n")
 [FAILED] wrong-stream -- case input: stdout mismatch (got "", want "prog: fatal: Main.idr:15:12: division by zero\n")
-suite summary: passed=8 failed=27 unsupported=1 timed_out=2 unrun=1 compiled=1
+suite summary: passed=9 failed=31 unsupported=1 timed_out=2 unrun=1 compiled=1

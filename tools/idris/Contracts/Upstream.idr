@@ -208,67 +208,36 @@ runChezProbe budget tc dir tmp mode = do
       Right () <- checkLauncher boot | Left e => pure (Left e)
       map (map (const "")) (checkLauncher (tmp ++ "/build/exec/idris2"))
 
-measureCompiled : String -> List Int
-measureCompiled txt = go False 0 (lines txt)
-  where
-    go : Bool -> Int -> List String -> List Int
-    go _ _ [] = []
-    go active acc (l :: ls) =
-      let on = active || isPrefixOf "Compiled:" l
-      in if on && isPrefixOf "Refers to:" l then acc :: go False 0 ls
-         else if on then go True (acc + cast (length l) + 1) ls
-         else go False 0 ls
-
-compiledLines : String -> List String
-compiledLines txt = go False (lines txt)
-  where
-    go : Bool -> List String -> List String
-    go _ [] = []
-    go active (l :: ls) =
-      let on = active || isPrefixOf "Compiled:" l
-      in if on && isPrefixOf "Refers to:" l then go False ls
-         else if on then l :: go True ls
-         else go False ls
+-- The compiled form of each definition `:di` shows, and of one it breaks off.
+compiled : List String -> (List (List String), List String)
+compiled ls =
+  let (body, rest) = break (isPrefixOf "Refers to:") (dropWhile (not . isPrefixOf "Compiled:") ls)
+  in if null rest then ([], body) else mapFst (body ::) (compiled rest)
 
 runCheckHashes : Budget -> String -> String -> IO (Either Outcome String)
 runCheckHashes budget tc tmp = do
   argv <- idrisEnv tc
-  let writeF : String -> String -> IO (Either Outcome ())
-      writeF p body = map (either (Left . Failed . show) (const (Right ()))) (writeFile (tmp ++ "/" ++ p) body)
-      builtOf : String -> String
+  let builtOf : String -> String
       builtOf out =
         let pick : String -> Maybe String
             pick l = case words l of
               (_ :: "Building" :: m :: _) => Just m
               _ => Nothing
         in "[" ++ unwords (mapMaybe pick (lines out)) ++ "]"
-      step : String -> IO (Either Outcome String)
-      step lbl = do
-        Right r <- invoke budget lbl tmp "/dev/null" (tmp ++ "/ch.out") (tmp ++ "/ch.err") (argv ++ ["-Xcheck-hashes", "--check", "Main.idr"])
+      step : (String, String) -> IO (Either Outcome String)
+      step (what, edit) = do
+        Right _ <- runOk budget what tmp ["sh", "-c", edit] | Left e => pure (Left e)
+        Right r <- invoke budget what tmp "/dev/null" (tmp ++ "/ch.out") (tmp ++ "/ch.err") (argv ++ ["-Xcheck-hashes", "--check", "Main.idr"])
           | Left e => pure (Left e)
         out <- (++) <$> text r.output <*> text r.errors
-        case r.status of
-          0 => pure (Right (builtOf out))
-          _ => if isInfixOf "check-hashes disabled" out
-                 then pure (Left (Failed "still reproduces: -Xcheck-hashes is refused"))
-                 else pure (Left (Failed (lbl ++ " exit " ++ show r.status ++ " " ++ out)))
-  Right () <- writeF "A.idr" "module A\nexport\na : Nat\na = 1\n" | Left e => pure (Left e)
-  Right () <- writeF "B.idr" "module B\nimport A\nexport\nb : Nat\nb = a + 1\n" | Left e => pure (Left e)
-  Right () <- writeF "Main.idr" "module Main\nimport B\nmain : IO ()\nmain = printLn b\n" | Left e => pure (Left e)
-  Right b1 <- step "check-hashes-1" | Left e => pure (Left e)
-  Right _ <- runOk budget "sleep-touch" tmp ["sh", "-c", "sleep 1 && touch A.idr B.idr Main.idr"] | Left e => pure (Left e)
-  Right b2 <- step "check-hashes-2" | Left e => pure (Left e)
-  Right _ <- runOk budget "sleep-edit-a" tmp ["sh", "-c", "sleep 1"] | Left e => pure (Left e)
-  Right () <- writeF "A.idr" "module A\nexport\na : Nat\na = 3\n" | Left e => pure (Left e)
-  Right b3 <- step "check-hashes-3" | Left e => pure (Left e)
-  Right _ <- runOk budget "sleep-add-a2" tmp ["sh", "-c", "sleep 1"] | Left e => pure (Left e)
-  Right () <- writeF "A.idr" "module A\nexport\na : Nat\na = 3\nexport\na2 : Nat\na2 = 2\n" | Left e => pure (Left e)
-  Right b4 <- step "check-hashes-4" | Left e => pure (Left e)
-  pure $ Right $ unlines
-    [ "first build: " ++ b1
-    , "every source newer, its content unchanged: " ++ b2
-    , "an exported body changed in A: " ++ b3
-    , "an export added to A: " ++ b4 ]
+        pure $ if r.status == 0 then Right (what ++ ": " ++ builtOf out ++ "\n")
+          else if isInfixOf "check-hashes disabled" out then Left (Failed "still reproduces: -Xcheck-hashes is refused")
+          else Left (Failed (what ++ " exit " ++ show r.status ++ " " ++ out))
+  map concat . sequence <$> traverse step
+    [ ("first build", "echo 'module A\nexport\na : Nat\na = 1' > A.idr; echo 'module B\nimport A\nexport\nb : Nat\nb = a + 1' > B.idr; echo 'module Main\nimport B\nmain : IO ()\nmain = printLn b' > Main.idr")
+    , ("every source newer, its content unchanged", "sleep 1 && touch A.idr B.idr Main.idr")
+    , ("an exported body changed in A", "sleep 1; echo 'module A\nexport\na : Nat\na = 3' > A.idr")
+    , ("an export added to A", "sleep 1; echo 'export\na2 : Nat\na2 = 2' >> A.idr") ]
 
 runInlineArgs : Budget -> String -> String -> String -> IO (Either Outcome String)
 runInlineArgs budget tc dir tmp = do
@@ -284,14 +253,15 @@ runInlineArgs budget tc dir tmp = do
           _ => pure (Left (Failed (label ++ " exit " ++ show r.status ++ " " ++ !(diagnostic r))))
   Right nOut <- repl "Nested.idr" "Nested.idr" ":di Nested.cmp2\n:di Nested.cmp3\n:di Nested.cmp4\n:q\n"
     | Left e => pure (Left e)
-  let nestedMsg = case measureCompiled nOut of
-        [s1, s2, s3] => if s3 - s2 <= 2 * (s2 - s1)
+  let nestedMsg = case map (sum . map (S . length)) (fst (compiled (lines nOut))) of
+        [s1, s2, s3] => if s3 + 2 * s1 <= 3 * s2
                           then "Nested: kept: the compiled size grows by a bounded step from depth 2 to 4"
                           else "Nested: still reproduces: the compiled size grows by a factor at each depth"
         xs => "Nested: the reproducer compiles " ++ show (length xs) ++ " definitions, not 3"
   Right pOut <- repl "Projected.idr" "Projected.idr" ":di Projected.main\n:q\n"
     | Left e => pure (Left e)
-  let matches = length (filter (isInfixOf "case ") (compiledLines pOut))
+  let (whole, broken) = compiled (lines pOut)
+      matches = length (filter (isInfixOf "case ") (concat whole ++ broken))
       projMsg = if matches == 0
                   then "Projected: kept: main projects each method from its shared implementation"
                   else "Projected: still reproduces: main matches on a shared implementation " ++ show matches ++ " times"

@@ -9,7 +9,9 @@ module Main
 -- tabulation's empty destination states, the own term of the natural it
 -- was sized by, is the binder's constant, one term, which the
 -- constructor's verifier reads. The empty array prints its record's name
--- alone.
+-- alone. `psay` takes the record apart at both sizes and is one function:
+-- the array carries its own size, so the layout reads no extent, and a key
+-- holds only the indices a layout reads.
 --
 -- prop-programs found it as seededPack k 0 in a record of a seed's program,
 -- and at 6 once a thawed record's array was no longer refused.
