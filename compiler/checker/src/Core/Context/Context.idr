@@ -33,7 +33,6 @@ import Libraries.Data.WithDefault
 import Libraries.Data.SparseMatrix
 import Array.World
 import Libraries.Data.VarSet
-import Libraries.Utils.Binary
 
 %default total
 
@@ -108,11 +107,6 @@ data Clause : Type where
                 -- unification, by place among the function's arguments.
                 (unified : Unified) -> Clause
 %name Clause cl
-
-export
-Show Clause where
-  show (MkClause {vars} env lhs rhs _)
-      = show vars ++ ": " ++ show lhs ++ " = " ++ show rhs
 
 ||| A pattern-matching definition's terms, held by their lifetime: its case
 ||| tree, and its clauses as checked, in their order, whose index a leaf of
@@ -189,37 +183,6 @@ defNameType (DCon tag ar _) = Just (DataCon tag ar)
 defNameType (TCon ar _ _ _ _ _ _) = Just (TyCon ar)
 defNameType (UniverseLevel {}) = Nothing
 
-showRoot : {vs : Scope} -> Root vs -> String
-showRoot = show
-
-export
-Show Def where
-  show None = "undefined"
-  show Hole = "Hole"
-  show (PMDef _ args body)
-      = unlines [ show args ++ ";"
-                , "Compile time tree: " ++ showBody body
-                ]
-    where
-      showBody : Body args -> String
-      showBody (PendingCase ct _) = show ct
-      showBody (LiveBody ct _) = show ct
-      showBody (StoredBody ct _) = showTree showRoot ct.roots
-      showBody (FrozenBody ct _) = showTree showRoot ct
-  show (DCon t a nt)
-      = "DataCon " ++ show t ++ " " ++ show a
-           ++ maybe "" (\n => " (newtype by " ++ show n ++ ")") nt
-  show (TCon a ps ds u ms cons det)
-      = "TyCon " ++ show a ++ " params: " ++ show ps ++
-        " constructors: " ++ show cons ++
-        " mutual with: " ++ show ms ++
-        " detaggable by: " ++ show det
-  show (ExternDef arity) = "<external def with arity " ++ show arity ++ ">"
-  show (ForeignDef a cs) = "<foreign def with arity " ++ show a ++
-                           " " ++ show cs ++">"
-  show (Builtin {arity} _) = "<builtin with arith " ++ show arity ++ ">"
-  show (UniverseLevel i) = "Universe level #" ++ show i
-
 public export
 Constructor' : Type -> Type
 Constructor' = WithFCNameArity
@@ -277,20 +240,6 @@ Eq DefFlag where
     (==) (NaturalPrimitive (x ** c)) (NaturalPrimitive (y ** c')) = x == y && sameConstructors c c'
     (==) _ _ = False
 
-export
-Show DefFlag where
-  show Inline = "inline"
-  show NoInline = "noinline"
-  show Deprecate = "deprecate"
-  show Invertible = "invertible"
-  show Overloadable = "overloadable"
-  show TCInline = "tcinline"
-  show (SetTotal x) = show x
-  show BlockedHint = "blockedhint"
-  show Macro = "macro"
-  show (ConType ci) = "contype " ++ show ci
-  show (NaturalPrimitive (x ** _)) = "natural " ++ show x
-
 public export
 record SCCall where
      constructor MkSCCall
@@ -301,10 +250,6 @@ record SCCall where
         -- 'Nothing' if it's not related to any of the calling function's
         -- arguments
      fnLoc : FC
-
-export
-Eq SCCall where
-  x == y = fnCall x == fnCall y && fnArgs x == fnArgs y
 
 ||| Whether a definition is an implementation: its type, past its
 ||| arguments, an interface's, the record type declared with a unique
@@ -333,7 +278,6 @@ record GlobalDef where
   ||| lookup of a definition reads its type, most many times over.
   type : ClosedTerm
   eraseArgs : NatSet -- which argument positions to erase at runtime
-  specArgs : NatSet -- arguments to specialise by
   multiplicity : RigCount
   localVars : Scope -- environment name is defined in
   visibility : WithDefault Visibility Private
@@ -419,21 +363,6 @@ record PossibleName where
 ||| that always reduce, as a cleared comparison shows them.
 public export
 data LookupScope = ReturnsEvery | ReturnsReducing
-
-public export
-Eq LookupScope where
-  ReturnsEvery == ReturnsEvery = True
-  ReturnsReducing == ReturnsReducing = True
-  _ == _ = False
-
-public export
-data LookupVisibility = SkipHidden | IncludeHidden
-
-public export
-Eq LookupVisibility where
-  SkipHidden == SkipHidden = True
-  IncludeHidden == IncludeHidden = True
-  _ == _ = False
 
 ||| What walking an unimported module yields: its definitions and the walks of
 ||| any further unimported modules it reaches. Returning this value instead of

@@ -13,11 +13,14 @@ import Control.WellFounded
 import Data.Buffer
 import Data.List1
 import Data.Nat
+import Data.Maybe
 import Data.SortedMap
+import Data.String
+import Hash.KT128
+import Hash.KT128.Raw
 
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
-import public Libraries.Utils.Binary
 import public Libraries.Utils.String
 import Libraries.Data.WithDefault
 
@@ -41,31 +44,13 @@ record Spelling where
   locales : WorldArray Locale
   nextLocale : IORef Int
 
-mkSpelling : (idCap, textCap, nameCap, entryCap, locCap : Int) -> Core Spelling
-mkSpelling idCap textCap nameCap entryCap locCap
-    = coreLift $ do
-        numbered <- Array.World.new idCap
-        texts <- Array.World.new textCap
-        next <- newIORef (the Int 0)
-        named <- newIORef NameMap.empty
-        names <- Array.World.new nameCap
-        nextName <- newIORef (the Int 0)
-        entries <- Array.World.new entryCap
-        localed <- newIORef SortedMap.empty
-        locales <- Array.World.new locCap
-        nextLocale <- newIORef (the Int 0)
-        pure (MkSpelling numbered texts next named names nextName entries localed locales nextLocale)
-
-||| A writer that has met no identifier, name or locale yet, sized for writing a TTC.
+||| A writer that has met no identifier, name or locale yet.
 export
 initSpelling : Core Spelling
-initSpelling = mkSpelling 256 64 64 256 8
-
-||| An empty writer table with zero initial allocation, for headers that write no
-||| identifiers, names or locales.
-export
-emptySpelling : Core Spelling
-emptySpelling = mkSpelling 0 0 0 0 0
+initSpelling
+    = coreLift [| MkSpelling (Array.World.new 256) (Array.World.new 64) (newIORef 0)
+                             (newIORef NameMap.empty) (Array.World.new 64) (newIORef 0) (Array.World.new 256)
+                             (newIORef SortedMap.empty) (Array.World.new 8) (newIORef 0) |]
 
 internInto : String -> (k -> m -> Maybe Nat) -> (k -> Nat -> m -> m) ->
              IORef m -> WorldArray k -> IORef Int -> k -> Core Nat
@@ -156,22 +141,34 @@ interface TTC a where -- TTC = TT intermediate code/interface file
   -- names in full, written from content, never as a session's ids.
   fromBuf : {auto b : BinCursor} -> {auto ids : FileTables} -> Core a
 
+cursorOn : Buffer -> (loc, size, used : Int) -> Core BinCursor
+cursorOn b loc size used
+    = coreLift [| MkBinCursor (newIORef b) (newIORef loc) (newIORef size) (newIORef used) |]
+
 export
 initBinaryS : Int -> Core BinCursor
 initBinaryS s
     = do Just buf <- coreLift $ newBuffer s
              | Nothing => throw (InternalError "Buffer creation failed")
-         coreLift $ newCursor buf s
+         cursorOn buf 0 s 0
 
 ||| Open an immutable `Binary` slice for reading without mutating it.
 export
 openBinary : Binary -> Core BinCursor
-openBinary bin = coreLift (cursorOf bin)
+openBinary bin = cursorOn bin.buf bin.loc bin.used bin.used
 
 ||| Snapshot a cursor's current buffer and offsets into an immutable `Binary`.
 export
 freezeBinary : BinCursor -> Core Binary
-freezeBinary c = coreLift (snapshotCursor c)
+freezeBinary c = coreLift [| MkBin (readIORef c.bufRef) (readIORef c.locRef) (readIORef c.usedRef) |]
+
+||| What `write` writes into a new buffer, of `size` bytes until it needs more.
+export
+writtenBy : (size : Int) -> (write : BinCursor -> Core ()) -> Core Binary
+writtenBy size write
+    = do b <- initBinaryS size
+         write b
+         freezeBinary b
 
 ||| Current byte offset of a cursor.
 export
@@ -297,19 +294,19 @@ fits {b} ty n
 -- Primitives; these are the only things that have to deal with growing
 -- the buffer
 
+||| An Int in eight bytes, whatever its value.
+export
+putRawInt : {auto b : BinCursor} -> Int -> Core ()
+putRawInt {b} val = writeFixed b 8 (\buf, loc => setInt buf loc val)
+
+export
 getRawInt : {auto b : BinCursor} -> Core Int
 getRawInt {b}
     = do Just val <- readFixed b 8 getInt
-           | Nothing => do bin <- freezeBinary b
-                           throw (TTCError (EndOfBuffer ("Int " ++ show (loc bin, Binary.size bin))))
+           | Nothing => throw (TTCError (EndOfBuffer "Int"))
          pure val
 
 -- Some useful types from the prelude
-
-export
-[Wasteful] TTC Int where
-  toBuf {b} val = writeFixed b 8 (\buf, loc => setInt buf loc val)
-  fromBuf = getRawInt
 
 -- The numbers `putCompactInt` writes in one byte.
 inOneByte : Int -> Bool
@@ -511,6 +508,23 @@ getNatural {b} = coreResult $ \w =>
       let MkIORes () w5 = toPrim (writeIORef b.locRef next) w4 in
       MkIORes (Left (TTCError e)) w5
 
+||| A list, as its length and then each, as `put` writes it.
+export
+writeCounted : {auto b : BinCursor} -> (put : a -> Core ()) -> List a -> Core ()
+writeCounted put xs = do putNatural (length xs); traverse_ put xs
+
+||| A list as `writeCounted` writes one, each as `get` reads it.
+export
+readCounted : {auto b : BinCursor} -> (get : Core a) -> Core (List a)
+readCounted get
+    = do n <- getNatural
+         fits "List" n
+         go n []
+  where
+    go : Nat -> List a -> Core (List a)
+    go Z acc = pure (reverse acc)
+    go (S j) acc = go j (!get :: acc)
+
 -- A number of either sign as one of none: twice it, or twice its negation
 -- less one, so that one near zero of either sign is short.
 
@@ -564,60 +578,58 @@ export
 putSpellings : {auto b : BinCursor} -> Spelling -> Core ()
 putSpellings s
     = do n <- coreLift (readIORef s.next)
-         putCompactInt n
+         putNatural (cast n)
          forEachCell s.texts 0 (cast n) putText
 
-||| Read `n` length-prefixed identifier texts and intern them in order.
+||| The identifier spelled so, from the session's table: the one met before,
+||| or a new one. Text becomes an identifier only here, where it enters the
+||| compiler (a source's tokens, a TTC's names, a name the elaborator makes
+||| from text); everything after compares identifiers by id.
 export
-internTexts : {auto b : BinCursor} -> Nat -> Idents -> List Ident -> Core (List Ident, Idents)
-internTexts Z table acc = pure (reverse acc, table)
-internTexts (S k) table acc
-    = do t <- getText
-         let (i, table') = internIn t table
-         internTexts k table' (i :: acc)
+internWith : (ids : Ref Interned Idents) -> String -> Core Ident
+internWith ids s
+    = do t <- get Interned @{ids}
+         (i, mt') <- coreLift (internSession s t)
+         whenJust mt' (put Interned @{ids})
+         pure i
 
 ||| A file's table of identifiers, each text interned in the session's table
 ||| once, at its number in the file.
 export
 getSpellings : {auto b : BinCursor} -> {auto ids : Ref Interned Idents} -> Core Spellings
-getSpellings
-    = do n <- getCompactInt
-         fits "identifiers" n
-         table <- get Interned
-         (xs, table') <- internTexts (integerToNat (cast n)) table []
-         put Interned table'
-         pure (spellingsOf xs)
-
-||| Append `len` bytes from `src` starting at `start` without length prefix.
-export
-appendSlice : {auto b : BinCursor} -> Buffer -> (start, len : Int) -> Core ()
-appendSlice {b} src start len
-    = when (len > 0) $ writeFixed b len (\buf, loc => copyData src start len buf loc)
+getSpellings {ids} = spellingsOf <$> readCounted (getText >>= internWith ids)
 
 ||| A blob's bytes appended as they are, with no length before them: the
 ||| rest of what a reader reads goes on into them.
 export
 appendRaw : {auto b : BinCursor} -> Binary -> Core ()
-appendRaw val = appendSlice (buf val) 0 (used val)
+appendRaw {b} val = when (val.used > 0) $
+  writeFixed b val.used (\buf, loc => copyData val.buf 0 val.used buf loc)
 
+||| What `write` writes, after its length: room is made for the length first,
+||| and it is put there once it is known.
 export
-TTC Binary where
-  toBuf val
-    = do let len = used val
-         toBuf len
-         appendSlice (buf val) 0 len
+putBlob : {auto b : BinCursor} -> Core () -> Core ()
+putBlob {b} write
+    = do at <- getLoc
+         putRawInt 0
+         write
+         end <- getLoc
+         coreLift $ do buf <- readIORef b.bufRef; setInt buf at (end - at - 8)
 
-  -- A blob read is its bytes where the buffer read holds them, which no
-  -- reader writes: no copy is made of them.
-  fromBuf {b}
-    = do len <- getCompactInt
+||| The bytes `putBlob` wrote, where the buffer read holds them, which no
+||| reader writes: no copy is made of them.
+export
+getBlob : {auto b : BinCursor} -> Core Binary
+getBlob {b}
+    = do len <- getRawInt
          fits "Binary" len
          coreLift $ do
            at <- readIORef b.locRef
            buf <- readIORef b.bufRef
            let end = at + len
            writeIORef b.locRef end
-           pure (MkBin buf at end end)
+           pure (MkBin buf at end)
 
 export
 TTC Bool where
@@ -662,6 +674,14 @@ export
           y <- fromBuf
           pure (x, y)
 
+export infixl 5 +>
+
+||| Fields one after the other: `tag 1 +> fc +> n` is a constructor's tag, then
+||| its fields, as `fromBuf` reads them one by one.
+export %inline
+(+>) : TTC a => {auto b : BinCursor} -> {auto sp : Spelling} -> Core () -> a -> Core ()
+before +> field = do before; toBuf field
+
 export
 TTC () where
   toBuf () = pure ()
@@ -689,20 +709,8 @@ TTC a => TTC (WithDefault a def) where
 
 export
 TTC a => TTC (List a) where
-  toBuf xs
-      = do putCompactInt (foldl (\n, _ => n + 1) 0 xs)
-           traverse_ toBuf xs
-
-  fromBuf
-      = do len <- getCompactInt
-           fits "List" len
-           readElems [] (integerToNat (cast len))
-    where
-      readElems : List a -> Nat -> Core (List a)
-      readElems xs Z = pure (reverse xs)
-      readElems xs (S k)
-          = do val <- fromBuf
-               readElems (val :: xs) k
+  toBuf = writeCounted toBuf
+  fromBuf = readCounted fromBuf
 
 export
 TTC a => TTC (List1 a) where
@@ -712,104 +720,117 @@ TTC a => TTC (List1 a) where
 
   fromBuf = do x <- fromBuf; (x :::) <$> fromBuf
 
--- An integer is written as its sign and its magnitude's limbs: 32 bits
--- each, least significant first, the last never zero, so zero has none.
--- Recurses on `SizeAccessible` using `compareNat` (machine-integer compare
--- on both Chez and native `idris-llvm`, never Peano `isLT`).
-0 notPastLT : (a, b : Nat) -> Not (compareNat (S a) b = EqOrd.GT) -> Nat.LTE (S a) b
-notPastLT Z Z p = absurd (p Refl)
-notPastLT (S _) Z p = absurd (p Refl)
-notPastLT Z (S _) _ = LTESucc LTEZero
-notPastLT (S a) (S b) p = LTESucc (notPastLT a b p)
+-- An integer an Int holds is written as one, and any other as its digits.
+putInteger : {auto b : BinCursor} -> Integer -> Core ()
+putInteger val
+    = let n = cast {to=Int} val in
+      if cast n == val then do tag 0; putCompactInt n else do tag 1; putText (show val)
 
-0 ltNotGT' : EqOrd.LT = EqOrd.GT -> Void
-ltNotGT' Refl impossible
-
-0 eqNotGT' : EqOrd.EQ = EqOrd.GT -> Void
-eqNotGT' Refl impossible
-
-total
-limbsFrom : (m : Nat) -> (0 _ : SizeAccessible m) -> List Int
-limbsFrom Z _ = []
-limbsFrom m (Access rec) with (integerToNat (prim__shr_Integer (natToInteger m) 32))
-  _ | next with (compareNat (S next) m) proof cmp
-    _ | EqOrd.GT = [fromInteger (prim__and_Integer (natToInteger m) 0xffffffff)]
-    _ | EqOrd.LT = fromInteger (prim__and_Integer (natToInteger m) 0xffffffff) ::
-                   limbsFrom next (rec next (notPastLT next m (\gt => ltNotGT' (trans (sym cmp) gt))))
-    _ | EqOrd.EQ = fromInteger (prim__and_Integer (natToInteger m) 0xffffffff) ::
-                   limbsFrom next (rec next (notPastLT next m (\gt => eqNotGT' (trans (sym cmp) gt))))
-
-toLimbs : Nat -> List Int
-toLimbs m = limbsFrom m (sizeAccessible m)
-
--- The magnitude of the limbs `toLimbs` writes. From any place up they give
--- none of zero, or the last would be zero.
-fromLimbs : List Int -> Core Integer
-fromLimbs [] = pure 0
-fromLimbs (x :: xs)
-    = do high <- fromLimbs xs
-         let m = cast x + prim__shl_Integer high 32
-         if x < 0 || x > 0xffffffff || m == 0 then corrupt "Integer" else pure m
-
-export
-TTC Integer where
-  toBuf val
-    = do tag (if val < 0 then 0 else 1)
-         toBuf (toLimbs (integerToNat (abs val)))
-  fromBuf
+getInteger : {auto b : BinCursor} -> {auto ids : FileTables} -> Core Integer
+getInteger
     = case !getTag of
-           0 => do m <- fromLimbs !fromBuf
-                   if m == 0 then corrupt "Integer" else pure (-m)
-           1 => fromLimbs !fromBuf
+           0 => cast <$> getCompactInt
+           1 => do val <- getAs "Integer" show (fromMaybe 0 . parseInteger)
+                   if cast (cast {to=Int} val) == val then corrupt "Integer" else pure val
            _ => corrupt "Integer"
 
 export
-TTC Bits8 where
-  toBuf x = toBuf $ cast {to = Int} x
-  fromBuf = getAs "Bits8" (cast {to = Int}) cast
+TTC Integer where
+  toBuf = putInteger
+  fromBuf = getInteger
 
+||| A number of a fixed width, or of no sign, as the integer it is.
 export
-TTC Bits16 where
-  toBuf x = toBuf $ cast {to = Int} x
-  fromBuf = getAs "Bits16" (cast {to = Int}) cast
-
-export
-TTC Bits32 where
-  toBuf x = toBuf $ cast {to = Integer} x
-  fromBuf = getAs "Bits32" (cast {to = Integer}) cast
-
-export
-TTC Bits64 where
-  toBuf x = toBuf $ cast {to = Integer} x
-  fromBuf = getAs "Bits64" (cast {to = Integer}) cast
-
-export
-TTC Int8 where
-  toBuf x = toBuf $ cast {to = Int} x
-  fromBuf = getAs "Int8" (cast {to = Int}) cast
-
-export
-TTC Int16 where
-  toBuf x = toBuf $ cast {to = Int} x
-  fromBuf = getAs "Int16" (cast {to = Int}) cast
-
-export
-TTC Int32 where
-  toBuf x = toBuf $ cast {to = Int} x
-  fromBuf = getAs "Int32" (cast {to = Int}) cast
-
-export
-TTC Int64 where
-  toBuf x = toBuf $ cast {to = Integer} x
-  fromBuf = getAs "Int64" (cast {to = Integer}) cast
+[AsInteger] Cast a Integer => Cast Integer a => TTC a where
+  toBuf x = putInteger (cast x)
+  fromBuf = do val <- getInteger
+               let n = cast val
+               if cast n == val then pure n else corrupt "number"
 
 export
 TTC Nat where
-  toBuf val = toBuf (cast {to=Integer} val)
-  fromBuf = getAs "Nat" (cast {to=Integer}) fromInteger
+  toBuf = toBuf @{AsInteger}
+  fromBuf = fromBuf @{AsInteger}
+
+export
+TTC Bits64 where
+  toBuf = toBuf @{AsInteger}
+  fromBuf = fromBuf @{AsInteger}
 
 -- A set is written as its words, the last of them never zero.
 export
 TTC NatSet where
   toBuf ns = toBuf (NatSet.toWords ns)
   fromBuf = getAs "NatSet" NatSet.toWords NatSet.fromWords
+
+------------------------------------------------------------------------------
+-- A file whose bytes were checked, and what was read from them
+------------------------------------------------------------------------------
+
+||| The immutable payload survives a change of session. Its cursor starts
+||| immediately after the version, size and integrity digest.
+export
+data VerifiedBytes : Int -> Type where
+  Verified : Binary -> VerifiedBytes version
+
+||| Only the decoding session owns the names in this head and body.
+export
+data CheckedTTC : (h, c : Type) -> Type where
+  MkCheckedTTC : h -> Either Binary c -> CheckedTTC h c
+
+export
+ttcHead : CheckedTTC h c -> h
+ttcHead (MkCheckedTTC h _) = h
+
+||| A module's name as text, where no table of a file's identifiers is read.
+export
+putModule : {auto b : BinCursor} -> ModuleIdent -> Core ()
+putModule m = writeCounted (putText . (.text)) (unsafeUnfoldModuleIdent m)
+
+export
+putDigest : {auto b : BinCursor} -> Digest -> Core ()
+putDigest {b} d = writeFixed b 32 (\buf, loc => ignore (writeDigest buf loc d))
+
+export
+getDigest : {auto b : BinCursor} -> Core Digest
+getDigest {b} = do
+  Just (Just d) <- readFixed b 32 (\buf, loc => readDigest buf loc)
+    | _ => corrupt "KT128 Digest"
+  pure d
+
+||| Check the complete image once, before any session decodes its names.
+export
+checkTTC : (version : Int) -> (file : String) -> Binary -> Core (VerifiedBytes version)
+checkTTC version file raw
+    = do b <- openBinary raw
+         hdr <- getText
+         when (hdr /= "TT2") $
+           corrupt ("TTC header in " ++ file ++ " " ++ show hdr)
+         ver <- getRawInt
+         when (ver /= version) (throw $ TTCError $ Format file ver version)
+         len <- getRawInt
+         digest <- getDigest
+         at <- getLoc
+         unless (len > 0 && len == raw.used - at) (corrupt ("TTC size in " ++ file))
+         Just sl <- coreLift (slice raw.buf at len) | Nothing => corrupt "TTC payload"
+         actual <- coreLift (hashRawSlices [sl])
+         unless (actual == digest) (corrupt ("TTC integrity in " ++ file))
+         Verified <$> freezeBinary b
+
+export
+decodeTTC : VerifiedBytes version -> (BinCursor -> Core h) -> Core (CheckedTTC h c)
+decodeTTC (Verified payload) readHead
+    = do b <- openBinary payload
+         h <- readHead b
+         body <- freezeBinary b
+         unless (body.used > body.loc) (corrupt "TTC body size")
+         pure (MkCheckedTTC h (Left body))
+
+||| The body, read from the checked bytes the first time, and the file that
+||| holds it from then on.
+export
+ttcBody : CheckedTTC h c -> (BinCursor -> Core c) -> Core (c, CheckedTTC h c)
+ttcBody file@(MkCheckedTTC _ (Right body)) _ = pure (body, file)
+ttcBody (MkCheckedTTC h (Left bytes)) readBody
+    = do body <- readWhole "TTC body" bytes readBody
+         pure (body, MkCheckedTTC h (Right body))

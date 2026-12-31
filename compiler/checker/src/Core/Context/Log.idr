@@ -23,13 +23,7 @@ micro = 1000000
 showSeconds : Integer -> String
 showSeconds time
     = show (time `div` nano) ++ "." ++
-      addZeros (unpack (show ((time `mod` nano) `div` micro))) ++ "s"
-  where
-    addZeros : List Char -> String
-    addZeros [] = "000"
-    addZeros [x] = "00" ++ cast x
-    addZeros [x,y] = "0" ++ cast x ++ cast y
-    addZeros str = pack str
+      padLeft 3 '0' (show ((time `mod` nano) `div` micro)) ++ "s"
 
 timed : Maybe Nat -> Nat -> Lazy String -> Core a -> Core a
 timed limit lvl str act
@@ -60,24 +54,8 @@ measure tracer name category finish act = do
                  Right _ => False
   whenJust !(finish (end - start) failed) $ \details => do
     after <- coreLift (readIORef tracer.counters)
-    let optCounter : String -> Nat -> List (String, String)
-        optCounter k n = if n > 0 then [(k, show n)] else []
-        extra = optCounter "worldFreezeDecodes" (minus after.worldFreezeDecodes before.worldFreezeDecodes)
-             ++ optCounter "modulesElaborated" (minus after.modulesElaborated before.modulesElaborated)
-             ++ optCounter "modulesReusedMem" (minus after.modulesReusedMem before.modulesReusedMem)
-             ++ optCounter "modulesReusedDisk" (minus after.modulesReusedDisk before.modulesReusedDisk)
-             ++ optCounter "deniedReuse" (minus after.deniedReuse before.deniedReuse)
-             ++ optCounter "fencedStale" (minus after.fencedStale before.fencedStale)
-             ++ optCounter "maxReadyWidth" (if after.maxReadyWidth > before.maxReadyWidth then after.maxReadyWidth else 0)
     coreLift $ recordSpanUs tracer name category start end $
-      [ ("searches", show (minus after.searches before.searches))
-      , ("coverageTrees", show (minus after.coverageTrees before.coverageTrees))
-      , ("typeDecodes", show (minus after.typeDecodes before.typeDecodes))
-      , ("definitionRuns", show (minus after.definitionRuns before.definitionRuns))
-      , ("constraintJoinWork", show (minus after.constraintJoinWork before.constraintJoinWork))
-      , ("spineTraversals", show (minus after.spineTraversals before.spineTraversals))
-      , ("allocations", show (minus after.allocations before.allocations))
-      ] ++ extra ++ (if failed then [("outcome", "throw")] else []) ++ details
+      workSince before after ++ (if failed then [("outcome", "throw")] else []) ++ details
   either throw pure result
 
 -- An action that outlives the checker needs only the session's trace.

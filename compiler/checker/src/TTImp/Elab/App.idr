@@ -560,7 +560,7 @@ ownHoles = mapTermM ownHole
     isPV (PV {}) = True
     isPV _ = False
 
-    ownHole : {vs : _} -> Term vs -> Core (Term vs)
+    ownHole : {0 vs : _} -> Term vs -> Core (Term vs)
     ownHole hole@(Meta fc _ i args) = do
       Nothing <- lookup i <$> get OwnHoles
         | Just (nm, idx) => pure (Meta fc nm idx args)

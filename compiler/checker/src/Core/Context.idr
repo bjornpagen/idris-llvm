@@ -14,12 +14,10 @@ import        Core.Name.Naturals
 import        Core.Options
 import public Core.Options.Log
 import public Core.TT
-import        Core.Binary.Checked
-import        Core.Binary.Tables
+import        Core.Binary.Prims
 import        Core.TT.Stored
 
 import Hash.KT128
-import Libraries.Utils.Binary
 import System.Path
 import public Typecomb.Core.Cursor
 
@@ -64,12 +62,9 @@ export total
 decode : Context -> KeptEntry -> ContextEntry -> Core GlobalDef
 decode gam kept entry = either id snd <$> readBinding gam kept entry
 
-initSize : Int
-initSize = 10000
-
-initCtxtS : Ref Interned Idents -> TimeTracer -> Int -> Core Context
-initCtxtS ids work s
-    = do aref <- coreLift (Array.World.new s)
+initCtxt : Ref Interned Idents -> TimeTracer -> Core Context
+initCtxt ids work
+    = do aref <- coreLift (Array.World.new 10000)
          undoTrail <- coreLift (newUndoTrail)
          resolving <- coreLift (Array.World.new 64)
          unimporting <- coreLift (newIORef noneUnimported)
@@ -94,9 +89,6 @@ initCtxtS ids work s
             , program = empty
             , holders = empty
             }
-
-initCtxt : Ref Interned Idents -> TimeTracer -> Core Context
-initCtxt ids work = initCtxtS ids work initSize
 
 addPossible : PossibleName ->
               UserNameMap (List PossibleName) -> UserNameMap (List PossibleName)
@@ -301,11 +293,6 @@ codedRow n gam = do
         NS _ _ => unimportedEntry n <$> coreLift (readIORef gam.unimported)
         _ => pure Nothing
 
--- Only a lookup in this context can issue a binding for it.
-export
-data FileBinding : (0 ctx : Context) -> Type where
-  HeldHere : LoadedDef -> FileBinding ctx
-
 lookupUnimportedBinding : Name -> Context -> Core (Maybe (Either GlobalDef LoadedDef))
 lookupUnimportedBinding n ctxt
     = case NameMap.lookup n ctxt.unimportedOverrides of
@@ -324,24 +311,6 @@ lookupBindingOf ctxt n
 mapBinding : (GlobalDef -> GlobalDef) -> Either GlobalDef LoadedDef -> Either GlobalDef LoadedDef
 mapBinding f = either (Left . f) (\(owner, gd) => Right (owner, f gd))
 
-applyVerdict : Maybe Terminating -> Either GlobalDef LoadedDef -> Either GlobalDef LoadedDef
-applyVerdict Nothing = id
-applyVerdict (Just tot) = mapBinding { totality->isTerminating := tot }
-
-export
-lookupBinding : Name -> (ctx : Context) -> Core (Maybe (Either GlobalDef (FileBinding ctx)))
-lookupBinding n ctx = do
-  let verdict = case n of
-                     Resolved _ => Nothing
-                     _ => lookup n ctx.reachedVerdicts
-  Just (entry, _) <- lookupBindingOf ctx n | Nothing => pure Nothing
-  let entry' = applyVerdict verdict entry
-      actual = (either id snd entry').fullname
-      matches = case n of
-        Resolved i => NameMap.lookup actual ctx.resolvedAs == Just i
-        _ => actual == n
-  pure (if matches then Just (map HeldHere entry') else Nothing)
-
 export
 lookupCtxtExactWith : LookupScope -> Name -> Context -> Core (Maybe GlobalDef)
 lookupCtxtExactWith scope n ctxt
@@ -349,7 +318,10 @@ lookupCtxtExactWith scope n ctxt
            Just idx => lookupCtxtExactByIdWith scope idx ctxt
            Nothing => do
              Just b <- lookupUnimportedBinding n ctxt | Nothing => pure Nothing
-             pure (returnDef scope (either id snd (applyVerdict (lookup n ctxt.reachedVerdicts) b)))
+             let def = either id snd b
+             pure (returnDef scope (case lookup n ctxt.reachedVerdicts of
+                                         Nothing => def
+                                         Just tot => { totality->isTerminating := tot } def))
 
 export
 lookupCtxtExact : Name -> Context -> Core (Maybe GlobalDef)
@@ -423,75 +395,33 @@ export
 isHidden : Name -> Context -> Bool
 isHidden fulln ctxt = isJust $ lookup fulln (hidden ctxt)
 
-resolveNameSet : LookupVisibility -> LookupScope -> Name -> Context -> Core (List (Name, Int, GlobalDef))
-resolveNameSet which scope n ctxt
-    = case userNameRoot n of
-           Nothing => pure []
-           Just r => lookupPossibles IntMap.empty [] (fromMaybe [] (lookup r (possibles ctxt)))
-  where
-    hlookup : Name -> NameMap () -> Maybe ()
-    hlookup fulln hiddens = case which of
-      IncludeHidden => Nothing
-      SkipHidden => lookup fulln hiddens
-
-    -- Filter by name match, duplicate ID, and %hide before looking up the
-    -- resolved entry so non-matching TTC entries are never decoded.
-    lookupPossibles : IntMap () ->
-                      List (Name, Int, GlobalDef) -> -- accumulator
-                      List PossibleName ->
-                      Core (List (Name, Int, GlobalDef))
-    lookupPossibles seen acc [] = pure (reverse acc)
-    lookupPossibles seen acc (p :: ps)
-       = let MkPossibleName spelled fulln i = p in
-         if matches n spelled
-            then case IntMap.lookup i seen of
-                      Just () => lookupPossibles seen acc ps
-                      Nothing =>
-                        case hlookup fulln (hidden ctxt) of
-                             Nothing =>
-                               do let seen' = IntMap.insert i () seen
-                                  Just res <- lookupCtxtExactByIdWith scope i ctxt
-                                       | Nothing => lookupPossibles seen' acc ps
-                                  lookupPossibles seen' ((fulln, i, res) :: acc) ps
-                             Just () => lookupPossibles seen acc ps
-            else lookupPossibles seen acc ps
-
-||| Look up a possibly hidden name in the context.
-lookupCtxtName' : LookupVisibility -> Name -> Context -> Core (List (Name, Int, GlobalDef))
-lookupCtxtName' which n ctxt
+-- The definitions a name may mean, without those in `without`. A name that
+-- does not match, is left out or was met is passed before its entry is
+-- read, so an entry that cannot be meant is never decoded.
+lookupWithout : (without : NameMap ()) -> Name -> Context -> Core (List (Name, Int, GlobalDef))
+lookupWithout without n ctxt
     = case userNameRoot n of
            Nothing => do Just (i, res) <- lookupCtxtExactI n ctxt
                               | Nothing => pure []
                          pure [(n, i, res)]
-           Just _ => resolveNameSet which ctxt.lookupReturns n ctxt
+           Just r => go IntMap.empty (fromMaybe [] (lookup r (possibles ctxt)))
+  where
+    go : IntMap () -> List PossibleName -> Core (List (Name, Int, GlobalDef))
+    go seen [] = pure []
+    go seen (MkPossibleName spelled fulln i :: ps)
+       = if not (matches n spelled) || isJust (IntMap.lookup i seen) || isJust (lookup fulln without)
+            then go seen ps
+            else do res <- lookupCtxtExactById i ctxt
+                    maybe id (\def => ((fulln, i, def) ::)) res <$> go (IntMap.insert i () seen) ps
 
 ||| Look up a name in the context, ignoring names hidden by `%hide`.
 export
 lookupCtxtName : Name -> Context -> Core (List (Name, Int, GlobalDef))
-lookupCtxtName = lookupCtxtName' SkipHidden
+lookupCtxtName n ctxt = lookupWithout (hidden ctxt) n ctxt
 
 ||| Look up a (possible hidden) name in the context.
 lookupHiddenCtxtName : Name -> Context -> Core (List (Name, Int, GlobalDef))
-lookupHiddenCtxtName = lookupCtxtName' IncludeHidden
-
-hideName : Name -> Context -> Context
-hideName n ctxt = { hidden $= insert n () } ctxt
-
-unhideName : Name -> Context -> Context
-unhideName n ctxt = { hidden $= delete n } ctxt
-
-branchCtxt : Context -> Core Context
-branchCtxt ctxt = pure ({ branchDepth $= (+ 1) } ctxt)
-
-commitCtxt : Context -> Core Context
-commitCtxt ctxt
-    = let d = branchDepth ctxt in
-      if d <= 0
-         then pure ctxt
-         else if d == 1
-                 then do coreLift (resetTrail ctxt.undo)
-                         pure ({ branchDepth := 0 } ctxt)
-                 else pure ({ branchDepth := d - 1 } ctxt)
+lookupHiddenCtxtName = lookupWithout empty
 
 ||| Produce a new global definition with a lot of default values
 ||| @fc   definition site
@@ -510,7 +440,6 @@ newDef fc n rig vars ty vis def
         , fullname = n
         , type = ty
         , eraseArgs = NatSet.empty
-        , specArgs = NatSet.empty
         , multiplicity = rig
         , localVars = vars
         , visibility = vis
@@ -599,48 +528,17 @@ HasNames Name where
 
 -- Making a term's names full and resolving them are one traversal, given
 -- what becomes of a name (`full` or `resolved` of the name). A metavariable
--- is no definition: it keeps its name and its place in the store. Each kind
--- of node that holds terms is traversed by a function of its own, so that
--- every recursive call is on a part of its argument.
+-- is no definition: it keeps its name and its place in the store.
 0 OnNames : Type
 OnNames = Name -> Core Name
 
-mutual
-  onNamesPi : OnNames -> PiInfo (Term vars) -> Core (PiInfo (Term vars))
-  onNamesPi f (DefImplicit t) = DefImplicit <$> onNamesTerm f t
-  onNamesPi f p = pure p
-
-  onNamesBinder : OnNames -> Binder (Term vars) -> Core (Binder (Term vars))
-  onNamesBinder f (Lam fc c p ty) = pure (Lam fc c !(onNamesPi f p) !(onNamesTerm f ty))
-  onNamesBinder f (Let fc c val ty) = pure (Let fc c !(onNamesTerm f val) !(onNamesTerm f ty))
-  onNamesBinder f (Pi fc c p ty) = pure (Pi fc c !(onNamesPi f p) !(onNamesTerm f ty))
-  onNamesBinder f (PVar fc c p ty) = pure (PVar fc c !(onNamesPi f p) !(onNamesTerm f ty))
-  onNamesBinder f (PLet fc c val ty) = pure (PLet fc c !(onNamesTerm f val) !(onNamesTerm f ty))
-  onNamesBinder f (PVTy fc c ty) = PVTy fc c <$> onNamesTerm f ty
-
-  onNamesTerms : OnNames -> List (Term vars) -> Core (List (Term vars))
-  onNamesTerms f [] = pure []
-  onNamesTerms f (t :: ts) = pure (!(onNamesTerm f t) :: !(onNamesTerms f ts))
-
-  onNamesTerm : OnNames -> Term vars -> Core (Term vars)
-  onNamesTerm f (Ref fc x n) = Ref fc x <$> f n
-  onNamesTerm f (Meta fc x i xs) = Meta fc x i <$> onNamesTerms f xs
-  onNamesTerm f (Bind fc x b scope)
-      = pure (Bind fc x !(onNamesBinder f b) !(onNamesTerm f scope))
-  onNamesTerm f (App fc fn arg)
-      = pure (App fc !(onNamesTerm f fn) !(onNamesTerm f arg))
-  onNamesTerm f (As fc s p tm)
-      = pure (As fc s !(onNamesTerm f p) !(onNamesTerm f tm))
-  onNamesTerm f (TDelayed fc x y)
-      = pure (TDelayed fc x !(onNamesTerm f y))
-  onNamesTerm f (TDelay fc x t y)
-      = pure (TDelay fc x !(onNamesTerm f t) !(onNamesTerm f y))
-  onNamesTerm f (TForce fc r y)
-      = pure (TForce fc r !(onNamesTerm f y))
-  onNamesTerm f (TType fc u) = TType fc <$> f u
-  onNamesTerm f (Erased fc (Dotted t))
-      = pure (Erased fc (Dotted !(onNamesTerm f t)))
-  onNamesTerm f tm = pure tm
+onNamesTerm : OnNames -> Term vars -> Core (Term vars)
+onNamesTerm f = mapTermM named
+  where
+    named : {0 vs : _} -> Term vs -> Core (Term vs)
+    named (Ref fc x n) = Ref fc x <$> f n
+    named (TType fc u) = TType fc <$> f u
+    named tm = pure tm
 
 -- A case tree's names: those of the terms it holds, and each alternative's
 -- constructor.
@@ -848,7 +746,7 @@ export
 HasNames (Env Term vars) where
   onNames _ _ [] = pure Env.empty
   onNames to gam (b :: bs)
-      = pure $ !(onNamesBinder (onNames to gam) b) :: !(onNames to gam bs)
+      = pure $ !(traverse (onNames to gam) b) :: !(onNames to gam bs)
 
 export
 HasNames Clause where
@@ -993,6 +891,21 @@ HasNames SCCall where
 export
 HasNames a => HasNames (Maybe a) where
   onNames to gam = traverseOpt (onNames to gam)
+
+export
+HasNames PairNames where
+  onNames to gam (MkPairNs t f s) = [| MkPairNs (onNames to gam t) (onNames to gam f) (onNames to gam s) |]
+
+export
+HasNames RewriteNames where
+  onNames to gam (MkRewriteNs e r) = [| MkRewriteNs (onNames to gam e) (onNames to gam r) |]
+
+export
+HasNames PrimNames where
+  onNames to gam (MkPrimNs i s c d t n l) = [| MkPrimNs (f i) (f s) (f c) (f d) (f t) (f n) (f l) |]
+    where
+      f : Maybe Name -> Core (Maybe Name)
+      f = traverseOpt (onNames to gam)
 
 ||| An `import` of a module: where it is written, whether it re-exports,
 ||| the module, and the namespace it is imported as. The parser makes it and
@@ -1250,17 +1163,6 @@ export
 settledKey : ModuleFiles -> ModuleIdent -> Maybe Digest
 settledKey files m = lookup m files.numbers >>= \n => join (lookup n.number files.settled)
 
-||| The identifier spelled so, from the session's table: the one met before,
-||| or a new one. Text becomes an identifier only here, where it enters the
-||| compiler (a source's tokens, a TTC's names, a name the elaborator makes
-||| from text); everything after compares identifiers by id.
-internWith : (ids : Ref Interned Idents) -> String -> Core Ident
-internWith ids s
-    = do t <- get Interned @{ids}
-         (i, mt') <- coreLift (internSession s t)
-         whenJust mt' (put Interned @{ids})
-         pure i
-
 export
 intern : {auto c : Ref Ctxt Defs} -> String -> Core Ident
 intern s = internWith (!(get Ctxt)).gamma.idents s
@@ -1319,20 +1221,21 @@ clearCtxt
                      currentElabSource := defs.currentElabSource }
                    !(initDefsWith defs.gamma.idents defs.files defs.gamma.sessionTrace))
 
-getVisibility : {auto c : Ref Ctxt Defs} ->
-                FC -> Name -> Core (WithDefault Visibility Private)
-getVisibility fc n
+-- The definition `n` names, which there must be.
+export
+definitionOf : {auto c : Ref Ctxt Defs} -> FC -> Name -> Core GlobalDef
+definitionOf fc n
     = do defs <- get Ctxt
          Just def <- lookupCtxtExact n (gamma defs)
               | Nothing => throw (UndefinedName fc n)
-         pure $ visibility def
+         pure def
 
 export
 ambiguousName : {auto c : Ref Ctxt Defs} -> FC
              -> Name -> List Name
              -> Core a
 ambiguousName fc n ns = do
-  ns <- filterM (\x => pure $ !(collapseDefault <$> getVisibility fc x) /= Private) ns
+  ns <- filterM (\x => pure $ collapseDefault (visibility !(definitionOf fc x)) /= Private) ns
   case ns of
     [] =>         throw (UndefinedName fc n)
     ns => throw $ AmbiguousName fc ns
@@ -1388,23 +1291,8 @@ addBuiltin : {arity : _} ->
              PrimFn arity -> Core ()
 addBuiltin n ty tot op
    = do ignore $
-       addDef n $ MkGlobalDef
-         { location = emptyFC
-         , fullname = n
-         , type = ty
-         , eraseArgs = NatSet.empty
-         , specArgs = NatSet.empty
-         , multiplicity = top
-         , localVars = Scope.empty
-         , visibility = specified Public
-         , totality = tot
-         , isEscapeHatch = False
-         , flags = [Inline]
-         , refersToM = Nothing
-         , definition = Builtin op
-         , sizeChange = []
-         , belongsTo = OwnDefinition
-         }
+       addDef n $ { totality := tot, flags := [Inline] }
+                  (newDef emptyFC n top Scope.empty ty (specified Public) (Builtin op))
 
 ||| The definition a block made in elaborating the definition at entry
 ||| `parent` belongs to (`BlockOf`): what the parent belongs to where the
@@ -1421,30 +1309,11 @@ blockOwner parent
                                     OwnDefinition => Resolved parent
                      Nothing => Resolved parent
 
--- Read a binding preserving its LoadedDef owner if it was loaded from a TTC.
-bindingOf : Context -> FC -> Name -> Core (Either GlobalDef LoadedDef, Bool)
-bindingOf ctxt fc n
-    = maybe (throw (UndefinedName fc n)) pure !(lookupBindingOf ctxt n)
-
-writeUpdatedBinding : {auto c : Ref Ctxt Defs} -> Name -> Either GlobalDef LoadedDef -> Bool -> Core ()
-writeUpdatedBinding n binding True = ignore $ writeEntry n (Decoded binding)
-writeUpdatedBinding n binding False
-    = update Ctxt { gamma->unimportedOverrides $= NameMap.insert n binding }
-
 ||| Record a termination verdict for an unimported definition rollback-safely.
 export
 recordReachedVerdict : {auto c : Ref Ctxt Defs} -> Name -> Terminating -> Core ()
 recordReachedVerdict n tot
     = update Ctxt { gamma->reachedVerdicts $= NameMap.insert n tot }
-
--- The definition `n` names, which there must be.
-export
-definitionOf : {auto c : Ref Ctxt Defs} -> FC -> Name -> Core GlobalDef
-definitionOf fc n
-    = do defs <- get Ctxt
-         Just def <- lookupCtxtExact n (gamma defs)
-              | Nothing => throw (UndefinedName fc n)
-         pure def
 
 -- What is recorded of a definition there is: it defines nothing, so it is
 -- written past the check of a new one (`addCtxt`), preserving LoadedDef owner.
@@ -1452,8 +1321,11 @@ export
 changeDef : {auto c : Ref Ctxt Defs} -> FC -> Name -> (GlobalDef -> GlobalDef) -> Core ()
 changeDef fc n change
     = do defs <- get Ctxt
-         (binding, inMain) <- bindingOf (gamma defs) fc n
-         writeUpdatedBinding n (mapBinding change binding) inMain
+         Just (binding, inMain) <- lookupBindingOf (gamma defs) n
+           | Nothing => throw (UndefinedName fc n)
+         let changed = mapBinding change binding
+         if inMain then ignore $ writeEntry n (Decoded changed)
+                   else update Ctxt { gamma->unimportedOverrides $= NameMap.insert n changed }
 
 export
 updateTy : {auto c : Ref Ctxt Defs} ->
@@ -1490,11 +1362,7 @@ addName n
 export
 branch : {auto c : Ref Ctxt Defs} ->
        Core Defs
-branch
-  = do ctxt <- get Ctxt
-       gam' <- branchCtxt (gamma ctxt)
-       setCtxt gam'
-       pure ctxt
+branch = get Ctxt <* update Ctxt { gamma->branchDepth $= (+ 1) }
 
 -- Call this after trying an elaboration, once we know its changes are
 -- correct. They can be rolled back until we're right back at the top level.
@@ -1502,9 +1370,9 @@ export
 commit : {auto c : Ref Ctxt Defs} ->
        Core ()
 commit
-  = do defs <- get Ctxt
-       gam' <- commitCtxt (gamma defs)
-       setCtxt gam'
+  = do gam <- gamma <$> get Ctxt
+       when (gam.branchDepth == 1) $ coreLift (resetTrail gam.undo)
+       when (gam.branchDepth > 0) $ setCtxt ({ branchDepth $= (\d => d - 1) } gam)
 
 export
 depth : {auto c : Ref Ctxt Defs} ->
@@ -1629,17 +1497,12 @@ savedNames defs = sortBy contentOrder (keys (toSave defs))
 -- Specific lookup functions
 lookupExactBy : (GlobalDef -> a) -> Name -> Context ->
               Core (Maybe a)
-lookupExactBy fn n gam
-  = do Just gdef <- lookupCtxtExact n gam
-            | Nothing => pure Nothing
-       pure (Just (fn gdef))
+lookupExactBy fn n gam = map fn <$> lookupCtxtExact n gam
 
 export
 lookupNameBy : (GlobalDef -> a) -> Name -> Context ->
              Core (List (Name, Int, a))
-lookupNameBy fn n gam
-  = do gdef <- lookupCtxtName n gam
-       pure (map (\ (n, i, gd) => (n, i, fn gd)) gdef)
+lookupNameBy fn n gam = map (\(n, i, gd) => (n, i, fn gd)) <$> lookupCtxtName n gam
 
 export
 lookupDefExact : Name -> Context -> Core (Maybe Def)
@@ -1807,22 +1670,14 @@ export
 addHintFor : {auto c : Ref Ctxt Defs} ->
              FC -> Name -> Name -> Bool -> Bool -> Core ()
 addHintFor fc tyn_in hintn_in direct loading
-    = do defs <- get Ctxt
-         tyn <- toFullNames tyn_in
+    = do tyn <- toFullNames tyn_in
           -- ^ We have to index by full name because of the order we load -
           -- the name may not be resolved yet when we load the hints.
           -- Revisit if this turns out to be a bottleneck (it seems unlikely)
          hintn <- toResolvedNames hintn_in
 
-         let hs = case lookup tyn (typeHints defs) of
-                       Just hs => hs
-                       Nothing => []
-         if loading
-            then put Ctxt
-                     ({ typeHints $= insert tyn ((hintn, direct) :: hs) } defs)
-            else put Ctxt
-                     ({ typeHints $= insert tyn ((hintn, direct) :: hs),
-                        saveTypeHints $= ((tyn, hintn, direct) :: ) } defs)
+         update Ctxt { typeHints $= insertWith (++) tyn [(hintn, direct)] }
+         unless loading $ update Ctxt { saveTypeHints $= ((tyn, hintn, direct) ::) }
 
 export
 addGlobalHint : {auto c : Ref Ctxt Defs} ->
@@ -2142,7 +1997,7 @@ hide fc n
     = do defs <- get Ctxt
          [(nsn, _)] <- lookupCtxtName n (gamma defs)
               | res => ambiguousName fc n (map fst res)
-         put Ctxt ({ gamma $= hideName nsn } defs)
+         update Ctxt { gamma->hidden $= insert nsn () }
 
 -- Set a name as Public that was previously hidden
 -- Note: this is here at the bottom only becuase `recordWarning` is defined just above.
@@ -2153,7 +2008,7 @@ unhide fc n
     = do defs <- get Ctxt
          [(nsn, _)] <- lookupHiddenCtxtName n (gamma defs)
               | res => ambiguousName fc n (map fst res)
-         put Ctxt ({ gamma $= unhideName nsn } defs)
+         update Ctxt { gamma->hidden $= delete nsn }
          unless (isHidden nsn (gamma defs)) $ do
            recordWarning $ GenericWarn fc $
              "Trying to %unhide `" ++ show nsn ++ "`, which was not hidden in the first place"

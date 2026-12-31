@@ -25,11 +25,22 @@ record WorkDone where
   searches, coverageTrees, typeDecodes, definitionRuns, constraintJoinWork : Nat
   spineTraversals, allocations : Nat
   worldFreezeDecodes, modulesElaborated, modulesReusedMem, modulesReusedDisk : Nat
-  deniedReuse, fencedStale, cacheEvictions, sharedInFlightHits, maxReadyWidth : Nat
+  deniedReuse, maxReadyWidth : Nat
 
 public export
 zeroWorkDone : WorkDone
-zeroWorkDone = MkWorkDone 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+zeroWorkDone = MkWorkDone 0 0 0 0 0 0 0 0 0 0 0 0 0
+
+-- The counts of the work done since an earlier reading, as a trace shows them.
+export
+workSince : (before, after : WorkDone) -> List (String, String)
+workSince before after = map (\(name, count) => (name, show (minus (count after) (count before))))
+  [ ("searches", searches), ("coverageTrees", coverageTrees), ("typeDecodes", typeDecodes)
+  , ("definitionRuns", definitionRuns), ("constraintJoinWork", constraintJoinWork)
+  , ("spineTraversals", spineTraversals), ("allocations", allocations)
+  , ("worldFreezeDecodes", worldFreezeDecodes), ("modulesElaborated", modulesElaborated)
+  , ("modulesReusedMem", modulesReusedMem), ("modulesReusedDisk", modulesReusedDisk)
+  , ("deniedReuse", deniedReuse) ]
 
 public export
 record ActiveTrace where

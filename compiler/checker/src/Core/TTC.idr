@@ -45,11 +45,6 @@ putEnum ty xs x = go 0 xs
     go _ [] = throw (InternalError ("Unindexed enum " ++ ty))
     go i (y :: ys) = if x == y then tag i else go (i + 1) ys
 
-writeCounted : {auto b : BinCursor} -> (a -> Core ()) -> List a -> Core ()
-writeCounted f xs = do
-  putNatural (length xs)
-  traverse_ f xs
-
 export
 TTC Namespace where
   toBuf = toBuf . unsafeUnfoldNamespace
@@ -114,12 +109,10 @@ TTC FC where
       = do k <- getNatural
            case k of
                 Z => pure EmptyFC
-                S j => do l <- localeAt j
-                          sl <- getEitherSign
-                          sc <- getEitherSign
-                          el <- getEitherSign
-                          ec <- getEitherSign
-                          pure (locatedAt l (sl, sc) (el, ec))
+                S j => [| locatedAt (localeAt j) position position |]
+    where
+      position : Core FilePos
+      position = [| MkPair getEitherSign getEitherSign |]
 
 -- Decoding a value that holds values of its own type descends structurally
 -- on an upper bound on the bytes left to read (read once at the root from
@@ -136,31 +129,15 @@ decodeName n
          case n of
               Z => corrupt "TTC: a part that reads nothing"
               S m => case t of
-                   0 => do xs <- fromBuf
-                           x <- decodeName m
-                           pure (NS xs x)
-                   1 => do x <- fromBuf
-                           pure (UN $ Basic x)
-                   2 => do x <- fromBuf
-                           y <- fromBuf
-                           pure (MN x y)
-                   3 => do x <- decodeName m
-                           y <- fromBuf
-                           pure (PV x y)
-                   4 => do x <- fromBuf
-                           y <- decodeName m
-                           pure (DN x y)
-                   5 => do x <- fromBuf
-                           pure (UN $ Field x)
-                   6 => do x <- fromBuf
-                           y <- decodeName m
-                           pure (Nested x y)
-                   7 => do x <- decodeName m
-                           y <- fromBuf
-                           pure (CaseBlock x y)
-                   8 => do x <- decodeName m
-                           y <- fromBuf
-                           pure (WithBlock x y)
+                   0 => [| NS fromBuf (decodeName m) |]
+                   1 => UN . Basic <$> fromBuf
+                   2 => [| MN fromBuf fromBuf |]
+                   3 => [| PV (decodeName m) fromBuf |]
+                   4 => [| DN fromBuf (decodeName m) |]
+                   5 => UN . Field <$> fromBuf
+                   6 => [| Nested fromBuf (decodeName m) |]
+                   7 => [| CaseBlock (decodeName m) fromBuf |]
+                   8 => [| WithBlock (decodeName m) fromBuf |]
                    9 => pure (UN Underscore)
                    _ => corrupt "Name"
 
@@ -291,64 +268,39 @@ TTC t => TTC (PiInfo t) where
 
 export
 TTC t => TTC (PiBindData t) where
-  toBuf (MkPiBindData info ty)
-    = do toBuf info
-         toBuf ty
+  toBuf (MkPiBindData info ty) = toBuf info +> ty
   fromBuf = [| MkPiBindData fromBuf fromBuf |]
-
--- A payload with metadata is written as its fields, each after a 1, in
--- order, then a 0, then the payload. Each combination of metadata writes
--- its own fields, at the types its record gives them.
-
-export
-metaField : TTC a => BinCursor => Spelling => a -> Core ()
-metaField x = do tag 1; toBuf x
-
-export
-lastMetaField : TTC a => BinCursor => Spelling => a -> Core ()
-lastMetaField x = do metaField x; tag 0
-
-readTag : {auto b : BinCursor} -> Int -> Core ()
-readTag expected = if !getTag == expected then pure () else corrupt "Record"
-
-export
-readMetaField : TTC a => BinCursor => {auto ids : FileTables} -> Core a
-readMetaField = readTag 1 *> fromBuf
-
-export
-readLastMetaField : TTC a => BinCursor => {auto ids : FileTables} -> Core a
-readLastMetaField = readMetaField <* readTag 0
 
 export
 TTC a => TTC (WithFC a) where
-  toBuf (MkFCVal fc x) = do lastMetaField fc; toBuf x
-  fromBuf = [| MkFCVal readLastMetaField fromBuf |]
+  toBuf (MkFCVal fc x) = toBuf fc +> x
+  fromBuf = [| MkFCVal fromBuf fromBuf |]
 
 export
 TTC a => TTC (WithDocFC a) where
-  toBuf (MkWithDocFC doc fc x) = do toBuf doc; toBuf fc; toBuf x
+  toBuf (MkWithDocFC doc fc x) = toBuf doc +> fc +> x
   fromBuf = [| MkWithDocFC fromBuf fromBuf fromBuf |]
 
 export
 TTC a => TTC (WithName a) where
-  toBuf (MkWithName n x) = do lastMetaField n; toBuf x
-  fromBuf = [| MkWithName readLastMetaField fromBuf |]
+  toBuf (MkWithName n x) = toBuf n +> x
+  fromBuf = [| MkWithName fromBuf fromBuf |]
 
 export
 TTC a => TTC (WithFCTyName a) where
-  toBuf (MkWithFCTyName fc n x) = do metaField fc; lastMetaField n; toBuf x
-  fromBuf = [| MkWithFCTyName readMetaField readLastMetaField fromBuf |]
+  toBuf (MkWithFCTyName fc n x) = toBuf fc +> n +> x
+  fromBuf = [| MkWithFCTyName fromBuf fromBuf fromBuf |]
 
 export
 TTC a => TTC (WithRigName a) where
-  toBuf (MkWithRigName rig n x) = do metaField rig; lastMetaField n; toBuf x
-  fromBuf = [| MkWithRigName readMetaField readLastMetaField fromBuf |]
+  toBuf (MkWithRigName rig n x) = toBuf rig +> n +> x
+  fromBuf = [| MkWithRigName fromBuf fromBuf fromBuf |]
 
 export
 TTC a => TTC (WithFCRigName a) where
   toBuf (MkWithFCRigName fc rig n x)
-    = do metaField fc; metaField rig; lastMetaField n; toBuf x
-  fromBuf = [| MkWithFCRigName readMetaField readMetaField readLastMetaField fromBuf |]
+    = toBuf fc +> rig +> n +> x
+  fromBuf = [| MkWithFCRigName fromBuf fromBuf fromBuf fromBuf |]
 
 primTypes : List PrimType
 primTypes =
@@ -364,14 +316,14 @@ TTC PrimType where
 export
 TTC Constant where
   toBuf (I x)    = do tag 0;  toBuf x
-  toBuf (I8 x)   = do tag 1;  toBuf x
-  toBuf (I16 x)  = do tag 2;  toBuf x
-  toBuf (I32 x)  = do tag 3;  toBuf x
-  toBuf (I64 x)  = do tag 4;  toBuf x
+  toBuf (I8 x)   = do tag 1;  toBuf @{AsInteger} x
+  toBuf (I16 x)  = do tag 2;  toBuf @{AsInteger} x
+  toBuf (I32 x)  = do tag 3;  toBuf @{AsInteger} x
+  toBuf (I64 x)  = do tag 4;  toBuf @{AsInteger} x
   toBuf (BI x)   = do tag 5;  toBuf x
-  toBuf (B8 x)   = do tag 6;  toBuf x
-  toBuf (B16 x)  = do tag 7;  toBuf x
-  toBuf (B32 x)  = do tag 8;  toBuf x
+  toBuf (B8 x)   = do tag 6;  toBuf @{AsInteger} x
+  toBuf (B16 x)  = do tag 7;  toBuf @{AsInteger} x
+  toBuf (B32 x)  = do tag 8;  toBuf @{AsInteger} x
   toBuf (B64 x)  = do tag 9;  toBuf x
   toBuf (Str x)  = do tag 10; toBuf x
   toBuf (Ch x)   = do tag 11; toBuf x
@@ -382,14 +334,14 @@ TTC Constant where
   fromBuf
       = case !getTag of
              0  => I <$> fromBuf
-             1  => I8 <$> fromBuf
-             2  => I16 <$> fromBuf
-             3  => I32 <$> fromBuf
-             4  => I64 <$> fromBuf
+             1  => I8 <$> fromBuf @{AsInteger}
+             2  => I16 <$> fromBuf @{AsInteger}
+             3  => I32 <$> fromBuf @{AsInteger}
+             4  => I64 <$> fromBuf @{AsInteger}
              5  => BI <$> fromBuf
-             6  => B8 <$> fromBuf
-             7  => B16 <$> fromBuf
-             8  => B32 <$> fromBuf
+             6  => B8 <$> fromBuf @{AsInteger}
+             7  => B16 <$> fromBuf @{AsInteger}
+             8  => B32 <$> fromBuf @{AsInteger}
              9  => B64 <$> fromBuf
              10 => Str <$> fromBuf
              11 => Ch <$> fromBuf
@@ -515,29 +467,18 @@ TTC ConInfo where
 
 export
 TTC PairNames where
-  toBuf l
-      = do toBuf (pairType l)
-           toBuf (fstName l)
-           toBuf (sndName l)
+  toBuf l = toBuf (pairType l) +> fstName l +> sndName l
   fromBuf = [| MkPairNs fromBuf fromBuf fromBuf |]
 
 export
 TTC RewriteNames where
-  toBuf l
-      = do toBuf (equalType l)
-           toBuf (rewriteName l)
+  toBuf l = toBuf (equalType l) +> rewriteName l
   fromBuf = [| MkRewriteNs fromBuf fromBuf |]
 
 export
 TTC PrimNames where
-  toBuf l
-      = do toBuf (fromIntegerName l)
-           toBuf (fromStringName l)
-           toBuf (fromCharName l)
-           toBuf (fromDoubleName l)
-           toBuf (fromTTImpName l)
-           toBuf (fromNameName l)
-           toBuf (fromDeclsName l)
+  toBuf l = toBuf l.fromIntegerName +> l.fromStringName +> l.fromCharName +> l.fromDoubleName
+              +> l.fromTTImpName +> l.fromNameName +> l.fromDeclsName
   fromBuf = [| MkPrimNs fromBuf fromBuf fromBuf fromBuf fromBuf fromBuf fromBuf |]
 
 export
@@ -547,9 +488,7 @@ TTC PMDefInfo where
 
 export
 TTC TypeFlags where
-  toBuf l
-      = do toBuf (uniqueAuto l)
-           toBuf (external l)
+  toBuf l = toBuf (uniqueAuto l) +> external l
   fromBuf = [| MkTypeFlags fromBuf fromBuf |]
 
 
@@ -564,8 +503,8 @@ TTC TotalReq where
 export
 TTC a => TTC (WithNameRigTot a) where
   toBuf (MkWithNameRigTot n rig treq x)
-    = do metaField n; metaField rig; lastMetaField treq; toBuf x
-  fromBuf = [| MkWithNameRigTot readMetaField readMetaField readLastMetaField fromBuf |]
+    = toBuf n +> rig +> treq +> x
+  fromBuf = [| MkWithNameRigTot fromBuf fromBuf fromBuf fromBuf |]
 
 naturalOps : List NaturalOperation
 naturalOps =
@@ -678,17 +617,6 @@ readSBinderWith withFC child = do
             4 => [| BLetLike (pure KPLet) (pure c) child child |]
             _ => BPVTy c <$> child
     pure (fc, sb)
-
-||| A list as a writer writes one: its length, then each.
-readCounted : {auto b : BinCursor} -> Core a -> Core (List a)
-readCounted get
-    = do n <- getNatural
-         fits "List" n
-         go n []
-  where
-    go : Nat -> List a -> Core (List a)
-    go Z acc = pure (reverse acc)
-    go (S j) acc = go j (!get :: acc)
 
 ||| A node of the arena at id `own`, its children before it: a reference
 ||| and a universe's name as the reader resolves them, a binder's as it is.
@@ -925,11 +853,8 @@ mutual
                              sc <- readTreeRoot r a (mkSizeOf args + s) m
                              pure (ConCase x tg args sc)
                      1 => do ty <- fromBuf; arg <- fromBuf
-                             sc <- readTreeRoot r a (suc (suc s)) m
-                             pure (DelayCase ty arg sc)
-                     2 => do c <- fromBuf
-                             sc <- readTreeRoot r a s m
-                             pure (ConstCase c sc)
+                             DelayCase ty arg <$> readTreeRoot r a (suc (suc s)) m
+                     2 => [| ConstCase fromBuf (readTreeRoot r a s m) |]
                      3 => DefaultCase <$> readTreeRoot r a s m
                      _ => corrupt "CaseAlt"
 
@@ -973,16 +898,13 @@ readPartial r
     = case !getTag of
            0 => pure NotStrictlyPositive
            1 => BadCall <$> readCounted (refName r)
-           2 => do path <- readCounted step
-                   BadPath path <$> refName r
+           2 => [| BadPath (readCounted step) (refName r) |]
            3 => RecPath <$> readCounted step
            _ => corrupt "PartialReason"
   where
     -- A step of a path: where it is, and the definition it calls.
     step : Core (FC, Name)
-    step = do fc <- fromBuf
-              x <- refName r
-              pure (fc, x)
+    step = [| MkPair fromBuf (refName r) |]
 
 writeTerminating : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> Terminating -> Core ()
 writeTerminating gam Unchecked = tag 0
@@ -1199,7 +1121,6 @@ writeGlobal gam gdef
                               writeCounted (\(n, v) => do writeFull gam n; toBuf v) rs
          writeDef
          toBuf (eraseArgs gdef)
-         toBuf (specArgs gdef)
          toBuf (localVars gdef)
          toBuf (visibility gdef)
          writeTerminating gam (totality gdef).isTerminating
@@ -1230,7 +1151,6 @@ readGlobal r
                       _ => corrupt "refersTo"
          def <- readDefinition r a
          eargs <- fromBuf
-         specargs <- fromBuf
          vars <- fromBuf
          vis <- fromBuf
          term <- readTerminating r
@@ -1239,7 +1159,7 @@ readGlobal r
          fl <- readCounted (readFlag r)
          sc <- readCounted (readCall r)
          owner <- readBelonging r
-         pure (MkGlobalDef loc name ty eargs specargs
+         pure (MkGlobalDef loc name ty eargs
                            mul vars vis (MkTotality term cov) hatch fl refs def sc owner)
 
 -- A definition is read from its bytes in its file, with the file's tables,

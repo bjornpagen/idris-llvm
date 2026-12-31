@@ -12,9 +12,29 @@ import Core.Name
 
 import Array
 
+import Data.Buffer
 import Data.Fin
+import Data.IORef
 
 %default total
+
+||| Bytes of a buffer, from `loc` up to `used`.
+public export
+record Binary where
+  constructor MkBin
+  buf : Buffer
+  loc : Int
+  used : Int
+
+||| A mutable read/write cursor over a `Buffer`, avoiding per-byte `MkBin`
+||| record allocations while keeping `Binary` itself an immutable slice.
+public export
+record BinCursor where
+  constructor MkBinCursor
+  bufRef : IORef Buffer
+  locRef : IORef Int
+  sizeRef : IORef Int
+  usedRef : IORef Int
 
 ------------------------------------------------------------------------------
 -- Locales

@@ -89,14 +89,7 @@ finishTraceWith (TracerOn (Recording path originUs startedUs ref counters)) succ
       totalΔ = max 0 (tEnd - startedUs)
       status = if success then "ok" else "error"
       root = MkTraceSpan "total" "compiler" 1 startOff totalΔ
-        [ ("status", status), ("searches", show w.searches), ("coverageTrees", show w.coverageTrees)
-        , ("typeDecodes", show w.typeDecodes), ("definitionRuns", show w.definitionRuns)
-        , ("constraintJoinWork", show w.constraintJoinWork), ("spineTraversals", show w.spineTraversals)
-        , ("allocations", show w.allocations), ("worldFreezeDecodes", show w.worldFreezeDecodes)
-        , ("modulesElaborated", show w.modulesElaborated), ("modulesReusedMem", show w.modulesReusedMem)
-        , ("modulesReusedDisk", show w.modulesReusedDisk), ("deniedReuse", show w.deniedReuse)
-        , ("fencedStale", show w.fencedStale), ("cacheEvictions", show w.cacheEvictions)
-        , ("sharedInFlightHits", show w.sharedInFlightHits), ("maxReadyWidth", show w.maxReadyWidth) ]
+        (("status", status) :: ("maxReadyWidth", show w.maxReadyWidth) :: workSince zeroWorkDone w)
       ordered = sortBy (\a, b => compare (a.startUs, b.durUs) (b.startUs, a.durUs)) spans
       payload = renderChromeTraceFull pid (root :: ordered)
   case !(liftIO (atomicWriteRaw ".idris-trace" path payload)) of

@@ -5,7 +5,6 @@
 ||| everything, not just the things in the current file).
 module Core.Binary
 
-import public Core.Binary.Checked
 import public Core.Binary.Prims
 import Core.BuildKey
 import Core.Case.CaseTree
@@ -34,178 +33,44 @@ import Libraries.Data.List.SizeOf
 import Libraries.Data.NameMap
 import Libraries.Data.WithDefault
 
-import public Libraries.Utils.Binary
-
 %default covering
-
-record TTCFile ctx extra where
-  constructor MkTTCFile
-  context : ctx
-  autoHints : List (Name, Bool)
-  typeHints : List (Name, Name, Bool)
-  imported : List Import
-  pragmaUses : List PragmaUse
-  sourceSpelling : SourceSpelling
-  nextVar : Int
-  currentNS : Namespace
-  nestedNS : List Namespace
-  pairnames : Maybe PairNames
-  rewritenames : Maybe RewriteNames
-  primnames : PrimNames
-  extraData : extra
-
-||| Half-open byte range `[start, end)` inside a scratch cursor before it is
-||| frozen. Length is derived as `end - start`, never stored alongside it.
-record ByteRange where
-  constructor MkRange
-  start : Int
-  end   : Int
-
-rangeLen : ByteRange -> Int
-rangeLen r = r.end - r.start
-
-||| Run `act` against `cursor` and return the half-open byte range it wrote.
-captureRange : (cursor : BinCursor) -> Core () -> Core ByteRange
-captureRange cursor act
-    = do start <- getLoc {b = cursor}
-         act
-         end <- getLoc {b = cursor}
-         pure (MkRange start end)
-
-||| A definition's serialized payload inside the shared contiguous scratch buffer.
-record SavedDef where
-  constructor MkSavedDef
-  defName : Name
-  payload : ByteRange
-
-||| Dedicated wrapper for the shared scratch cursor so it cannot be confused
-||| with the target TTC output cursor during auto-implicit resolution.
-record ScratchBuf where
-  constructor MkScratch
-  cursor : BinCursor
-
--- Names become portable on write. On read they resolve only when their
--- definitions enter the receiving context, never in the serialized file.
-portable : HasNames e => Context -> TTCFile ctx e -> Core (TTCFile ctx e)
-portable gam file = do
-    autos <- traverse (\(n, b) => pure (!(full gam n), b)) file.autoHints
-    hints <- traverse (\(n, m, b) => pure (!(full gam n), !(full gam m), b)) file.typeHints
-    pure $ { autoHints := autos, typeHints := hints,
-             pairnames := !(fullPair gam file.pairnames),
-             rewritenames := !(fullRW gam file.rewritenames),
-             primnames := !(fullPrim gam file.primnames),
-             extraData := !(full gam file.extraData) } file
-  where
-      fullPair : Context -> Maybe PairNames -> Core (Maybe PairNames)
-      fullPair gam Nothing = pure Nothing
-      fullPair gam (Just (MkPairNs t f s))
-          = pure $ Just $ MkPairNs !(full gam t) !(full gam f) !(full gam s)
-
-      fullRW : Context -> Maybe RewriteNames -> Core (Maybe RewriteNames)
-      fullRW gam Nothing = pure Nothing
-      fullRW gam (Just (MkRewriteNs e r))
-          = pure $ Just $ MkRewriteNs !(full gam e) !(full gam r)
-
-      fullPrim : Context -> PrimNames -> Core PrimNames
-      fullPrim gam (MkPrimNs mi ms mc md mt mn mdl)
-          = [| MkPrimNs (full gam mi)
-                        (full gam ms)
-                        (full gam mc)
-                        (full gam md)
-                        (full gam mt)
-                        (full gam mn)
-                        (full gam mdl) |]
-
 
 ||| The value a blob of a file holds, its identifiers, names and locations
 ||| read by their numbers in the file's tables.
 decodeBlob : TTC a => FileTables -> Binary -> Core a
 decodeBlob tables blob = readWhole "blob" blob (\b => fromBuf {ids = tables})
 
-putDigest : {auto b : BinCursor} -> Digest -> Core ()
-putDigest {b} d = writeFixed b 32 (\buf, loc => ignore (writeDigest buf loc d))
-
-||| The checksum covers the build key, warning state and dependencies
-||| together with the definitions. Only framing precedes it.
-writeTTCHead : {auto b : BinCursor} -> Int -> Digest -> Core ()
-writeTTCHead len digest
-    = do sp <- emptySpelling
-         putText "TT2"
-         toBuf @{Wasteful} ttcVersion
-         toBuf @{Wasteful} len
-         putDigest digest
-
-||| Emit a length-prefixed slice from a frozen scratch buffer using `ByteRange`
-||| as the single offset/length authority.
-appendScratchRange : {auto b : BinCursor} -> Binary -> ByteRange -> Core ()
-appendScratchRange src range
-    = do let len = rangeLen range
-         putCompactInt len
-         appendSlice src.buf range.start len
-
-writeSavedDefs : {auto b : BinCursor} -> {auto sp : Spelling} ->
-                 Binary -> List SavedDef -> Core ()
-writeSavedDefs src defs
-    = do toBuf (foldl (\n, _ => n + 1) (the Int 0) defs)
-         traverse_ (\(MkSavedDef nm payload) => do toBuf nm; appendScratchRange src payload) defs
+-- Names become portable on write. On read they resolve only when their
+-- definitions enter the receiving context, never in the serialized file.
+writeBody : (HasNames extra, TTC extra) => {auto b : BinCursor} -> {auto sp : Spelling} ->
+            Defs -> (nextVar : Int) -> List GlobalDef -> extra -> Core ()
+writeBody defs nextVar saved extra
+    = do let gam = defs.gamma
+         toBuf defs.imported
+         toBuf defs.pragmaUses
+         toBuf defs.sourceSpelling
+         -- A blob of its own, so that a reader that does not know its type
+         -- passes over it (`moduleFile`).
+         putBlob (toBuf !(full gam extra))
+         writeCounted (\d => do toBuf d.fullname; putBlob (writeGlobal gam d)) saved
+         writeCounted (\(n, isdef) => do toBuf !(full gam n); toBuf isdef) defs.saveAutoHints
+         writeCounted (\(ty, n, direct) => do toBuf !(full gam ty); toBuf !(full gam n); toBuf direct) defs.saveTypeHints
+         toBuf nextVar
+         toBuf defs.currentNS
+         toBuf defs.nestedNS
+         toBuf !(full gam defs.options.pairnames)
+         toBuf !(full gam defs.options.rewritenames)
+         toBuf !(full gam defs.options.primnames)
 
 -- Checking edges does not install the dependency's tables or definitions.
 writeDepDigests : {auto b : BinCursor} -> List (ModuleIdent, Digest) -> Core ()
-writeDepDigests ds
-    = do putCompactInt (cast (length ds))
-         traverse_ writeOne ds
-  where
-    writeOne : (ModuleIdent, Digest) -> Core ()
-    writeOne (m, d) = do
-      let parts = unsafeUnfoldModuleIdent m
-      putCompactInt (cast (length parts))
-      traverse_ (putText . (.text)) parts
-      putDigest d
+writeDepDigests = writeCounted (\(m, d) => do putModule m; putDigest d)
 
-readDepDigests : {auto b : BinCursor} -> {auto ids : Ref Interned Idents} ->
-                 Core (List (ModuleIdent, Digest))
-readDepDigests
-    = do n <- getCompactInt
-         fits "depDigests length" n
-         table <- get Interned
-         (ds, table') <- go (integerToNat (cast n)) table []
-         put Interned table'
-         pure ds
-  where
-    go : Nat -> Idents -> List (ModuleIdent, Digest) -> Core (List (ModuleIdent, Digest), Idents)
-    go Z tbl acc = pure (reverse acc, tbl)
-    go (S k) tbl acc = do
-      pn <- getCompactInt
-      when (pn <= 0) $ corrupt "depDigests module"
-      fits "depDigests module" pn
-      (parts, tbl') <- internTexts (integerToNat (cast pn)) tbl []
-      d <- getDigest
-      go k tbl' ((unsafeFoldModuleIdent parts, d) :: acc)
-
-writeTTCFile : (HasNames extra, TTC extra) =>
-               {auto c : Ref Ctxt Defs} -> {auto sp : Spelling} ->
-               BinCursor -> ScratchBuf -> TTCFile (List SavedDef) extra -> Core ()
-writeTTCFile b (MkScratch scratch) file_in
-      = do file <- portable (!(get Ctxt)).gamma file_in
-           toBuf {b} (imported file)
-           toBuf {b} (pragmaUses file)
-           toBuf {b} (sourceSpelling file)
-           -- The extra data is a blob of its own, so that a reader that
-           -- does not know its type passes over it (`moduleFile`).
-           -- Appended into the shared scratch buffer so no extra blob buffer
-           -- is allocated.
-           exRange <- captureRange scratch (toBuf {b = scratch} (extraData file))
-           scratchBin <- freezeBinary scratch
-           appendScratchRange {b} scratchBin exRange
-           writeSavedDefs {b} scratchBin (context file)
-           toBuf {b} (autoHints file)
-           toBuf {b} (typeHints file)
-           toBuf {b} (nextVar file)
-           toBuf {b} (currentNS file)
-           toBuf {b} (nestedNS file)
-           toBuf {b} (pairnames file)
-           toBuf {b} (rewritenames file)
-           toBuf {b} (primnames file)
+readDepDigests : {auto b : BinCursor} -> Ref Interned Idents -> Core (List (ModuleIdent, Digest))
+readDepDigests ids = readCounted $ do
+  parts@(_ :: _) <- readCounted (getText >>= internWith ids)
+    | [] => corrupt "depDigests module"
+  pure (unsafeFoldModuleIdent parts, !getDigest)
 
 ||| Read the dependency names in the same context that will open the body.
 export
@@ -214,7 +79,7 @@ decodeImage idents image = decodeTTC image $ \b =>
            do ignore (fromBuf {a = TotalReq} {ids = noFileTables})
               key <- getDigest
               warned <- fromBuf {ids = noFileTables}
-              MkTTCHead key warned <$> readDepDigests {ids = idents}
+              MkTTCHead key warned <$> readDepDigests idents
 
 ||| A file read whole and checked. Its body is read where it is first needed
 ||| (`moduleFile`), so a file only its key is asked of costs its head.
@@ -227,32 +92,20 @@ openTTC idents src
     bytesOf : TTCSource -> Core Binary
     bytesOf (InSession _ image) = pure image
     bytesOf (OnDisk fname)
-        = do Right bytes <- coreLift $ readFromFile fname
+        = do Right bytes <- coreLift $ createBufferFromFile fname
                | Left err => throw (FileErr fname err)
-             pure bytes
+             MkBin bytes 0 <$> coreLift (rawSize bytes)
 
 readBody : Ref Interned Idents -> ModuleNumber -> TTCHead -> BinCursor -> Core ModuleFile
 readBody idents m head b
     = do tables <- getTables !(getSpellings {ids = idents})
          deps <- the (Core (List Import)) fromBuf
          unless (reverse (map (.path) deps) == map fst head.headDepDigests) (corrupt "TTC import edges")
-         uses <- fromBuf
-         spelling <- fromBuf
-         blob <- fromBuf
-         defs <- the (Core (List (Name, Binary))) fromBuf
-         autohs <- fromBuf
-         typehs <- fromBuf
-         nextv <- fromBuf
-         cns <- fromBuf
-         nns <- fromBuf
-         pns <- fromBuf
-         rws <- fromBuf
-         prims <- fromBuf
          refs <- coreLift (newIORef IntMap.empty)
          let origin = MkFileOrigin m head.headKey tables refs
-         pure (MkModuleFile tables deps uses spelling blob
-                 (map (\(n, bin) => (n, Coded origin n bin)) defs)
-                 autohs typehs nextv cns nns pns rws prims)
+         [| MkModuleFile (pure tables) (pure deps) fromBuf fromBuf getBlob
+                         (readCounted (do n <- fromBuf; pure (n, Coded origin n !getBlob)))
+                         fromBuf fromBuf fromBuf fromBuf fromBuf fromBuf fromBuf fromBuf |]
 
 ||| A module's TTC file, read once a session. A module it imports may have
 ||| been made since, so each reader's file must still have the settled keys.
@@ -433,9 +286,8 @@ filledDef atotal d = do
 
 -- Only the module's own definitions are saved: a name an import made stays
 -- the import's, though a save asks for it.
-getSaveDefs : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> {auto sp : Spelling} ->
-              BinCursor -> Name -> Core (List SavedDef)
-getSaveDefs scratch atotal = do
+getSaveDefs : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> (aTotal : Name) -> Core (List GlobalDef)
+getSaveDefs atotal = do
   defs <- get Ctxt
   let gam = defs.gamma
   k <- newRef Unknowns (MkFilling empty empty [])
@@ -447,11 +299,11 @@ getSaveDefs scratch atotal = do
   -- A goal's declaration is the module's own where the context has it.
   let mine = foldl (\ns, d => insert d.fullname () ns) (the (NameMap ()) empty) own
   added <- filter (\d => isNothing (lookup d.fullname mine)) <$> declarations
-  save gam (sortBy (\a, b => contentOrder a.fullname b.fullname) (own ++ added)) []
+  pure (sortBy (\a, b => contentOrder b.fullname a.fullname) (own ++ added))
   where
     ownDef : {auto k : Ref Unknowns Filling} -> Context -> Name -> Core (Maybe GlobalDef)
     ownDef gam n = do
-      Just (Left d) <- lookupBinding n gam | _ => pure Nothing
+      Just (_, Decoded (Left d)) <- lookupContextEntry n gam | _ => pure Nothing
       case d.definition of
         Builtin _ => pure Nothing
         _ => Just <$> filledDef atotal d
@@ -465,12 +317,6 @@ getSaveDefs scratch atotal = do
       type <- filled atotal d.type
       update Unknowns { declared $= insert d.fullname ({ type := type } d) }
       declarations
-
-    save : Context -> List GlobalDef -> List SavedDef -> Core (List SavedDef)
-    save _ [] acc = pure acc
-    save gam (d :: ds) acc = do
-      range <- captureRange scratch (writeGlobal {b = scratch} gam d)
-      save gam ds (MkSavedDef d.fullname range :: acc)
 
 -- Stream finalized binary segments to a private sibling temp file and publish
 -- atomically via POSIX rename so aborted writes never leave a partial TTC on disk.
@@ -513,52 +359,29 @@ encodeTTCWithKey extradata bkey depDigs hadWarnings
     = traceCore "checker.ttc.encode" "checker" [] $ do
          defs <- get Ctxt
          sp <- initSpelling
-         scratch <- initBinaryS 65536
          atotal <- resolved defs.gamma (NS builtinNS (knownUN Kassert_total))
-         gdefs <- traceCore "checker.ttc.definitions" "checker" [] (getSaveDefs scratch atotal)
-         let totalReq = defs.options.session.totalReq
-         let scratchExtent = case gdefs of
-                               []     => 0
-                               d :: _ => d.payload.end
-         body <- initBinaryS (scratchExtent + 32768)
-         writeTTCFile body (MkScratch scratch)
-                   (MkTTCFile gdefs
-                              (saveAutoHints defs)
-                              (saveTypeHints defs)
-                              (imported defs)
-                              (pragmaUses defs)
-                              (sourceSpelling defs)
-                              (nextName !(get UST))
-                              (currentNS defs)
-                              (nestedNS defs)
-                              (pairnames (options defs))
-                              (rewritenames (options defs))
-                              (primnames (options defs))
-                              extradata)
-
-         written <- freezeBinary body
-         tables <- initBinaryS 16384
-         putTables {b = tables} sp
-         tablesBin <- freezeBinary tables
-         spellings <- initBinaryS 16384
-         putSpellings {b = spellings} sp
-         spellingsBin <- freezeBinary spellings
-         depDigsBuf <- initBinaryS 256
-         unless (reverse (map (.path) (imported defs)) == map fst depDigs) (corrupt "unchecked import edges")
-         toBuf {b = depDigsBuf} totalReq
-         putDigest {b = depDigsBuf} (buildKeyDigest bkey)
-         toBuf {b = depDigsBuf} hadWarnings
-         writeDepDigests {b = depDigsBuf} depDigs
-         depDigsBin <- freezeBinary depDigsBuf
-         let payloadBytes = depDigsBin.used + spellingsBin.used + tablesBin.used + written.used
-         let parts = [depDigsBin, spellingsBin, tablesBin, written]
+         gdefs <- traceCore "checker.ttc.definitions" "checker" [] (getSaveDefs atotal)
+         unless (reverse (map (.path) defs.imported) == map fst depDigs) (corrupt "unchecked import edges")
+         body <- writtenBy 65536 (\b => writeBody defs (nextName !(get UST)) gdefs extradata)
+         tables <- writtenBy 16384 (\b => putTables sp)
+         spellings <- writtenBy 16384 (\b => putSpellings sp)
+         keys <- writtenBy 256 $ \b => do
+           toBuf defs.options.session.totalReq
+           putDigest (buildKeyDigest bkey)
+           toBuf hadWarnings
+           writeDepDigests depDigs
+         let parts = [keys, spellings, tables, body]
          Just slices <- coreLift (sequence <$> traverse (\p => slice p.buf 0 p.used) parts)
            | Nothing => corrupt "TTC payload slice"
-         payloadDigest <- coreLift (hashRawSlices slices)
-         head <- initBinaryS 128
-         writeTTCHead {b = head} payloadBytes payloadDigest
-         headBin <- freezeBinary head
-         pure (headBin :: parts)
+         digest <- coreLift (hashRawSlices slices)
+         -- The checksum covers the build key, warning state and dependencies
+         -- together with the definitions. Only framing precedes it.
+         head <- writtenBy 128 $ \b => do
+           putText "TT2"
+           putRawInt ttcVersion
+           putRawInt (sum (map (.used) parts))
+           putDigest digest
+         pure (head :: parts)
 
 ||| Encode a checked module into an immutable in-memory TTC `Binary` image.
 export
@@ -567,9 +390,7 @@ buildSessionTTC : (HasNames extra, TTC extra) =>
                   extra -> BuildKey -> List (ModuleIdent, Digest) -> Bool -> Core Binary
 buildSessionTTC extra bkey depDigs hadWarnings
     = do parts <- encodeTTCWithKey extra bkey depDigs hadWarnings
-         buffer <- initBinaryS (sum (map (.used) parts))
-         traverse_ (appendRaw {b = buffer}) parts
-         image <- freezeBinary buffer
+         image <- writtenBy (sum (map (.used) parts)) (\b => traverse_ appendRaw parts)
          pure ({ loc := 0 } image)
 
 ||| Atomically publish a checked module's TTC file to disk with its KT128
@@ -650,21 +471,10 @@ holdProgram loc imports
            throw (GenericMsg loc (show n ++ " is defined in both " ++ min (show m) (show o)
                                   ++ " and " ++ max (show m) (show o)))
 
-addTypeHint : {auto c : Ref Ctxt Defs} ->
-              FC -> (Name, Name, Bool) -> Core ()
-addTypeHint fc (tyn, hintn, d)
-   = do addHintFor fc tyn hintn d True
-
 addAutoHint : {auto c : Ref Ctxt Defs} -> (Name, Bool) -> Core ()
 addAutoHint (hintn_in, d)
     = do hintn <- toResolvedNames hintn_in
          update Ctxt { autoHints $= insert hintn d }
-
-updatePair : {auto c : Ref Ctxt Defs} -> Maybe PairNames -> Core ()
-updatePair p = update Ctxt { options->pairnames $= (p <+>) }
-
-updateRewrite : {auto c : Ref Ctxt Defs} -> Maybe RewriteNames -> Core ()
-updateRewrite r = update Ctxt { options->rewritenames $= (r <+>) }
 
 updatePrimNames : PrimNames -> PrimNames -> PrimNames
 updatePrimNames p
@@ -676,9 +486,6 @@ updatePrimNames p
         fromNameName    $= (p.fromNameName    <+>),
         fromDeclsName   $= (p.fromDeclsName   <+>)
       }
-
-updatePrims : {auto c : Ref Ctxt Defs} -> PrimNames -> Core ()
-updatePrims p = update Ctxt { options->primnames $= updatePrimNames p }
 
 ||| The first import installs the real names and hints. Each new alias
 ||| adds its spellings, respecting declarations completed by other modules.
@@ -758,12 +565,12 @@ readTTCAs nestedns loc modNS reexp importAs checked
                       (Just _, _) => pure ()
                       (_, []) => pure ()
                       (_, sites) => update Ctxt { externalHoleSites $= (sites ++) }
-                    traverse_ (addTypeHint loc) file.hints
+                    traverse_ (\(ty, n, direct) => addHintFor loc ty n direct True) file.hints
                     traverse_ addAutoHint file.autos
                     -- Set up pair/rewrite etc names
-                    updatePair file.pairs
-                    updateRewrite file.rewrites
-                    updatePrims file.prims
+                    update Ctxt { options->pairnames $= (file.pairs <+>),
+                                  options->rewritenames $= (file.rewrites <+>),
+                                  options->primnames $= updatePrimNames file.prims }
                  _ => pure ()
 
                update UST { nextName $= max file.nextVar }

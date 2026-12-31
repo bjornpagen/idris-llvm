@@ -10,15 +10,17 @@ cyclic or stale installed dependency fails the check before lowering.
 
 ## Semantic Inputs Included in `Core.BuildKey`
 
-| Tag | Field | Encoding | Why It Affects Output / Validity |
-|---|---|---|---|
-| `0x01` | Checker Version | `U64 LE` `ttcVersion` | Staging derives it from the bytes of the checker's sources and of the libraries they use, so nothing another checker accepted is reused. Reject stale headers before reading the payload. |
-| `0x02` | Resolved `ModuleIdent` | `U64 LE` byte len + UTF-8 canonical module name | Module name vs file name check, namespace qualification, and `PhysicalIdrSrc` locations depend on the resolved module identity. |
-| `0x03` | Literate Source Class | `U8` (`0` plain `.idr`, `1` `.lidr`, `2` `.md`, `3` `.org`, `4` `.tex`, `5` `.typ`) | `isLitFile` changes which lines the lexer parses as Idris code; raw filesystem path/mtime is excluded so moving build roots never causes false misses while changing literate mode always invalidates. |
-| `0x04` | Exact Logical Source Bytes | `U64 LE` `sourceLen sb` + borrowed slice `[0, sourceLen sb)` directly from `SourceBuf` | Exact program text hashed zero-copy without trailing 16-byte `0x00` parser sentinels or UTF-8 re-encoding. |
-| `0x05` | Session Checker Options | `U8` `totalReq` (`0` PartialOK, `1` CoveringOnly, `2` Total) + `U8` `noprelude` + `U8` `warningsAsErrors` + `U8` `showShadowingWarning` | Changes totality checking, implicit `Prelude` injection, warning/error promotion, and shadowing diagnostics. Elaboration directives start at their defaults in every module, and its source bytes hold those it sets. |
-| `0x06` | Rust binding context (`sourceKey`) | `U8` `0` (none) or `1` + `U64 LE` byte len + UTF-8 64-hex `sourceKey` | Invalidates modules compiled against `--rust-package` whenever a verified provider changes. |
-| `0x07` | Direct dependencies in `effectiveImports` order | `U64 LE` count, then module name, reexport byte, alias namespace, origin byte (`0x10` local or `0x11` installed), and 32-byte build digest per import | Includes implicit Prelude and private imports. A failed lookup cannot contribute a key. |
+Each part is written as a `.ttc` writes it, with its length, in this order; the
+source is hashed where it lies. The code is `computeBuildKey`.
+
+| Field | Why It Affects Output / Validity |
+|---|---|
+| Checker version (`ttcVersion`) | Staging derives it from the bytes of the checker's sources and of the libraries they use, so nothing another checker accepted is reused. Reject stale headers before reading the payload. |
+| Resolved `ModuleIdent` | Module name vs file name check, namespace qualification, and `PhysicalIdrSrc` locations depend on the resolved module identity. |
+| Exact logical source bytes | The program text, without the parser's sentinels. The path and the time of the file are not in the key. |
+| Session options: `totalReq`, `noprelude`, `ignoreMissingPkg`, `warningsAsErrors`, `showShadowingWarning` | Changes totality checking, implicit `Prelude` injection, missing packages, warning/error promotion, and shadowing diagnostics. Elaboration directives start at their defaults in every module, and its source bytes hold those it sets. |
+| Rust binding context (`sourceKey`) | Invalidates modules compiled against `--rust-package` whenever a verified provider changes. |
+| Direct dependencies in `effectiveImports` order: name, reexport, alias, origin, build digest | Includes implicit Prelude and private imports. A failed lookup cannot contribute a key. |
 
 ## Non-Reuse Observables Enforced Outside `BuildKey`
 

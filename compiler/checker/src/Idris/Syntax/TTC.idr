@@ -21,11 +21,7 @@ import Libraries.Data.NatSet
 
 export
 TTC IFaceInfo where
-  toBuf (MkIFaceInfo ic ps ms ds)
-      = do toBuf ic
-           toBuf ps
-           toBuf ms
-           toBuf ds
+  toBuf (MkIFaceInfo ic ps ms ds) = toBuf ic +> ps +> ms +> ds
 
   fromBuf = [| MkIFaceInfo fromBuf fromBuf fromBuf fromBuf |]
 
@@ -39,12 +35,7 @@ TTC BindingModifier where
 
 export
 TTC FixityInfo where
-  toBuf fx
-      = do toBuf fx.fc
-           toBuf fx.vis
-           toBuf fx.bindingInfo
-           toBuf fx.fix
-           toBuf fx.precedence
+  toBuf fx = toBuf fx.fc +> fx.vis +> fx.bindingInfo +> fx.fix +> fx.precedence
   fromBuf = [| MkFixityInfo fromBuf fromBuf fromBuf fromBuf fromBuf |]
 
 

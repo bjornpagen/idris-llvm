@@ -729,14 +729,14 @@ namespace Binder
 -- term it was given and the traversal is total by its structure.
 export
 total
-mapTermM : ({vars : _} -> Term vars -> Core (Term vars)) ->
-           ({vars : _} -> Term vars -> Core (Term vars))
+mapTermM : ({0 vars : _} -> Term vars -> Core (Term vars)) ->
+           ({0 vars : _} -> Term vars -> Core (Term vars))
 mapTermM f = goTerm where
 
-    goTerm : {vars : _} -> Term vars -> Core (Term vars)
-    goTerms : {vars : _} -> List (Term vars) -> Core (List (Term vars))
-    goPiInfo : {vars : _} -> PiInfo (Term vars) -> Core (PiInfo (Term vars))
-    goBinder : {vars : _} -> Binder (Term vars) -> Core (Binder (Term vars))
+    goTerm : {0 vars : _} -> Term vars -> Core (Term vars)
+    goTerms : {0 vars : _} -> List (Term vars) -> Core (List (Term vars))
+    goPiInfo : {0 vars : _} -> PiInfo (Term vars) -> Core (PiInfo (Term vars))
+    goBinder : {0 vars : _} -> Binder (Term vars) -> Core (Binder (Term vars))
 
     goTerms [] = pure []
     goTerms (t :: ts) = pure (!(goTerm t) :: !(goTerms ts))
@@ -771,9 +771,9 @@ mapTermM f = goTerm where
 -- term itself, so none is kept where a pattern becomes a type.
 export
 total
-undotted : {vars : _} -> Term vars -> Core (Term vars)
+undotted : Term vars -> Core (Term vars)
 undotted = mapTermM plain where
-    plain : {vs : _} -> Term vs -> Core (Term vs)
+    plain : {0 vs : _} -> Term vs -> Core (Term vs)
     plain (Erased _ (Dotted t)) = pure t
     plain t = pure t
 

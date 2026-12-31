@@ -25,83 +25,47 @@ mutual
   export
   TTC RawImp where
     toBuf (IVar fc n) = do tag 0; toBuf fc; toBuf n
-    toBuf (IPi fc r p n argTy retTy)
-        = do tag 1; toBuf fc; toBuf r; toBuf p; toBuf n
-             toBuf argTy; toBuf retTy
-    toBuf (ILam fc r p n argTy scope)
-        = do tag 2; toBuf fc; toBuf r; toBuf p; toBuf n;
-             toBuf argTy; toBuf scope
-    toBuf (ILet fc lhsFC r n nTy nVal scope)
-        = do tag 3; toBuf fc; toBuf lhsFC; toBuf r; toBuf n;
-             toBuf nTy; toBuf nVal; toBuf scope
-    toBuf (ICase fc opts y ty xs)
-        = do tag 4; toBuf fc; toBuf opts; toBuf y; toBuf ty; toBuf xs
-    toBuf (ILocal fc xs sc)
-        = do tag 5; toBuf fc; toBuf xs; toBuf sc
+    toBuf (IPi fc r p n argTy retTy) = tag 1 +> fc +> r +> p +> n +> argTy +> retTy
+    toBuf (ILam fc r p n argTy scope) = tag 2 +> fc +> r +> p +> n +> argTy +> scope
+    toBuf (ILet fc lhsFC r n nTy nVal scope) = tag 3 +> fc +> lhsFC +> r +> n +> nTy +> nVal +> scope
+    toBuf (ICase fc opts y ty xs) = tag 4 +> fc +> opts +> y +> ty +> xs
+    toBuf (ILocal fc xs sc) = tag 5 +> fc +> xs +> sc
     toBuf (ICaseLocal fc _ _ _ sc)
         = toBuf sc
-    toBuf (IUpdate fc fs rec)
-        = do tag 6; toBuf fc; toBuf fs; toBuf rec
-    toBuf (IApp fc fn arg)
-        = do tag 7; toBuf fc; toBuf fn; toBuf arg
-    toBuf (INamedApp fc fn y arg)
-        = do tag 8; toBuf fc; toBuf fn; toBuf y; toBuf arg
-    toBuf (IWithApp fc fn arg)
-        = do tag 9; toBuf fc; toBuf fn; toBuf arg
-    toBuf (ISearch fc)
-        = do tag 10; toBuf fc
-    toBuf (IAlternative fc y xs)
-        = do tag 11; toBuf fc; toBuf y; toBuf xs
-    toBuf (IRewrite fc x y)
-        = do tag 12; toBuf fc; toBuf x; toBuf y
-    toBuf (ICoerced fc y)
-        = do tag 13; toBuf fc; toBuf y
+    toBuf (IUpdate fc fs rec) = tag 6 +> fc +> fs +> rec
+    toBuf (IApp fc fn arg) = tag 7 +> fc +> fn +> arg
+    toBuf (INamedApp fc fn y arg) = tag 8 +> fc +> fn +> y +> arg
+    toBuf (IWithApp fc fn arg) = tag 9 +> fc +> fn +> arg
+    toBuf (ISearch fc) = tag 10 +> fc
+    toBuf (IAlternative fc y xs) = tag 11 +> fc +> y +> xs
+    toBuf (IRewrite fc x y) = tag 12 +> fc +> x +> y
+    toBuf (ICoerced fc y) = tag 13 +> fc +> y
 
-    toBuf (IBindHere fc m y)
-        = do tag 14; toBuf fc; toBuf m; toBuf y
-    toBuf (IBindVar fc y)
-        = do tag 15; toBuf fc; toBuf y
-    toBuf (IAs fc nameFC s y pattern)
-        = do tag 16; toBuf fc; toBuf nameFC; toBuf s; toBuf y;
-             toBuf pattern
-    toBuf (IMustUnify fc r pattern)
-        -- Elaboration makes the other reasons; a term is written as desugared
-        = do tag 17; toBuf fc; toBuf pattern
+    toBuf (IBindHere fc m y) = tag 14 +> fc +> m +> y
+    toBuf (IBindVar fc y) = tag 15 +> fc +> y
+    toBuf (IAs fc nameFC s y pattern) = tag 16 +> fc +> nameFC +> s +> y +> pattern
+    -- Elaboration makes the other reasons; a term is written as desugared
+    toBuf (IMustUnify fc r pattern) = tag 17 +> fc +> pattern
 
-    toBuf (IDelayed fc r y)
-        = do tag 18; toBuf fc; toBuf r; toBuf y
-    toBuf (IDelay fc t)
-        = do tag 19; toBuf fc; toBuf t
-    toBuf (IForce fc t)
-        = do tag 20; toBuf fc; toBuf t
+    toBuf (IDelayed fc r y) = tag 18 +> fc +> r +> y
+    toBuf (IDelay fc t) = tag 19 +> fc +> t
+    toBuf (IForce fc t) = tag 20 +> fc +> t
 
-    toBuf (IQuote fc t)
-        = do tag 21; toBuf fc; toBuf t
-    toBuf (IQuoteName fc t)
-        = do tag 22; toBuf fc; toBuf t
-    toBuf (IQuoteDecl fc t)
-        = do tag 23; toBuf fc; toBuf t
-    toBuf (IUnquote fc t)
-        = do tag 24; toBuf fc; toBuf t
-    toBuf (IRunElab fc t)
-        = do tag 25; toBuf fc; toBuf t
+    toBuf (IQuote fc t) = tag 21 +> fc +> t
+    toBuf (IQuoteName fc t) = tag 22 +> fc +> t
+    toBuf (IQuoteDecl fc t) = tag 23 +> fc +> t
+    toBuf (IUnquote fc t) = tag 24 +> fc +> t
+    toBuf (IRunElab fc t) = tag 25 +> fc +> t
 
-    toBuf (IPrimVal fc y)
-        = do tag 26; toBuf fc; toBuf y
-    toBuf (IType fc)
-        = do tag 27; toBuf fc
-    toBuf (IHole fc y)
-        = do tag 28; toBuf fc; toBuf y
+    toBuf (IPrimVal fc y) = tag 26 +> fc +> y
+    toBuf (IType fc) = tag 27 +> fc
+    toBuf (IHole fc y) = tag 28 +> fc +> y
     toBuf (IUnifyLog fc lvl x) = toBuf x
 
-    toBuf (Implicit fc i)
-        = do tag 29; toBuf fc; toBuf i
-    toBuf (IWithUnambigNames fc ns rhs)
-        = do tag 30; toBuf fc; toBuf ns; toBuf rhs
-    toBuf (IAutoApp fc fn arg)
-        = do tag 31; toBuf fc; toBuf fn; toBuf arg
-    toBuf (ITypeOrValue fc ovl)
-        = do tag 32; toBuf fc; toBuf ovl
+    toBuf (Implicit fc i) = tag 29 +> fc +> i
+    toBuf (IWithUnambigNames fc ns rhs) = tag 30 +> fc +> ns +> rhs
+    toBuf (IAutoApp fc fn arg) = tag 31 +> fc +> fn +> arg
+    toBuf (ITypeOrValue fc ovl) = tag 32 +> fc +> ovl
 
     fromBuf
         = case !getTag of
@@ -142,10 +106,8 @@ mutual
 
   export
   TTC IFieldUpdate where
-    toBuf (ISetField p val)
-        = do tag 0; toBuf p; toBuf val
-    toBuf (ISetFieldApp p val)
-        = do tag 1; toBuf p; toBuf val
+    toBuf (ISetField p val) = tag 0 +> p +> val
+    toBuf (ISetFieldApp p val) = tag 1 +> p +> val
 
     fromBuf
         = case !getTag of
@@ -185,8 +147,7 @@ mutual
   TTC Overlaid where
     toBuf (PairOf l r) = do tag 0; toBuf l; toBuf r
     toBuf UnitOf = tag 1
-    toBuf (DPairOf opFC nameFC n r)
-        = do tag 2; toBuf opFC; toBuf nameFC; toBuf n; toBuf r
+    toBuf (DPairOf opFC nameFC n r) = tag 2 +> opFC +> nameFC +> n +> r
 
     fromBuf
         = case !getTag of
@@ -197,18 +158,9 @@ mutual
 
   export
   TTC ImpClause where
-    toBuf (PatClause fc lhs rhs)
-        = do tag 0; toBuf fc; toBuf lhs; toBuf rhs
-    toBuf (ImpossibleClause fc lhs)
-        = do tag 1; toBuf fc; toBuf lhs
-    toBuf (WithClause fc lhs rig wval prf flags cs)
-        = do tag 2
-             toBuf fc
-             toBuf lhs
-             toBuf rig
-             toBuf wval
-             toBuf prf
-             toBuf cs
+    toBuf (PatClause fc lhs rhs) = tag 0 +> fc +> lhs +> rhs
+    toBuf (ImpossibleClause fc lhs) = tag 1 +> fc +> lhs
+    toBuf (WithClause fc lhs rig wval prf flags cs) = tag 2 +> fc +> lhs +> rig +> wval +> prf +> cs
 
     fromBuf
         = case !getTag of
@@ -220,8 +172,7 @@ mutual
 
   export
   TTC DataOpt where
-    toBuf (SearchBy ns)
-        = do tag 0; toBuf ns
+    toBuf (SearchBy ns) = tag 0 +> ns
     toBuf NoHints = tag 1
     toBuf UniqueSearch = tag 2
     toBuf External = tag 3
@@ -239,16 +190,13 @@ mutual
   -- Written as Core.TTC writes every payload with metadata.
   export
   TTC a => TTC (WithNameOpts a) where
-    toBuf (MkWithNameOpts n opts x) = do metaField n; lastMetaField opts; toBuf x
-    fromBuf = [| MkWithNameOpts readMetaField readLastMetaField fromBuf |]
+    toBuf (MkWithNameOpts n opts x) = toBuf n +> opts +> x
+    fromBuf = [| MkWithNameOpts fromBuf fromBuf fromBuf |]
 
   export
   TTC ImpData where
-    toBuf (MkImpData fc n tycon opts cons)
-        = do tag 0; toBuf fc; toBuf n; toBuf tycon; toBuf opts
-             toBuf cons
-    toBuf (MkImpLater fc n tycon)
-        = do tag 1; toBuf fc; toBuf n; toBuf tycon
+    toBuf (MkImpData fc n tycon opts cons) = tag 0 +> fc +> n +> tycon +> opts +> cons
+    toBuf (MkImpLater fc n tycon) = tag 1 +> fc +> n +> tycon
 
     fromBuf
         = case !getTag of
@@ -258,8 +206,7 @@ mutual
 
   export
   TTC (ImpRecordData Name) where
-    toBuf (MkImpRecord header body)
-        = do toBuf header; toBuf body;
+    toBuf (MkImpRecord header body) = toBuf header +> body
 
     fromBuf = [| MkImpRecord fromBuf fromBuf |]
 
@@ -302,34 +249,22 @@ mutual
 
   export
   TTC (IClaimData Name) where
-    toBuf (MkIClaimData rig vis opts type)
-        = do toBuf rig; toBuf vis; toBuf opts; toBuf type
+    toBuf (MkIClaimData rig vis opts type) = toBuf rig +> vis +> opts +> type
     fromBuf = [| MkIClaimData fromBuf fromBuf fromBuf fromBuf |]
 
   export
   TTC ImpDecl where
-    toBuf (IClaim claim)
-        = do tag 0; toBuf claim
-    toBuf (IData fc vis mbtot d)
-        = do tag 1; toBuf fc; toBuf vis; toBuf mbtot; toBuf d
-    toBuf (IDef fc n xs)
-        = do tag 2; toBuf fc; toBuf n; toBuf xs
-    toBuf (IParameters fc vis d)
-        = do tag 3; toBuf fc; toBuf vis; toBuf d
-    toBuf (IRecord fc ns vis mbtot r)
-        = do tag 4; toBuf fc; toBuf ns; toBuf vis; toBuf mbtot; toBuf r
-    toBuf (INamespace fc xs ds)
-        = do tag 5; toBuf fc; toBuf xs; toBuf ds
-    toBuf (ITransform fc n lhs rhs)
-        = do tag 6; toBuf fc; toBuf n; toBuf lhs; toBuf rhs
-    toBuf (IPragma fc ns p)
-        = do tag 10; toBuf fc; toBuf ns; toBuf p
-    toBuf (ILog n)
-        = do tag 8; toBuf n
-    toBuf (IBuiltin fc type name)
-        = do tag 9; toBuf fc; toBuf type; toBuf name
-    toBuf (IFail fc msg ds)
-        = do tag 7; toBuf fc; toBuf msg; toBuf ds
+    toBuf (IClaim claim) = tag 0 +> claim
+    toBuf (IData fc vis mbtot d) = tag 1 +> fc +> vis +> mbtot +> d
+    toBuf (IDef fc n xs) = tag 2 +> fc +> n +> xs
+    toBuf (IParameters fc vis d) = tag 3 +> fc +> vis +> d
+    toBuf (IRecord fc ns vis mbtot r) = tag 4 +> fc +> ns +> vis +> mbtot +> r
+    toBuf (INamespace fc xs ds) = tag 5 +> fc +> xs +> ds
+    toBuf (ITransform fc n lhs rhs) = tag 6 +> fc +> n +> lhs +> rhs
+    toBuf (IPragma fc ns p) = tag 10 +> fc +> ns +> p
+    toBuf (ILog n) = tag 8 +> n
+    toBuf (IBuiltin fc type name) = tag 9 +> fc +> type +> name
+    toBuf (IFail fc msg ds) = tag 7 +> fc +> msg +> ds
 
     fromBuf
         = case !getTag of
