@@ -416,13 +416,13 @@ inspectAction previous table g = do
       True <- pure (ends r [] exit a.argId) | _ => Nothing
       case exit.instr of
         InstReturn => Just SameAction
-        InstTailCall name => lookup name previous
+        InstTailCall name _ => lookup name previous
         _ => Nothing
     ([a], [copy, exit]) => do
-      InstCall name <- pure copy.instr | _ => Nothing
+      InstCall name _ <- pure copy.instr | _ => Nothing
       SameAction <- lookup name previous | _ => Nothing
       True <- pure (copy.src == [a.argId] && ends r [copy.nodeId] exit copy.nodeId) | _ => Nothing
-      InstTailCall next <- pure exit.instr | _ => Nothing
+      InstTailCall next _ <- pure exit.instr | _ => Nothing
       lookup next previous
     ([a], [world, app, exit]) => do
       True <- pure (runs world a.argId a.argTy app g.retTy &&

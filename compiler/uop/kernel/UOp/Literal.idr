@@ -21,6 +21,11 @@ public export
 Eq Loc where
   a == b = a.file == b.file && a.line == b.line && a.col == b.col
 
+||| A place somebody can look up, unlike line 0 of a file with no name.
+export
+knownLoc : Loc -> Maybe Loc
+knownLoc l = if l.file /= "" && l.line > 0 then Just l else Nothing
+
 public export
 Show Loc where
   show l = l.file ++ ":" ++ show l.line ++ ":" ++ show l.col

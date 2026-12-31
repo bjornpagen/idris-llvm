@@ -539,7 +539,7 @@ holeView defs env cl v = case v of
           Solved rhs _ = entry.state
             | Unsolved => pure (if isElaborationHoleEntry entry || isOpenWrittenGoal entry
                                      then OpenHole else WithheldHole)
-      if runsSolution ev.running entry
+      if runsSolution ev.running entry.transparent entry.rig
          then HoleSolution <$> (evalGluedAt defs ev ReturnsReducing env Leaf LocalEnv.empty rhs
                                             (foldr (\c, rest => (EmptyFC, c) :: rest) stk margs)
                                   >>= forceWHNF defs ReturnsReducing)

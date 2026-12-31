@@ -456,7 +456,7 @@ TTC PragmaUse where
 
 export
 TTC SourceSpelling where
-  toBuf s = do toBuf s.identifiers; toBuf s.holes
+  toBuf s = do toBuf s.hatches; toBuf s.holes
 
   fromBuf = [| MkSourceSpelling fromBuf fromBuf |]
 
@@ -542,8 +542,8 @@ TTC PrimNames where
 
 export
 TTC PMDefInfo where
-  toBuf l = toBuf (alwaysReduce l)
-  fromBuf = MkPMDefInfo <$> fromBuf
+  toBuf l = do toBuf (alwaysReduce l); toBuf (isSolution l)
+  fromBuf = [| MkPMDefInfo fromBuf fromBuf |]
 
 export
 TTC TypeFlags where

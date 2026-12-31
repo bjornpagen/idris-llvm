@@ -43,7 +43,7 @@ samePermission (Snapshot a) (Snapshot b) fn = case (factAt a fn, factAt b fn) of
   _ => False
 
 public export isMustKeepStmt : CallPermissions q -> Instruction -> Bool
-isMustKeepStmt permit (InstCall fn) = not (canDiscard permit fn)
+isMustKeepStmt permit (InstCall fn _) = not (canDiscard permit fn)
 isMustKeepStmt _ (InstExtCall (RustCall nm)) = not (isPureSealedRuntime nm)
 isMustKeepStmt _ ins = instrMustKeep ins
 
@@ -99,7 +99,7 @@ rewritePermissions m = runST (\s => do
           InstCast _ => pure (nodeDroppable nd)
           InstExtCall (BuiltinCall bs) => pure (isPureExtNode nd || isPureAllocatingBuiltin bs)
           InstExtCall (RustCall nm) => pure (isPureSealedRuntime nm)
-          InstCall c => testBitST pures c; InstTailCall c => testBitST pures c
+          InstCall c _ => testBitST pures c; InstTailCall c _ => testBitST pures c
           _ => pure False) fg.nodes
         whenST (ok && acyclicTransfers fg) (setBitST pures fn))
     _ => pure ())

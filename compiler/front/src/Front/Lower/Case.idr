@@ -531,21 +531,6 @@ mutual
                 finalEnv <- linkCtorIndices fc (length fVals') links mCTy innerEnv
                 lowerTreeWith cb onLeaf fc leaf finalEnv sc tgt bb'
 
-      lowerSoleCtor : CtorInfo -> Maybe (CaseTree' t vars) -> List (CaseAlt' t vars) ->
-                      Core (Either FrontErr RegionEnd)
-      lowerSoleCtor _ mDef [] =
-        lowerMaybeDefault cb onLeaf fc leaf lenv mDef tgt b0
-      lowerSoleCtor ci mDef (ConCase cn _ cargs sc :: rs) = do
-        fullC <- toFullNames cn
-        if fullC /= ci.ctorName
-          then lowerSoleCtor ci mDef rs
-          else do
-            mSh <- shellHeadCtor mShell
-            let mShId = map (\nm => if nm == ci.ctorName then ci.ctorId else S ci.ctorId) mSh
-            lowerCtorArm ci ci.ctorName ci.erasedPos mShId cargs sc b0
-      lowerSoleCtor ci mDef (_ :: rs) =
-        lowerSoleCtor ci mDef rs
-
       lowerUnitCase : Core (Either FrontErr RegionEnd)
       lowerUnitCase = do
         st <- normaliseHead (substStaticEnv lenv scrutTyTerm)
@@ -652,21 +637,26 @@ mutual
                                        "refine the type index before matching the value")
                 Just (ConstCase c _) => dispatchUnionMember sinfo (maybe (TSum sid) primTypeToTy (primType c))
                 _ => lowerMaybeDefault cb onLeaf fc leaf lenv (findDefault alts) tgt b0
-              else case sinfo.ctors of
-                [ci] => lowerSoleCtor ci (findDefault alts) alts
-                _ => do
-                  mSh <- shellHeadCtor mShell
-                  Right mShInfo <- maybe (ok Nothing) (resolveSumCtor fc sinfo) mSh | Left err => failE err
-                  let mShId = map (\(ci, _, _) => ci.ctorId) mShInfo
-                      matchSum : CaseAlt' t vars -> Core (Either FrontErr (Maybe (Integer, FnBuilder -> Core (Either FrontErr RegionEnd))))
-                      matchSum (ConCase cn _ cargs sc) = do
-                        fullC <- toFullNames cn
-                        bindL (resolveSumCtor fc sinfo fullC) $ \case
-                          Nothing => failE (refuse RefUnsupported fc ("unknown constructor " ++ show cn ++ " in sum#" ++ show sinfo.sumId)
-                                              "check constructor declaration and sum layout")
-                          Just (ci, srcN, srcE) => ok (Just (cast ci.ctorId, lowerCtorArm ci srcN srcE mShId cargs sc))
-                      matchSum _ = ok Nothing
-                  bindL (pure (emitTag (fcToLoc fc) scrutUid b0)) $ \(tagUid, b1) =>
+              else do
+                mSh <- shellHeadCtor mShell
+                Right mShInfo <- maybe (ok Nothing) (resolveSumCtor fc sinfo) mSh | Left err => failE err
+                let mShId = map (\(ci, _, _) => ci.ctorId) mShInfo
+                    matchSum : CaseAlt' t vars -> Core (Either FrontErr (Maybe (Integer, FnBuilder -> Core (Either FrontErr RegionEnd))))
+                    matchSum (ConCase cn _ cargs sc) = do
+                      fullC <- toFullNames cn
+                      bindL (resolveSumCtor fc sinfo fullC) $ \case
+                        Nothing => failE (refuse RefUnsupported fc ("unknown constructor " ++ show cn ++ " in sum#" ++ show sinfo.sumId)
+                                            "check constructor declaration and sum layout")
+                        Just (ci, srcN, srcE) => ok (Just (cast ci.ctorId, lowerCtorArm ci srcN srcE mShId cargs sc))
+                    matchSum _ = ok Nothing
+                case sinfo.ctors of
+                  -- One constructor needs no tag to be read.
+                  [_] =>
+                    let absent = lowerMaybeDefault cb onLeaf fc leaf lenv (findDefault alts) tgt b0 in
+                    case find (\case ConCase _ _ _ _ => True; _ => False) alts of
+                      Nothing => absent
+                      Just alt => bindL (matchSum alt) (maybe absent (\(_, build) => build b0))
+                  _ => bindL (pure (emitTag (fcToLoc fc) scrutUid b0)) $ \(tagUid, b1) =>
                     bindL (lowerSwitchArms matchSum [] alts b1) $ \(arms, b2) =>
                     bindL (finishExhaustiveSwitch (length sinfo.ctors) (findDefault alts) (map cast mShId) arms b2) $ \(kept, defR, bEnd) =>
                       ok (BranchOn tagUid kept defR, bEnd)

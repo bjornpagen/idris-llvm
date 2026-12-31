@@ -28,6 +28,7 @@ import public UOp.Pass.Dce
 import UOp.Pass.Graph
 import UOp.Pass.OptNotes
 import public UOp.Pass.Rewrite.Rules
+import UOp.Pass.Tail.Loop
 import UOp.Props
 import UOp.Types
 import UOp.Value
@@ -879,7 +880,7 @@ mutual
       (InstExtCall (RustCall nm), Optimizing _ _ _) =>
         foldExtST st gz curR nd1 sc1 (foldRuntimeExtCallWithTy nm nd1.ty) (isPureSealedRuntime nm) share
       (InstExtCall _, _) => pure (Right (Just sid, afterWrite nd1 sc1))
-      (InstCall callee, Optimizing _ _ permit) => if canShare permit callee then share nd1 sc1 else pure (Right (Just sid, barrierHeapReads sc1))
+      (InstCall callee _, Optimizing _ _ permit) => if canShare permit callee then share nd1 sc1 else pure (Right (Just sid, barrierHeapReads sc1))
       (InstReuse _ cid _, _) => pure (Right (Just sid, remember sid (CheckedTag (cast cid)) (afterWrite nd1 sc1)))
       (InstCon sId cId hm, _) => do
         False <- testBitST st.keepBinding sid | True => pure keep
@@ -1449,7 +1450,7 @@ promoteSelfBigLoopST fg = do
            || any (\n => n.op == OpHole) fg.nodes | True => pure Nothing
       Just origRoot = fastRootRegion fg | Nothing => pure Nothing
       arity = length origRoot.args
-      selfTails = filter (\n => n.instr == InstTailCall fg.fnId && length n.src == arity) fg.nodes
+      selfTails = filter (\n => n.instr == InstTailCall fg.fnId Nothing && length n.src == arity) fg.nodes
   False <- pure (isNil selfTails) | True => pure Nothing
   nodes <- loadNodeTblST fg.nodes
   guarded <- foldListST (\acc, (idx, a) =>
@@ -1481,7 +1482,7 @@ promoteSelfBigLoopST fg = do
   clonedNodes <- mapListST (\nd => do
     nid <- mapU nd.nodeId
     nh  <- mapR nd.home
-    if nd.instr == InstTailCall fg.fnId && length nd.src == arity
+    if nd.instr == InstTailCall fg.fnId Nothing && length nd.src == arity
       then do
         ss <- mapListST mapU nd.src
         pure (mkTermNode nid nh ss (InstJump rLoop)).node
@@ -1665,8 +1666,10 @@ demoteFnCoreST fg seedBounds = do
   let cand = MkFnGraph fg.fnId fg.fnName fg.retTy fg.root (reverse outNodesRev ++ added) outRgns
   pure $ case sameSignatureDec cand fg of Yes _ => Just (cand, st); No _ => Nothing
 
-demoteFnST : FnGraph -> ST s (Maybe (FnGraph, SmallNatStats))
-demoteFnST fg = case !(promoteSelfBigLoopST fg) of
+-- A function that also calls its own group outside tail position is split at
+-- that call later, and a call inside a loop cannot be split.
+demoteFnST : (suspends : Bool) -> FnGraph -> ST s (Maybe (FnGraph, SmallNatStats))
+demoteFnST suspends fg = case !(if suspends then pure Nothing else promoteSelfBigLoopST fg) of
   Just (fgLoop, seeds) => case !(demoteFnCoreST fgLoop seeds) of
     Just (cand, st) =>
       if st.loopsDemoted > 0 then case sameSignatureDec cand fg of
@@ -1676,18 +1679,20 @@ demoteFnST fg = case !(promoteSelfBigLoopST fg) of
     Nothing => demoteFnCoreST fg []
   Nothing => demoteFnCoreST fg []
 
-export demoteSmallNats : (fns : List FnGraph) -> SmallNatOut fns
-demoteSmallNats fns = runST $ \s => do
+export demoteSmallNats : (m : UIRModule) -> SmallNatOut m.fns
+demoteSmallNats m = runST $ \s => do
+  suspending <- newSTBitSet {s} m.nextFn
+  forEachST (concat (suspendingGroups m)) (setBitST suspending)
   statsRef <- newSTRef {s} zeroSmallNatStats
   let go : (rem : List FnGraph) -> ST s (ys : List FnGraph ** DeltaRow rem ys)
       go [] = pure ([] ** DeltaNil)
       go (f :: fs) = do
-        res <- demoteFnST f
+        res <- demoteFnST !(testBitST suspending f.fnId) f
         (ys ** tl) <- go fs
         case res of
           Nothing     => pure (f :: ys ** DeltaKeep tl)
           Just (g, st) => modifySTRef statsRef (addSnStats st) >> pure (g :: ys ** DeltaReplace tl)
-  (outFns ** delta) <- go fns
+  (outFns ** delta) <- go m.fns
   pure (MkSmallNatOut outFns delta !(readSTRef statsRef))
 
 -- ---------------------------------------------------------------------------

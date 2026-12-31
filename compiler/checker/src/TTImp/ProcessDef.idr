@@ -313,11 +313,14 @@ saysNoMore fc n mult said alone
          places@((p, _) :: _) <- saysBeyond (Resolved n) said found
               | [] => pure ()
          Just more <- forced (typed answer) found places
-              | Nothing => refuse (reason p) (mkTerm [] p)
+              | Nothing => refuse (fromMaybe p (find written (map fst places)))
          saysNoMore fc n mult said more
   where
-    refuse : DotReason -> ClosedTerm -> Core ()
-    refuse why tm = throw (BadDotPattern (getLoc tm) Env.empty why tm tm)
+    -- What unification filled in stands where the type it came from is
+    -- written, so the pattern refused is one the clause wrote, if there is one.
+    written : Pat -> Bool
+    written p = mergeFC fc (getLoc (mkTerm [] p)) == Just fc
+
 
     -- Where the tests cannot be checked by themselves, since what types them
     -- stands at an erased place, they say what they are and nothing else.
@@ -336,6 +339,10 @@ saysNoMore fc n mult said alone
     reason (PCon _ _ _ a ps) = if a == length ps then ErasedArg else UnderAppliedCon
     reason (PTyCon _ _ a ps) = if a == length ps then ErasedArg else UnderAppliedCon
     reason _ = ErasedArg
+
+    refuse : Pat -> Core ()
+    refuse p = let tm = mkTerm [] p in
+                   throw (BadDotPattern (if written p then getLoc tm else fc) Env.empty (reason p) tm tm)
 
     refuted : Alone -> Core Bool
     refuted Refuted = pure True

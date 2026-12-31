@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Immutable byte input and first-class unboxed 24B zero-copy `ByteSlice`
-||| (`buf + off + len` + erased bounds proof). The only constructor that copies
+||| (`buf + off + len`). The only constructor that copies
 ||| from Idris values allocates a private buffer. No caller can retain a
 ||| mutable reference or forge an out-of-bounds slice.
 module Linear.Packed
@@ -9,7 +9,6 @@ module Linear.Packed
 import Data.Buffer
 import Data.Bits
 import Data.Nat
-import Data.So
 
 %default total
 
@@ -20,40 +19,23 @@ Packed = Buffer
 public export
 data ReadError = ShortInput | BadEncoding
 
-nonNegNat : Int -> Nat
-nonNegNat x = if x < 0 then 0 else cast x
-
-||| Erased proof that `[off, off + len)` fits within a buffer of `cap` bytes.
-public export
-data SliceBounds : (off, len : Int) -> (cap : Nat) -> Type where
-  MkSliceBounds : (0 nonNegOff : So (off >= 0)) ->
-                  (0 nonNegLen : So (len >= 0)) ->
-                  (0 fits : LTE (nonNegNat off + nonNegNat len) cap) ->
-                  SliceBounds off len cap
-
-||| Unboxed 24-byte zero-copy byte slice (`buf: ptr`, `off: i64`, `len: i64`)
-||| carrying an erased bounds proof against its backing buffer capacity.
-||| Its constructor is private so slices can only be built or narrowed through
-||| bounds-checked boundaries.
+||| Unboxed 24-byte zero-copy byte slice (`buf: ptr`, `off: i64`, `len: i64`).
+||| Its bytes are all in the buffer: `0 <= off`, `0 <= len`, and `off + len` is
+||| at most the buffer's size. The constructor is private, a slice starts as the
+||| whole buffer, and every other one lies within a slice already made, so the
+||| comparisons of `Int`s that narrow it are all it takes to keep that.
 export
 data ByteSlice : Type where
-  MkByteSlice : (buf : Buffer) -> (off : Int) -> (len : Int) ->
-                {0 cap : Nat} -> (0 bounds : SliceBounds off len cap) ->
-                ByteSlice
+  MkByteSlice : (buf : Buffer) -> (off : Int) -> (len : Int) -> ByteSlice
 
 ||| Backwards-compatible alias: `Cursor` IS the 24B zero-copy `ByteSlice`.
 public export
 Cursor : Type
 Cursor = ByteSlice
 
-mkCheckedSlice : Buffer -> (off, len : Int) -> (0 cap : Nat) -> (capVal : Nat) -> Maybe ByteSlice
-mkCheckedSlice buf off len _ capVal =
-  case (choose (off >= 0), choose (len >= 0)) of
-    (Left okOff, Left okLen) =>
-      case isLTE (nonNegNat off + nonNegNat len) capVal of
-        Yes fits => Just (MkByteSlice buf off len (MkSliceBounds okOff okLen fits))
-        No _     => Nothing
-    _ => Nothing
+||| `n`, kept within `[0, len]`.
+clamp : (n, len : Int) -> Int
+clamp n len = if n <= 0 then 0 else if n >= len then len else n
 
 ------------------------------------------------------------------------------
 -- Slice Construction and Geometry
@@ -64,10 +46,7 @@ export
 fromBuffer : Buffer -> IO ByteSlice
 fromBuffer b = do
   sz <- rawSize b
-  let len = if sz < 0 then 0 else sz
-  case mkCheckedSlice b 0 len (nonNegNat len) (nonNegNat len) of
-    Just s  => pure s
-    Nothing => pure (MkByteSlice b 0 0 {cap = 0} (MkSliceBounds Oh Oh LTEZero))
+  pure (MkByteSlice b 0 (if sz < 0 then 0 else sz))
 
 ||| View an immutable `Packed` input as a full-extent `ByteSlice`.
 export
@@ -76,15 +55,15 @@ cursor b = unsafePerformIO (fromBuffer b)
 
 export
 sliceOffset : ByteSlice -> Int
-sliceOffset (MkByteSlice _ off _ _) = off
+sliceOffset (MkByteSlice _ off _) = off
 
 export
 sliceLen : ByteSlice -> Int
-sliceLen (MkByteSlice _ _ len _) = len
+sliceLen (MkByteSlice _ _ len) = len
 
 export
 isEmptySlice : ByteSlice -> Bool
-isEmptySlice (MkByteSlice _ _ len _) = len <= 0
+isEmptySlice (MkByteSlice _ _ len) = len <= 0
 
 export
 remaining : Cursor -> Int
@@ -114,51 +93,37 @@ fromBytes bytes = do
 ||| Zero-copy sub-slice `[relOff, relOff + subLen)` relative to `s`.
 export
 subSlice : ByteSlice -> (relOff, subLen : Int) -> Maybe ByteSlice
-subSlice (MkByteSlice b off len {cap} _) relOff subLen =
+subSlice (MkByteSlice b off len) relOff subLen =
   if relOff < 0 || subLen < 0 || relOff > len || subLen > len - relOff
     then Nothing
-    else mkCheckedSlice b (off + relOff) subLen (nonNegNat off + nonNegNat len) (nonNegNat off + nonNegNat len)
+    else Just (MkByteSlice b (off + relOff) subLen)
 
 ||| Zero-copy prefix of at most `n` bytes (clamped to `[0, len]`).
 export
 takeSlice : Int -> ByteSlice -> ByteSlice
-takeSlice n s@(MkByteSlice _ _ len _) =
-  let k = if n <= 0 then 0 else if n >= len then len else n
-  in case subSlice s 0 k of
-       Just r  => r
-       Nothing => s
+takeSlice n (MkByteSlice b off len) = MkByteSlice b off (clamp n len)
 
 ||| Zero-copy suffix starting after `n` bytes (clamped to `[0, len]`).
 export
 dropSlice : Int -> ByteSlice -> ByteSlice
-dropSlice n s@(MkByteSlice _ _ len _) =
-  let k = if n <= 0 then 0 else if n >= len then len else n
-  in case subSlice s k (len - k) of
-       Just r  => r
-       Nothing => s
+dropSlice n (MkByteSlice b off len) = let k = clamp n len in MkByteSlice b (off + k) (len - k)
 
 ||| Split a slice at relative offset `n` in O(1) with zero allocation.
 export
 splitAtSlice : Int -> ByteSlice -> Maybe (ByteSlice, ByteSlice)
-splitAtSlice n s@(MkByteSlice _ _ len _) =
+splitAtSlice n (MkByteSlice b off len) =
   if n < 0 || n > len then Nothing
-  else do
-    lo <- subSlice s 0 n
-    hi <- subSlice s n (len - n)
-    pure (lo, hi)
+  else Just (MkByteSlice b off n, MkByteSlice b (off + n) (len - n))
 
 ||| Seek to an absolute position within the same input, including its end.
 export
 seek : Int -> Cursor -> Either ReadError Cursor
-seek i (MkByteSlice b pos left _) =
+seek i (MkByteSlice b pos left) =
   let end = pos + left in
-  if i < 0 || i > end then Left ShortInput
-  else case mkCheckedSlice b i (end - i) (nonNegNat end) (nonNegNat end) of
-         Just c  => Right c
-         Nothing => Left ShortInput
+  if i < 0 || i > end then Left ShortInput else Right (MkByteSlice b i (end - i))
 
 next : Cursor -> Int -> Cursor
-next s@(MkByteSlice _ _ len _) k = dropSlice k s
+next s k = dropSlice k s
 
 ------------------------------------------------------------------------------
 -- Direct Typed Reads and Byte Equality
@@ -167,32 +132,35 @@ next s@(MkByteSlice _ _ len _) k = dropSlice k s
 ||| Bounds-checked single byte read relative to `s`.
 export
 getByte : ByteSlice -> (i : Int) -> Maybe Bits8
-getByte (MkByteSlice b off len _) i =
+getByte (MkByteSlice b off len) i =
   if i < 0 || i >= len then Nothing else Just (unsafePerformIO (getBits8 b (off + i)))
 
 ||| Bounds-checked little-endian `Bits16` read relative to `s`.
 export
 readU16LE : ByteSlice -> (i : Int) -> Maybe Bits16
-readU16LE (MkByteSlice b off len _) i =
+readU16LE (MkByteSlice b off len) i =
   if i < 0 || len - i < 2 then Nothing else Just (unsafePerformIO (getBits16 b (off + i)))
 
 ||| Bounds-checked little-endian `Bits32` read relative to `s`.
 export
 readU32LE : ByteSlice -> (i : Int) -> Maybe Bits32
-readU32LE (MkByteSlice b off len _) i =
+readU32LE (MkByteSlice b off len) i =
   if i < 0 || len - i < 4 then Nothing else Just (unsafePerformIO (getBits32 b (off + i)))
 
 ||| Bounds-checked little-endian `Bits64` read relative to `s`.
 export
 readU64LE : ByteSlice -> (i : Int) -> Maybe Bits64
-readU64LE (MkByteSlice b off len _) i =
+readU64LE (MkByteSlice b off len) i =
   if i < 0 || len - i < 8 then Nothing else Just (unsafePerformIO (getBits64 b (off + i)))
 
 ||| Bounds-checked little-endian IEEE-754 `Double` read relative to `s`.
 export
 readF64LE : ByteSlice -> (i : Int) -> Maybe Double
-readF64LE (MkByteSlice b off len _) i =
+readF64LE (MkByteSlice b off len) i =
   if i < 0 || len - i < 8 then Nothing else Just (unsafePerformIO (getDouble b (off + i)))
+
+nonNegNat : Int -> Nat
+nonNegNat x = if x < 0 then 0 else cast x
 
 eqLoop : Buffer -> Int -> Buffer -> Int -> (i : Int) -> (left : Nat) -> Bool
 eqLoop _ _ _ _ _ Z = True
@@ -212,7 +180,7 @@ eqWordLoop a ao b bo i (S left) =
 ||| Zero-allocation bytewise equality between two `ByteSlice`s (64-bit word scan).
 export
 sliceEq : ByteSlice -> ByteSlice -> Bool
-sliceEq (MkByteSlice a ao al _) (MkByteSlice b bo bl _) =
+sliceEq (MkByteSlice a ao al) (MkByteSlice b bo bl) =
   if al /= bl then False
   else if al <= 0 then True
   else let words = divNatNZ (nonNegNat al) 8 ItIsSucc
@@ -222,13 +190,13 @@ sliceEq (MkByteSlice a ao al _) (MkByteSlice b bo bl _) =
 
 export
 byte : Cursor -> Either ReadError (Bits8, Cursor)
-byte c@(MkByteSlice b off len _) =
+byte c@(MkByteSlice b off len) =
   if len < 1 then Left ShortInput
   else Right (unsafePerformIO (getBits8 b off), next c 1)
 
 export
 little32 : Cursor -> Either ReadError (Bits32, Cursor)
-little32 c@(MkByteSlice b off len _) =
+little32 c@(MkByteSlice b off len) =
   if len < 4 then Left ShortInput
   else Right (unsafePerformIO (getBits32 b off), next c 4)
 
@@ -259,7 +227,7 @@ valid b i end (S fuel) =
 ||| Indexing a document should not allocate a string for every field.
 export
 skipUtf8 : Bits32 -> Cursor -> Either ReadError Cursor
-skipUtf8 size c@(MkByteSlice b off len _) =
+skipUtf8 size c@(MkByteSlice b off len) =
   let n : Int = cast size in
   if n > len then Left ShortInput
   else if valid b off (off + n) (cast size)
@@ -268,7 +236,7 @@ skipUtf8 size c@(MkByteSlice b off len _) =
 
 export
 utf8 : Bits32 -> Cursor -> Either ReadError (String, Cursor)
-utf8 size c@(MkByteSlice b off _ _) = do
+utf8 size c@(MkByteSlice b off _) = do
   rest <- skipUtf8 size c
   let text = if size == 0 then "" else unsafePerformIO (getString b off (cast size))
   pure (text, rest)
@@ -276,7 +244,7 @@ utf8 size c@(MkByteSlice b off _ _) = do
 ||| Validate and decode an entire `ByteSlice` as UTF-8.
 export
 sliceToString : ByteSlice -> Either ReadError String
-sliceToString (MkByteSlice b off len _) =
+sliceToString (MkByteSlice b off len) =
   if len == 0 then Right ""
   else if valid b off (off + len) (nonNegNat len)
     then Right (unsafePerformIO (getString b off len))

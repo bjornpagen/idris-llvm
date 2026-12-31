@@ -46,11 +46,12 @@ public export
 record PMDefInfo where
   constructor MkPMDefInfo
   alwaysReduce : Bool -- always reduce, even when quoting etc
+  isSolution : Bool -- what an unknown stands for, so no verdict of its own counts
 %name PMDefInfo pminfo
 
 export
 defaultPI : PMDefInfo
-defaultPI = MkPMDefInfo False
+defaultPI = MkPMDefInfo False False
 
 public export
 record TypeFlags where

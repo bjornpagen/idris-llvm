@@ -147,7 +147,7 @@ exposeOwnerCases protected d = runST (\s => do
   where
     target : FnGraph -> UOpNode -> Maybe FnId
     target f n = case n.instr of
-      InstTailCall k => if k /= f.fnId && externalCalls d k == 1 && privateBoundary d k && not (protected k) then Just k else Nothing
+      InstTailCall k _ => if k /= f.fnId && externalCalls d k == 1 && privateBoundary d k && not (protected k) then Just k else Nothing
       _ => Nothing
     candidate : FnGraph -> Maybe (FnGraph, List BlockArg)
     candidate f = case (f.retTy, f.rootArgs) of

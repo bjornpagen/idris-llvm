@@ -124,10 +124,10 @@ runsDefinition ReducesOnlyRelevantHoles always _ = always
 ||| the evaluations for relevant holes, one that always reduces or whose
 ||| unknown is not erased.
 public export
-runsSolution : Running -> MetaEntry -> Bool
-runsSolution InlinesForTotalityRelevantHoles entry = entry.transparent || not (isErased entry.rig)
-runsSolution ReducesOnlyRelevantHoles entry = entry.transparent || not (isErased entry.rig)
-runsSolution _ _ = True
+runsSolution : Running -> (transparent : Bool) -> RigCount -> Bool
+runsSolution InlinesForTotalityRelevantHoles transparent rig = transparent || not (isErased rig)
+runsSolution ReducesOnlyRelevantHoles transparent rig = transparent || not (isErased rig)
+runsSolution _ _ _ = True
 
 ||| Whether the definitions of a namespace a definition is in are ones the
 ||| evaluation may unfold from the context's namespaces.
@@ -387,7 +387,7 @@ asserts d =
   in n == NS builtinNS (knownUN Kassert_total) || n == NS builtinNS (knownUN Kassert_smaller)
 
 ||| Whether an evaluation unfolds a definition, by its visibility and its
-||| verdicts. A solved unknown has neither (`metaUnfolds`).
+||| verdicts. A solution has neither (`metaUnfolds`); the names in it have theirs.
 public export
 unfolds : Defs -> Evaluation -> GlobalDef -> Bool
 unfolds defs opts res = case opts.unfolding of
@@ -398,6 +398,7 @@ unfolds defs opts res = case opts.unfolding of
     Builtin BelieveMe => False
     Builtin Crash => False
     Builtin _ => not res.isEscapeHatch && case res.totality.isCovering of IsCovering => True; _ => False
+    PMDef (MkPMDefInfo _ True) _ _ => not res.isEscapeHatch
     _ => isTrustedTotal res && not (asserts res)
 
 ||| What a reader sees of a context: what it asked for, unless the context
@@ -415,7 +416,7 @@ metaUnfolds : Defs -> Evaluation -> LookupScope -> MetaEntry -> Bool
 metaUnfolds defs opts scope entry = not (isUnsolvedMeta entry) &&
   case seenIn defs scope of
     ReturnsReducing => entry.transparent
-    ReturnsEvery => runsSolution opts.running entry
+    ReturnsEvery => runsSolution opts.running entry.transparent entry.rig
 
 ||| A closed natural of the Prelude's `Nat` held as its count, the natural
 ||| a function that makes the natural of an `Integer` makes of i, as a
@@ -806,7 +807,8 @@ public export
 defDecision : Evaluation -> Asked -> GlobalDef -> Decided
 defDecision ev a res = case definition res of
   PMDef info args body =>
-    if runsDefinition ev.running (alwaysReduce info) (flags res)
+    if (info.isSolution && runsSolution ev.running info.alwaysReduce res.multiplicity)
+       || runsDefinition ev.running info.alwaysReduce (flags res)
        then Walks (flags res) args body
        else waits a
   Builtin op => Computes op

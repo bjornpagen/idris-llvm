@@ -176,7 +176,7 @@ dispatcherST kind fam = do
           fid <- appendFreshStmtST b ct rid [closP] (InstField fam.sumId site.ctorId fi)
           pure (S fi, fid :: rev)) (0, []) site.capParams
         let fIds = reverse fields
-        tcId <- appendFreshTermST b rid (argPs ++ fIds) (InstTailCall site.lifted)
+        tcId <- appendFreshTermST b rid (argPs ++ fIds) (InstTailCall site.lifted Nothing)
         pure (fIds, tcId)
       finishCrashRoot : ST s FnGraph
       finishCrashRoot = do

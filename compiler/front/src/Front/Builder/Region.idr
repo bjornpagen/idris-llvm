@@ -276,7 +276,7 @@ public export
 data RegionExit
   = YieldValue UOpId
   | BranchOn UOpId (List (Integer, RegionId)) RegionId
-  | TailTo FnInfo (List UOpId)
+  | TailTo Loc FnInfo (List UOpId)
   | CrashAt CrashCause Loc
   | CrashMessage Loc UOpId
 
@@ -336,10 +336,10 @@ terminal exit b =
       [t] <- operandTypes b [u] | _ => Left (ErrMissingValue u)
       unless (isScrutTyBool t) $ Left (ErrBinding ("invalid switch on " ++ show t))
       pure (mkTermNode uid home [u] (InstSwitch arms def)).node
-    TailTo info args => do
+    TailTo loc info args => do
       unless (returnsFromFn b) $ Left (ErrBinding "tail call inside non-returning region")
       checkedCall b info args b.current.result TailCall
-      pure (mkTermNode uid home args (InstTailCall info.fnId)).node
+      pure (mkTermNode uid home args (InstTailCall info.fnId (knownLoc loc))).node
     CrashAt cause loc => crash cause loc []
     CrashMessage loc u => crash CrashUserMessage loc [u]
   where
@@ -740,7 +740,7 @@ emitCall : Loc -> FnInfo -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, F
 emitCall loc info args b = do
   let ty = info.retTy
   atSite loc (checkedCall b info args ty DirectCall)
-  pure (emitStmt (InstCall info.fnId) ty args b)
+  pure (emitStmt (InstCall info.fnId (knownLoc loc)) ty args b)
 
 export
 emitExternal : Loc -> RustRegistry -> External -> Ty -> List UOpId -> FnBuilder ->

@@ -111,8 +111,8 @@ callUses m = runST (\s => do
   forEachST m.fns (\f => do
     leaves <- leavesFnST f
     forEachST f.nodes (\n => case n.instr of
-      InstCall fn => modifyIdTable uses fn (if fn == f.fnId then { observesReturn := True } else { outside $= S })
-      InstTailCall fn =>
+      InstCall fn _ => modifyIdTable uses fn (if fn == f.fnId then { observesReturn := True } else { outside $= S })
+      InstTailCall fn _ =>
         if fn == f.fnId
           then unlessST !(leaves n.home) (modifyIdTable uses fn { observesReturn := True })
           else modifyIdTable uses fn { outside $= S, observesReturn := True }

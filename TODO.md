@@ -164,7 +164,7 @@ Written against the language's rules: 54 suite verdicts plus 6 programs in the t
 3. Run a **5-mutant soundness check** confirming weakened QTT / occurs-check / auto-search / coverage checks fail the suite.
 
 ### 3.3 W3.5 Structural Shrink Roadmap (`compiler/checker/**/*.idr` incl. `known/`: `56,829L → ≤ 39,180L`)
-*(Honest whole-glob budget — zero comment/blank-line gaming; `Core/ParallelCheck.idr` already relocated to `tools/idris/` as `0L` repo net.)*
+*(Honest whole-glob budget — zero comment/blank-line gaming; `Core/ParallelCheck.idr` and `./dev package-check` are deleted; nothing ran them.)*
 
 | ID | Subsystem | Cut Mechanism | Target Net Δ (`LOC / SLOC`) |
 | --- | --- | --- | ---: |

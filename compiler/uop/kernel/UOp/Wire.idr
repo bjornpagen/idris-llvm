@@ -32,7 +32,7 @@ import UOp.Types
 ||| A function body has the same layout in every enclosing container.
 public export
 wireVersion : Bits8
-wireVersion = 19
+wireVersion = 20
 
 ||| Closed container kinds for binary wire envelopes.
 public export
@@ -874,8 +874,8 @@ encodeFields (InstExtCall (BuiltinCall s)) = [1, symCode s]
 encodeFields (InstReduce ac fp r)   = acOpCode ac.operation :: fpCode fp :: (encodeTy ac.stateTy ++ encodeId r)
 encodeFields (InstConst c)          = encodeConst c
 encodeFields (InstCast c)           = encodeTag castOpCode c
-encodeFields (InstCall fn)          = encodeId fn
-encodeFields (InstTailCall fn)      = encodeId fn
+encodeFields (InstCall fn l)        = encodePair encodeId (encodeMaybe encodeLoc) (MkPair fn l)
+encodeFields (InstTailCall fn l)    = encodePair encodeId (encodeMaybe encodeLoc) (MkPair fn l)
 encodeFields (InstJump r)           = encodeId r
 encodeFields (InstMemoForce l)      = encodeLoc l
 encodeFields (InstArrayView rk)     = encodeNat rk
@@ -955,8 +955,8 @@ decodeFields OpExtCall     = decodeExtFields
 decodeFields OpReduce      = decodeReduceFields
 decodeFields OpConst       = decodeIso InstConst decodeConst
 decodeFields OpCast        = decodeIso InstCast (decodeTag TagCast castOpFromCode)
-decodeFields OpCall        = decodeIso InstCall decodeId
-decodeFields OpTailCall    = decodeIso InstTailCall decodeId
+decodeFields OpCall        = decode2 InstCall decodeId (decodeMaybe decodeLoc)
+decodeFields OpTailCall    = decode2 InstTailCall decodeId (decodeMaybe decodeLoc)
 decodeFields OpJump        = decodeIso InstJump decodeId
 decodeFields OpMemoForce   = decodeIso InstMemoForce decodeLoc
 decodeFields OpArrayView   = decodeIso InstArrayView decodeNat

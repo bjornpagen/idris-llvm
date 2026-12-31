@@ -147,12 +147,15 @@ checkNodeTy : String -> Ty -> Either CompileError ()
 checkNodeTy fn (TMemo _) = refuse fn RefResidualMemoValue
 checkNodeTy fn t = if isWasmAllowedTy t then Right () else refuse fn (RefUnsupportedWireTy t)
 
-checkNode : String -> UOpNode -> Either CompileError ()
-checkNode fn n = checkInstr *> checkNodeTy fn n.ty
+-- The registry of this target holds only the runtime calls Wasm has.
+checkNode : RustRegistry -> String -> UOpNode -> Either CompileError ()
+checkNode imports fn n = checkInstr *> checkNodeTy fn n.ty
   where
     checkInstr : Either CompileError ()
     checkInstr = case n.instr of
-      InstExtCall (RustCall nm)   => refuse fn (RefNativeRustImport nm)
+      InstExtCall (RustCall nm)   => case resolveImport imports nm of
+        Just leaf => if leaf.pkgKind == SealedRuntime then Right () else refuse fn (RefNativeRustImport nm)
+        Nothing   => refuse fn (RefNativeRustImport nm)
       InstExtCall (BuiltinCall s) => if s == SymExit then refuse fn (RefUnavailableBuiltin s) else Right ()
       InstAlloc AllocCaf          => refuse fn RefCafLifetime
       InstMemoDelay _ _           => refuse fn RefResidualMemoDelay
@@ -323,7 +326,7 @@ openShard opts image work idx shard assigned = do
         ShardSingle => do
           () <- traverse_ (\f => checkNodeTy f.fnName f.retTy
                         *> traverse_ (\r => traverse_ (checkNodeTy f.fnName . (.argTy)) r.args) f.regions
-                        *> traverse_ (checkNode f.fnName) f.nodes) ctx.uir.fns
+                        *> traverse_ (checkNode opts.rustImports f.fnName) f.nodes) ctx.uir.fns
           let lays = emissionLayouts image.result
           entries <- traverse (signature ctx lays) ops
           ds <- descriptors (emissionLayouts image.result) wireIdx boundary

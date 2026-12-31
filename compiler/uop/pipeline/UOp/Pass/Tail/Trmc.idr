@@ -10,6 +10,7 @@ import Data.Maybe
 import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
+import UOp.Literal
 import UOp.Module
 import UOp.Op
 import UOp.Types
@@ -37,7 +38,7 @@ data TrmcShape = TrmcSingleLoop (List Nat) | TrmcSplitWorker
 
 destination : LayoutTable -> FnId -> Ty -> Nat -> UOpId -> List (UOpId, UOpId) -> UOpNode -> UOpNode -> Maybe TrmcArm
 destination layouts self ty arity top pDrops call con = do
-  InstCall callee <- Just call.instr | _ => Nothing
+  InstCall callee _ <- Just call.instr | _ => Nothing
   _ <- guard (callee == self && call.ty == ty && length call.src == arity)
   case (con.instr, con.src) of
     (InstCon sid cid FreshCell, fields) => do
@@ -91,7 +92,7 @@ findArm layouts arena uses arity rn = do
           Nothing => if u == top && n.ty == arena.retTy
                        then walk top (Just n) False pDrops us else pure Nothing
           Just parent => case n.instr of
-            InstCall _ => pure (destination layouts arena.fnId arena.retTy arity top pDrops n parent)
+            InstCall _ _ => pure (destination layouts arena.fnId arena.retTy arity top pDrops n parent)
             _ => if sawDup then pure Nothing else case enclosingField layouts parent n of
               Just _ => walk top (Just n) False pDrops us
               Nothing => pure Nothing
@@ -187,14 +188,14 @@ declineReason arena exits (r :: rs) = do
   let (u :: prev :: _) = reverse r.stmts | _ => pure DeclTrmcNoConsWrap
   True <- pure (u == top) | False => pure DeclTrmcNoConsWrap
   Just n <- lookupNodeST arena prev | Nothing => declineReason arena exits rs
-  pure (if n.instr == InstCall arena.fnId then DeclTrmcNonHoleField else DeclTrmcInterveningStmt n.op)
+  pure (if n.instr == InstCall arena.fnId Nothing then DeclTrmcNonHoleField else DeclTrmcInterveningStmt n.op)
 
 export
 planTrmcST : OptNoteLog s -> LayoutTable -> (f : FnGraph) -> ST s (Maybe (TrmcPlan s f))
 planTrmcST notes layouts f = do
   let decline : ST s OptDeclineReason -> ST s (Maybe (TrmcPlan s f))
       decline reason = do
-        whenST (optNotesMatches notes.cfg f.fnName && anyList (\n => n.instr == InstCall f.fnId) f.nodes) $
+        whenST (optNotesMatches notes.cfg f.fnName && anyList (\n => n.instr == InstCall f.fnId Nothing) f.nodes) $
           do emitOptNoteST notes PassTrmc f.fnName SubjFn (OptDeclined !reason)
         pure Nothing
   let TSum _ = f.retTy | _ => decline (pure DeclTrmcNonSumReturn)
@@ -217,7 +218,7 @@ planTrmcST notes layouts f = do
         pure (a :: acc)
       other : UOpNode -> ST s Bool
       other n = do
-        True <- pure (n.instr == InstCall f.fnId) | False => pure False
+        True <- pure (n.instr == InstCall f.fnId Nothing) | False => pure False
         True <- testBitST exits n.home | False => pure False
         map not (testBitST calls n.nodeId)
       reject = decline (declineReason arena exits f.regions)
@@ -229,7 +230,7 @@ planTrmcST notes layouts f = do
   if allList (null . (.postDrops)) arms
     then accept (if split then TrmcSplitWorker else TrmcSingleLoop [])
     else do
-      False <- pure (split || anyList (\n => n.instr == InstTailCall f.fnId) f.nodes) | True => reject
+      False <- pure (split || anyList (\n => n.instr == InstTailCall f.fnId Nothing) f.nodes) | True => reject
       Just slots <- validatePostDropsST layouts arena uses body arms | Nothing => reject
       accept (TrmcSingleLoop slots)
 

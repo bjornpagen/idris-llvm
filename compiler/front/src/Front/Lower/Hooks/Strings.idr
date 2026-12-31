@@ -104,7 +104,7 @@ ensureListBuilderLoop loc listSid mode =
            (cb2, bb2) <- case mode of
              LBMUnlines => let (nl, bb1a) = emitConst (CChar '\n') bb1 in emitBuiltin loc SymStrPutC [cb1, nl] bb1a
              _          => Right (cb1, bb1)
-           Right (TailTo info (maybe [tl, cb2] (\sepP => [sepP, tl, cb2]) mSep), bb2)
+           Right (TailTo loc info (maybe [tl, cb2] (\sepP => [sepP, tl, cb2]) mSep), bb2)
 
 ensureListJoinByFn : Loc -> Nat -> LowerM FnInfo
 ensureListJoinByFn loc listSid =
@@ -117,7 +117,7 @@ ensureListJoinByFn loc listSid =
           (\ba => let (eU, ba1) = emitConst (CStr "") ba in Right (YieldValue eU, ba1))
           (\hd, tl, bb => let (bld0, bb1) = emitBuilder bb in do
             (cb1, bb2) <- emitBuiltin loc SymStrPutS [bld0, hd] bb1
-            Right (TailTo loopInfo [sepP, tl, cb1], bb2))
+            Right (TailTo loc loopInfo [sepP, tl, cb1], bb2))
 
 ||| O(N) forward UTF-8 string unpacker lowered to a zero-stack TRMC destination loop.
 ensureStrUnpackFn : Loc -> Nat -> LowerM FnInfo
@@ -584,7 +584,7 @@ ensureUnionFinFn fc sinfo = do
       (armR, b1) <- switchArmE b $ \ba => case kind of
         Right Nothing     => let (z, ba1) = emitConst (CBig 0) ba in Right (YieldValue z, ba1)
         Right (Just TBig) => yieldB (emitField loc ci 0 cell ba)
-        Left childFn      => (\(u, ba1) => (TailTo childFn [u], ba1)) <$> emitField loc ci 0 cell ba
+        Left childFn      => (\(u, ba1) => (TailTo loc childFn [u], ba1)) <$> emitField loc ci 0 cell ba
         Right (Just ty)   => do
           (u, ba1) <- emitField loc ci 0 cell ba
           fv <- emitFinUnwrap loc u ty ba1

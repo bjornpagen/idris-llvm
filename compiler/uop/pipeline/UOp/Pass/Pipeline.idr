@@ -287,7 +287,7 @@ smallNatFor : (imports : RustRegistry) -> (0 src : PassInput hw imports) ->
               (m : UIRModule) -> (ok : LinkedProof PhPostArrays imports m) ->
               (0 prior : Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod m) ->
               Either PipelineError (Prepared src PhPostArrays ())
-smallNatFor imports src m ok prior with (demoteSmallNats m.fns) proof snExact
+smallNatFor imports src m ok prior with (demoteSmallNats m) proof snExact
   _ | MkSmallNatOut outFns delta stats =
     if stats == zeroSmallNatStats
       then Right (Advanced m ok prior ())
@@ -354,8 +354,7 @@ finishProgram : {hw : HwTarget} -> {imports : RustRegistry} -> (src : PassInput 
                 (VerifiedModule PhPostTRMC imports -> PipelineResult imports hw src -> a) ->
                 Either PipelineError (Next (Next (Next (Next (Next (Next (Next a)))))))
 finishProgram {hw} {imports} src (Scheduled raw evidence path cfg ds counts as0 ns) receive = do
-  let origin = src.origin
-      improve = src.improve
+  let improve = src.improve
   Advanced preSusp preSuspOk revPreSusp (rwSt, cafAdd, swSt, rwNotes) <-
     the (Either PipelineError (Prepared src PhPostArrays (RewriteStats, Nat, StrWriterStats, List OptNote))) $
     if improve
@@ -396,8 +395,7 @@ finishProgram {hw} {imports} src (Scheduled raw evidence path cfg ds counts as0 
               Element alloc allocated <-
                 recorded (ErrVerifyStage "borrow inference") (allocateRowsWithNotes imports tCfg (isDirectTransfer returns) tLay d)
               checked <- mapFst (ErrVerifyStage "memory(PostMemory)") (checkMemoryDelta imports (demandProgram d) lk alloc.outFns alloc.delta)
-              Element () unique <- recorded (\r => ErrRefusal (MkDiag (MkRefusal RefUniqueness r.what r.guidance) (MkLoc origin 0 0)))
-                                            (checkUniquenessPromises tLay (ownedGraph d alloc.outFns) checked)
+              Element () unique <- recorded ErrRefusal (checkUniquenessPromises tLay (ownedGraph d alloc.outFns) checked)
               charged <- mapFst (ErrPerceusStage "memory(PostMemory)") (verifyModulePerceus tLay (ownedGraph d alloc.outFns) checked)
               Right (BuiltMemory alloc.outFns alloc.stats alloc.notes checked (admitAllocated lk allocated checked unique charged) unique charged)
           let atReuse = ErrVerifyStage "dropspec+expandreuse(PostMemory)"

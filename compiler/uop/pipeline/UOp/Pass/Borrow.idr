@@ -242,11 +242,11 @@ markTailCallsInFnST bodies f =
       Just 1 <- readIdTable uses v | _ => pure ()
       let True = last' rn.stmts == Just v | False => pure ()
       Just call <- lookupNodeST arena v | Nothing => pure ()
-      let InstCall fn = call.instr | _ => pure ()
+      let InstCall fn place = call.instr | _ => pure ()
       Just callee <- lookupST bodies fn | Nothing => pure ()
       Just cRoot <- pure (fastRootRegion callee) | Nothing => pure ()
       whenST (callee.retTy == f.retTy && length cRoot.args == length call.src) $ do
-        putNodeST arena (mkTermNode term.nodeId term.home call.src (InstTailCall fn)).node
+        putNodeST arena (mkTermNode term.nodeId term.home call.src (InstTailCall fn place)).node
         setBitST removed v
         writeSTRef edited True
     True <- readSTRef edited | False => pure Nothing
@@ -464,7 +464,7 @@ unchangedInput bodies f = do
       False <- pure (out == u) | True => pure True
       Just made <- lookupST nodes out | Nothing => pure False
       if null made.src then pure False else map not (changedCell (pure . Just) nodes u made)
-    InstTailCall k => if k == f.fnId then pure (getAt i n.src == Just u) else do
+    InstTailCall k _ => if k == f.fnId then pure (getAt i n.src == Just u) else do
       Just next <- lookupST bodies k | Nothing => pure False
       pure (not (any (\t => t.op == OpReturn || t.op == OpTailCall) next.nodes))
     _ => pure True) f.nodes | False => pure Nothing
@@ -543,7 +543,7 @@ buildBorrowEnv noteCfg boundaries mod layouts reserve = do
       let priv = privateBoundary boundaries fg.fnId
           source : UOpNode -> ST s (Maybe UOpNode)
           source n = case n.instr of
-            InstCall k => do
+            InstCall k _ => do
               slot <- case !(lookupST stable k) of
                 Just pos => pure pos
                 Nothing => do
@@ -732,7 +732,7 @@ demoteAcyclicTailCalls env sccOf cyclic finalBorrow protected fi meta fg =
             bad <- ifST isBor (walkLoanRootsST env meta vis dirty stk (testBitST finalBorrow) u) (pure False)
             ifST bad (pure True) (checkArgs vis dirty stk (S cOff) us (minus rem 1))
     forEachST fg.nodes (\nd => case nd.instr of
-      InstTailCall callee => do
+      InstTailCall callee place => do
         let (cfi, _, _) = factAt env.fnSlots callee
         calleeScc <- readIdTableOr sccOf cfi 0
         isRec <- testBitST cyclic cfi
@@ -744,7 +744,7 @@ demoteAcyclicTailCalls env sccOf cyclic finalBorrow protected fi meta fg =
                 arena <- case !(readSTRef arenaRef) of
                   Just a => pure a
                   Nothing => do a <- loadFnArenaST fg; writeSTRef arenaRef (Just a); pure a
-                ignore (demoteTailCallST arena nd.home nd.nodeId callee cMeta.fg.retTy nd.src))
+                ignore (demoteTailCallST arena nd.home nd.nodeId callee place cMeta.fg.retTy nd.src))
       _ => pure ())
     maybe (pure fg) freezeFnArenaST !(readSTRef arenaRef)
 
@@ -837,7 +837,7 @@ preparedCallsWithNotes _ noteCfg protected layouts boundaries = runST (\s => do
         callerScc <- readIdTableOr sccOf fi 0
         vis <- newSTBitSet meta.nodeCap; dirty <- newSTVec 16; stk <- newSTVec 16; reached <- newSTVec 8
         forEachST meta.fg.nodes (\nd => case nd.instr of
-          InstTailCall callee => do
+          InstTailCall callee _ => do
             let (cfi, _, _) = factAt env.fnSlots callee
             calleeScc <- readIdTableOr sccOf cfi 0
             isRec <- testBitST cyclic cfi

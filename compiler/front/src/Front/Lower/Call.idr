@@ -671,7 +671,7 @@ finishCall m callFc env gdVal noteArgs fnInfo aUids tgt b1 =
     DestExpr => evalAndNote DestExpr
     DestTail =>
       if fnInfo.retTy == targetTy tgt && returnsFromFn b1
-        then Right <$> noteTransport DestTail gdVal.location gdVal noteArgs env (TailTo fnInfo aUids, b1)
+        then Right <$> noteTransport DestTail gdVal.location gdVal noteArgs env (TailTo (fcToLoc callFc) fnInfo aUids, b1)
         else evalAndNote DestTail
 
 export

@@ -27,7 +27,7 @@ registerDot rig env fc reason wantedTm gexpty = do
   update EST (leftToUnification (InLHS rig) nm)
   expty <- getTerm gexpty
   metaval <- metaVar fc rig env nm expty
-  addDot fc env nm wantedTm reason metaval
+  addDot fc env wantedTm reason metaval
   let UserDotted = reason | _ => pure (metaval, gexpty)
   update UST { openDots $= (<|> Just []) }
   pure (Erased fc (Dotted metaval), gexpty)

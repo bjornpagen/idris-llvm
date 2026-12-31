@@ -191,7 +191,7 @@ retargetLambdaToClosureCtor sumId ctorId isZeroCap nd =
 export
 rewriteApplyToCall : FnId -> List UOpId -> UOpNode -> UOpNode
 rewriteApplyToCall callee inputs nd =
-  (mkStmtNode nd.nodeId nd.ty nd.home inputs (InstCall callee)).node
+  (mkStmtNode nd.nodeId nd.ty nd.home inputs (InstCall callee Nothing)).node
 
 public export
 pruneCaptureNode : List UOpId -> UOpNode -> UOpNode

@@ -111,7 +111,8 @@ undotted : NF vars -> NF vars
 undotted (NErased _ (Dotted tm)) = undotted tm
 undotted tm = tm
 
--- The solution a use of an unknown runs: an erased use runs none.
+-- The solution a use of an unknown runs. An erased use runs none, and what an
+-- open one does with its arguments is not known: either way they are erased.
 runs : RigCount -> MetaEntry -> Maybe ClosedTerm
 runs rig entry = if isErased rig then Nothing else metaSolutionTerm entry
 
@@ -219,22 +220,24 @@ mutual
   scanHoles op envΓ v (Bind _ _ b@(PVTy {}) sc) =
     case op of { ProbeHoles => pure False; RewriteHoles _ zs => scanHoles (weakenOp (RewriteHoles TakesNone zs)) (b :: envΓ) (Var.later v) sc }
   scanHoles op envΓ v (Bind _ _ b sc) = scanHoles (weakenOp op) (b :: envΓ) (Var.later v) sc
-  scanHoles op envΓ var (Meta _ _ i args) = do
+  scanHoles op envΓ var (Meta fc _ i args) = do
     defs <- get Ctxt
     Just entry <- lookupMeta i
       | Nothing => scanArgs (setOpUse TakesNone op) envΓ var args
     let mty = entry.type
-    if isUnsolvedMeta entry
-       then case op of
-         ProbeHoles => case mty of
+    case (op, metaSolutionTerm entry) of
+         (ProbeHoles, Nothing) => case mty of
            Bind _ _ (Pi {}) _ => fst <$> scanHoleType ProbeHoles envΓ var mty args
            _ => if null args then pure False else scanPiArgs True ProbeHoles envΓ var !(nfClosed defs envΓ mty) args
-         RewriteHoles _ _ => do
+         (RewriteHoles _ _, Nothing) => do
            (matched, ty') <- scanHoleType op envΓ var mty args
            when (matched && ty' /= mty) $
              ignore $ coreLift (reviseMetaType (metaUndoLogger defs) defs.metas i ty')
            pure matched
-       else scanPiArgs False op envΓ var !(nfClosed defs envΓ mty) args
+         -- A solution runs in its unknown's place, and may hold others.
+         (ProbeHoles, Just fn) => scanHoles op envΓ var (expandMeta fc fn args)
+         -- A rewritten term keeps a solved unknown only where it is erased.
+         (RewriteHoles _ _, Just _) => scanPiArgs False op envΓ var !(nfClosed defs envΓ mty) args
   scanHoles op envΓ var (As _ _ a p) = do
     h <- scanHoles op envΓ var a
     (h ||) <$> scanHoles (stepOp op h) envΓ var p
@@ -441,6 +444,13 @@ delayResult : {vars : Scope} -> {auto c : Ref Ctxt Defs} ->
 delayResult CountUses _ _ _ _ = pure ()
 delayResult InferType fc r envΓ gty = gnf envΓ . TDelayed fc r <$> getTerm gty
 
+-- Whether a value goes no further for want of what an open variable or unknown
+-- stands for.
+isStuck : NF vars -> Bool
+isStuck (NApp {}) = True
+isStuck (NForce {}) = True
+isStuck _ = False
+
 -- A force of what no delayed type is known for.
 forceStuck : {vars : Scope} -> {auto c : Ref Ctxt Defs} ->
              (m : CheckMode out obs) -> (need : Reading result) ->
@@ -448,19 +458,24 @@ forceStuck : {vars : Scope} -> {auto c : Ref Ctxt Defs} ->
              Core (out vars, result vars, Usage vars, obs)
 forceStuck OpenElab need fc r Rig0 _ (NApp _ (NMeta {}) _) valOut u =
   pure (TForce fc r valOut, observed need (gErased fc), u, ())
-forceStuck (FinalAdmit _) _ fc _ _ envΓ ty@(NApp {}) _ _ = do
+forceStuck _ _ fc _ _ envΓ ty _ _ = do
   defs <- get Ctxt
-  throw (NotFunctionType fc envΓ !(quoteCleared defs envΓ ty))
-forceStuck _ _ fc _ _ _ _ _ _ = throw (GenericMsg fc "Not a delayed type")
+  if isStuck ty then throw (NotFunctionType fc envΓ !(quoteCleared defs envΓ ty))
+                else throw (GenericMsg fc "Not a delayed type")
+
+-- Whether a lambda is given the type its Pi says: left out, or as the Pi
+-- writes it. Whoever made the Pi has checked it.
+domainOfPi : (dom, expected : Term vars) -> Bool
+domainOfPi (Erased _ Placeholder) _ = True
+domainOfPi dom expected = dom == expected
 
 mutual
   checkSpineArg : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
                   (m : CheckMode out obs) -> RigCount -> RigCount -> Env Term vars ->
                   Closure vars -> Term vars -> Core (out vars, Term vars, Usage vars, obs)
-  checkSpineArg OpenElab rig q envΓ _ arg =
-    if isErased rig
-       then do a' <- erasedArg envΓ arg; pure (a', a', [], ())
-       else do (a', au) <- usedArg (q |*| rig) envΓ arg; pure (a', a', au, ())
+  checkSpineArg OpenElab rig q envΓ _ arg = do
+    (a', au) <- usedArg (q |*| rig) envΓ arg
+    pure (a', a', au, ())
   checkSpineArg m@(FinalAdmit _) rig q envΓ dom arg = do
     (au, ao) <- checkCore m Z (rig |*| q) envΓ arg (GlueClosure envΓ dom)
     pure ((), arg, au, ao)
@@ -593,29 +608,21 @@ mutual
     (use, _, _, obs) <- getArgUsage (FinalAdmit (IntMap.insert idx () visiting)) linear gdef.type cs
     done (fst (applyUses 0 gdef.eraseArgs gdef.type use)) obs
   synthCore OpenElab need rig envΓ (Meta fc n idx args) = do
-    defs <- get Ctxt
     Just entry <- lookupMeta idx | _ => throw (UndefinedName fc n)
     case runs rig entry of
       Just fn => synthCore OpenElab need rig envΓ (expandMeta fc fn args)
-      Nothing =>
-        if isUnsolvedMeta entry || isErased rig
-           then do args' <- traverse (erasedArg envΓ) args
-                   ignore $ applyPiArgs fc defs envΓ !(nfClosed defs envΓ entry.type) args'
-                   pure (Meta fc n idx args', observed need (GlueClosed envΓ args' entry.type), [], ())
-           else do (outs, res, uses, ()) <- elimSpine OpenElab need rig envΓ fc (GlueClosed envΓ [] entry.type) (map (fc,) args)
-                   pure (Meta fc n idx (map snd outs), res, uses, ())
-  synthCore m@(FinalAdmit visiting) need rig envΓ (Meta fc n idx args) = do
-    when (isJust (IntMap.lookup idx visiting)) $
-      throw (GenericMsg fc ("Cyclic metavariable reference: " ++ show n))
+      Nothing => do
+        (outs, res, uses, ()) <- elimSpine OpenElab need erased envΓ fc (GlueClosed envΓ [] entry.type) (map (fc,) args)
+        pure (Meta fc n idx (map snd outs), res, uses, ())
+  synthCore m@(FinalAdmit _) need rig envΓ (Meta fc n idx args) = do
     Just entry <- lookupMeta idx | Nothing => throw (UndefinedName fc n)
     case runs rig entry of
       Just fn => do
         (_, res, _, obs) <- elimSpine m InferType erased envΓ fc (GlueClosed envΓ [] entry.type) (map (fc,) args)
-        (uses, extra) <- checkCore (FinalAdmit (IntMap.insert idx () visiting)) Z rig envΓ (expandMeta fc fn args) res
+        (uses, extra) <- checkCore m Z rig envΓ (expandMeta fc fn args) res
         pure ((), observed need res, uses, obs ++ extra)
       Nothing => do
-        let argRig = if isUnsolvedMeta entry then erased else rig
-        (_, res, uses, obs) <- elimSpine m need argRig envΓ fc (GlueClosed envΓ [] entry.type) (map (fc,) args)
+        (_, res, uses, obs) <- elimSpine m need erased envΓ fc (GlueClosed envΓ [] entry.type) (map (fc,) args)
         pure ((), res, uses, obs)
   synthCore m need rig envΓ (Bind fc x b sc) = do
     (b', scRig, env0, wrapTy, usedb, obsB) <- checkBinder m rig envΓ b
@@ -718,37 +725,14 @@ mutual
                  NErased _ Placeholder => pure ([], [])
                  NErased _ Impossible => pure ([], [])
                  _ => throw (GenericMsg fc "Erased placeholder at non-erased type")
-  checkCore m ambient rig envΓ (Bind fc x (Lam lfc q info dom) sc) exp = do
+  checkCore m ambient rig envΓ tm@(Bind fc _ (Lam {}) _) exp = do
     defs <- get Ctxt
-    let bodyRig = if isErased rig then erased else linear
-    let env0 = if rig == top then eraseLinear envΓ else envΓ
-    let (affine, innerAmb) = case ambient of { S k => (True, k); Z => (False, Z) }
-    (pq, domObs, bodyEnv, bodyExp) <- case exp of
-      GlueTerm Whole _ (Bind _ _ (Pi _ pq _ pdom) psc) => do
-        when (q /= pq) $ throw (LinearMisuse lfc x pq q)
-        dObs <- checkDom defs dom (gnf envΓ pdom)
-        let bEnv = extend x (Lam lfc q info (case dom of { Erased _ Placeholder => pdom; _ => dom })) env0
-        pure (pq, dObs, bEnv, gnf bEnv (compatTerm (Ext Pre) psc))
-      _ => case undotted !(getNF exp) of
-        NBind _ _ (Pi _ pq _ pdom) psc => do
-          when (q /= pq) $ throw (LinearMisuse lfc x pq q)
-          dObs <- checkDom defs dom (GlueClosure envΓ pdom)
-          pdomTm <- quoteType defs envΓ pdom
-          let bEnv = extend x (Lam lfc q info (case dom of { Erased _ Placeholder => pdomTm; _ => dom })) env0
-          scNF <- applyScope defs psc (freshLvlClosure x lfc envΓ (MkLvl (lengthInt envΓ)))
-          scTm <- liftNbE (quoteClearedAtNbE {bound = [x]} defs envΓ 1 (partsShareLets scNF))
-          pure (pq, dObs, bEnv, gnf bEnv scTm)
-        other => throw (NotFunctionType lfc envΓ !(quoteCleared defs envΓ other))
-    (scUses, scObs) <- checkCore m innerAmb bodyRig bodyEnv sc bodyExp
-    let (usedIn, usedOut) = closeScope scUses
-    unless (affine && isErased usedIn) $ ignore $ checkUseMode m fc x pq bodyRig usedIn Var.first bodyEnv scUses [] sc affine
-    pure (usedOut, domObs ++ scObs)
-    where
-      checkDom : Defs -> Term vars -> Glued vars -> Core (List TypeObligation)
-      checkDom _ (Erased _ Placeholder) _ = pure []
-      checkDom defs d pdom = do
-        ((), _, _, dObs1) <- synthCore m InferType erased envΓ d
-        (dObs1 ++) <$> expectConv lfc envΓ !(nf defs envΓ d) !(getNF pdom)
+    ty <- case exp of
+      GlueTerm Whole _ ty@(Bind _ _ (Pi {}) _) => pure ty
+      _ => do ty <- getNF exp
+              let NBind _ _ (Pi {}) _ = undotted ty | other => throw (NotFunctionType fc envΓ !(quoteCleared defs envΓ other))
+              quoteSpine defs envΓ (sharingItsLets (undotted ty))
+    checkLams m ambient rig envΓ Pre tm ty
   checkCore m ambient rig envΓ (Bind fc x (Let lfc q val ty) sc) exp = checkLet m ambient rig envΓ fc Let lfc q val ty sc exp
   checkCore m ambient rig envΓ (Bind fc x (PLet lfc q val ty) sc) exp = checkLet m ambient rig envΓ fc PLet lfc q val ty sc exp
   checkCore m _ rig envΓ tm@(TDelay fc d ty val) exp = do
@@ -767,6 +751,29 @@ mutual
   checkCore m _ rig envΓ tm exp = do
     ((), got, uses, obs1) <- synthCore m InferType rig envΓ tm
     (uses,) . (obs1 ++) <$> expectConv (getLoc tm) envΓ !(getNF got) !(getNF exp)
+
+  -- Checks lambdas against the Pis they are written under. The type keeps its
+  -- own names on the way in, so each part of it is copied once.
+  checkLams : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+              CheckMode (\_ => ()) (List TypeObligation) -> Nat -> RigCount -> Env Term vars ->
+              CompatibleVars ts vars -> Term vars -> Term ts -> Core (Usage vars, List TypeObligation)
+  checkLams m ambient rig envΓ same (Bind fc x (Lam lfc q info dom) sc) (Bind _ _ (Pi _ pq _ pdom) psc) = do
+    when (q /= pq) $ throw (LinearMisuse lfc x pq q)
+    let bodyRig = if isErased rig then erased else linear
+        env0 = if rig == top then eraseLinear envΓ else envΓ
+        (affine, innerAmb) = case ambient of { S k => (True, k); Z => (False, Z) }
+        expected = compatTerm same pdom
+    domObs <- if domainOfPi dom expected then pure [] else do
+      ((), _, _, obs) <- synthCore m InferType erased envΓ dom
+      defs <- get Ctxt
+      (obs ++) <$> expectConv lfc envΓ !(nf defs envΓ dom) !(nf defs envΓ expected)
+    let bodyEnv = extend x (Lam lfc q info expected) env0
+    (scUses, scObs) <- checkLams m innerAmb bodyRig bodyEnv (Ext same) sc psc
+    let (usedIn, usedOut) = closeScope scUses
+    unless (affine && isErased usedIn) $
+      ignore $ checkUseMode m fc x q bodyRig usedIn Var.first bodyEnv scUses [] sc affine
+    pure (usedOut, domObs ++ scObs)
+  checkLams m ambient rig envΓ same tm ty = checkCore m ambient rig envΓ tm (gnf envΓ (compatTerm same ty))
 
   getArgUsage : {auto c : Ref Ctxt Defs} -> {auto e : Ref UST UState} ->
                 (m : CheckMode out obs) -> RigCount -> (ty : ClosedTerm) -> List Clause -> Core (CaseUse ty, List Clause, Bool, obs)
@@ -838,18 +845,20 @@ mutual
   writtenType : {vars : Scope} -> {auto c : Ref Ctxt Defs} ->
                 RigCount -> Env Term vars -> Term vars -> Core (Maybe (Term vars))
   writtenType rig envΓ tm = case getFnArgs tm of
-    (Local _ _ ix, []) => pure $ do
-      MkBinderTail same shift b _ <- getBinderTailAt ix envΓ
-      guard (multiplicity b >= rig)
-      Just (rewrite sym same in weakenNs shift (binderType b))
+    (Local _ _ ix, args) => case getBinderTailAt ix envΓ of
+      Just (MkBinderTail same shift b _) =>
+        if multiplicity b >= rig
+           then writtenCodomain rig envΓ zero Subst.empty (rewrite sym same in weakenNs shift (binderType b)) args
+           else pure Nothing
+      Nothing => pure Nothing
     (Ref _ _ n, args) => do
       Just gdef <- lookupCtxtExact n (gamma !(get Ctxt)) | Nothing => pure Nothing
       let usable = gdef.multiplicity >= rig && (isErased rig || not (isPending gdef.definition))
-      if usable then writtenCodomain rig envΓ Subst.empty gdef.type args else pure Nothing
+      if usable then writtenCodomain rig envΓ zero Subst.empty (embed gdef.type) args else pure Nothing
     (Meta _ _ i args, []) => do
       Just entry <- lookupMeta i | Nothing => pure Nothing
       let Nothing = runs rig entry | Just _ => pure Nothing
-      writtenCodomain (if isUnsolvedMeta entry then erased else rig) envΓ Subst.empty entry.type args
+      writtenCodomain erased envΓ zero Subst.empty (embed entry.type) args
     (Bind fc x b@(Pi _ q _ dom) sc, []) => do
       let ty = TType fc (MN (known Ktop) 0)
       True <- hasWrittenType (rig |*| q) envΓ dom ty | False => pure Nothing
@@ -865,13 +874,13 @@ mutual
       isPending _ = False
 
   writtenCodomain : {vars : Scope} -> {0 ds : Scope} -> {auto c : Ref Ctxt Defs} ->
-                    RigCount -> Env Term vars -> SubstEnv ds vars -> Term ds ->
+                    RigCount -> Env Term vars -> SizeOf ds -> SubstEnv ds vars -> Term (ds ++ vars) ->
                     List (Term vars) -> Core (Maybe (Term vars))
-  writtenCodomain _ _ given ty [] = pure (Just (instantiateAll given ty))
-  writtenCodomain rig envΓ given (Bind _ _ (Pi _ q _ dom) sc) (arg :: rest) = do
-    True <- hasWrittenType (rig |*| q) envΓ arg (instantiateAll given dom) | False => pure Nothing
-    writtenCodomain rig envΓ (arg :: given) sc rest
-  writtenCodomain _ _ _ _ _ = pure Nothing
+  writtenCodomain _ _ n given ty [] = pure (Just (substs n given ty))
+  writtenCodomain rig envΓ n given (Bind _ _ (Pi _ q _ dom) sc) (arg :: rest) = do
+    True <- hasWrittenType (rig |*| q) envΓ arg (substs n given dom) | False => pure Nothing
+    writtenCodomain rig envΓ (suc n) (arg :: given) sc rest
+  writtenCodomain _ _ _ _ _ _ = pure Nothing
 
   hasWrittenType : {vars : Scope} -> {auto c : Ref Ctxt Defs} ->
                    RigCount -> Env Term vars -> Term vars -> Term vars -> Core Bool
@@ -887,7 +896,7 @@ fastCheckQTT : {auto c : Ref Ctxt Defs} -> (metaMult : RigCount) ->
                (rhs : ClosedTerm) -> (expectedTy : ClosedTerm) ->
                Core FastQttOutcome
 fastCheckQTT metaMult rhs expectedTy =
-  if isLinear metaMult then pure NeedsFullQTT else body Env.empty rhs expectedTy
+  if isLinear metaMult then pure NeedsFullQTT else body Pre Env.empty rhs expectedTy
   where
     rig : RigCount
     rig = if isErased metaMult then erased else linear
@@ -895,26 +904,20 @@ fastCheckQTT metaMult rhs expectedTy =
     admitted : Bool -> FastQttOutcome
     admitted ok = if ok then FastAdmitted else NeedsFullQTT
 
-    body : {vs : Scope} -> Env Term vs -> Term vs -> Term vs -> Core FastQttOutcome
-    body envΓ (Bind _ x (Lam lfc q info (Erased _ Placeholder)) sc) (Bind _ _ (Pi _ pq _ pdom) psc) =
+    body : {vs : Scope} -> CompatibleVars ts vs -> Env Term vs -> Term vs -> Term ts -> Core FastQttOutcome
+    body same envΓ (Bind _ x (Lam lfc q info dom) sc) (Bind _ _ (Pi _ pq _ pdom) psc) =
       if q /= pq
          then pure (QttRejected (LinearMisuse lfc x pq q))
-         else if isLinear q then pure NeedsFullQTT
-         else body (extend x (Lam lfc q info pdom) envΓ) sc (compatTerm (Ext Pre) psc)
-    body envΓ tm@(Local fc _ ix) ty =
+         else let expected = compatTerm same pdom in
+              if isLinear q || not (domainOfPi dom expected) then pure NeedsFullQTT
+              else body (Ext same) (extend x (Lam lfc q info expected) envΓ) sc psc
+    body same envΓ tm@(Local fc _ ix) ty =
       let v = MkVar ix
           available = multiplicityAt v envΓ in
       if available < rig
          then pure (QttRejected (LinearMisuse fc (scopeNameAt v) available rig))
-         else admitted <$> hasWrittenType rig envΓ tm ty
-    body envΓ tm ty = admitted <$> hasWrittenType rig envΓ tm ty
-
-export
-total
-hasLinearPi : {0 vs : Scope} -> Term vs -> Bool
-hasLinearPi (Bind _ _ (Pi _ q _ _) sc) = isLinear q || hasLinearPi sc
-hasLinearPi (Bind _ _ (Let _ q _ _) sc) = isLinear q || hasLinearPi sc
-hasLinearPi _ = False
+         else admitted <$> hasWrittenType rig envΓ tm (compatTerm same ty)
+    body same envΓ tm ty = admitted <$> hasWrittenType rig envΓ tm (compatTerm same ty)
 
 -- Linearity check an elaborated term.
 export
@@ -940,6 +943,6 @@ checkSolutionQTT fc rig ambient rhs expectedTy
     = catch (snd <$> checkCore (FinalAdmit IntMap.empty) ambient rig Env.empty rhs (gnf Env.empty expectedTy)) $ \err => do
         let NotFunctionType hfc envΓ ty = err | _ => throw err
         defs <- get Ctxt
-        stuck@(NApp {}) <- nf defs envΓ ty | _ => throw err
-        True <- hasOpenMeta defs stuck | False => throw err
-        pure [UnknownHead hfc]
+        held <- nf defs envΓ ty
+        waits <- if isStuck held then hasOpenMeta defs held else pure False
+        if waits then pure [UnknownHead hfc] else throw err

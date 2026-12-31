@@ -61,8 +61,10 @@ data Instruction : Type where
   InstReuse : (sumId, ctorId : Nat) -> ReusePlan -> Instruction
   InstHole : HoleKind -> Instruction
   InstFrameOp : FrameKind -> Nat -> Instruction
-  InstCall : FnId -> Instruction
-  InstTailCall : FnId -> Instruction
+  -- The place is the source call's, or nothing where a pass made the call.
+  -- It takes no part in what the call computes.
+  InstCall : FnId -> (place : Maybe Loc) -> Instruction
+  InstTailCall : FnId -> (place : Maybe Loc) -> Instruction
   InstExtCall : External -> Instruction
   InstReturn : Instruction
   InstJump : RegionId -> Instruction
@@ -102,8 +104,8 @@ instructionOp (InstReset _) = OpReset
 instructionOp (InstReuse _ _ _) = OpReuse
 instructionOp (InstHole _) = OpHole
 instructionOp (InstFrameOp _ _) = OpFrameOp
-instructionOp (InstCall _) = OpCall
-instructionOp (InstTailCall _) = OpTailCall
+instructionOp (InstCall _ _) = OpCall
+instructionOp (InstTailCall _ _) = OpTailCall
 instructionOp (InstExtCall _) = OpExtCall
 instructionOp InstReturn = OpReturn
 instructionOp (InstJump _) = OpJump
@@ -125,7 +127,7 @@ Eq Instruction where
   InstCast a == InstCast b = a == b
   InstGuard g1 c1 l1 == InstGuard g2 c2 l2 = g1 == g2 && c1 == c2 && l1 == l2
   InstCrash c1 l1 == InstCrash c2 l2 = c1 == c2 && l1 == l2
-  InstCall n1 == InstCall n2 = n1 == n2
+  InstCall n1 _ == InstCall n2 _ = n1 == n2
   InstExtCall a == InstExtCall b = a == b
   InstJump a == InstJump b = a == b
   InstSwitch a1 d1 == InstSwitch a2 d2 = a1 == a2 && d1 == d2
@@ -148,7 +150,7 @@ Eq Instruction where
   InstSync s1 == InstSync s2 = s1 == s2
   InstExchange s1 h1 == InstExchange s2 h2 = s1 == s2 && h1 == h2
   InstShuffle m1 == InstShuffle m2 = m1 == m2
-  InstTailCall n1 == InstTailCall n2 = n1 == n2
+  InstTailCall n1 _ == InstTailCall n2 _ = n1 == n2
   InstReduce a x r == InstReduce b y s = r == s && x == y && a.operation == b.operation && a.stateTy == b.stateTy
   _ == _ = False
 
@@ -183,7 +185,7 @@ intrinsicResult (InstFrameOp FrameTop _) = Just (TInt W64 Signed)
 intrinsicResult (InstFrameOp FramePop _) = Just TUnit
 intrinsicResult (InstFrameOp FrameFieldStore _) = Just TUnit
 intrinsicResult (InstSwitch _ _) = Just TUnit
-intrinsicResult (InstTailCall _) = Just TUnit
+intrinsicResult (InstTailCall _ _) = Just TUnit
 intrinsicResult (InstCrash _ _) = Just TUnit
 intrinsicResult (InstJump _) = Just TUnit
 intrinsicResult InstReturn = Just TUnit
@@ -505,8 +507,8 @@ Eq CallTarget where
 public export
 directCall : UOpNode -> Maybe CallTarget
 directCall n = case n.instr of
-  InstCall fn     => Just (MkCallTarget DirectCall fn)
-  InstTailCall fn => Just (MkCallTarget TailCall fn)
+  InstCall fn _     => Just (MkCallTarget DirectCall fn)
+  InstTailCall fn _ => Just (MkCallTarget TailCall fn)
   _                 => Nothing
 
 public export
@@ -566,10 +568,10 @@ mkTermNode nid home srcs ins {ok} {arity} =
 
 public export
 retargetCall : UOpNode -> FnId -> List UOpId -> UOpNode
-retargetCall nd fn args = case directCall nd of
-  Just (MkCallTarget DirectCall _) => (mkStmtNode nd.nodeId nd.ty nd.home args (InstCall fn)).node
-  Just (MkCallTarget TailCall _) => (mkTermNode nd.nodeId nd.home args (InstTailCall fn)).node
-  Nothing => nd
+retargetCall nd fn args = case nd.instr of
+  InstCall _ place => (mkStmtNode nd.nodeId nd.ty nd.home args (InstCall fn place)).node
+  InstTailCall _ place => (mkTermNode nd.nodeId nd.home args (InstTailCall fn place)).node
+  _ => nd
 
 public export
 floatingRecipe : UOpNode -> Bool

@@ -377,7 +377,7 @@ buildEntryWrapperST table labels m = do
   base <- emitFrameOpST arena rootId (TInt W64 Signed) FramePush bytes []
   zero <- emitConstI64ST arena rootId 0
   mark <- emitFrameOpST arena rootId TUnit FrameFieldStore m.retLayout.tagOff [base, zero]
-  call <- appendFreshStmtST arena TUnit rootId args (InstCall m.framed)
+  call <- appendFreshStmtST arena TUnit rootId args (InstCall m.framed Nothing)
   mRes <- case m.retLayout.saved of
     [] => map (map (\v => (v, the (List UOpId) []))) (emitEmptyST table arena m.retTy)
     slot :: _ => emitFrameOpST arena rootId slot.ty FrameFieldLoad slot.offset [base] {result = Refl} >>= \v => pure (Just (v, [v]))
@@ -394,7 +394,7 @@ buildFastTrampolineST m fast = do
   arena <- newEmptyFnArenaST m.self m.name m.retTy
   params <- mapListST (uncurry (freshArgST arena)) m.origParams
   cId <- appendFreshPureST arena (TInt W32 Unsigned) rootId [] (InstConst (CBits W32 Unsigned (maskBits W32 (cast nativeFastBudget))))
-  tcId <- appendFreshTermST arena rootId (map argId params ++ [cId]) (InstTailCall fast)
+  tcId <- appendFreshTermST arena rootId (map argId params ++ [cId]) (InstTailCall fast Nothing)
   putRegionST arena (MkRegionNode rootId Nothing RgnFnBody params [] [] tcId)
   freezeFnArenaST arena
 
@@ -441,9 +441,9 @@ buildFastWorker layouts fastName source m (ownWorker, ownGroup) members = do
       emitTransfer : RegionId -> UOpId -> UOpId -> FnId -> List UOpId -> (List UOpNode, Maybe UOpId)
       emitTransfer r callId retId tgt args =
         if avoidMustTail
-          then ([(mkStmtNode callId source.retTy r args (InstCall tgt) {result = Refl}).node,
+          then ([(mkStmtNode callId source.retTy r args (InstCall tgt Nothing) {result = Refl}).node,
                  (mkTermNode retId r [callId] InstReturn).node], Just callId)
-          else ([(mkTermNode callId r args (InstTailCall tgt)).node], Nothing)
+          else ([(mkTermNode callId r args (InstTailCall tgt Nothing)).node], Nothing)
   let (slowNodes, slowStmt) = emitTransfer rSlow slowCallId slowRetId m.overflow (map argId origArgs)
       slowRgn = MkRegionNode rSlow (Just rEntry) RgnSwitchArm [] [] (maybe [] pure slowStmt) (if avoidMustTail then slowRetId else slowCallId)
       oneNode = (mkPureNode oneId (TInt W32 Unsigned) rBody [] (InstConst (CBits W32 Unsigned 1))).node
@@ -453,8 +453,8 @@ buildFastWorker layouts fastName source m (ownWorker, ownGroup) members = do
         Just (peerWorker, peerGroup) => if peerGroup == ownGroup then (peerWorker, args ++ [budget]) else (fn, args)
         Nothing => (fn, args)
   let (_, revBody, termCalls) = foldl (\(nxt, acc, terms), nd => case nd.instr of
-        InstCall fn => (nxt, uncurry (retargetCall nd) (callee decId fn nd.src) :: acc, terms)
-        InstTailCall fn =>
+        InstCall fn _ => (nxt, uncurry (retargetCall nd) (callee decId fn nd.src) :: acc, terms)
+        InstTailCall fn _ =>
           let (target, args) = callee (if avoidMustTail then decId else bId) fn nd.src in
           if avoidMustTail then
             let (call, next) = allot nxt
@@ -544,7 +544,7 @@ buildRetDispatcherST tbl labels group fns arms evidence = do
       | Left err => pure (Left (BrokenFrame cr.contName err))
     (exit, action) <- case target of
       Just t => deleteST fns cr.resume >> pure (t, Inlined)
-      Nothing => map (\t => (t, Continue cr.resume)) (appendFreshTermST dfgArena rArm contArgs (InstTailCall cr.resume))
+      Nothing => map (\t => (t, Continue cr.resume)) (appendFreshTermST dfgArena rArm contArgs (InstTailCall cr.resume Nothing))
     putRegionST dfgArena (MkRegionNode rArm (Just rootId) RgnSwitchArm [] [] (loaded ++ [pop]) exit)
     pinList <- readSTRef pins
     unlessST (null pinList) (modifySTRef restored ((exit, pinList) ::))
@@ -592,7 +592,7 @@ peelAccumLoopInPlaceST fg = do
   kept <- filterListST (testBitST inside . (.rgnId)) fg.regions
   let retarget : UOpNode -> UOpNode
       retarget n = case n.instr of
-        InstJump dest => if dest == body then (mkTermNode n.nodeId n.home n.src (InstTailCall fg.fnId)).node else n
+        InstJump dest => if dest == body then (mkTermNode n.nodeId n.home n.src (InstTailCall fg.fnId Nothing)).node else n
         _ => n
       promote : RegionNode -> RegionNode
       promote r = if r.rgnId == body then {parent := Nothing, kind := RgnFnBody} r else r
@@ -758,20 +758,20 @@ rewriteFrReturnsST selfMem memMap frFg0 = do
     Just tn <- lookupNodeST arena rn.term | Nothing => pure (Right ())
     case tn.instr of
       InstReturn => case tn.src of
-        v :: _ => putNodeST arena (mkTermNode rn.term rid [v] (InstTailCall selfMem.dispatcher)).node >> pure (Right ())
+        v :: _ => putNodeST arena (mkTermNode rn.term rid [v] (InstTailCall selfMem.dispatcher Nothing)).node >> pure (Right ())
         [] => ifST (selfMem.retTy == TUnit)
           (do retArg <- appendFreshPureST arena TUnit rid [] (InstConst CUnit)
-              putNodeST arena (mkTermNode rn.term rid [retArg] (InstTailCall selfMem.dispatcher)).node
+              putNodeST arena (mkTermNode rn.term rid [retArg] (InstTailCall selfMem.dispatcher Nothing)).node
               pure (Right ()))
           (pure (Left (BrokenFrame frFg0.fnName (ErrMissingNode rn.term))))
-      InstTailCall fn => case SM.lookup fn memMap of
+      InstTailCall fn place => case SM.lookup fn memMap of
         Just callee => do
           newSrc <- withLoopInitST arena rid callee.loopInit tn.src
-          putNodeST arena (mkTermNode tn.nodeId rid newSrc (InstTailCall callee.framed)).node
+          putNodeST arena (mkTermNode tn.nodeId rid newSrc (InstTailCall callee.framed place)).node
           pure (Right ())
         Nothing => ifST (fn == selfMem.framed) (pure (Right ())) $ do
-          putNodeST arena (mkStmtNode tn.nodeId selfMem.retTy rid tn.src (InstCall fn) {result = Refl}).node
-          tcId <- appendFreshTermST arena rid [rn.term] (InstTailCall selfMem.dispatcher)
+          putNodeST arena (mkStmtNode tn.nodeId selfMem.retTy rid tn.src (InstCall fn place) {result = Refl}).node
+          tcId <- appendFreshTermST arena rid [rn.term] (InstTailCall selfMem.dispatcher Nothing)
           putRegionST arena ({ stmts := rn.stmts ++ [rn.term], term := tcId } rn)
           pure (Right ())
       _ => pure (Right ())) frFg0.regions | Left err => pure (Left err)
@@ -862,7 +862,7 @@ splitAllST scc counter next labels layouts members source credit reads arena sc 
       broken = pure . Left . BrokenFrame arena.fnName
       stale = broken (ErrMissingNode u)
   Just call <- lookupNodeST arena u | Nothing => stale
-  let InstCall fn = call.instr | _ => stale
+  let InstCall fn _ = call.instr | _ => stale
   let Just callee = SM.lookup fn members | Nothing => stale
   Just rn <- lookupRegionST arena call.home | Nothing => stale
   let Just i = findStmtIdx u rn.stmts | Nothing => stale
@@ -1132,7 +1132,7 @@ splitAllST scc counter next labels layouts members source credit reads arena sc 
       tagC <- emitConstI64ST arena rn.rgnId (cast nextTag)
       tagSt <- emitFrameOpST arena rn.rgnId TUnit FrameFieldStore frame.tagOff [fpId, tagC]
       tailArgs <- withLoopInitST arena rn.rgnId callee.loopInit call.src
-      tcId <- appendFreshTermST arena rn.rgnId tailArgs (InstTailCall callee.framed)
+      tcId <- appendFreshTermST arena rn.rgnId tailArgs (InstTailCall callee.framed Nothing)
       let saved = MkSaveSite tcId (map (.source) frame.saved) recordAt storeIds
       putRegionST arena ({ decls := [], stmts := before.stmts ++ (fpId :: storeIds ++ [tagSt]), term := tcId } rn)
       forEachST localDefsNodes (\n =>

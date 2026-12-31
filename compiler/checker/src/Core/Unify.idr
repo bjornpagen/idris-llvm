@@ -555,16 +555,15 @@ orElse ra other = MkRenamed $ \ms => do
 Solution : Scoped
 Solution vars = (Term vars, IntMap (), Maybe MetaId)
 
-||| The lambdas of a solution over the first binders of its type. Their own
-||| types are left out: the type of the metavariable has them.
+||| The lambdas of a solution over the first binders of its type.
 wrapAbstracted : {vars : Scope} -> Nat -> Abstracted vars -> Env Term vars ->
                  ({inner : Scope} -> Env Term inner -> Core (Either RenameErr (Solution inner))) ->
                  Core (Either RenameErr (Solution vars))
 wrapAbstracted Z _ env body = body env
-wrapAbstracted (S n) (AbstractsPi fc x pfc rig info sc) env body = do
-  let b = Lam pfc rig info (Erased fc Placeholder)
+wrapAbstracted (S n) (AbstractsPi fc x pfc rig info dom sc) env body = do
+  let b = Lam pfc rig info dom
   Right (tm, deps, alias) <- wrapAbstracted n sc (b :: env) body | Left err => pure (Left err)
-  pure (Right (Bind fc x b tm, foldr (flip termMetas) deps info, alias))
+  pure (Right (Bind fc x b tm, foldr (flip termMetas) (termMetas deps dom) info, alias))
 wrapAbstracted (S _) Unabstracted _ _ = pure (Left Escapes)
 
 ||| The level of an argument that is a variable below `bound`.
@@ -652,7 +651,7 @@ parameters {auto c : Ref Ctxt Defs} {auto u : Ref UST UState}
             unpruned = ufail entry.loc "Cannot prune"
         mid' <- newHole ({ name := n, type := ty, invertible := False
                          , ambient := count id (take entry.ambient mask) } entry)
-        Right (sol, deps, _) <- wrapAbstracted arity !(abstractedBy defs arity entry.type) Env.empty
+        Right (sol, deps, _) <- wrapAbstracted arity !(abstractedBy defs entry.ambient arity entry.type) Env.empty
                                  (\_ => pure (Right ( Meta entry.loc n mid' (kept entry.loc (cast arity) mask)
                                                    , IntMap.singleton mid' (), Nothing)))
           | Left _ => unpruned
@@ -972,7 +971,7 @@ parameters {auto c : Ref Ctxt Defs} {auto u : Ref UST UState}
           arity = cast pren.dom
           num = length margs
       when (steps > 0) $ countWork { cycleBackWalks $= (+ steps) }
-      solution <- wrapAbstracted arity !(abstractedBy defs arity entry.type) Env.empty $ \_ => do
+      solution <- wrapAbstracted arity !(abstractedBy defs entry.ambient arity entry.type) Env.empty $ \_ => do
         Right (deps, tm) <- (renameNF defs env ({ occurs := Just (mref, reaching), dots := dots
                                                 , prunes := umode mode == InTerm } pren) tmnf).rename IntMap.empty
           | Left err => pure (Left err)
@@ -1529,7 +1528,7 @@ writeSolution edit env (Meta fc _ mid args) rhs = do
       let Just (dom, ren) = invertTermSpine args | Nothing => pure False
           arity = cast dom
       dots <- isJust . openDots <$> get UST
-      wrapped <- wrapAbstracted arity !(abstractedBy defs arity entry.type) Env.empty $ \_ => pure $
+      wrapped <- wrapAbstracted arity !(abstractedBy defs entry.ambient arity entry.type) Env.empty $ \_ => pure $
         case renameTermInSpine dots dom ren rhs of
           Nothing => Left Escapes
           Just tm => Right (tm, termMetas IntMap.empty tm, case getFn tm of Meta _ _ v _ => Just v; _ => Nothing)
@@ -1856,8 +1855,8 @@ checkDots = do
   update UST { dotConstraints := [] }
   pure (not (null (dotConstraints ust)))
   where
-    checkConstraint : (Name, DotReason, Constraint) -> Core ()
-    checkConstraint (n, reason, MkConstraint fc _ env xold yold) = do
+    checkConstraint : (DotReason, Constraint) -> Core ()
+    checkConstraint (reason, MkConstraint fc _ env xold yold) = do
       defs <- get Ctxt
       x <- continueNF defs env xold
       y <- continueNF defs env yold
@@ -1869,6 +1868,5 @@ checkDots = do
           case err of
             InternalError _ => do
               defs <- get Ctxt
-              Just _ <- lookupTyExact n (gamma defs) | Nothing => throw (UndefinedName fc n)
               throw (BadDotPattern fc env reason !(quoteCleared defs env x) !(quoteCleared defs env y))
             _ => throw err)

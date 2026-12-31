@@ -12,7 +12,6 @@ import SelfPlan
 import Language.JSON
 import Native
 import ArchiveTest
-import Packages
 
 %default covering
 
@@ -206,10 +205,6 @@ hostCommand = do
   cfg <- environment
   when (null cfg.output) (die "missing hosted packages")
   pure ([cfg.timeout,"300"] ++ seed cfg)
-
-export
-checkPackage : List String -> IO Bool
-checkPackage args = Packages.run !hostCommand args
 
 export
 runBuild : String -> IO ()

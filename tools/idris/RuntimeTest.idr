@@ -408,6 +408,49 @@ runBuilderFramed budget env tmp = do
     when (rc /= 0) (putStrLn (cpu ++ ": not compiled"))
   pure True
 
+-- Each Rust result is one the crate's source gives: a deferred -7, a timer's
+-- 42 and a cancelled timer; 10 down to 0 summed, and the first two from 11.
+runRustImports : Budget -> Env -> String -> IO Bool
+runRustImports budget env tmp = do
+  Right rustc <- projectRustc env | Left err => fail err
+  path <- fromMaybe "" <$> getEnv "PATH"
+  let target = env.root ++ "/build/dev/rust2idris/target"
+      examples = env.root ++ "/packages/rust2idris/examples/"
+      wake = tmp ++ "/wake"
+      countdown = tmp ++ "/countdown"
+      hosted = ["sh", wake ++ "/upstream/with-package.sh"]
+      tools : List String -> List String
+      tools = (["env", "RUSTC=" ++ rustc, "RUSTUP_HOME=" ++ env.tc ++ "/rustup", "CARGO_HOME=" ++ env.tc ++ "/cargo",
+                "CARGO_NET_OFFLINE=true", "CARGO_TARGET_DIR=" ++ target, "LLVM_BIN=" ++ env.llvmBin,
+                "IDRIS_LLVM_RUNTIME_DIR=" ++ env.runtimeDir,
+                "PATH=" ++ target ++ "/release:" ++ env.tc ++ "/chez/bin:" ++ path] ++)
+      step : String -> List String -> IO Bool
+      step label args = runChecked budget label tmp tmp (tools args)
+      generate : String -> String -> String -> IO Bool
+      generate host manifest out =
+        step ("generate " ++ manifest) ["rust2idris", "generate", "--host", host, "--manifest", examples ++ manifest, "--out", out]
+      native : String -> String -> IO Bool
+      native imports source = step ("compile " ++ source)
+        [env.compiler, "--prefix", env.packages, "--tool-processes=1", "--rust-package", imports,
+         "--total", "--checked", examples ++ source, "-o", imports ++ ".prog"]
+      answer : List String -> IO Bool
+      answer args = do
+        Right r <- runStep budget "run the imports" tmp tmp (tools args) | Left e => fail e
+        putStr !(text r.output)
+        if r.status == 0 then pure True else fail ("the imports exit " ++ show r.status ++ ": " ++ !(diagnostic r))
+  True <- generate "both" "wake/project/RustImports.toml" wake | False => pure False
+  True <- step "compile for Chez" ["cp", examples ++ "wake/Main.idr", tmp] | False => pure False
+  True <- step "compile for Chez" (hosted ++ [env.tc ++ "/idris2/bin/idris2", "--cg", "chez", "--total", "-Werror",
+                                             "-p", "rust-timers", "-o", "wake-host", "Main.idr"]) | False => pure False
+  True <- answer (hosted ++ [tmp ++ "/build/exec/wake-host"]) | False => pure False
+  True <- native wake "wake/Main.idr" | False => pure False
+  True <- answer [wake ++ ".prog"] | False => pure False
+  True <- generate "native" "wake/project/Countdown.toml" countdown | False => pure False
+  True <- native countdown "wake/countdown/Main.idr" | False => pure False
+  True <- answer [countdown ++ ".prog"] | False => pure False
+  True <- generate "chez" "search/project/Finder.toml" (tmp ++ "/finder") | False => pure False
+  putStrLn "handles generated" $> True
+
 runRuntimeLimbs : Budget -> Env -> String -> IO Bool
 runRuntimeLimbs budget env tmp = do
   Right rustc <- projectRustc env | Left err => fail err
@@ -463,6 +506,7 @@ dispatch "runtime-commit-limit" budget env tmp = runCommitLimit budget env tmp
 dispatch "runtime-reactors" budget env tmp = runRuntimeReactors budget env tmp
 dispatch "no-environment" budget env tmp = runNoEnvironment budget env tmp
 dispatch "builder-across-framed-calls" budget env tmp = runBuilderFramed budget env tmp
+dispatch "rust-imports" budget env tmp = runRustImports budget env tmp
 dispatch name _ _ _ = fail ("unknown runtime test: " ++ name)
 
 export
@@ -473,7 +517,7 @@ run [test, compiler, packages, runtimeDir, dir] = do
   tc <- fromMaybe (root ++ "/.toolchain") <$> getEnv "IDRIS_LLVM_TOOLCHAIN"
   t <- target tc
   let env = MkEnv root tc t.triple (tc ++ "/llvm/bin") (tc ++ "/sysroot") t.platform compiler packages runtimeDir dir timer
-      budget = Limit timer (if isPrefixOf "idris2ts" test then 240 else if test == "runtime-limbs" then 180 else 30)
+      budget = Limit timer (if isPrefixOf "idris2ts" test then 240 else if test == "runtime-limbs" || test == "rust-imports" then 180 else 30)
   rc <- scratch $ \tmp => do
     ok <- dispatch test budget env tmp
     pure (if ok then 0 else 1)

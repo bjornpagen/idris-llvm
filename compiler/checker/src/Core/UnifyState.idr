@@ -281,7 +281,7 @@ record UState where
   constraints : IntMap Constraint
   noSolve : NoSolve
   polyConstraints : List PolyConstraint
-  dotConstraints : List (Name, DotReason, Constraint)
+  dotConstraints : List (DotReason, Constraint)
   openDots : Maybe (List Int)
   nextName : Int
   blockOrdinals : NameMap Nat
@@ -643,13 +643,13 @@ export
 addDot : {vars : _} ->
          {auto c : Ref Ctxt Defs} ->
          {auto u : Ref UST UState} ->
-         FC -> Env Term vars -> Name -> Term vars -> DotReason -> Term vars ->
+         FC -> Env Term vars -> Term vars -> DotReason -> Term vars ->
          Core ()
-addDot fc env dotarg x reason y
+addDot fc env x reason y
     = do defs <- get Ctxt
          xnf <- nf defs env x
          ynf <- nf defs env y
-         update UST { dotConstraints $= ((dotarg, reason, MkConstraint fc False env xnf ynf) ::) }
+         update UST { dotConstraints $= ((reason, MkConstraint fc False env xnf ynf) ::) }
 
 data EntryKind = HoleEntry | GuessEntry
 

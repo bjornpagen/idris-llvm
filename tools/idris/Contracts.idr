@@ -109,7 +109,7 @@ runtimeShims =
   , "runtime-strings", "runtime-text", "runtime-utf8", "runtime-shard", "runtime-limbs"
   , "big-cell", "big-past-gmp", "heap-region"
   , "ordered-admission", "idris2ts", "idris2ts-browser"
-  , "page-size-mismatch", "runtime-commit-limit", "runtime-reactors", "no-environment", "builder-across-framed-calls" ]
+  , "page-size-mismatch", "runtime-commit-limit", "runtime-reactors", "no-environment", "builder-across-framed-calls", "rust-imports" ]
 
 builtinShims : List String
 builtinShims = ["checker-cache", "checker-ttc-inputs", "package-builds", "wasm-library", "runtime-archive", "packet-boundary"] ++ runtimeShims
@@ -137,7 +137,7 @@ runBuiltinSubprocess tools test dir runtimeDir tmp = do
   tool <- fromMaybe self <$> getEnv "IDRIS_LLVM_TOOL"
   let Just argv = builtinCommand tools.flags tool test tools.compiler tools.packageRoot runtimeDir dir
         | Nothing => pure (Failed ("unknown builtin contract: " ++ test))
-      budget = Limit tools.timer (fromMaybe (if isPrefixOf "idris2ts" test || test == "packet-boundary" then 300 else 180) tools.timeout)
+      budget = Limit tools.timer (fromMaybe (if isPrefixOf "idris2ts" test || elem test ["packet-boundary", "rust-imports"] then 300 else 180) tools.timeout)
   Right res <- command budget ("builtin " ++ test) tmp argv | Left e => pure e
   case res.status of
     77 => pure (Unsupported !(text res.output))

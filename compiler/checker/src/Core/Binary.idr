@@ -385,7 +385,7 @@ parameters {auto c : Ref Ctxt Defs} {auto u : Ref UST UState} {auto k : Ref Unkn
         name <- case entry.name of
           NS _ (MN {}) => pure entry.name
           n => genMVName n
-        declare entry name (PMDef (MkPMDefInfo entry.transparent) Scope.empty (LiveBody (STerm 0 soln) []))
+        declare entry name (PMDef (MkPMDefInfo entry.transparent True) Scope.empty (LiveBody (STerm 0 soln) []))
       where
         note : Settled -> Core ()
         note s = update Unknowns { settled $= insert i s }

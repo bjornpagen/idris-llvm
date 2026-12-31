@@ -174,8 +174,8 @@ classifyNodeOperandsST lookupCalleeArgs idx consVec borVec nd = do
     InstExchange _ _    => case exchangeTransfer nd.src of
       Just (address, replacement) => addAll True address >> addRole False replacement
       Nothing => addAll True nd.src
-    InstCall fn      => addCall fn
-    InstTailCall fn  => addCall fn
+    InstCall fn _      => addCall fn
+    InstTailCall fn _  => addCall fn
     InstExtCall target => addByModes (Just (externalModes target (length nd.src)))
     InstJump targetR => do
       mTrn <- lookupST idx.rgnTbl targetR

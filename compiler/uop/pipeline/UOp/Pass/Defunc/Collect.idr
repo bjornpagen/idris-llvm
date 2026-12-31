@@ -319,10 +319,10 @@ partitionDispatches m families bySource = do
         whenJustST !(lookupST closTbl su) (\_ => sfId (sid, ci, fi) >>= edge !(getF su)))
       InstField sid ci fi => whenJustST !(lookupST closTbl nd.nodeId) (\_ =>
         sfId (sid, ci, fi) >>= (\sf => getF nd.nodeId >>= edge sf))
-      InstCall fn => do
+      InstCall fn _ => do
         transfer fn nd.src
         whenJustST !(lookupST fnRet fn) (\r => getF nd.nodeId >>= edge r)
-      InstTailCall fn => do
+      InstTailCall fn _ => do
         transfer fn nd.src
         whenJustST !(lookupST fnRet fn) (\rCallee =>
           whenJustST !(lookupST fnRet fg.fnId) (\rCaller => edge rCallee rCaller))

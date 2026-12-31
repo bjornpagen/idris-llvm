@@ -1101,7 +1101,7 @@ nextWith oracle prog self nd operands h = run nd.instr nd.ty operands
     run (InstExtCall target@(BuiltinCall _)) t vs = case checkExternal noImports target (map DPair.fst vs) t of
       Left _ => illTyped
       Right () => runExt target t vs
-    run (InstCall callee) _ vs = case find (\f => f.fnId == callee) prog of
+    run (InstCall callee _) _ vs = case find (\f => f.fnId == callee) prog of
       Nothing => step (Left (FaultMissingFn nd.nodeId))
       Just fg => Apart fg fg.root vs h (result fg.root)
     run InstReturn _ vs = leaves $ case vs of
@@ -1112,7 +1112,7 @@ nextWith oracle prog self nd operands h = run nd.instr nd.ty operands
     run (InstSwitch arms other) _ vs = leaves $ case map switchValue vs of
       [Just k] => Pick (dispatch k arms other)
       _        => unfit
-    run (InstTailCall callee) _ _ = leaves $
+    run (InstTailCall callee _) _ _ = leaves $
       maybe (Stop (StopFault (FaultMissingFn nd.nodeId) h)) Become (find (\f => f.fnId == callee) prog)
     run (InstCrash cause loc) _ vs = leaves $
       maybe unfit (\payload => Stop (reportCrash nd.nodeId payload loc h)) (crashPayload cause vs)

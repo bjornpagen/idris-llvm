@@ -59,8 +59,8 @@ calls initial (fn, fg) = foldl visit initial fg.nodes
   where
     visit : Callers -> UOpNode -> Callers
     visit acc nd = case nd.instr of
-      InstCall target => insertWith (++) target [(fn, Just nd.nodeId, Nothing)] acc
-      InstTailCall target => if fn == target then acc else insertWith (++) target [(fn, Nothing, Nothing)] acc
+      InstCall target _ => insertWith (++) target [(fn, Just nd.nodeId, Nothing)] acc
+      InstTailCall target _ => if fn == target then acc else insertWith (++) target [(fn, Nothing, Nothing)] acc
       _ => acc
 
 -- A backedge via a chain of single-caller functions, including generated
@@ -125,10 +125,10 @@ routes callers roots fn fg start =
       let out = here nd.nodeId
           result : Vertex = (fn, Nothing, Nothing)
        in case nd.instr of
-         InstCall target => case lookup target roots of
+         InstCall target _ => case lookup target roots of
            Just r => forward nd.src target r.params acc
            Nothing => acc
-         InstTailCall target => case lookup target roots of
+         InstTailCall target _ => case lookup target roots of
            Just r =>
              let enter = link out (target, Just r.term, Nothing) acc
                  leave = link out result enter

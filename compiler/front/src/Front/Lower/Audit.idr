@@ -18,6 +18,7 @@ import Data.DPair
 import Data.List
 import Data.Maybe
 import Data.Nat
+import Data.SortedSet
 import Data.String
 import Front.Builder
 import Front.Diag
@@ -41,47 +42,20 @@ isForbiddenPragma : KwPragma -> Bool
 isForbiddenPragma k = k `elem` [KwBuiltin, KwExtern, KwForeign, KwInline, KwNoInline,
                                 KwPair, KwSpec, KwTCInline, KwTransform, KwUnsafe]
 
-namesHatch : String -> Bool
-namesHatch name = name `elem` ["prim__believe_me", "believe_me", "prim__crash", "idris_crash",
-                               "assert_total", "assert_smaller", "assert_linear"]
-
 unsolvedHole : Ident -> FC -> Either FrontErr ()
 unsolvedHole hId hLoc =
   Left (refuse RefEscapeHatch hLoc ("unsolved hole ?" ++ show hId) "fill all program holes before compilation")
 
-checkSource : FC -> List PragmaUse -> SourceSpelling -> Either FrontErr ()
-checkSource _ ps sp = case find (\p => isForbiddenPragma p.kind) ps of
+refuseUnfinished : List PragmaUse -> SourceSpelling -> Either FrontErr ()
+refuseUnfinished ps sp = case find (\p => isForbiddenPragma p.kind) ps of
   Just (MkPragmaUse k loc) => Left (refuse RefPragma loc ("%" ++ spelling k ++ " pragma is forbidden in user code")
                                   "remove backend or unsafe pragmas from user modules")
   Nothing => case sp.holes of
     (h,fc) :: _ => unsolvedHole h fc
     [] => Right ()
 
-checkEscapes : FC -> SourceSpelling -> Either FrontErr ()
-checkEscapes fc sp = case find (\i => namesHatch i.text) sp.identifiers of
-  Nothing => Right ()
-  Just i => let shown = if isPrefixOf "prim__" i.text then i.text else "Builtin." ++ i.text in
-            Left (refuse RefEscapeHatch fc ("escape hatch " ++ shown ++ " is forbidden in user code")
-                    "remove unchecked casts, crashes, and totality assertions")
-
 mainFcOf : ModuleIdent -> GlobalDef -> FC
 mainFcOf mainMod mainDef = if mainDef.location == EmptyFC then MkFC (PhysicalIdrSrc mainMod) (0, 0) (0, 0) else mainDef.location
-
--- Audit every local source recorded in the immutable `CheckedWorld`
--- (immune to mutable `defs.allImported` dropping `Loaded.localSource`).
-auditWorldWith : (FC -> List PragmaUse -> SourceSpelling -> Either FrontErr ()) ->
-                 CheckedWorld -> GlobalDef -> Either FrontErr ()
-auditWorldWith f world mainDef = go (worldLocalSources world)
-  where
-    root : ModuleIdent
-    root = worldRoot world
-
-    go : List (ModuleIdent, List PragmaUse, SourceSpelling) -> Either FrontErr ()
-    go [] = Right ()
-    go ((m, ps, sp) :: rest) = do
-      let fc = if m == root then mainFcOf m mainDef else MkFC (PhysicalIdrSrc m) (0, 0) (0, 0)
-      f fc ps sp
-      go rest
 
 export
 auditMain : {auto c : Ref Ctxt Defs} -> ModuleIdent -> Name -> GlobalDef -> Core (Either FrontErr ())
@@ -104,19 +78,66 @@ auditMain mainMod mainName mainDef = do
       pure (if isIO then Right ()
             else Left (refuse RefProgram mainFc ("main must be an IO action, got " ++ show normMainTy) "give main the type IO ()"))
 
-||| Post-lowering audit over immutable `CheckedWorld` catching erased-only escape hatches in user source.
+-- An escape hatch a term of the program refers to, and where. A name of the
+-- program's own that is spelled alike is none, and one in a library's body
+-- the checker unfolded here is the library's.
+hatchUses : (spelt : List Ident) -> (written : FC -> Bool) -> Term vs -> List (Name, FC)
+hatchUses spelt written = go
+  where
+    isHatch : Name -> Bool
+    isHatch (NS ns (UN (Basic i))) = ns == builtinNS && elem i spelt
+    isHatch (UN (Basic i)) = elem i spelt
+    isHatch _ = False
+
+    go : Term us -> List (Name, FC)
+    go (Ref fc _ n) = if isHatch n && written fc then [(n, fc)] else []
+    go (Meta _ _ _ args) = concatMap go args
+    go (Bind _ _ b sc) = foldMap go b ++ go sc
+    go (App _ f a) = go f ++ go a
+    go (As _ _ _ p) = go p
+    go (TDelayed _ _ t) = go t
+    go (TDelay _ _ ty t) = go ty ++ go t
+    go (TForce _ _ t) = go t
+    go _ = []
+
+||| Refuse an escape hatch no lowered code met, in the definition that uses it.
+||| One that elaboration erased from every definition is refused where the
+||| source first spells it.
 export
-auditAfterLowerWorld : CheckedWorld -> GlobalDef -> Either FrontErr ()
-auditAfterLowerWorld world mainDef =
-  auditWorldWith (\fc, _, sp => checkEscapes fc sp) world mainDef
+auditAfterLowerWorld : {auto c : Ref Ctxt Defs} -> CheckedWorld -> Core (Either FrontErr ())
+auditAfterLowerWorld world = case concatMap (\(_, _, sp) => sp.hatches) sources of
+  [] => pure (Right ())
+  spelt@((i, fc) :: _) => do
+    uses <- traverse (usesOf (map fst spelt) . fst) !(localDeclarations world)
+    let shown = if isPrefixOf "prim__" i.text then i.text else "Builtin." ++ i.text
+        (hatch, at) = maybe (shown, fc) (mapFst show) (head' (concat uses))
+    pure (Left (refuse RefEscapeHatch at ("escape hatch " ++ hatch ++ " is forbidden in user code")
+                  "remove unchecked casts, crashes, and totality assertions"))
+  where
+    sources : List (ModuleIdent, List PragmaUse, SourceSpelling)
+    sources = worldLocalSources world
+
+    usesOf : List Ident -> GlobalDef -> Core (List (Name, FC))
+    usesOf spelt gd = do
+      let found : {0 us : Scope} -> Term us -> Core (List (Name, FC))
+          found tm = hatchUses spelt (isUserFCSet (SortedSet.fromList (map fst sources))) <$> toFullNames tm
+          inTree : {0 t : Scoped} -> {0 us : Scope} -> Leaves t -> CaseTree' t us -> Core (List (Name, FC))
+          inTree leaf (STerm _ rhs) = leafTerm leaf rhs >>= found
+          inTree leaf (Case _ _ _ alts) = concat <$> traverse (\alt => withAltTree 0 alt (\_, sc => inTree leaf sc)) alts
+          inTree _ _ = pure []
+      signature <- found gd.type
+      body <- case gd.definition of
+        PMDef _ _ tree => walkTree tree inTree
+        _ => pure []
+      pure (signature ++ body)
 
 -- The checked tree keeps calls in erased arguments. Audit its references
 -- and the signature of every local declaration, including private imports.
 export
-auditSource : {auto c : Ref Ctxt Defs} -> CheckedWorld -> GlobalDef -> Core (Either FrontErr ())
-auditSource world mainDef = do
+auditSource : {auto c : Ref Ctxt Defs} -> CheckedWorld -> Core (Either FrontErr ())
+auditSource world = do
   defs <- get Ctxt
-  Right () <- pure (auditWorldWith checkSource world mainDef) | Left err => pure (Left err)
+  Right () <- pure (Prelude.traverse_ (\(_, ps, sp) => refuseUnfinished ps sp) (worldLocalSources world)) | Left err => pure (Left err)
   Nothing <- externalHole ({ externalHoleSites := worldExternalHoles world } defs)
     | Just (h,fc) => pure (unsolvedHole h fc)
   decls <- localDeclarations world

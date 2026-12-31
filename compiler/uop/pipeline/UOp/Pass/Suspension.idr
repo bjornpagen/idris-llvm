@@ -50,8 +50,8 @@ blocksSharing whenRun fg = anyList blocks fg.nodes
   where
     blocks : UOpNode -> Bool
     blocks nd = case nd.instr of
-      InstCall _ => False
-      InstTailCall _ => False
+      InstCall _ _ => False
+      InstTailCall _ _ => False
       InstMemoForce _ => case whenRun of EvaluateNow => True; OnFirstForce => False
       InstIsUnique => True
       InstLoad => True
@@ -162,7 +162,7 @@ replace reg fg edit n = do
       _ <- pushSTVec edit.extra (mkStmtNode t tagTy h [v] InstTag).node
       _ <- pushSTVec edit.extra (mkStmtNode g tagTy h [t] (InstGuard GuardNonZero CrashSuspensionForcedItself loc)).node
       insertST edit.before u [v,t,g]
-      pure (Right (mkStmtNode u ty h [ref,v] (InstCall family.force)).node)
+      pure (Right (mkStmtNode u ty h [ref,v] (InstCall family.force Nothing)).node)
     _ => map (map (\ty => withNodeTyAndSrc ty n (sameSrc n.src))) (closeType (closing reg) n.ty)
 
 -- Number even the closed slots: lifted labels use the source ordinal,
@@ -216,7 +216,7 @@ entryPoint f =
               , (mkTermNode hit cachedArm [cached] InstReturn).node
               , (mkPureNode running (TSum f.sid) runArm [] (InstConst (CAtom f.sid (suspTagCode TagRunning)))).node
               , (mkStmtNode enter TUnit runArm [cell,running] InstStore).node
-              , (mkStmtNode value answer runArm [held] (InstCall f.resume)).node
+              , (mkStmtNode value answer runArm [held] (InstCall f.resume Nothing)).node
               , (mkStmtNode filled (TSum f.sid) runArm [value] (InstCon f.sid (suspTagCode TagCached) FreshCell)).node
               , (mkStmtNode leave TUnit runArm [cell,filled] InstStore).node
               , (mkTermNode miss runArm [value] InstReturn).node ]

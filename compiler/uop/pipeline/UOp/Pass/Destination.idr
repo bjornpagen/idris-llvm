@@ -189,7 +189,7 @@ step b active state u = do
             if ordinary b.scope [base] && (val == root || val == cursor) &&
                SM.lookup region.term row.saved == Just (root, cursor)
               then Right Clear else invalid
-        (InstCall callee, r :: h :: rest) =>
+        (InstCall callee _, r :: h :: rest) =>
           if safe then Right Clear else do
             (row, root, cursor) <- workerEnv
             if map fst row.wrapper == Just u && map fst row.exits == Just callee &&
@@ -243,14 +243,14 @@ finish b active state t =
         Clear => activeJoin b dest && clean xs
         _ => False
     (True, Worker _ _, InstJump dest, Clear, xs) => activeJoin b dest && clean xs
-    (True, Worker root h, InstTailCall callee, _, xs) =>
+    (True, Worker root h, InstTailCall callee _, _, xs) =>
       case (b.handoff, state, xs) of
         (Just row, Clear, _) => maybe (direct root h callee xs) (\p => p == (root, h) && clean xs) (SM.lookup t.nodeId row.saved)
         (Just row, Filled, [r]) => r == root && map snd row.exits == Just callee
         _ => direct root h callee xs
     (True, Worker _ _, InstReturn, Clear, [v]) =>
       map snd (b.handoff >>= (.wrapper)) == Just v && clean [v]
-    (True, Entry, InstTailCall callee, Open cell field _, r :: next :: _) =>
+    (True, Entry, InstTailCall callee _, Open cell field _, r :: next :: _) =>
       workerTarget b callee == Just cell.ty && r == cell.nodeId && next == field
     (_, _, InstSwitch _ _, Clear, _) => clean t.src
     (_, _, InstCrash _ _, Clear, _) => clean t.src

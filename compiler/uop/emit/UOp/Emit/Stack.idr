@@ -806,8 +806,8 @@ sealStackST m opts order providers entries roots end fns tailCC rows = do
   groups <- newSTRef (the (List Component) [])
   let isRetainEdge : FnGraph -> FnGraph -> UOpNode -> ST s Bool
       isRetainEdge fg callee nd = case nd.instr of
-        InstCall _ => pure True
-        InstTailCall _ => do
+        InstCall _ _ => pure True
+        InstTailCall _ _ => do
           callerTail <- testBitST tailCC fg.fnId
           calleeTail <- testBitST tailCC callee.fnId
           pure (tailTransfer opts.target.hw order (returnSite True) (if callerTail then CCTail else CCC)
@@ -951,15 +951,15 @@ callsST tp reg order g fns tailCC f = do
               withDisposal g si (\route => connect g f.fnId route.children RetainFrame)
             (_, ty) => dropValue order g f.fnId ty
     case nd.instr of
-      InstCall fn => call fn False
-      InstTailCall fn => call fn True
+      InstCall fn _ => call fn False
+      InstTailCall fn _ => call fn True
       InstExtCall (RustCall key) =>
         whenST (maybe False (\l => l.symbol == "idris_rt_physical_reply") (resolveImport reg key)) $ do
           let [_, _, _, result, _] = nd.src | _ => pure ()
           source <- definition result
           let calls = case source of
                 Just (Result application) => case application.instr of
-                  InstCall fn => [(fn, RetainFrame)]
+                  InstCall fn _ => [(fn, RetainFrame)]
                   _ => []
                 _ => []
           -- An independent stack starts at the worker, then calls this kernel.

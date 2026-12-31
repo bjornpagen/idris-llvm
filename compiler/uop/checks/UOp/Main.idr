@@ -180,7 +180,7 @@ checkLinkage = do
 
     graph : FnId -> FnId -> FnId -> FnGraph
     graph name fn callee = MkFnGraph fn ("f" ++ show name) TUnit 0
-      [(mkTermNode 0 0 [] (InstTailCall callee)).node] [MkRegionNode 0 Nothing RgnFnBody [] [] [] 0]
+      [(mkTermNode 0 0 [] (InstTailCall callee Nothing)).node] [MkRegionNode 0 Nothing RgnFnBody [] [] [] 0]
 
     image : FnId -> Nat -> List (FnId, FnId) -> UIRModule
     image root end rows = MkUIRModule (root ::: []) (boundAt end) [] [] (map (\(f, c) => graph f f c) rows)
@@ -254,15 +254,15 @@ checkInlineIncremental = do
           fnEntry = MkFnGraph 0 "entry" i64 0
             [ allocatedNode 0 i64 0 [] (InstConst (CBits W64 Signed 10))
             , allocatedNode 1 sum1 0 [0] (InstCon 1 0 FreshCell)
-            , allocatedNode 2 sum1 0 [1] (InstCall 1)
-            , allocatedNode 3 i64 0 [2] (InstCall 2)
+            , allocatedNode 2 sum1 0 [1] (InstCall 1 Nothing)
+            , allocatedNode 3 i64 0 [2] (InstCall 2 Nothing)
             , (mkTermNode 4 0 [3] InstReturn).node
             ]
             [MkRegionNode 0 Nothing RgnFnBody [] [] [1, 2, 3] 4]
           fnStep1 : FnGraph
           fnStep1 = MkFnGraph 1 "step1" sum1 0
             [ allocatedNode 0 i64 0 [] (InstConst (CBits W64 Signed 0))
-            , allocatedNode 1 i64 0 [0] (InstCall 4)
+            , allocatedNode 1 i64 0 [0] (InstCall 4 Nothing)
             , allocatedNode 2 u32 0 [15] InstTag
             , (mkTermNode 3 0 [2] (InstSwitch [(0, 1), (1, 2)] 3)).node
             , allocatedNode 4 i64 1 [15] (InstField 1 0 0)
@@ -285,7 +285,7 @@ checkInlineIncremental = do
           mkBranchFn : FnId -> String -> FnGraph
           mkBranchFn fid nm = MkFnGraph fid nm i64 0
             [ allocatedNode 0 i64 0 [] (InstConst (CBits W64 Signed 0))
-            , allocatedNode 1 i64 0 [0] (InstCall 4)
+            , allocatedNode 1 i64 0 [0] (InstCall 4 Nothing)
             , allocatedNode 2 u32 0 [16] InstTag
             , (mkTermNode 3 0 [2] (InstSwitch [(0, 1), (1, 2)] 3)).node
             , allocatedNode 4 i64 1 [16] (InstField 1 0 0)
@@ -310,7 +310,7 @@ checkInlineIncremental = do
           fnStep2 = mkBranchFn 2 "step2"
           fnHold : FnGraph
           fnHold = MkFnGraph 3 "hold_step2" i64 0
-            [ allocatedNode 0 i64 0 [2] (InstCall 2)
+            [ allocatedNode 0 i64 0 [2] (InstCall 2 Nothing)
             , (mkTermNode 1 0 [0] InstReturn).node
             ]
             [MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 2 sum1 Owned] [] [0] 1]

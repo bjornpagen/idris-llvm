@@ -1,4 +1,4 @@
--- expect: uniqueness, line 32
+-- expect: uniqueness, line 34
 -- message: pairDel
 module Main
 

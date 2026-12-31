@@ -3,9 +3,13 @@
 ||| Source-facing names shared by diagnostics and native stack traces.
 module UOp.DisplayName
 
+import Data.List
+import Data.List1
 import Data.String
+import UOp.Arena
 import UOp.Bits
 import UOp.HashName
+import UOp.Literal
 
 %default total
 
@@ -70,3 +74,26 @@ ownershipSubject fn =
   if fastHasPrefix suspensionPrefix fn || fastHasPrefix "__idris_resume_" fn || fastHasPrefix "__idris_force_" fn
     then "a value captured into a suspension (" ++ fn ++ ")"
     else displayFnName fn
+
+||| Where a body stands in the source: its first instruction with a place, or
+||| the file its module's name spells. A body no source wrote has neither.
+export
+functionPlace : FnGraph -> Maybe Loc
+functionPlace fg = firstPlace fg.nodes <|> spelled (takeWhile capital (init (split (== '.') (displayFnName fg.fnName))))
+  where
+    firstPlace : List UOpNode -> Maybe Loc
+    firstPlace [] = Nothing
+    firstPlace (nd :: rest) = (case nd.instr of
+      InstGuard _ _ l => knownLoc l
+      InstCrash _ l => knownLoc l
+      InstMemoForce l => knownLoc l
+      InstCall _ l => l
+      InstTailCall _ l => l
+      _ => Nothing) <|> firstPlace rest
+
+    capital : String -> Bool
+    capital s = case unpack s of c :: _ => isUpper c; [] => False
+
+    spelled : List String -> Maybe Loc
+    spelled [] = Nothing
+    spelled ms = Just (MkLoc (joinBy "/" ms ++ ".idr") 1 1)

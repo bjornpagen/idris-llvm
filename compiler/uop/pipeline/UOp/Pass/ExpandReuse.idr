@@ -456,14 +456,14 @@ charge l before n = do
         InstHole _ => Right (produce stable)
         InstFrameOp FrameFieldLoad _ => Right (if requiresCredit l.creditLayouts n.ty then receive l u stable else stable)
         InstFrameOp _ _ => Right stable
-        InstCall callee => do modes <- callModes l u callee; produce <$> transfer l stable modes n
+        InstCall callee _ => do modes <- callModes l u callee; produce <$> transfer l stable modes n
         InstExtCall target => produce <$> transfer l stable (externalModes target (length n.src)) n
         InstLambda _ _ => Left (ErrUnverifiedCredit u (CFUnloweredOp OpLambda))
         InstApply => Left (ErrUnverifiedCredit u (CFUnloweredOp OpApply))
         InstMemoDelay _ _ => Left (ErrUnverifiedCredit u (CFUnloweredOp OpMemoDelay))
         InstMemoForce _ => Left (ErrUnverifiedCredit u (CFUnloweredOp OpMemoForce))
         InstSwitch _ _ => Left (ErrUnverifiedCredit u (CFInvalidStmt OpSwitch))
-        InstTailCall _ => Left (ErrUnverifiedCredit u (CFInvalidStmt OpTailCall))
+        InstTailCall _ _ => Left (ErrUnverifiedCredit u (CFInvalidStmt OpTailCall))
         InstReturn => Left (ErrUnverifiedCredit u (CFInvalidStmt OpReturn))
         InstJump _ => Left (ErrUnverifiedCredit u (CFInvalidStmt OpJump))
         InstCrash _ _ => Left (ErrUnverifiedCredit u (CFInvalidStmt OpCrash))
@@ -513,7 +513,7 @@ walk observe l depth headers rid entry seen = do
           _ <- readValues l.values (readAt l t end) t.src
           case (t.instr, t.src) of
             (InstReturn, _) => next <$ (foldlM (debit l) end t.src >>= discharge t)
-            (InstTailCall callee, _) => do
+            (InstTailCall callee _, _) => do
               modes <- callModes l t.nodeId callee
               next <$ (transfer l end modes t >>= discharge t)
             (InstSwitch arms def, [sc]) =>
@@ -563,7 +563,7 @@ verifyTransfers l = traverse_ $ \n => case n.instr of
   InstJump bid => case atId bid l.blocks of
     Nothing => Left (ErrBranchOwnershipMismatch bid n.src [])
     Just target => transferLoans n (ByArguments target.args)
-  InstTailCall callee => case lookupCallee callee l.signatures of
+  InstTailCall callee _ => case lookupCallee callee l.signatures of
     Nothing => Left (ErrUseAfterConsume n.nodeId)
     Just sig => transferLoans n (BySignature sig.params)
   _ => Right ()

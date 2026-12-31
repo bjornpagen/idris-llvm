@@ -238,7 +238,7 @@ clone callee curR entryR args arm site startN startR = do
         move (n :: ns) out pairs = do
           Right nd <- relocateNodeST nMap rMap (if !(testBitST cloneCBits n.nodeId) then rehomeNode entryR n else n) | Left _ => pure Nothing
           let emitted = case (site, n.nodeId == entryTermId, nd.instr) of
-                (BindCall ty, True, InstTailCall nm) => (mkStmtNode nd.nodeId ty nd.home nd.src (InstCall nm)).node
+                (BindCall ty, True, InstTailCall nm place) => (mkStmtNode nd.nodeId ty nd.home nd.src (InstCall nm place)).node
                 _ => nd
           move ns (emitted :: out) ((n.nodeId, nd.nodeId) :: pairs)
         retain = \rn => ifST (null fieldSubst) (pure rn) $ map (retainBindings rn) (filterListST (map not . containsST fSubstTbl) rn.stmts)
@@ -365,9 +365,9 @@ resumeAt home joinR ty part = do
   calls <- newSTRef (the (SM.SortedMap RegionId UOpId) SM.empty); next <- newSTRef part.next; extra <- newSTVec 4
   code <- mapListST (\n => if not (SS.contains n.home active) then pure n else case n.instr of
     InstReturn => pure (mkTermNode n.nodeId n.home n.src (InstJump joinR)).node
-    InstTailCall name => do
+    InstTailCall name place => do
       u <- allotST next; modifySTRef calls (SM.insert n.home u)
-      ignore (pushSTVec extra (mkStmtNode u ty n.home n.src (InstCall name)).node)
+      ignore (pushSTVec extra (mkStmtNode u ty n.home n.src (InstCall name place)).node)
       pure (mkTermNode n.nodeId n.home [u] (InstJump joinR)).node
     _ => pure n) part.code
   more <- toListSTVec extra
@@ -407,12 +407,12 @@ spliceAt ix callee site entry arm = do
   first <- readSTRef ix.nextNode; fresh <- readSTRef ix.nextRegion
   let copy = clone callee r.rgnId entry site.src arm
   case site.instr of
-    InstTailCall _ => do
+    InstTailCall _ _ => do
       True <- pure (site.nodeId == r.term) | False => pure Nothing
       Just part <- copy CloneExit first fresh | Nothing => pure Nothing
       requireReaders ix
       pure (Just (Insert site Nothing [] part.code ({ term := part.result } r) (AtCut (reverseOnto (reverseOnto back rest) part.entry) []) part.nested part.next part.clonedMap))
-    InstCall _ => do
+    InstCall _ _ => do
       Just hit <- pure (seek site.nodeId back rest) | Nothing => pure Nothing
       let joined = maybe (length callee.regions > 1) (\p => length p.armRegions > 1) arm
       ifST joined
@@ -994,7 +994,7 @@ consumerST f = do
       forEachST n.src (\u => modifyST uses u (\cur => do
         Watching k sid hits prev <- cur
         let seen = Just (Watching k sid hits (prev <|> Just Inspect))
-        case n.instr of InstTag => seen; InstCall _ => Just (Watching k sid hits (Just ForwardAtom)); InstField s _ _ => if s == sid then seen else Nothing; _ => Nothing))
+        case n.instr of InstTag => seen; InstCall _ _ => Just (Watching k sid hits (Just ForwardAtom)); InstField s _ _ => if s == sid then seen else Nothing; _ => Nothing))
       pure num) Z f.nodes
   slots <- mapListST (\a => case a of
     MkBlockArg aid (TSum sid) am => do

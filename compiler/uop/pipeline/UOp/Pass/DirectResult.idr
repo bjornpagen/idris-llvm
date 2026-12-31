@@ -287,8 +287,8 @@ auditReturns returns m _ =
                     writeSTRef leavesRef (OnlyLeaves bs)
                     testBitST bs r)
       eachOkST (\nd => case nd.instr of
-        InstCall callee => visit reached f callee False
-        InstTailCall callee =>
+        InstCall callee _ => visit reached f callee False
+        InstTailCall callee _ =>
           ifST (isJust (SM.lookup callee promised))
             (isLeafRgn nd.home >>= visit reached f callee)
             (pure (Right ()))

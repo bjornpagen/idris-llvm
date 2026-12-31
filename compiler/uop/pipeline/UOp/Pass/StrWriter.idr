@@ -85,8 +85,8 @@ textLeaf fg = case fg.regions of
 
 pieceOp : FnFacts TextLeaf -> UOpNode -> TextLeaf
 pieceOp leaves n = case n.instr of
-  InstCall f => factAt leaves f
-  InstTailCall f => factAt leaves f
+  InstCall f _ => factAt leaves f
+  InstTailCall f _ => factAt leaves f
   _ => if strConcat n then AppendText else OpaqueCall
 
 writerFor : FnGraph -> Maybe Writer
@@ -102,9 +102,9 @@ writerFor fg = do
       if tail && not direct then Just (Accumulator r)
       else if valid then Just (Recursive r ar) else Nothing
     scan r ar direct valid tail (nd :: ns) = case nd.instr of
-      InstCall f => let self = f == fg.fnId in
+      InstCall f _ => let self = f == fg.fnId in
         scan r ar (direct || self) (valid || (self && length nd.src == ar)) tail ns
-      InstTailCall f => scan r ar direct valid (tail || f == fg.fnId) ns
+      InstTailCall f _ => scan r ar direct valid (tail || f == fg.fnId) ns
       _ => if elem nd.op [OpConst, OpAlu, OpCast, OpWhere, OpSwitch, OpJump, OpReturn, OpGuard, OpCrash,
                           OpCon, OpField, OpTag, OpExtCall, OpMemoForce, OpArrayIndex, OpArrayView]
              then scan r ar direct valid tail ns else Nothing
@@ -121,7 +121,7 @@ buildWrapper fg params writer accIdx =
           in (setNth ai b1Id pIds, [b0, b1], afterB1)
         Nothing => (b0Id :: pIds, [b0], afterB0)
       (bOutId, afterOut) = allot afterStart; (sId, afterS) = allot afterOut; (retId, _) = allot afterS
-      stmts = start ++ [ (mkStmtNode bOutId TBuilder rootId args (InstCall writer)).node
+      stmts = start ++ [ (mkStmtNode bOutId TBuilder rootId args (InstCall writer Nothing)).node
                        , (mkStmtNode sId TStr rootId [bOutId] (InstExtCall (BuiltinCall SymStrFreeze))).node ]
       ret = (mkTermNode retId rootId [sId] InstReturn).node
   in MkFnGraph fg.fnId fg.fnName fg.retTy rootId (stmts ++ [ret])
@@ -167,7 +167,7 @@ checkTailAccST appends g rootR outside accIdx accId = do
         let seen = found || cur /= start
         case tn.instr of
           InstReturn => ifST (tn.src == [cur]) (walk k seen todo) (pure False)
-          InstTailCall fn => do
+          InstTailCall fn _ => do
             True <- forwards cur 0 rootR.args tn.src | False => pure False
             ifST (fn == g.fnId) (walk k seen todo) (pure False)
           _ => do
@@ -357,11 +357,11 @@ tryLowerSelfRec {s} separate leaves writer label rootR arity fg0 = do
           allListST (enter pending) (switchTargets arms def)
         (InstJump _, Nothing) => pure True
         (InstCrash _ _, Nothing) => pure True
-        (InstTailCall cn, Nothing) =>
+        (InstTailCall cn place, Nothing) =>
           ifST (cn == fg0.fnId)
             (ifST (length tn.src /= arity) (pure False) (putNodeST g (retargetCall tn writer (bP :: tn.src)) >> pure True))
             (do True <- separate cn | False => pure False
-                cId <- appendFreshStmtST g TStr rid tn.src (InstCall cn)
+                cId <- appendFreshStmtST g TStr rid tn.src (InstCall cn place)
                 putResult [cId] cId)
         (InstReturn, Nothing) => do
           let [retV] = tn.src | _ => pure False
@@ -378,7 +378,7 @@ tryLowerSelfRec {s} separate leaves writer label rootR arity fg0 = do
         (_, Just call) => do
           Just (AroundCall xs rev) <- case (tn.instr, tn.src) of
             (InstReturn, [retV]) => lookupST ready retV
-            (InstTailCall fn, _) => case factAt leaves fn of
+            (InstTailCall fn _, _) => case factAt leaves fn of
               ForwardText => surround ready available [] tn.src
               leaf => maybe (pure Nothing) (surround ready available []) (pieces call tn leaf)
             _ => pure Nothing
@@ -388,8 +388,8 @@ tryLowerSelfRec {s} separate leaves writer label rootR arity fg0 = do
           unlessST (null pre && null post) (writeSTRef anyRecRef True)
           (bIn, puts) <- emitStrPutChainST g rid bP pre Nothing
           tail <- ifST (null post)
-            (putNodeST g (mkTermNode termId rid (bIn :: call.src) (InstTailCall writer)).node $> [])
-            (do child <- appendFreshStmtST g TBuilder rid (bIn :: call.src) (InstCall writer)
+            (putNodeST g (mkTermNode termId rid (bIn :: call.src) (InstTailCall writer Nothing)).node $> [])
+            (do child <- appendFreshStmtST g TBuilder rid (bIn :: call.src) (InstCall writer Nothing)
                 (out, ids) <- emitStrPutChainST g rid child post Nothing
                 putNodeST g (mkTermNode termId rid [out] InstReturn).node
                 pure (child :: ids))

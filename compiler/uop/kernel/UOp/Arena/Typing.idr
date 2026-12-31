@@ -275,8 +275,8 @@ checkInstructionBody ix env returns nd tys = do
     InstHole HoleFill => case tys of [THolePtr a, v] => unless (a == v) bad; _ => bad
     InstHole HoleTake => case tys of [THolePtr a] => unless (nd.ty == a) bad; _ => bad
     InstFrameOp fk n => unless (frameSignature fk n nd.ty tys) bad
-    InstCall _ => Right ()
-    InstTailCall _ => Right ()
+    InstCall _ _ => Right ()
+    InstTailCall _ _ => Right ()
     InstExtCall target => case checkExternal (externalRegistry ix) target tys nd.ty of
       Left e => err (TCRExternal e)
       Right () => case target of

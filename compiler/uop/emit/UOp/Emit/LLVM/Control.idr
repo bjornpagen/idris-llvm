@@ -368,7 +368,7 @@ physical fc input application reply = do
     resolve : UOpId -> UOpId -> Maybe UOpNode -> Maybe (WordKernel fc.emit.mod)
     resolve arg result Nothing = inlineWord fc arg result
     resolve arg result (Just call) = do
-      let InstCall fid = call.instr | _ => Nothing
+      let InstCall fid _ = call.instr | _ => Nothing
       True <- pure (call.src == [arg] && result == call.nodeId) | False => Nothing
       kernel <- factAt fc.emit.mod.fnSigs fid
       True <- pure (all scalar kernel.graph.nodes) | False => Nothing
@@ -419,8 +419,8 @@ mutual
       InstJump dest => emitTransfer fc nd dest srcs
       InstSwitch arms d => case srcs of [v] => emitChoice fc nd v arms d; _ => invalid fc nd
       InstReturn => case srcs of [] => emitExitVal ctx retMode unitVal; [rv] => emitExitVal ctx retMode rv; _ => invalid fc nd
-      InstCall fn => invoke DirectCall fn
-      InstTailCall fn => invoke TailCall fn
+      InstCall fn _ => invoke DirectCall fn
+      InstTailCall fn _ => invoke TailCall fn
       InstGuard kind cc loc => emitGuard fc nd kind cc loc srcs >>= bindVal fc uid
       InstCrash cc loc => maybe (invalid fc nd) (\p => emitCrashCall fc loc p >> emitUnreachable ctx) (crashPayload cc srcs)
       InstField sid cid fidx => case srcs of [cell] => emitField ctx nd sid cid fidx cell >>= bindVal fc uid; _ => invalid fc nd
@@ -601,25 +601,6 @@ emitFunctionBody fc0 = do
       whenJustST r.parent (\p => consNatMap sc.bfsChildMap p r.rgnId))
   lowerRegionTreeWith fg.regions fc0 fg.root RMFnReturn
 
-firstRealLoc : List UOpNode -> Maybe Loc
-firstRealLoc [] = Nothing
-firstRealLoc (nd :: rest) = case nd.instr of
-  InstGuard _ _ loc => if loc.file /= "" && loc.line > 0 then Just loc else firstRealLoc rest
-  InstCrash _ loc   => if loc.file /= "" && loc.line > 0 then Just loc else firstRealLoc rest
-  InstMemoForce loc => if loc.file /= "" && loc.line > 0 then Just loc else firstRealLoc rest
-  _                 => firstRealLoc rest
-
-moduleFileFromDispName : String -> Maybe Loc
-moduleFileFromDispName disp = case takeUpperMod (forget (split (== '.') disp)) of
-  [] => Nothing
-  ms => Just (MkLoc (fastJoinBy "/" ms ++ ".idr") 1 1)
-  where
-    takeUpperMod : List String -> List String
-    takeUpperMod (seg :: rs@(_ :: _)) = case unpack seg of
-      (c0 :: _) => if c0 >= 'A' && c0 <= 'Z' then seg :: takeUpperMod rs else []
-      []        => []
-    takeUpperMod _ = []
-
 definition : FnCtx s -> ST s (List String)
 definition fc = do
   let mod = fc.emit.mod
@@ -627,7 +608,7 @@ definition fc = do
       fg = fc.fg
   define <- defineFn mod fg.fnName sig.optTier sig.noInline (localFnAttrList sig.localAttrs)
   let dispName = displayFnName fg.fnName
-      mDbgLoc  = if isJust mod.debugCtx then firstRealLoc fg.nodes <|> moduleFileFromDispName dispName else Nothing
+      mDbgLoc  = if isJust mod.debugCtx then functionPlace fg else Nothing
   (dbgHdr, dbgLoc) <- attachFnDebug mod dispName fg.fnName mDbgLoc
   let hdr = "\n" ++ define (formatFnHeader mod.opts.target.hw sig.linkage sig.cc sig.ret
                                            sig.globalRef (fst (numberAbiParams (map (.abi) sig.params)))) dbgHdr

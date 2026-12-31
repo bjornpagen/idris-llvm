@@ -168,9 +168,9 @@ compactFnArenaST arena removedBS = do
 -- Canonical tail-call demotion (`InstTailCall fn` -> `InstCall fn` + `InstReturn`).
 -- Single source of truth replacing duplicate demoters across Borrow, Perceus, Tail, FrameCycles.
 export
-demoteTailCallST : STFnArena s -> RegionId -> UOpId -> FnId -> Ty -> List UOpId -> ST s UOpId
-demoteTailCallST arena rid termId callee retTy args = do
-  callId <- appendFreshStmtST arena retTy rid args (InstCall callee) {result = Refl}
+demoteTailCallST : STFnArena s -> RegionId -> UOpId -> FnId -> Maybe Loc -> Ty -> List UOpId -> ST s UOpId
+demoteTailCallST arena rid termId callee place retTy args = do
+  callId <- appendFreshStmtST arena retTy rid args (InstCall callee place) {result = Refl}
   whenJustST !(lookupRegionST arena rid) (\rn => putRegionST arena ({ stmts := rn.stmts ++ [callId] } rn))
   putNodeST arena (mkTermNode termId rid [callId] InstReturn).node
   pure callId
@@ -198,8 +198,8 @@ forEachCallST : FnGraph -> (FnId -> Bool -> ST s ()) -> ST s ()
 forEachCallST fg visit = do
   leaves <- leavesFnST fg
   forEachST fg.nodes (\n => case n.instr of
-    InstCall fn => visit fn False
-    InstTailCall fn => leaves n.home >>= visit fn
+    InstCall fn _ => visit fn False
+    InstTailCall fn _ => leaves n.home >>= visit fn
     _ => pure ())
 
 public export
@@ -282,10 +282,10 @@ rewriteStateLoopExitsST arena fnRetBS lp skipRgn crashDrops finishVal = do
         (InstReturn, [v]) => do
           resId <- finishVal rid v False
           putNodeST arena (mkTermNode tc.nodeId tc.home [resId] InstReturn).node
-        (InstTailCall fn, tcSrc) =>
+        (InstTailCall fn place, tcSrc) =>
           ifST (fn == arena.fnId && length tcSrc == lp.entryArity)
             (rewriteTermToJumpST arena rn.term lp.loopStateId tcSrc lp.loopR)
-            (do callId <- appendFreshStmtST arena arena.retTy rid tcSrc (InstCall fn) {result = Refl}
+            (do callId <- appendFreshStmtST arena arena.retTy rid tcSrc (InstCall fn place) {result = Refl}
                 whenJustST !(lookupRegionST arena rid) (\rn1 => putRegionST arena ({ stmts := rn1.stmts ++ [callId] } rn1))
                 resId <- finishVal rid callId True
                 putNodeST arena (mkTermNode rn.term rid [resId] InstReturn).node)

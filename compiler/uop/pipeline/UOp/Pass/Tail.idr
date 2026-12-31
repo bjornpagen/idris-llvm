@@ -209,7 +209,7 @@ armST arena uses inventory arity r = do
   let True = top.home == r.rgnId | False => pure Nothing
   let Just op = classifyAccumComb top arena.retTy | Nothing => pure Nothing
   Just (call, release) <- suffixST arena uses op u r.stmts | Nothing => pure Nothing
-  let InstCall fn = call.instr | _ => pure Nothing
+  let InstCall fn _ = call.instr | _ => pure Nothing
   count <- readIdTable uses call.nodeId
   let True = fn == arena.fnId && call.home == r.rgnId && call.ty == arena.retTy &&
              length call.src == arity && count == Just (if isJust release then 2 else 1)
@@ -260,7 +260,7 @@ lowerAccumInFnST : FnGraph -> ST s (Maybe (AccumOp, FnGraph))
 lowerAccumInFnST fg = do
   let True = case fg.retTy of TInt _ _ => True; TBig => True; _ => False
       | False => pure Nothing
-  let True = anyList (\n => n.instr == InstCall fg.fnId) fg.nodes | False => pure Nothing
+  let True = anyList (\n => n.instr == InstCall fg.fnId Nothing) fg.nodes | False => pure Nothing
   let False = hasLoopBlockingOps fg | True => pure Nothing
   Just (arena, body, nCap, rCap, uses, returns) <- openAccumArenaST fg | Nothing => pure Nothing
   Just (op, arms) <- selectArmsST arena uses returns fg.nodes (length body.args) fg.regions
@@ -398,7 +398,7 @@ computeMotionST mod cg = do
         f.retTy == TBool
         && not (anyList (\r => r.kind == RgnLoop || isValueSubRgnKind r.kind) f.regions)
         && not (anyList (\n => n.op == OpHole || n.op == OpFrameOp || n.op == OpTailCall) f.nodes)
-        && anyList (\n => n.instr == InstCall f.fnId) f.nodes) mod.fns
+        && anyList (\n => n.instr == InstCall f.fnId Nothing) f.nodes) mod.fns
   let False = null seeds | True => pure NoFolds
   bodies <- indexFnsST mod
   Right needed <- visitOnceCheckedST mod.nextFn (filter (\fn => fn.raw < mod.nextFn.limit) seeds) (\fn => do
@@ -468,7 +468,7 @@ moveAcrossCallST (Summary mod plainRef totalFns) fg body = do
       canMove : STSet RegionId s -> UOpNode -> ST s Bool
       canMove inside nd = case nd.instr of
         InstJump to => testBitST inside to
-        InstCall fn => map permit (returned totalFns fn)
+        InstCall fn _ => map permit (returned totalFns fn)
         _ => pure (permit (localRead nd))
   pure (Just (safe, canMove))
 
@@ -506,7 +506,7 @@ lowerBoolAccumInFnST layouts motion fg = do
   let True = fg.retTy == TBool && not (any (\r => r.kind == RgnLoop || isValueSubRgnKind r.kind) fg.regions)
              && not (any (\n => elem n.op [OpHole, OpFrameOp, OpTailCall]) fg.nodes)
       | False => pure Nothing
-  let selfCalls = filter (\n => n.instr == InstCall fg.fnId) fg.nodes
+  let selfCalls = filter (\n => n.instr == InstCall fg.fnId Nothing) fg.nodes
   let True = not (null selfCalls) | False => pure Nothing
   Just (arena, body, nCap, rCap, uses, returns) <- openAccumArenaST fg | Nothing => pure Nothing
   let arity = length body.args
@@ -541,7 +541,7 @@ lowerBoolAccumInFnST layouts motion fg = do
             inspect seen nd = do
               True <- testBitST subBS nd.home | False => pure seen
               let False = nd.nodeId == c.nodeId | True => pure seen
-              let False = nd.instr == InstCall fg.fnId | True => pure BlockedExit
+              let False = nd.instr == InstCall fg.fnId Nothing | True => pure BlockedExit
               -- An earlier binding can supply a value to the suffix without
               -- moving the operation that computed it across the call.
               True <- ifST (nd.home /= c.home)
@@ -637,7 +637,7 @@ openArms arena arms route = forEachST arms (\a => do
   dest <- appendFreshStmtST arena (THolePtr arena.retTy) rid [a.cell.nodeId] (InstHole (HoleField a.field))
   region <- expandStmtsST (\u => pure (if u == a.cell.nodeId then [u, dest] else [u])) r
   let transfer = \fn, root =>
-        putNodeST arena (mkTermNode r.term rid (root :: dest :: a.call.src) (InstTailCall fn)).node
+        putNodeST arena (mkTermNode r.term rid (root :: dest :: a.call.src) (InstTailCall fn Nothing)).node
       fill = \slot => do
         u <- appendFreshStmtST arena TUnit rid [slot, a.topId] (InstHole HoleFill)
         putRegionST arena ({stmts $= (++ [u])} region)
@@ -736,10 +736,10 @@ lowerSplitST mod1 labels next f an = do
           putNodeST w (mkTermNode tc.nodeId tc.home [root.argId] InstReturn).node
     case (tc.instr, tc.src) of
       (InstReturn, [v]) => finish [] v
-      (InstTailCall fn, args) =>
+      (InstTailCall fn place, args) =>
         if fn == f.fnId && length args == arity
-          then putNodeST w (mkTermNode rn.term rid (root.argId :: slot.argId :: args) (InstTailCall writer)).node
-          else do u <- appendFreshStmtST w f.retTy rid args (InstCall fn) {result = Refl}
+          then putNodeST w (mkTermNode rn.term rid (root.argId :: slot.argId :: args) (InstTailCall writer place)).node
+          else do u <- appendFreshStmtST w f.retTy rid args (InstCall fn place) {result = Refl}
                   finish [u] u
       _ => pure ())
   pure (entry, !(compactFnArenaST w an.removed))
@@ -756,8 +756,8 @@ lowerSelfST f _ = do
       collect Nothing _ = pure Nothing
       collect found@(Just edges) n = case n.instr of
         InstHole _ => pure Nothing
-        InstCall fn => ifST (fn == f.fnId && !(leaves n.home)) (pure Nothing) (pure found)
-        InstTailCall fn => ifST (fn == f.fnId && length n.src == arity && !(leaves n.home))
+        InstCall fn _ => ifST (fn == f.fnId && !(leaves n.home)) (pure Nothing) (pure found)
+        InstTailCall fn _ => ifST (fn == f.fnId && length n.src == arity && !(leaves n.home))
           (pure (Just (n :: edges))) (pure found)
         _ => pure found
   Just edges@(_ :: _) <- foldListST collect (Just []) f.nodes | _ => pure Nothing
@@ -798,7 +798,7 @@ runTailPassWithNotes cfg layouts mod1 = runST (\s => do
           let emit : (TailStats -> TailStats) -> FnGraph -> ST s (Maybe FnGraph)
               emit bump g = modifySTRef stats bump >> pure (Just g)
           inMulti <- testBitST multi f.fnId
-          let hasDirectSelf = anyList (\n => n.instr == InstCall f.fnId) f.nodes
+          let hasDirectSelf = anyList (\n => n.instr == InstCall f.fnId Nothing) f.nodes
           plan <- ifST (inMulti || not hasDirectSelf) (pure Nothing) (planTrmcST noteLog layouts f)
           case plan of
             Just an => do

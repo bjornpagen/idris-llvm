@@ -351,9 +351,9 @@ moveCode defSub proj opLookup home = traverse $ \n => do
 
 rewriteCalls : FnId -> Nat -> List UOpId -> List UOpNode -> Either VerifyError (List UOpNode)
 rewriteCalls selfFn arity extras = traverse $ \n => case n.instr of
-  InstTailCall name =>
+  InstTailCall name place =>
     if name == selfFn && length n.src == arity
-      then Right (mkTermNode n.nodeId n.home (n.src ++ extras) (InstTailCall name)).node
+      then Right (mkTermNode n.nodeId n.home (n.src ++ extras) (InstTailCall name place)).node
       else Left (ErrTypeMismatch n.nodeId (TCRCallSigMismatch (MkCallTarget TailCall name)))
   _ => if n.op /= OpTailCall then Right n
        else Left (ErrTypeMismatch n.nodeId (TCRMalformed n.op))
@@ -410,7 +410,7 @@ lower origCaller tr = do
   regions <- mapFst inFn (rewriteRegions g.root params cells defSub removed g.regions)
   let workerRaw = { retTy := tr.start.retTy, nodes := rebuilt ++ constants ++ concat blocks, regions := regions } g
   (packedWorker, _) <- packGraph g.fnName workerRaw []
-  let callerRaw = { nodes $= (++ [(mkTermNode tr.site.nodeId tr.start.root (tr.site.src ++ args) (InstTailCall g.fnId)).node]) } tr.start
+  let callerRaw = { nodes $= (++ [(mkTermNode tr.site.nodeId tr.start.root (tr.site.src ++ args) (InstTailCall g.fnId Nothing)).node]) } tr.start
   when (callerRaw.fnId /= origCaller.fnId) (Left (LostTail origCaller.fnName "lowered caller changed fnId"))
   (packedCaller, afterIds) <- packGraph origCaller.fnName callerRaw [tr.site.nodeId]
   [afterId] <- pure afterIds | _ => Left (LostTail "direct-results" "packed site count mismatch")
@@ -495,7 +495,7 @@ routeDirect demands finish = do
           Nothing => Right done
           Just root =>
             let calls = SM.fromList $ mapMaybe (\n => do
-                  InstCall j <- pure n.instr | _ => Nothing
+                  InstCall j _ <- pure n.instr | _ => Nothing
                   guard (n.home == g.root)
                   (\worker => (n.nodeId, n, worker)) <$> SM.lookup j workers) g.nodes
             in if null calls then Right done else do

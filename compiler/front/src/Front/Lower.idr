@@ -674,7 +674,7 @@ lowerModule inputs world entry path providers = do
     Just (mainDef ** owner) => do
       Yes localRoot <- pure (decEq (producerModule owner == worldRoot world) True)
         | No _ => failE (refuse RefUnsupported mainDef.location "entry belongs to a dependency" "define it in the root module")
-      Right () <- traceCore "front.audit_source" "front" [] (bindL (auditSource world mainDef) $ \() => case entry of
+      Right () <- traceCore "front.audit_source" "front" [] (bindL (auditSource world) $ \() => case entry of
         Library {} => ok ()
         Program => auditMain mainMod (declarationName owner) mainDef)
         | Left err => failE err
@@ -687,7 +687,7 @@ lowerModule inputs world entry path providers = do
              specialize world bds (executes (entryImage entry)) mainDef owner RootBody mainDef.location Nothing LNil []) $ \worker =>
         bindL (traceCore "front.adapters" "front" [] (adapters world bds mainDef.location entry worker)) $ \plan =>
         bindL (traceCore "front.poly_sites" "front" [] (lowerPendingPolySites world bds)) $ \() =>
-        bindL (traceCore "front.audit_lowered" "front" [] (pure (auditAfterLowerWorld world mainDef))) $ \() =>
+        bindL (traceCore "front.audit_lowered" "front" [] (auditAfterLowerWorld world)) $ \() =>
         traceCore "front.admit" "front" [] $ do
           stFin <- get LSt
           recorded <- get Bds

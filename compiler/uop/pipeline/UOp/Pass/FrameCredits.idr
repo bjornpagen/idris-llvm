@@ -100,7 +100,7 @@ route linked mCases a = do
     Sentinel worker => do
       base :: mark :: call :: rest <- pure home.stmts | _ => Nothing
       pop :: loads <- pure (reverse rest) | _ => Nothing
-      InstCall callee <- pure site.instr | _ => Nothing
+      InstCall callee _ <- pure site.instr | _ => Nothing
       guard (callee == worker && a.tag == 0 && call == site.nodeId && reverse loads == a.loads &&
              a.stores == arm.stmts && a.actuals == map (const ret.argId) a.stores &&
              (checkedGraph caller).retTy == ret.argTy && out.op == OpReturn)
@@ -130,7 +130,7 @@ route linked mCases a = do
 
     bind : Continuation -> UOpNode -> BlockArg -> Maybe (List UOpId)
     bind (Continue target) out ret = do
-      InstTailCall fn <- pure out.instr | _ => Nothing
+      InstTailCall fn _ <- pure out.instr | _ => Nothing
       tcb <- linkedBody linked target
       args <- bodyRegion tcb (checkedGraph tcb).root
       guard (target == fn && out.src == a.loads ++ [ret.argId] &&

@@ -10,7 +10,6 @@ import CheckerTest
 import PackageTest
 import GpuGate
 import Contractions
-import Packages
 import SelfPlan
 import Bench
 import Bench.Compile
@@ -36,7 +35,7 @@ usage = putStrLn $ unlines
   , "./dev semantic-witness [--checked] COMPILER PREFIX RUNTIME DIR | --stages S2 P2 S3 P3 RUNTIME DIR"
   , "./dev self-plan FILE | parity-check [--platform KIND] RUN_DIR | parity-check --classify-native PATH | parity-check --self-test"
   , "./dev bench-build DIR NAME ID SECONDS"
-  , "./dev package-check FILE.ipkg | devices"
+  , "./dev devices"
   , "./dev gpu-check --plan FILE --expect-plan HEX | gpu-check --self-test"
   , "./dev contractions [--warmups N] [--runs N] | bench --help" ]
 
@@ -60,7 +59,6 @@ dispatch ("runtime-test" :: args) = require (RuntimeTest.run args)
 dispatch ("semantic-witness" :: args) = require (SemanticWitness.run args)
 dispatch ("chez-support" :: args) = require (Native.runChezSupport args)
 dispatch ["package-test", compiler, packages] = require (PackageTest.run compiler packages)
-dispatch ("package-check" :: args) = require (checkPackage args)
 dispatch ("bench" :: args) = require (Bench.run args)
 dispatch ["bench-build", dir, name, cid, secs] = require (Bench.Compile.build dir name cid secs)
 dispatch ("contractions" :: args) = do

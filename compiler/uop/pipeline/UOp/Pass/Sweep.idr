@@ -43,6 +43,7 @@ import UOp.Pass.Suspension
 import UOp.Pass.Tail
 import UOp.Pass.Transition
 import UOp.Props
+import UOp.Refusal
 import UOp.Switch
 import UOp.TargetProofs
 import UOp.Types
@@ -442,7 +443,7 @@ cafNodePureWith calleeOk nd =
     InstExtCall (BuiltinCall bs) => canEliminate (builtinExtSym bs).effects && not (elem bs
       [ SymStrFreeze, SymStrPutS, SymStrPutC, SymStrPutI, SymStrPutU, SymStrPutD, SymStrPutB ])
     InstExtCall (RustCall nm) => isPureSealedRuntime nm
-    InstCall callee => calleeOk callee; InstTailCall callee => calleeOk callee
+    InstCall callee _ => calleeOk callee; InstTailCall callee _ => calleeOk callee
     InstReturn => True; InstJump _ => True; InstSwitch _ _ => True
     _ => nodeDroppable nd
 
@@ -475,6 +476,7 @@ record TailCallEdit where
   rgnId : RegionId
   termId : UOpId
   callee : FnId
+  place : Maybe Loc
   callId : UOpId
   args : List UOpId
 
@@ -495,7 +497,7 @@ cafWrapGraph fg =
 tailToCallGraph : SM.SortedMap Nat TailCallEdit -> SM.SortedMap Nat TailCallEdit -> List TailCallEdit -> FnGraph -> FnGraph
 tailToCallGraph byTerm byRgn edits fg = MkFnGraph fg.fnId fg.fnName fg.retTy fg.root
   (map (\nd => maybe nd (\e => (mkTermNode nd.nodeId e.rgnId [e.callId] InstReturn).node) (SM.lookup nd.nodeId.ordinal byTerm)) fg.nodes
-   ++ map (\e => (mkStmtNode e.callId fg.retTy e.rgnId e.args (InstCall e.callee) {result = Refl}).node) edits)
+   ++ map (\e => (mkStmtNode e.callId fg.retTy e.rgnId e.args (InstCall e.callee e.place) {result = Refl}).node) edits)
   (map (\rn => maybe rn (\e => { stmts := rn.stmts ++ [e.callId] } rn) (SM.lookup rn.rgnId.ordinal byRgn)) fg.regions)
 
 export
@@ -572,8 +574,8 @@ wrapPureCaf {plain} fg wit = if not (anyList ((== OpTailCall) . (.op)) fg.nodes)
           Just rn <- lookupST rm r | Nothing => pure True
           Just tn <- lookupST nm rn.term | Nothing => pure True
           case tn.instr of
-            InstTailCall fn => if tn.home /= r then pure False else do
-              cid <- allotST nextN; ignore (pushSTVec acc (MkTailCallEdit r tn.nodeId fn cid tn.src)); pure True
+            InstTailCall fn place => if tn.home /= r then pure False else do
+              cid <- allotST nextN; ignore (pushSTVec acc (MkTailCallEdit r tn.nodeId fn place cid tn.src)); pure True
             _ => pure True) sub
         if ok then toListSTVec acc else pure [])
   in case edits of
@@ -652,7 +654,7 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Pass
   RevPruned : (0 _ : LinkedProof PhPostDefunc imports m) -> (0 _ : pruneDispatch m input = Right (RevisedRows outFns delta)) -> (0 _ : LinkedProof PhPostDefunc imports (MkUIRModule m.roots m.nextFn m.sums m.closures outFns)) -> Revision src Nothing Nothing PhPostDefunc PhPostDefunc m (MkUIRModule m.roots m.nextFn m.sums m.closures outFns)
   RevSplitColumns : (0 _ : LinkedProof PhPostDefunc imports m) -> (0 _ : unboxColumns hw m = Right (RevisedRows outFns delta, stats)) -> (0 _ : LinkedProof PhPostDefunc imports (MkUIRModule m.roots m.nextFn m.sums m.closures outFns)) -> Revision src Nothing Nothing PhPostDefunc PhPostDefunc m (MkUIRModule m.roots m.nextFn m.sums m.closures outFns)
   RevSmallNat : (0 _ : LinkedProof PhPostArrays imports m) ->
-                (0 _ : demoteSmallNats m.fns = MkSmallNatOut outFns delta stats) ->
+                (0 _ : demoteSmallNats m = MkSmallNatOut outFns delta stats) ->
                 (0 _ : LinkedProof PhPostArrays imports (MkUIRModule m.roots m.nextFn m.sums m.closures outFns)) ->
                 Revision src Nothing Nothing PhPostArrays PhPostArrays m (MkUIRModule m.roots m.nextFn m.sums m.closures outFns)
   RevWriterWorkers : (0 _ : LinkedProof PhPostArrays imports m) -> (0 _ : lowerStringWriters m = WritersChanged m Refl nextFn outFns delta stats) -> (0 _ : LinkedProof PhPostArrays imports (MkUIRModule m.roots nextFn m.sums m.closures outFns)) -> Revision src Nothing Nothing PhPostArrays PhPostArrays m (MkUIRModule m.roots nextFn m.sums m.closures outFns)
@@ -718,7 +720,7 @@ admitPruned = RevPruned
 export 0 admitSplitColumns : (0 _ : LinkedProof PhPostDefunc imports m) -> (0 _ : unboxColumns hw m = Right (RevisedRows outFns delta, stats)) -> (0 _ : LinkedProof PhPostDefunc imports (MkUIRModule m.roots m.nextFn m.sums m.closures outFns)) -> Revision src Nothing Nothing PhPostDefunc PhPostDefunc m (MkUIRModule m.roots m.nextFn m.sums m.closures outFns)
 admitSplitColumns = RevSplitColumns
 export 0 admitSmallNat : (0 _ : LinkedProof PhPostArrays imports m) ->
-                         (0 _ : demoteSmallNats m.fns = MkSmallNatOut outFns delta stats) ->
+                         (0 _ : demoteSmallNats m = MkSmallNatOut outFns delta stats) ->
                          (0 _ : LinkedProof PhPostArrays imports (MkUIRModule m.roots m.nextFn m.sums m.closures outFns)) ->
                          Revision src Nothing Nothing PhPostArrays PhPostArrays m (MkUIRModule m.roots m.nextFn m.sums m.closures outFns)
 admitSmallNat = RevSmallNat

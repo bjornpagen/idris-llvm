@@ -201,8 +201,7 @@ checkInterface tracer inputs input = freshChecker tracer ErrorLvl $ do
     Right bytes <- coreLift (readSource []) | Left err => throw (FileErr input err)
     (world ** (contract, dependencies)) <- traceCore "front.elaborate" "front" [("file", input)]
                                           (loadContract origin input bytes)
-    let gd = opDef (fst (head (rootDecls contract)))
-    audited <- bindL (auditSource world gd) (const (pure (auditAfterLowerWorld world gd)))
+    audited <- bindL (auditSource world) (const (auditAfterLowerWorld world))
     -- Audit errors carry a location in the text but no editor span.
     send (case audited of
             Left err => diagnostic origin EmptyFC (formatFrontErr err)

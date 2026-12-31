@@ -69,41 +69,15 @@ namespace Cell
     Lin : Cell [<]
     (:<) : Cell s -> (0 n : Nat) -> Cell (s :< n)
 
-||| Number of axes in a shape.
-public export
-Rank : Shape -> Nat
-Rank [<] = 0
-Rank (s :< _) = S (Rank s)
-
-||| Non-negative projection of an `Int64` axis extent/coordinate into `Nat`.
-public export
-dimNat : Int64 -> Nat
-dimNat d = if d < 0 then 0 else cast d
-
 ||| `Nat` length of a 1D extent.
 public export
 extLen : Extents [<n] -> Nat
 extLen [<n] = n
 
-||| Unboxed `Int64` length of a 1D extent.
-public export
-extLenI64 : Extents [<n] -> Int64
-extLenI64 [<n] = cast n
-
 ||| Erased-indexed `Singleton` length of a 1D extent.
 public export
 extLenS : Extents [<n] -> Singleton n
 extLenS [<n] = Val n
-
-||| `(rows, cols)` of a 2D extent.
-public export
-extDims2 : Extents [<m, n] -> (Nat, Nat)
-extDims2 [<m, n] = (m, n)
-
-||| Unboxed `(rows, cols)` of a 2D extent.
-public export
-extDims2I64 : Extents [<m, n] -> (Int64, Int64)
-extDims2I64 [<m, n] = (cast m, cast n)
 
 ||| Direct 1D index constructor.
 public export
@@ -119,11 +93,6 @@ idx2 i j = [<i, j]
 public export
 toFin1 : Index [<n] -> Fin n
 toFin1 [<i] = i
-
-||| Extract the `(Fin, Fin)` coordinates of a 2D index.
-public export
-toFin2 : Index [<m, n] -> (Fin m, Fin n)
-toFin2 [<i, j] = (i, j)
 
 volAcc : Nat -> Extents s -> Nat
 volAcc acc [<] = acc

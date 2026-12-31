@@ -297,7 +297,7 @@ witnessWorldAndMut stem = do
   let aliasRef : Name = nm aliasNm
       mkAliasDef : ClosedTerm -> GlobalDef
       mkAliasDef rhsTy = mkDef aliasRef (TType EmptyFC (MN stem 72))
-                           (PMDef (MkPMDefInfo True) [] (LiveBody (STerm 0 rhsTy) []))
+                           (PMDef (MkPMDefInfo True False) [] (LiveBody (STerm 0 rhsTy) []))
   aliasIdx <- addDef aliasRef (mkAliasDef intTy)
   (haId, haTm) <- meta0 (MN stem 73) (fnRef aliasRef)
   ignore $ addDef aliasRef (mkAliasDef strTy)

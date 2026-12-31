@@ -178,45 +178,49 @@ quoteSpine defs env v = liftNbE (walk {bound = []} 0 v)
         Bind fc x b' <$> walk {bound = x :: bound} (bdepth + 1) scNF
       w => quoteNF defs env base ReturnsReducing bdepth w
 
-||| Only the binder prefix belongs to a synthesized solution. Its domains
-||| are supplied by the checked telescope, so copying the ambient types here
-||| would make them dependencies of the computation itself.
+||| Only the binder prefix belongs to a synthesized solution. The types of the
+||| metavariable's own arguments are left out: each use supplies those, so
+||| their binders are in no term, and copying the ambient types here would make
+||| them dependencies of the computation itself. A binder past them stays where
+||| the solution is written, and nothing else there says its type.
 public export
 data Abstracted : Scoped where
   Unabstracted : Abstracted vars
   AbstractsPi  : (fc : FC) -> (x : Name) -> (pfc : FC) -> RigCount -> PiInfo (Term vars) ->
-                 Abstracted (x :: vars) -> Abstracted vars
+                 (dom : Term vars) -> Abstracted (x :: vars) -> Abstracted vars
 
 -- The binders a value opens, read one Pi at a time: of each, only how it
 -- is given is read back, and nothing past the `n`th, or past what is no Pi.
 abstractedFrom : {0 bound, vars : Scope} ->
-                 Nat -> Defs -> (base, bdepth : Int) -> Env Term vars -> NF vars ->
+                 (own, n : Nat) -> Defs -> (base, bdepth : Int) -> Env Term vars -> NF vars ->
                  NbE (Abstracted (bound ++ vars))
-abstractedFrom (S n) defs base bdepth env ty = case !(forceWHNF defs ReturnsEvery ty) of
-  NBind fc x (Pi pfc c p _) sc => do
+abstractedFrom own (S n) defs base bdepth env ty = case !(forceWHNF defs ReturnsEvery ty) of
+  NBind fc x (Pi pfc c p dom) sc => do
     scNF <- applyScopeGlued ReturnsEvery defs sc (crossed defs env base x fc bdepth)
-    sc' <- abstractedFrom {bound = x :: bound} n defs base (bdepth + 1) env scNF
+    sc' <- abstractedFrom {bound = x :: bound} (pred own) n defs base (bdepth + 1) env scNF
     p' <- quotePi defs env base ReturnsReducing bdepth p
-    pure (AbstractsPi fc x pfc c p' sc')
+    dom' <- if own == 0 then quoteArg defs env base ReturnsReducing bdepth dom else pure (Erased pfc Placeholder)
+    pure (AbstractsPi fc x pfc c p' dom' sc')
   _ => pure Unabstracted
-abstractedFrom _ _ _ _ _ _ = pure Unabstracted
+abstractedFrom _ _ _ _ _ _ _ = pure Unabstracted
 
 -- The binders a type opens: a Pi written there is one its value opens, so
 -- only what stands past the written ones is evaluated.
 abstractedIn : {0 vars : Scope} ->
-               Nat -> Defs -> Env Term vars -> Term vars -> NbE (Abstracted vars)
-abstractedIn Z _ _ _ = pure Unabstracted
-abstractedIn (S n) defs env (Bind fc x b@(Pi pfc c p _) sc) = do
-  sc' <- abstractedIn n defs (b :: env) sc
+               (own, n : Nat) -> Defs -> Env Term vars -> Term vars -> NbE (Abstracted vars)
+abstractedIn _ Z _ _ _ = pure Unabstracted
+abstractedIn own (S n) defs env (Bind fc x b@(Pi pfc c p dom) sc) = do
+  sc' <- abstractedIn (pred own) n defs (b :: env) sc
   p' <- NbE.PiInfo.traverse (\t => quoteAtNbE ReturnsReducing defs env (toClosure defaultOpts env t)) p
-  pure (AbstractsPi fc x pfc c p' sc')
-abstractedIn n defs env tm =
-  abstractedFrom {bound = []} n defs (lengthInt env) 0 env !(nfGlued defs env tm)
+  pure (AbstractsPi fc x pfc c p' (if own == 0 then dom else Erased pfc Placeholder) sc')
+abstractedIn own n defs env tm =
+  abstractedFrom {bound = []} own n defs (lengthInt env) 0 env !(nfGlued defs env tm)
 
 ||| The binders a closed type opens for a solution that abstracts `n`
-||| variables, where it is a Pi or computes one.
+||| variables, where it is a Pi or computes one. The first `own` of them are
+||| the metavariable's own arguments.
 export
-abstractedBy : Defs -> Nat -> ClosedTerm -> Core (Abstracted Scope.empty)
-abstractedBy defs n tm = liftNbE $ do
+abstractedBy : Defs -> (own, n : Nat) -> ClosedTerm -> Core (Abstracted Scope.empty)
+abstractedBy defs own n tm = liftNbE $ do
   chargeWorkNbE defs.gamma.sessionTrace { allocations $= S }
-  abstractedIn n defs Env.empty tm
+  abstractedIn own n defs Env.empty tm

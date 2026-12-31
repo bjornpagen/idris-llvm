@@ -737,22 +737,25 @@ record SpellAcc where
   constructor MkSpellAcc
   spPos   : Int
   spSeen  : IntMap ()
-  spSpelt : SnocList Ident
+  spHatches : SnocList (Ident, FC)
   spHoles : SnocList (Ident, FC)
   spSpans : List FailSpan
 
 spellTapeIO : PRead -> List FailSpan -> IO SourceSpelling
 spellTapeIO env spans0 = go (cast env.tape.count) (MkSpellAcc 0 empty [<] [<] spans0)
   where
-    recordIdent : Ident -> IntMap () -> SnocList Ident -> (IntMap (), SnocList Ident)
-    recordIdent i seen spelt =
+    place : Bits64 -> Bits64 -> FC
+    place ts te = MkFC env.origin (unpackPos ts) (unpackPos te)
+
+    recordIdent : Ident -> Lazy FC -> IntMap () -> SnocList (Ident, FC) -> (IntMap (), SnocList (Ident, FC))
+    recordIdent i fc seen hatches =
       case lookup (identId i) seen of
-        Just () => (seen, spelt)
-        Nothing => (insert (identId i) () seen, spelt :< i)
+        Just () => (seen, hatches)
+        Nothing => (insert (identId i) () seen, if namesHatch i.text then hatches :< (i, fc) else hatches)
 
     go : Nat -> SpellAcc -> IO SourceSpelling
-    go Z acc = pure (MkSourceSpelling (acc.spSpelt <>> []) (acc.spHoles <>> []))
-    go (S k) (MkSpellAcc i seen spelt holes spans) = do
+    go Z acc = pure (MkSourceSpelling (acc.spHatches <>> []) (acc.spHoles <>> []))
+    go (S k) (MkSpellAcc i seen hatches holes spans) = do
         tag <- tapeTagIO env.tape i
         if tag == TOK_IDENT || tag == TOK_HOLE || tag == TOK_DOT_SEP
           then do
@@ -763,23 +766,20 @@ spellTapeIO env spans0 = go (cast env.tape.count) (MkSpellAcc 0 empty [<] [<] sp
                            []        => False
                            (sp :: _) => spanContains ts te sp
             if skip
-              then go k (MkSpellAcc (i + 1) seen spelt holes spans')
+              then go k (MkSpellAcc (i + 1) seen hatches holes spans')
               else do
                 ax <- tapeAuxIO env.tape i
                 if tag == TOK_IDENT
                   then
-                    let (seen', spelt') = recordIdent (tapeIdent env ax) seen spelt in
-                    go k (MkSpellAcc (i + 1) seen' spelt' holes spans')
+                    let (seen', hatches') = recordIdent (tapeIdent env ax) (place ts te) seen hatches in
+                    go k (MkSpellAcc (i + 1) seen' hatches' holes spans')
                   else if tag == TOK_HOLE
-                    then
-                      let h  = tapeIdent env ax
-                          fc = MkFC env.origin (unpackPos ts) (unpackPos te)
-                      in go k (MkSpellAcc (i + 1) seen spelt (holes :< (h, fc)) spans')
+                    then go k (MkSpellAcc (i + 1) seen hatches (holes :< (tapeIdent env ax, place ts te)) spans')
                     else
                       let lastId = snd (tapeDotSep env ax)
-                          (seen', spelt') = recordIdent lastId seen spelt
-                      in go k (MkSpellAcc (i + 1) seen' spelt' holes spans')
-          else go k (MkSpellAcc (i + 1) seen spelt holes spans)
+                          (seen', hatches') = recordIdent lastId (place ts te) seen hatches
+                      in go k (MkSpellAcc (i + 1) seen' hatches' holes spans')
+          else go k (MkSpellAcc (i + 1) seen hatches holes spans)
 
 ------------------------------------------------------------------------------
 -- Public Parser Entry Point (`runParserBytes`)

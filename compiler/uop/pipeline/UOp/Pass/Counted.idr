@@ -562,8 +562,8 @@ Origins = SM.SortedMap FnId (Nat, Bool)
 recordStart : {0 ph : Phase} -> {0 ds : Declarations} ->
               CheckedBody ph ds -> Origins -> UOpNode -> Origins
 recordStart callerCb plans call = case call.instr of
-  InstCall fn => enter fn
-  InstTailCall fn => enter fn
+  InstCall fn _ => enter fn
+  InstTailCall fn _ => enter fn
   _ => plans
   where
     enter : FnId -> Origins
