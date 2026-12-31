@@ -743,7 +743,7 @@ checkSnapshot snap policy obs primaryRoot roots = traceCore "checker.snapshot" "
   let files = defs.files
   pending <- traverse (\m => (\n => (n.number, the (Maybe Digest) Nothing)) <$> moduleNumber files m.modIdent) mods
   update Files @{files} { settled := fromList pending, found := empty, images := empty,
-                         reachable := empty, holders := empty, clashes := [] }
+                         reachable := empty, leaving := empty, holders := empty, clashes := [] }
   let maxW = maxReadyWidth mods
   chargeWork defs.gamma.sessionTrace { maxReadyWidth $= max maxW }
   (decls, ws) <- stepMods rootSet 1 totalMods mods [] [<]

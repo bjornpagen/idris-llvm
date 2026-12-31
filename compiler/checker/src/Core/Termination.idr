@@ -124,127 +124,130 @@ record UnivGraph where
   edges : NameMap (List Name)
   visited : NameMap ()
   solutions : MetaMap () -- the unknowns whose solutions are walked
+  verdict : UniverseStratification -- the first reason met against it
 
-topUniv : Name
-topUniv = MN (known Ktop) 0
+data Universes : Type where
 
-addUnivEdge : Name -> Name -> UnivGraph -> Either String UnivGraph
-addUnivEdge u v g =
-  if u == topUniv || v == topUniv
-     then Left ("Impredicative top universe constraint: " ++ show u ++ " < " ++ show v)
-     else if u == v
-             then Left ("Self-referential universe constraint: " ++ show u ++ " < " ++ show v)
-             else let prev = fromMaybe [] (lookup u g.edges)
-                      edges' = if v `elem` prev then g.edges else insert u (v :: prev) g.edges
-                  in Right ({ edges := edges' } g)
+parameters {auto c : Ref Ctxt Defs} {auto g : Ref Universes UnivGraph}
+  unstratified : String -> Core ()
+  unstratified why = update Universes { verdict $= \v => if v == Stratified then Unstratified why else v }
 
-foldlEither : Foldable t => (a -> b -> Either e a) -> a -> t b -> Either e a
-foldlEither f acc xs = foldl (\m, x => m >>= \a => f a x) (Right acc) xs
+  addUnivEdge : Name -> Name -> Core ()
+  addUnivEdge u v =
+    if u == topUniv || v == topUniv
+       then unstratified ("Impredicative top universe constraint: " ++ show u ++ " < " ++ show v)
+       else if u == v
+               then unstratified ("Self-referential universe constraint: " ++ show u ++ " < " ++ show v)
+               else update Universes { edges $= \edges => let prev = fromMaybe [] (lookup u edges) in
+                                         if v `elem` prev then edges else insert u (v :: prev) edges }
+    where
+      topUniv : Name
+      topUniv = MN (known Ktop) 0
 
-foldlEitherC : Foldable t => (a -> b -> Core (Either e a)) -> a -> t b -> Core (Either e a)
-foldlEitherC f acc xs = foldlC (\m, x => case m of { Left e => pure (Left e); Right a => f a x }) (Right acc) xs
+  recordUnivsIn : (target : Name) -> Term vars -> Core ()
+  recordUnivsIn target (TType _ u) = addUnivEdge u target
+  recordUnivsIn target (Meta _ _ _ args) = traverse_ (recordUnivsIn target) args
+  recordUnivsIn target (Bind _ _ b sc)
+      = do traverse_ (recordUnivsIn target) (toList b)
+           recordUnivsIn target sc
+  recordUnivsIn target (App _ f a) = do recordUnivsIn target f; recordUnivsIn target a
+  recordUnivsIn target (As _ _ a p) = do recordUnivsIn target a; recordUnivsIn target p
+  recordUnivsIn target (TDelayed _ _ t) = recordUnivsIn target t
+  recordUnivsIn target (TDelay _ _ ty t) = do recordUnivsIn target ty; recordUnivsIn target t
+  recordUnivsIn target (TForce _ _ t) = recordUnivsIn target t
+  recordUnivsIn target (Erased _ (Dotted t)) = recordUnivsIn target t
+  recordUnivsIn _ _ = pure ()
 
-recordUnivsIn : (target : Name) -> Term vars -> UnivGraph -> Either String UnivGraph
-recordUnivsIn target (TType _ u) g = addUnivEdge u target g
-recordUnivsIn target (Meta _ _ _ args) g = foldlEither (\acc, a => recordUnivsIn target a acc) g args
-recordUnivsIn target (Bind _ _ b sc) g
-    = do g1 <- foldlEither (\acc, t => recordUnivsIn target t acc) g b
-         recordUnivsIn target sc g1
-recordUnivsIn target (App _ f a) g = recordUnivsIn target f g >>= recordUnivsIn target a
-recordUnivsIn target (As _ _ a p) g = recordUnivsIn target a g >>= recordUnivsIn target p
-recordUnivsIn target (TDelayed _ _ t) g = recordUnivsIn target t g
-recordUnivsIn target (TDelay _ _ ty t) g = recordUnivsIn target ty g >>= recordUnivsIn target t
-recordUnivsIn target (TForce _ _ t) g = recordUnivsIn target t g
-recordUnivsIn target (Erased _ (Dotted t)) g = recordUnivsIn target t g
-recordUnivsIn _ _ g = Right g
+  checkDomains : Name -> Term vars -> Core ()
+  checkDomains target (Bind _ _ (Pi _ _ _ dom) sc)
+      = do recordUnivsIn target dom; checkDomains target sc
+  checkDomains _ _ = pure ()
 
-checkDomains : Name -> Term vars -> UnivGraph -> Either String UnivGraph
-checkDomains target (Bind _ _ (Pi _ _ _ dom) sc) g
-    = recordUnivsIn target dom g >>= checkDomains target sc
-checkDomains _ _ g = Right g
+  -- The arguments of something of this type, each at the universe it is given.
+  matchSpine : ClosedTerm -> List (Term vars) -> Core ()
+  matchSpine type args = do defs <- get Ctxt; go defs !(nf defs Env.empty type) args
+    where
+      go : Defs -> ClosedNF -> List (Term vars) -> Core ()
+      go defs (NBind _ _ (Pi _ _ _ dom) sc) (a :: as) = do
+        NType _ v <- evalClosure defs dom | _ => next as
+        recordUnivsIn v a
+        next as
+        where
+          next : List (Term vars) -> Core ()
+          next [] = pure ()
+          next as = go defs !(applyScope defs sc (toClosure defaultOpts Env.empty (Erased EmptyFC Placeholder))) as
+      go _ _ _ = pure ()
 
-matchSpine : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} ->
-             Defs -> ClosedNF -> List (Term vars) -> UnivGraph ->
-             Core (Either String UnivGraph)
-matchSpine defs (NBind _ _ (Pi _ _ _ dom) sc) (a :: as) acc = do
-  Right acc1 <- case !(evalClosure defs dom) of
-                     NType _ v => pure (recordUnivsIn v a acc)
-                     _ => pure (Right acc)
-    | Left err => pure (Left err)
-  case as of
-       [] => pure (Right acc1)
-       _ => do scNF <- applyScope defs sc (toClosure defaultOpts Env.empty (Erased EmptyFC Placeholder))
-               matchSpine defs scNF as acc1
-matchSpine _ _ _ acc = pure (Right acc)
+  -- An unknown stands for its solution, which is walked with its type where it
+  -- is first met. A proof that holds an open one is not finished.
+  walkTermUniv : Term vars -> Core ()
+  walkUnknown : Name -> MetaId -> List (Term vars) -> Core ()
+  walkUnknown n i args = do
+    Just (type, soln) <- (>>= \entry => (entry.type,) <$> metaSolutionTerm entry) <$> lookupMeta i
+      | Nothing => unstratified ("Open hole in proof closure: " ++ show n)
+    walked <- lookup i . solutions <$> get Universes
+    update Universes { solutions $= insert i () }
+    when (isNothing walked) $ do walkTermUniv type; walkTermUniv soln
+    matchSpine type args
 
-walkTermUniv : {auto c : Ref Ctxt Defs} -> UnivGraph -> Term vars -> Core (Either String UnivGraph)
+  walkTermUniv tm@(App _ _ _) = do
+    let (hd, args) = getFnArgs tm
+    case hd of
+         Ref _ _ fn => do Just def <- lookupReached fn | Nothing => pure ()
+                          matchSpine def.type args
+         Meta _ n i margs => do walkUnknown n i (margs ++ args)
+                                traverse_ walkTermUniv margs
+         _ => walkTermUniv hd
+    traverse_ walkTermUniv args
+  walkTermUniv (Bind _ _ b sc) = do traverse_ walkTermUniv (toList b); walkTermUniv sc
+  walkTermUniv (Meta _ n i args) = do walkUnknown n i args; traverse_ walkTermUniv args
+  walkTermUniv (As _ _ a p) = do walkTermUniv a; walkTermUniv p
+  walkTermUniv (TDelayed _ _ t) = walkTermUniv t
+  walkTermUniv (TDelay _ _ ty t) = do walkTermUniv ty; walkTermUniv t
+  walkTermUniv (TForce _ _ t) = walkTermUniv t
+  walkTermUniv (Erased _ (Dotted t)) = walkTermUniv t
+  walkTermUniv _ = pure ()
 
--- An unknown stands for its solution, which is walked with its type where it
--- is first met. A proof that holds an open one is not finished.
-walkUnknown : {auto c : Ref Ctxt Defs} ->
-              UnivGraph -> Name -> MetaId -> List (Term vars) -> Core (Either String UnivGraph)
-walkUnknown g n i args = do
-  Just entry <- lookupMeta i | Nothing => pure unsolved
-  let Just soln = metaSolutionTerm entry | Nothing => pure unsolved
-  let unwalked = if isJust (lookup i g.solutions) then [] else [entry.type, soln]
-  Right g1 <- foldlEitherC walkTermUniv ({ solutions $= insert i () } g) unwalked
-    | Left err => pure (Left err)
-  defs <- get Ctxt
-  matchSpine defs !(nf defs Env.empty entry.type) args g1
-  where
-    unsolved : Either String UnivGraph
-    unsolved = Left ("Open hole in proof closure: " ++ show n)
-
-walkTermUniv g tm@(App _ _ _) = do
-  let (hd, args) = getFnArgs tm
-  Right g1 <- case hd of
-                   Ref _ _ fn => do
-                     Just fnDef <- lookupReached fn | Nothing => pure (Right g)
-                     defs <- get Ctxt
-                     matchSpine defs !(nf defs Env.empty fnDef.type) args g
-                   Meta _ n i margs => do
-                     Right g0 <- walkUnknown g n i (margs ++ args) | Left err => pure (Left err)
-                     foldlEitherC walkTermUniv g0 margs
-                   _ => walkTermUniv g hd
-    | Left err => pure (Left err)
-  foldlEitherC walkTermUniv g1 args
-walkTermUniv g (Bind _ _ b sc) = do
-  Right g1 <- foldlEitherC walkTermUniv g b | Left err => pure (Left err)
-  walkTermUniv g1 sc
-walkTermUniv g (Meta _ n i args) = do
-  Right g1 <- walkUnknown g n i args | Left err => pure (Left err)
-  foldlEitherC walkTermUniv g1 args
-walkTermUniv g (As _ _ a p) = do
-  Right g1 <- walkTermUniv g a | Left err => pure (Left err)
-  walkTermUniv g1 p
-walkTermUniv g (TDelayed _ _ t) = walkTermUniv g t
-walkTermUniv g (TDelay _ _ ty t) = do
-  Right g1 <- walkTermUniv g ty | Left err => pure (Left err)
-  walkTermUniv g1 t
-walkTermUniv g (TForce _ _ t) = walkTermUniv g t
-walkTermUniv g (Erased _ (Dotted t)) = walkTermUniv g t
-walkTermUniv g _ = pure (Right g)
+  walkDefs : (aTotal : Name) -> List Name -> Core ()
+  walkDefs _ [] = pure ()
+  walkDefs aTotal (n :: ns) = do
+    Just def <- lookupReached n | Nothing => walkDefs aTotal ns
+    let key = fullname def
+    MkUnivGraph _ visited _ Stratified <- get Universes | _ => pure ()
+    if isJust (lookup key visited) then walkDefs aTotal ns else do
+      update Universes { visited $= insert key () }
+      when (isEscapeHatch def) $ unstratified ("Escape hatch in proof closure: " ++ show key)
+      walkTermUniv def.type
+      tyRefs <- keys <$> termRefs aTotal def.type
+      let rest = map fst (refersTo def) ++ tyRefs ++ ns
+      case definition def of
+           TCon _ _ _ _ _ mcons _ => do
+             let cons = fromMaybe [] mcons
+             defs <- get Ctxt
+             (_, NType _ univ) <- signature defs Env.empty !(nf defs Env.empty def.type)
+               | _ => walkDefs aTotal (cons ++ tyRefs ++ ns)
+             for_ cons $ \cn => do Just con <- lookupReached cn | Nothing => pure ()
+                                   checkDomains univ con.type
+             walkDefs aTotal (cons ++ tyRefs ++ ns)
+           PMDef _ _ body => do
+             tree <- treeOf body
+             ignore $ traverseTerms @{Applicative.CORE} pure (\tm => tm <$ walkTermUniv tm) tree
+             walkDefs aTotal (keys !(treeRefs aTotal tree) ++ rest)
+           -- Declared, and given no meaning here or not yet.
+           None => unstratified ("Open definition in proof closure: " ++ show key)
+           Hole => unstratified ("Open definition in proof closure: " ++ show key)
+           _ => walkDefs aTotal rest
 
 hasUnivCycle : NameMap (List Name) -> Either String ()
-hasUnivCycle edgeMap = map (const ()) (dfsList empty empty (keys edgeMap))
+hasUnivCycle edges = map (const ()) (visit empty empty (keys edges))
   where
-    mutual
-      dfsList : NameMap () -> NameMap () -> List Name -> Either String (NameMap ())
-      dfsList _ done [] = Right done
-      dfsList visiting done (x :: xs) = do
-        done' <- dfsNode visiting done x
-        dfsList visiting done' xs
-
-      dfsNode : NameMap () -> NameMap () -> Name -> Either String (NameMap ())
-      dfsNode visiting done u =
-        if isJust (lookup u visiting)
-           then Left ("Cyclic universe constraint at " ++ show u)
-           else if isJust (lookup u done)
-                   then Right done
-                   else do
-                     let nexts = fromMaybe [] (lookup u edgeMap)
-                     done' <- dfsList (insert u () visiting) done nexts
-                     Right (insert u () done')
+    visit : (above, done : NameMap ()) -> List Name -> Either String (NameMap ())
+    visit _ done [] = Right done
+    visit above done (u :: us) =
+      if isJust (lookup u above) then Left ("Cyclic universe constraint at " ++ show u)
+         else if isJust (lookup u done) then visit above done us
+         else do done <- visit (insert u () above) done (fromMaybe [] (lookup u edges))
+                 visit above (insert u () done) us
 
 ||| Fail-closed universe stratification check over the transitive dependency
 ||| closure of `roots`. Does not alter `Convert` or claim the unstratified
@@ -253,67 +256,8 @@ export
 checkProofStratified : {auto c : Ref Ctxt Defs} ->
                        List Name -> Core UniverseStratification
 checkProofStratified roots = do
-  atotal <- toResolvedNames (NS builtinNS (knownUN Kassert_total))
-  res <- walkDefs atotal (MkUnivGraph empty empty empty) roots
-  pure $ case res of
-              Left err => Unstratified err
-              Right g => case hasUnivCycle g.edges of
-                              Left err => Unstratified err
-                              Right () => Stratified
-  where
-    walkDefs : Name -> UnivGraph -> List Name -> Core (Either String UnivGraph)
-    walkDefs _ g [] = pure (Right g)
-    walkDefs atotal g (n :: ns) = do
-      Just def <- lookupReached n | Nothing => walkDefs atotal g ns
-      let key = fullname def
-      if isJust (lookup key g.visited)
-         then walkDefs atotal g ns
-         else if isEscapeHatch def
-                 then pure (Left ("Escape hatch in proof closure: " ++ show key))
-                 else do
-                   let g0 = { visited $= insert key () } g
-                   Right g1 <- walkTermUniv g0 def.type | Left err => pure (Left err)
-                   tyRefs <- keys <$> termRefs atotal def.type
-                   let rest = map fst (refersTo def) ++ tyRefs ++ ns
-                   case definition def of
-                        TCon _ _ _ _ _ mcons _ => do
-                          let cons = fromMaybe [] mcons
-                          defs <- get Ctxt
-                          (_, retNF) <- signature defs Env.empty !(nf defs Env.empty def.type)
-                          case retNF of
-                               NType _ tUniv => do
-                                 Right g2 <- foldlEitherC (checkCtor tUniv) g1 cons
-                                   | Left err => pure (Left err)
-                                 walkDefs atotal g2 (cons ++ tyRefs ++ ns)
-                               _ => walkDefs atotal g1 (cons ++ tyRefs ++ ns)
-                        PMDef _ _ body => do
-                          tree <- treeOf body
-                          Right g2 <- walkTreeUniv g1 tree | Left err => pure (Left err)
-                          bodyRefs <- keys <$> treeRefs atotal tree
-                          walkDefs atotal g2 (bodyRefs ++ rest)
-                        ExternDef {} => walkDefs atotal g1 rest
-                        ForeignDef {} => walkDefs atotal g1 rest
-                        Builtin {} => walkDefs atotal g1 rest
-                        DCon {} => walkDefs atotal g1 rest
-                        UniverseLevel {} => walkDefs atotal g1 rest
-                        -- Declared, and given no meaning here or not yet.
-                        _ => pure (Left ("Open definition in proof closure: " ++ show key))
-      where
-        checkCtor : Name -> UnivGraph -> Name -> Core (Either String UnivGraph)
-        checkCtor tUniv acc cn = do
-          Just cdef <- lookupReached cn | Nothing => pure (Right acc)
-          pure (checkDomains tUniv cdef.type acc)
-
-        walkTreeUniv : {0 args : Scope} -> UnivGraph -> CaseTree args -> Core (Either String UnivGraph)
-        walkTreeUniv acc (STerm _ tm) = walkTermUniv acc tm
-        walkTreeUniv acc (Case _ _ scTy alts) = do
-          Right acc1 <- walkTermUniv acc scTy | Left err => pure (Left err)
-          foldlEitherC walkAlt acc1 alts
-          where
-            walkAlt : UnivGraph -> CaseAlt args -> Core (Either String UnivGraph)
-            walkAlt a (ConCase _ _ _ sc) = walkTreeUniv a sc
-            walkAlt a (DelayCase _ _ sc) = walkTreeUniv a sc
-            walkAlt a (ConstCase _ sc) = walkTreeUniv a sc
-            walkAlt a (DefaultCase sc) = walkTreeUniv a sc
-        walkTreeUniv acc Unmatched = pure (Right acc)
-        walkTreeUniv acc Impossible = pure (Right acc)
+  aTotal <- toResolvedNames (NS builtinNS (knownUN Kassert_total))
+  _ <- newRef Universes (MkUnivGraph empty empty empty Stratified)
+  walkDefs aTotal roots
+  MkUnivGraph edges _ _ Stratified <- get Universes | found => pure found.verdict
+  pure $ either Unstratified (const Stratified) (hasUnivCycle edges)

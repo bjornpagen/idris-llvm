@@ -53,6 +53,7 @@ writeBody defs nextVar saved extra
          -- passes over it (`moduleFile`).
          putBlob (toBuf !(full gam extra))
          writeCounted (\d => do toBuf d.fullname; putBlob (writeGlobal gam d)) saved
+         toBuf (any (not . isDefined . definition) saved)
          writeCounted (\(n, isdef) => do toBuf !(full gam n); toBuf isdef) defs.saveAutoHints
          writeCounted (\(ty, n, direct) => do toBuf !(full gam ty); toBuf !(full gam n); toBuf direct) defs.saveTypeHints
          toBuf nextVar
@@ -105,7 +106,7 @@ readBody idents m head b
          let origin = MkFileOrigin m head.headKey tables refs
          [| MkModuleFile (pure tables) (pure deps) fromBuf fromBuf getBlob
                          (readCounted (do n <- fromBuf; pure (n, Coded origin n !getBlob)))
-                         fromBuf fromBuf fromBuf fromBuf fromBuf fromBuf fromBuf fromBuf |]
+                         fromBuf fromBuf fromBuf fromBuf fromBuf fromBuf fromBuf fromBuf fromBuf |]
 
 ||| A module's TTC file, read once a session. A module it imports may have
 ||| been made since, so each reader's file must still have the settled keys.
@@ -423,7 +424,8 @@ mutual
                names = filter (isJust . userNameRoot) (map fst file.definitions)
            update Files @{defs.files} $ \files =>
              let (holders, clashes) = foldl (hold this below) (files.holders, files.clashes) names in
-             { reachable $= insert this.number reach, holders := holders, clashes := clashes } files
+             { reachable $= insert this.number reach, holders := holders, clashes := clashes,
+               leaving $= if file.leavesOpen then insertInt this.number else id } files
            pure reach
     where
       hold : ModuleNumber -> NatSet -> (NameMap (List ModuleNumber), List (Name, ModuleNumber, ModuleNumber)) ->
@@ -444,7 +446,8 @@ holdProgram loc imports
     = do program <- holdAll imports
          defs <- get Ctxt
          files <- get Files @{defs.files}
-         put Ctxt ({ gamma $= { program := program, holders := files.holders } } defs)
+         put Ctxt ({ gamma $= { program := program, holders := files.holders,
+                                leftOpen := not (isEmpty (intersection program files.leaving)) } } defs)
          let within = \m => elemInt m.number program
              clashes = mapMaybe (\(n, m, o) => if within m && within o then Just (n, ordered (show m.moduleName) (show o.moduleName))
                                                                        else Nothing) files.clashes

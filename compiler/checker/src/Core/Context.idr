@@ -84,8 +84,11 @@ initCtxt ids work
             , resolvedIn = resolving
             , unimported = unimporting
             , reachedVerdicts = empty
+            , asksAsMuch = empty
+            , closed = empty
             , unimportedOverrides = empty
             , program = NatSet.empty
+            , leftOpen = False
             , holders = empty
             }
 
@@ -195,7 +198,6 @@ addCtxt n val ctxt
               old <- traverseOpt (decode ctxt KeepsCoded) was
               when (maybe True completedTwice old) $
                 throw (AlreadyDefined (location val) (fullname val))
-              coreLift (modifyIORef ctxt.unimported { apart := Nothing })
          addEntry n (Decoded (Left val)) ctxt
   where
     others : List ModuleNumber
@@ -978,6 +980,7 @@ record ModuleFile where
   spelling : SourceSpelling
   syntax : Binary
   definitions : List (Name, ContextEntry)
+  leavesOpen : Bool -- one of them is declared, and not defined
   autos : List (Name, Bool)
   hints : List (Name, Name, Bool)
   nextVar : Int
@@ -1008,6 +1011,8 @@ record ModuleFiles where
   -- Of each module whose names `holders` has, by its number, itself and the
   -- modules it imports in turn (made once, bottom up, in `holdNames`).
   reachable : IntMap NatSet
+  -- Those of them whose files leave a name undefined, by number.
+  leaving : NatSet
   -- The modules whose files hold each name a user wrote.
   holders : NameMap (List ModuleNumber)
   -- Two modules that each define a name, neither reading the other.
@@ -1129,7 +1134,7 @@ export
 initDefs : {default TracerOff tracer : TimeTracer} -> Core Defs
 initDefs {tracer} = do
   ids <- newRef Interned !(coreLift seededSession)
-  files <- newRef Files (MkModuleFiles empty 0 empty empty empty empty [] empty)
+  files <- newRef Files (MkModuleFiles empty 0 empty empty empty empty empty [] empty)
   initDefsWith ids files tracer
 
 ||| A module's number in the session: the one it was given when the session

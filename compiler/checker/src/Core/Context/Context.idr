@@ -390,14 +390,10 @@ record Unimported where
   constructor MkUnimported
   modules : SortedMap Namespace UnimportedModule
   definitions : NameMap ContextEntry
-  ||| Other modules' definitions, imported or not, found to refer, however
-  ||| far, only to given definitions of other modules, so to no type of the
-  ||| checked one. None is known once that gives what another declared.
-  apart : Maybe (NameMap ())
 
 export
 noneUnimported : Unimported
-noneUnimported = MkUnimported empty empty (Just empty)
+noneUnimported = MkUnimported empty empty
 
 ||| Reaches a module, with the walk that reads it, unless it is reached
 ||| already.
@@ -517,12 +513,20 @@ record Context where
     -- It follows from what this context binds, so restoring a context
     -- restores it, where what was read of their files stays read.
     reachedVerdicts : NameMap Terminating
+    -- Whether a call asks as much of an argument, by its place, as is asked
+    -- of its result. A trial taken back takes its functions' answers with it.
+    asksAsMuch : SortedMap (Name, Nat) Bool
+    -- Definitions found to refer, however far, only to one another, all given.
+    closed : NameMap ()
     -- Rollback-safe overrides for semantic updates to unimported definitions
     -- (never mutates the shared `IORef Unimported` across speculative branches).
     unimportedOverrides : NameMap (Either GlobalDef LoadedDef)
     -- The modules the checked one imports or reaches, by their files, and
     -- the modules of the session whose files hold each name a user wrote.
     program : NatSet
+    -- Whether one of them declares a name and leaves it to be defined. If none
+    -- does, nothing they define can come to refer to the checked module's.
+    leftOpen : Bool
     holders : NameMap (List ModuleNumber)
 
 %name Context gam

@@ -80,31 +80,29 @@ noLarger defs own (Bind _ _ (Pi _ _ _ dom) sc) (_ :: args)
 noLarger defs own (TDelayed _ LLazy ty) args = noLarger defs own ty args
 noLarger _ _ _ _ = pure False
 
--- The label of a comparison's memo of the pairs it has compared.
+-- The pairs of subterms one comparison has met. A subterm goes by its number,
+-- and a term's parts are numbered as they are met: what a dot holds, the two
+-- sides of an alias, an unknown's solution, or an application's arguments.
+record Compared where
+  constructor MkCompared
+  next : Int
+  parts : SortedMap (Int, Nat) Int
+  changes : SortedMap (Int, Int) SizeChange
+
 data SizeMemo : Type where
 
--- A step from a term into one of its parts: into the term a dotted pattern
--- holds, into either side of an as pattern, into a metavariable's
--- solution, or into an application's argument, by its position.
-data Step = Undotted | AsPattern | AsTerm | Solution MetaId | Argument Nat
+-- Where a subterm stands: its number, and the unknowns whose solutions it is in.
+record Place where
+  constructor At
+  number : Int
+  solving : List MetaId
 
-stepOrder : Step -> Step -> Ordering
-stepOrder (Solution i) (Solution j) = compare i j
-stepOrder (Argument i) (Argument j) = compare i j
-stepOrder x y = compare (kind x) (kind y)
-  where
-    kind : Step -> Nat
-    kind Undotted = 0
-    kind AsPattern = 1
-    kind AsTerm = 2
-    kind (Solution _) = 3
-    kind (Argument _) = 4
-
-Eq Step where
-  x == y = stepOrder x y == EQ
-
-Ord Step where
-  compare = stepOrder
+part : {auto memo : Ref SizeMemo Compared} -> Place -> Nat -> Core Place
+part (At n solving) i
+    = do MkCompared next parts changes <- get SizeMemo
+         let Nothing = lookup (n, i) parts | Just m => pure (At m solving)
+         put SizeMemo (MkCompared (next + 1) (insert (n, i) next parts) changes)
+         pure (At next solving)
 
 data Guardedness = Toplevel | Unguarded | Guarded | InDelay
 
@@ -273,8 +271,15 @@ below level seen
            Just read@(l, _) => if l >= level then below level (SortedSet.delete read seen) else seen
            Nothing => seen
 
--- The questions asked while one is answered, each a function and the place of
--- an argument. One met again adds no use its first reading does not see.
+-- The questions met while one is answered, each a function and the place of an
+-- argument. One met again adds no use its first reading does not see, and one
+-- answered no answers no to all it was met for: if the first is answered yes,
+-- all are. No answer lasts that met something still to be defined.
+record Answers where
+  constructor MkAnswers
+  met : SortedMap (Name, Nat) Bool
+  lasting : Bool
+
 data Asking : Type where
 
 mutual
@@ -282,30 +287,42 @@ mutual
   -- counted in the Delays that get forced: the argument then stands where the
   -- call stands. A constructor asks as much, and so does a type of a parameter
   -- it uses only positively.
-  asksNoMore : {auto c : Ref Ctxt Defs} -> {auto asked : Ref Asking (List (Name, Nat))} ->
+  asksNoMore : {auto c : Ref Ctxt Defs} -> {auto asked : Ref Asking Answers} ->
                Defs -> Name -> Nat -> Core Bool
   asksNoMore defs n_in i
       = do n <- getFullName n_in
-           seen <- get Asking
-           if (n, i) `elem` seen then pure True else do
-             put Asking ((n, i) :: seen)
-             case definition <$> !(lookupCtxtExact n (gamma defs)) of
-                  Just (DCon {}) => pure True
-                  Just (Builtin _) => pure True
-                  Just (TCon _ params _ _ _ _ _) =>
-                    if NatSet.elem i params then usesPositively n i else pure False
-                  Just (PMDef _ args body) => walkTree body $ \leaf, tree =>
-                    if i < length args then inTree defs leaf (== i) tree else do
-                        -- `f x = g a` gives an argument past its own to `g`.
-                        let STerm _ x = tree | _ => pure False
-                        tm <- leafTerm leaf x
-                        let (Ref _ _ g, given) = getFnArgs tm | _ => pure False
-                        asksNoMore defs g (length given + minus i (length args))
-                  _ => pure False
+           known <- (.gamma.asksAsMuch) <$> get Ctxt
+           Nothing <- (lookup (n, i) known <|>) . lookup (n, i) . met <$> get Asking
+             | Just found => pure found
+           update Asking { met $= insert (n, i) True }
+           False <- answer n | True => pure True
+           when (lasting !(get Asking)) $ update Ctxt { gamma->asksAsMuch $= insert (n, i) False }
+           pure False
+    where
+      forNow : Core Bool
+      forNow = False <$ update Asking { lasting := False }
+
+      answer : Name -> Core Bool
+      answer n = case definition <$> !(lookupCtxtExact n (gamma defs)) of
+        Just (DCon {}) => pure True
+        Just (Builtin _) => pure True
+        Just (TCon _ params _ _ _ (Just _) _) =>
+          if not (NatSet.elem i params) then pure False
+            else if !(usesPositively n i) then pure True else forNow
+        Just (TCon {}) => forNow
+        Just (PMDef _ args body) => walkTree body $ \leaf, tree =>
+          if i < length args then inTree defs leaf (== i) tree else do
+              -- `f x = g a` gives an argument past its own to `g`.
+              let STerm _ x = tree | _ => pure False
+              tm <- leafTerm leaf x
+              let (Ref _ _ g, given) = getFnArgs tm | _ => pure False
+              asksNoMore defs g (length given + minus i (length args))
+        Just None => forNow
+        _ => pure False
 
   -- The same of the variables `mine` in what a match goes on to. Matching past
   -- a Delay forces it, and an arrow taken apart gives its left side.
-  inTree : {vs : _} -> {auto c : Ref Ctxt Defs} -> {auto asked : Ref Asking (List (Name, Nat))} ->
+  inTree : {vs : _} -> {auto c : Ref Ctxt Defs} -> {auto asked : Ref Asking Answers} ->
            {0 t : Scoped} -> Defs -> Leaves t -> (mine : Nat -> Bool) -> CaseTree' t vs -> Core Bool
   inTree {vs} defs leaf mine (Case idx _ _ alts) = allM inAlt alts
     where
@@ -327,7 +344,7 @@ mutual
 
   -- The same in a term. `over` is how many of the Delays around it no Force has
   -- used up: that much less is asked of it. Nothing where any amount may be.
-  inTerm : {auto c : Ref Ctxt Defs} -> {auto asked : Ref Asking (List (Name, Nat))} ->
+  inTerm : {auto c : Ref Ctxt Defs} -> {auto asked : Ref Asking Answers} ->
            Defs -> (mine : Nat -> Bool) -> (over : Maybe Nat) -> Term vs -> Core Bool
   inTerm defs mine over (Bind _ _ b sc)
       = case b of
@@ -350,7 +367,9 @@ mutual
   inTerm defs mine over (TForce _ _ tm)
       = inTerm defs mine (case over of { Just (S k) => Just k; _ => Nothing }) tm
   inTerm defs mine over (Local _ _ ix) = pure (isJust over || not (mine (ixNat ix)))
-  inTerm defs mine over (Meta _ _ _ args) = allM (inTerm defs mine Nothing) args
+  inTerm defs mine over (Meta _ _ _ args)
+      = do update Asking { lasting := False }
+           allM (inTerm defs mine Nothing) args
   inTerm {vs} defs mine over tm@(App {})
       = do let (fn, args) = getFnArgs tm
            True <- inTerm defs mine over fn | False => pure False
@@ -462,54 +481,51 @@ mutual
     App _ (Ref _ (DataCon _ _) n) a => if n == m.succ then (+ 1) <$> counted m a else Nothing
     t => writtenCount m (numbered lets t)
 
-  -- Where a comparison stands: the steps from the term checked (the RHS)
-  -- to the subterm compared, and from the argument it might be smaller
-  -- than (the LHS) to its subterm, innermost first. The steps name the
-  -- subterms, and a comparison is a function of the two, so each pair is
-  -- compared once: the comparisons that descend the argument alone and
-  -- those that descend both in step reach the same pair along every
-  -- interleaving of the two, exponentially many in the depth of a
-  -- constructor matched on both sides, and remembering each pair bounds
-  -- the work by the product of the two terms' sizes.
+  -- A comparison is a function of the two subterms' places, so each pair is
+  -- compared once: the comparisons that descend the argument alone and those
+  -- that descend both in step reach the same pair along every interleaving of
+  -- the two, exponentially many in the depth of a constructor matched on both
+  -- sides, and remembering each pair bounds the work by the product of the two
+  -- terms' sizes.
 
-  -- Compare the RHS against the LHS at the two recorded paths.
+  -- Compare the RHS against the LHS at the two places.
   sizeCompare : {auto c : Ref Ctxt Defs} -> {auto defs : Defs} -> {auto lets : Lets vars} ->
-                {auto memo : Ref SizeMemo (SortedMap (List Step, List Step) SizeChange)} ->
-                (rhsAt, lhsAt : List Step) -> Term vars -> Term vars -> Core SizeChange
+                {auto memo : Ref SizeMemo Compared} ->
+                (rhsAt, lhsAt : Place) -> Term vars -> Term vars -> Core SizeChange
 
   compareNew : {auto c : Ref Ctxt Defs} -> {auto defs : Defs} -> {auto lets : Lets vars} ->
-               {auto memo : Ref SizeMemo (SortedMap (List Step, List Step) SizeChange)} ->
-               (rhsAt, lhsAt : List Step) -> Term vars -> Term vars -> Core SizeChange
+               {auto memo : Ref SizeMemo Compared} ->
+               (rhsAt, lhsAt : Place) -> Term vars -> Term vars -> Core SizeChange
   compareSpines : {auto c : Ref Ctxt Defs} -> {auto defs : Defs} -> {auto lets : Lets vars} ->
-                  {auto memo : Ref SizeMemo (SortedMap (List Step, List Step) SizeChange)} ->
-                  (rhsAt, lhsAt : List Step) -> Term vars -> Term vars -> Core SizeChange
+                  {auto memo : Ref SizeMemo Compared} ->
+                  (rhsAt, lhsAt : Place) -> Term vars -> Term vars -> Core SizeChange
   sizeCompareProdConArgs : {auto c : Ref Ctxt Defs} -> {auto defs : Defs} -> {auto lets : Lets vars} ->
-                           {auto memo : Ref SizeMemo (SortedMap (List Step, List Step) SizeChange)} ->
-                           (rhsAt, lhsAt : List Step) -> Nat ->
+                           {auto memo : Ref SizeMemo Compared} ->
+                           (rhsAt, lhsAt : Place) -> Nat ->
                            List (Term vars) -> List (Term vars) -> Core SizeChange
 
   sizeCompare rhsAt lhsAt s t
-      = case lookup (rhsAt, lhsAt) !(get SizeMemo) of
+      = case lookup (rhsAt.number, lhsAt.number) (changes !(get SizeMemo)) of
              Just c => pure c
              Nothing => do c <- compareNew rhsAt lhsAt (shown lets s) t
-                           update SizeMemo (insert (rhsAt, lhsAt) c)
+                           update SizeMemo { changes $= insert (rhsAt.number, lhsAt.number) c }
                            pure c
 
-  compareNew rs ls s (Erased _ (Dotted t)) = sizeCompare rs (Undotted :: ls) s t
-  compareNew rs ls (Erased _ (Dotted s)) t = sizeCompare (Undotted :: rs) ls s t
+  compareNew rs ls s (Erased _ (Dotted t)) = sizeCompare rs !(part ls 0) s t
+  compareNew rs ls (Erased _ (Dotted s)) t = sizeCompare !(part rs 0) ls s t
   compareNew rs ls _ (Erased {}) = pure Unknown -- incomparable!
   -- for an as pattern, it's smaller if it's smaller than either part
   compareNew rs ls s (As _ _ p t)
-      = pure $ !(sizeCompare rs (AsPattern :: ls) s p) `max` !(sizeCompare rs (AsTerm :: ls) s t)
+      = pure $ !(sizeCompare rs !(part ls 0) s p) `max` !(sizeCompare rs !(part ls 1) s t)
   compareNew rs ls (As _ _ p s) t
-      = pure $ !(sizeCompare (AsPattern :: rs) ls p t) `max` !(sizeCompare (AsTerm :: rs) ls s t)
+      = pure $ !(sizeCompare !(part rs 0) ls p t) `max` !(sizeCompare !(part rs 1) ls s t)
   -- if they're both metas, let sizeEq check if they're the same
   compareNew rs ls s@(Meta {}) t@(Meta {}) = pure (if equal s t then Same else Unknown)
   -- otherwise try to expand RHS meta
   compareNew rs ls s@(Meta _ _ i args) t = do
-    let False = Solution i `elem` rs | True => pure Unknown
+    let False = i `elem` rs.solving | True => pure Unknown
     Just tm <- (>>= metaSolutionTerm) <$> lookupMeta i | _ => pure Unknown
-    sizeCompare (Solution i :: rs) ls (expandMeta (getLoc s) tm args) t
+    sizeCompare ({ solving $= (i ::) } !(part rs 0)) ls (expandMeta (getLoc s) tm args) t
 
   -- Against a closed natural's literal, only a closed natural is smaller
   -- or the same, by its count, read at once (`literalCountIn`,
@@ -529,7 +545,7 @@ mutual
 
   sizeCompareProdConArgs _ _ _ [] [] = pure Same
   sizeCompareProdConArgs rs ls i (x :: xs) (y :: ys) =
-    case !(sizeCompare (Argument i :: rs) (Argument i :: ls) x y) of
+    case !(sizeCompare !(part rs i) !(part ls i) x y) of
       Unknown => pure Unknown
       t => (t <+>) <$> sizeCompareProdConArgs rs ls (S i) xs ys
   sizeCompareProdConArgs _ _ _ _ _ = pure Unknown
@@ -540,16 +556,16 @@ mutual
     let (f, xs) = getFnArgs s
     case f of
          Meta _ _ i margs =>
-           if Solution i `elem` rs
+           if i `elem` rs.solving
               then pure Unknown
               else do
                 Just tm <- (>>= metaSolutionTerm) <$> lookupMeta i | _ => compareRest f xs
-                sizeCompare (Solution i :: rs) ls (expandMeta (getLoc s) tm (margs ++ xs)) t
+                sizeCompare ({ solving $= (i ::) } !(part rs 0)) ls (expandMeta (getLoc s) tm (margs ++ xs)) t
          _ => compareRest f xs
     where
       throughChild : Nat -> List (Term vars) -> Core Bool
       throughChild _ [] = pure False
-      throughChild i (y :: ys) = case !(sizeCompare rs (Argument i :: ls) s y) of
+      throughChild i (y :: ys) = case !(sizeCompare rs !(part ls i) s y) of
         Unknown => throughChild (S i) ys
         _ => pure True
 
@@ -588,8 +604,8 @@ mutual
   compareRoot : {auto c : Ref Ctxt Defs} -> {auto defs : Defs} -> {auto lets : Lets vars} ->
                 Term vars -> Term vars -> Core SizeChange
   compareRoot s t
-      = do memo <- newRef SizeMemo empty
-           sizeCompare [] [] s t
+      = do memo <- newRef SizeMemo (MkCompared 2 empty empty)
+           sizeCompare (At 0 []) (At 1 []) s t
 
   -- Only a saturated assert_smaller changes the comparison. There is no
   -- need to collect an argument list to recognise those four applications.
@@ -711,8 +727,11 @@ mutual
       walk i (arg :: rest) acc = do
         next <- if g == Unguarded then findSC defs env inner Unguarded pats arg acc
                 else if not (mentions {picked = isFunc} inner arg) then pure acc
-                else do asked <- newRef Asking (the (List (Name, Nat)) [])
+                else do asked <- newRef Asking (MkAnswers empty True)
                         stands <- asksNoMore defs cn i
+                        found <- get Asking
+                        when (stands && found.lasting) $
+                          update Ctxt { gamma->asksAsMuch $= (`mergeLeft` found.met) }
                         findSC defs env inner (if stands then inside g else Unguarded) pats arg acc
         walk (S i) rest next
 

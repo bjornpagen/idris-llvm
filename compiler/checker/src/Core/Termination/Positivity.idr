@@ -84,26 +84,29 @@ ownName gam n = maybe False (>= gam.firstEntry) (getNameID n gam)
 -- Whether one of `checked`, or a definition still to be given, is reachable
 -- from `start` through what each definition met refers to. A search that
 -- finds none has met every name any of them reaches, so each reaches none,
--- and is kept, so each is searched once; one that finds one stops there. The
--- names of other modules are kept for every type of this one (`apart`).
+-- and is kept, so each is searched once; one that finds one stops there. Kept
+-- for the types to come (`closed`), but for one that is among them, unless a
+-- name was no definition: an unknown still open. The other modules' names
+-- reach none where every one of theirs is defined (`leftOpen`).
 reachesAny : {auto c : Ref Ctxt Defs} ->
              (checked : List Name) -> IORef (NameMap ()) -> List Name -> Core Bool
-reachesAny checked reachingNone start = go empty start
+reachesAny checked reachingNone start = go True empty start
   where
-    go : NameMap () -> List Name -> Core Bool
-    go met [] = do
-      gam <- gamma <$> get Ctxt
-      coreLift (modifyIORef gam.unimported { apart $= map (\kept => foldlNames (\m, n, _ => if ownName gam n then m else insert n () m) kept met) })
-      coreLift (modifyIORef reachingNone (mergeLeft met))
+    go : (settled : Bool) -> NameMap () -> List Name -> Core Bool
+    go settled met [] = do
+      when settled $ update Ctxt { gamma->closed $= (`mergeLeft` met) }
+      coreLift (modifyIORef reachingNone (`mergeLeft` met))
       pure False
-    go met (n_in :: ns) = do
+    go settled met (n_in :: ns) = do
       n <- getFullName n_in
       if n `elem` checked then pure True else do
         none <- coreLift (readIORef reachingNone)
-        if isJust (lookup n met) || isJust (lookup n none) then go met ns else do
+        gam <- gamma <$> get Ctxt
+        if isJust (lookup n met <|> lookup n none) || not (gam.leftOpen || ownName gam n) then go settled met ns else do
           Just refs <- immediate n
             | Nothing => pure True
-          go (insert n () met) (refs ++ ns)
+          defined <- if isNil refs then isJust <$> lookupReached n else pure True
+          go (settled && defined) (insert n () met) (refs ++ ns)
 
 -- Whether a closed closure's value can name a checked type constructor: a
 -- natural held as its count names none; a term the evaluator has not run
@@ -412,8 +415,8 @@ calcPositive loc n
          IsTerminating <- endsIn def.type
              | bad => pure (bad, dcons)
          full <- traverse getFullName (n :: tns)
-         others <- apart <$> coreLift (readIORef defs.gamma.unimported)
-         none <- coreLift (newIORef (if all (ownName defs.gamma) full then fromMaybe empty others else empty))
+         let closed = defs.gamma.closed
+         none <- coreLift (newIORef (if any (isJust . (`lookup` closed)) full then empty else closed))
          known <- coreLift (newIORef [])
          t <- every (checkCon loc defs (MkQuestion (reachesAny full none) known)) dcons
          pure (t, dcons)
