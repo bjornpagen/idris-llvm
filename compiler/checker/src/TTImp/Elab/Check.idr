@@ -47,13 +47,6 @@ onLHS : ElabMode -> Bool
 onLHS (InLHS _) = True
 onLHS _ = False
 
-export
-Show ElabMode where
-  show InType = "InType"
-  show (InLHS c) = "InLHS " ++ show c
-  show InExpr = "InExpr"
-  show InTransform = "InTransform"
-
 public export
 data ElabOpt = HolesOkay | InCase | InTrans
 
