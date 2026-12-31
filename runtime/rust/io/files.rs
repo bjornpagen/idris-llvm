@@ -126,6 +126,10 @@ unsafe extern "C" fn idris_rt_io_file_flush(handle: i64) -> i64 { unsafe { Strea
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_io_file_remove(path: *const Str) -> i64 { unsafe { path_status(path, |p| libc::remove(p)) } }
 #[unsafe(no_mangle)]
+unsafe extern "C" fn idris_rt_io_file_rename(from: *const Str, to: *const Str) -> i64 {
+    unsafe { path_status(from, |from| libc::rename(from, c_text(to).as_ptr().cast())) }
+}
+#[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_io_file_chmod(path: *const Str, mode: i64) -> i64 {
     unsafe { path_status(path, |p| libc::chmod(p, mode as libc::mode_t)) }
 }

@@ -86,7 +86,7 @@ initCtxt ids work
             , unimported = unimporting
             , reachedVerdicts = empty
             , unimportedOverrides = empty
-            , program = empty
+            , program = NatSet.empty
             , holders = empty
             }
 
@@ -199,10 +199,10 @@ addCtxt n val ctxt
               coreLift (modifyIORef ctxt.unimported { apart := Nothing })
          addEntry n (Decoded (Left val)) ctxt
   where
-    others : List ModuleIdent
+    others : List ModuleNumber
     others = case userNameRoot (fullname val) of
       Nothing => []
-      Just _ => filter (\m => isJust (lookup m (program ctxt)))
+      Just _ => filter (\m => elemInt m.number (program ctxt))
                        (fromMaybe [] (lookup (fullname val) (holders ctxt)))
 
     completedTwice : GlobalDef -> Bool
@@ -930,16 +930,6 @@ sourcePath : TTCSource -> String
 sourcePath (OnDisk path) = path
 sourcePath (InSession path _) = path
 
-||| The module, visibility and namespace of an import. Only modules in
-||| this build keep the source facts needed by the frontend audit.
-public export
-record Loaded where
-  constructor MkLoaded
-  ident : ModuleIdent
-  reexported : Bool
-  readAs : Namespace
-  localSource : Maybe (List PragmaUse, SourceSpelling)
-
 ||| Whether two `Found` origins denote the same build dir, package install, or extra dir.
 export
 sameFound : Found -> Found -> Bool
@@ -1016,13 +1006,13 @@ record ModuleFiles where
   next : Int
   found : IntMap CheckedFile
   images : IntMap (CheckedTTC TTCHead ModuleFile)
-  -- Of each module whose names `holders` has, by its number, the transitive
-  -- closure of modules it imports (computed once bottom-up in `holdNames`).
-  reachable : IntMap (SortedMap ModuleIdent ())
+  -- Of each module whose names `holders` has, by its number, itself and the
+  -- modules it imports in turn (made once, bottom up, in `holdNames`).
+  reachable : IntMap NatSet
   -- The modules whose files hold each name a user wrote.
-  holders : NameMap (List ModuleIdent)
+  holders : NameMap (List ModuleNumber)
   -- Two modules that each define a name, neither reading the other.
-  clashes : List (Name, ModuleIdent, ModuleIdent)
+  clashes : List (Name, ModuleNumber, ModuleNumber)
   -- The key of each module this snapshot verified or made, or `Nothing`
   -- until it has. All it imports have the keys its file records.
   settled : IntMap (Maybe Digest)
@@ -1084,8 +1074,9 @@ record Defs where
      -- counted
   externalHoleSites : List (Ident, FC)
      -- ^ explicit holes written in imported packages and extra directories
-  allImported : List Loaded
-     -- ^ imports already loaded in this context, most recent first
+  importedAs : IntMap (List (Bool, Namespace))
+     -- ^ each way a module was read into this context, by its number: whether
+     -- the module being checked sees it, and the namespace it is read into
   warnings : List Warning
      -- ^ as yet unreported warnings
   files : Ref Files ModuleFiles
@@ -1128,7 +1119,7 @@ initDefsWith ids files work
            , currentElabSource = Nothing
            , naturalSource = Nothing
            , externalHoleSites = []
-           , allImported = []
+           , importedAs = empty
            , warnings = []
            , files = files
            , frontiers = emptyFrontierGraph

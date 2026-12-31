@@ -523,7 +523,7 @@ record Context where
     unimportedOverrides : NameMap (Either GlobalDef LoadedDef)
     -- The modules the checked one imports or reaches, by their files, and
     -- the modules of the session whose files hold each name a user wrote.
-    program : SortedMap ModuleIdent ()
-    holders : NameMap (List ModuleIdent)
+    program : NatSet
+    holders : NameMap (List ModuleNumber)
 
 %name Context gam

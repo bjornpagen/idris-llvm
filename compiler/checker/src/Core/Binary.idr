@@ -23,14 +23,14 @@ import Idris.Syntax.Pragmas
 import Data.Buffer
 import Data.SortedMap
 import System
-import System.Escape
 import System.File
 import System.File.Buffer
-import System.File.Process
+import System.File.Rename
 
 import Libraries.Data.IntMap
 import Libraries.Data.List.SizeOf
 import Libraries.Data.NameMap
+import Libraries.Data.NatSet
 import Libraries.Data.WithDefault
 
 %default covering
@@ -327,20 +327,11 @@ writeSegmentsAtomic fname nonce segs = do
   let tmp = fname ++ ".tmp." ++ show pid ++ "." ++ nonce
   Right f <- openFile tmp WriteTruncate
     | Left err => pure (Left err)
-  res <- writeAll f segs
+  written <- writeAll f segs
   closeFile f
-  case res of
-    Left err => do
-      ignore (removeFile tmp)
-      pure (Left err)
-    Right () => do
-      let mvCmd = "/bin/mv -f -- " ++ escapeArg tmp ++ " " ++ escapeArg fname
-      Right proc <- popen mvCmd Read
-        | Left err => do ignore (removeFile tmp); pure (Left err)
-      rc <- pclose proc
-      if rc == 0
-        then pure (Right ())
-        else do ignore (removeFile tmp); pure (Left (GenericFileError rc))
+  Right () <- either (pure . Left) (\() => renameFile tmp fname) written
+    | Left err => do ignore (removeFile tmp); pure (Left err)
+  pure (Right ())
   where
     writeAll : File -> List Binary -> IO (Either FileError ())
     writeAll _ [] = pure (Right ())
@@ -413,63 +404,55 @@ settledFile : Ref Files ModuleFiles -> FC -> ModuleIdent -> Core CheckedFile
 settledFile files loc m
     = maybe (throw (ModuleNotFound loc m)) pure (foundFile !(get Files @{files}) m)
 
--- Precomputed bottom-up transitive import reachability (replaces separate
--- repeated BFS traversals in `reads` and `closure`).
-reachOf : ModuleFiles -> ModuleIdent -> SortedMap ModuleIdent ()
-reachOf files m = fromMaybe empty (lookup m files.numbers >>= \k => lookup k.number files.reachable)
+mutual
+  -- A module and those it imports in turn, by their numbers. The names its
+  -- file holds go to the session's `holders`, once a session and after those
+  -- of the modules it imports. Another module that holds one is read by this
+  -- one, which defines what that one declares; or the name has two
+  -- definitions.
+  holdNames : {auto c : Ref Ctxt Defs} -> ModuleIdent -> Core NatSet
+  holdNames m
+      = do defs <- get Ctxt
+           checked <- settledFile defs.files emptyFC m
+           let this = checkedNumber checked
+           Nothing <- lookup this.number . (.reachable) <$> get Files @{defs.files}
+             | Just known => pure known
+           file <- moduleFile defs.files defs.gamma.idents checked
+           below <- holdAll (map path file.imports)
+           let reach = insertInt this.number below
+               names = filter (isJust . userNameRoot) (map fst file.definitions)
+           update Files @{defs.files} $ \files =>
+             let (holders, clashes) = foldl (hold this below) (files.holders, files.clashes) names in
+             { reachable $= insert this.number reach, holders := holders, clashes := clashes } files
+           pure reach
+    where
+      hold : ModuleNumber -> NatSet -> (NameMap (List ModuleNumber), List (Name, ModuleNumber, ModuleNumber)) ->
+             Name -> (NameMap (List ModuleNumber), List (Name, ModuleNumber, ModuleNumber))
+      hold this below (holders, clashes) n =
+        let others = fromMaybe [] (lookup n holders)
+            apart = filter (\o => not (elemInt o.number below)) others
+        in (insert n (this :: others) holders, map (\o => (n, this, o)) apart ++ clashes)
 
-unionMap : SortedMap ModuleIdent () -> SortedMap ModuleIdent () -> SortedMap ModuleIdent ()
-unionMap base add = foldl (\acc, (k, _) => insert k () acc) base (SortedMap.toList add)
-
--- Adds the names a module's file holds to the session's `holders`, once a
--- session and after those of the modules it imports. Another module that
--- holds one is read by this one, which defines what that one declares; or the
--- name has two definitions.
-holdNames : {auto c : Ref Ctxt Defs} -> ModuleIdent -> Core ()
-holdNames m
-    = do defs <- get Ctxt
-         checked <- settledFile defs.files emptyFC m
-         files <- get Files @{defs.files}
-         let Nothing = lookup (checkedNumber checked).number files.reachable
-           | Just _ => pure ()
-         file <- moduleFile defs.files defs.gamma.idents checked
-         let imports = map path file.imports
-         traverse_ holdNames imports
-         after <- get Files @{defs.files}
-         let reach = foldl (\acc, imp => insert imp () (unionMap acc (reachOf after imp))) empty imports
-         update Files @{defs.files} { reachable $= insert (checkedNumber checked).number reach }
-         traverse_ (\(n, _) => when (isJust (userNameRoot n)) (hold defs n)) file.definitions
-  where
-    hold : Defs -> Name -> Core ()
-    hold defs n
-        = do files <- get Files @{defs.files}
-             let others = fromMaybe [] (lookup n files.holders)
-                 mReach = reachOf files m
-             traverse_ (\o => unless (isJust (lookup o mReach)) $
-                 update Files @{defs.files} { clashes $= ((n, m, o) ::) }) others
-             update Files @{defs.files} { holders $= insert n (m :: others) }
+  holdAll : {auto c : Ref Ctxt Defs} -> List ModuleIdent -> Core NatSet
+  holdAll = foldlC (\acc, m => union acc <$> holdNames m) NatSet.empty
 
 ||| Takes `imports` and all they import in turn as the checked module's
 ||| program, and refuses it where two of them define one name.
 export
 holdProgram : {auto c : Ref Ctxt Defs} -> FC -> List ModuleIdent -> Core ()
 holdProgram loc imports
-    = do traverse_ holdNames imports
+    = do program <- holdAll imports
          defs <- get Ctxt
          files <- get Files @{defs.files}
-         let program = foldl (\acc, imp => insert imp () (unionMap acc (reachOf files imp))) empty imports
          put Ctxt ({ gamma $= { program := program, holders := files.holders } } defs)
-         let within = \m => isJust (lookup m program)
-         let clashes = filter (\(_, m, o) => within m && within o) files.clashes
-         let cmpClash : (Name, ModuleIdent, ModuleIdent) -> (Name, ModuleIdent, ModuleIdent) -> Ordering
-             cmpClash (n1, m1, o1) (n2, m2, o2) =
-               case contentOrder n1 n2 of
-                 EQ => compare (min (show m1) (show o1), max (show m1) (show o1))
-                               (min (show m2) (show o2), max (show m2) (show o2))
-                 ord => ord
-         whenJust (head' (sortBy cmpClash clashes)) $ \(n, m, o) =>
-           throw (GenericMsg loc (show n ++ " is defined in both " ++ min (show m) (show o)
-                                  ++ " and " ++ max (show m) (show o)))
+         let within = \m => elemInt m.number program
+             clashes = mapMaybe (\(n, m, o) => if within m && within o then Just (n, ordered (show m.moduleName) (show o.moduleName))
+                                                                       else Nothing) files.clashes
+         whenJust (head' (sortBy (\x, y => contentOrder (fst x) (fst y) <+> compare (snd x) (snd y)) clashes)) $ \(n, m, o) =>
+           throw (GenericMsg loc (show n ++ " is defined in both " ++ m ++ " and " ++ o))
+  where
+    ordered : String -> String -> (String, String)
+    ordered a b = (min a b, max a b)
 
 addAutoHint : {auto c : Ref Ctxt Defs} -> (Name, Bool) -> Core ()
 addAutoHint (hintn_in, d)
@@ -513,19 +496,12 @@ addGlobalDef step modns asm (n, def) = do
   unless keep $ ignore (writeEntry n def)
   whenJust asm $ \as => addContextAlias (asName modns as n) n
 
-importStep : ModuleIdent -> Maybe Namespace -> List Loaded -> ImportStep
-importStep name alias = scan FirstImport
-  where
-    scan : ImportStep -> List Loaded -> ImportStep
-    scan step [] = step
-    scan step (l :: ls) =
-      if l.ident /= name then scan step ls
-      else case alias of
-        Nothing => VisibilityOnly
-        Just ns => if l.readAs == ns then VisibilityOnly else scan NewAlias ls
+importStep : (readAs : List (Bool, Namespace)) -> (alias : Maybe Namespace) -> ImportStep
+importStep [] _ = FirstImport
+importStep readAs alias =
+  if maybe True (\ns => any ((== ns) . snd) readAs) alias then VisibilityOnly else NewAlias
 
-||| The loader has already excluded exact repeats. Retain the local source
-||| facts from the same image as the definitions, in import order.
+||| The loader has already excluded exact repeats.
 export
 readTTCAs : TTC extra =>
             {auto c : Ref Ctxt Defs} ->
@@ -533,24 +509,22 @@ readTTCAs : TTC extra =>
             Bool -> -- set nested namespaces (for records, to use at the REPL)
             FC ->
             ModuleIdent -> Bool -> Namespace -> CheckedFile ->
-            Core (Loaded, Maybe extra, List Import)
+            Core (Maybe extra, List Import)
 readTTCAs nestedns loc modNS reexp importAs checked
     = do defs <- get Ctxt
-         unless (modNS == (checkedNumber checked).moduleName) (corrupt "TTC import identity")
+         let num = checkedNumber checked
+             readAs = fromMaybe [] (lookup num.number defs.importedAs)
+         unless (modNS == num.moduleName) (corrupt "TTC import identity")
          file <- moduleFile defs.files defs.gamma.idents checked
-         let localSource = case checkedOrigin checked of
-                             InBuild => Just (file.uses, file.spelling)
-                             _ => Nothing
-             loading = MkLoaded modNS reexp importAs localSource
-         put Ctxt ({ allImported $= (loading ::) } defs)
+         put Ctxt ({ importedAs $= insert num.number ((reexp, importAs) :: readAs) } defs)
          -- If a module the context imports reached it, it is imported now.
          coreLift (modifyIORef defs.gamma.unimported (importedHere (miAsNamespace modNS)))
 
          let as = if importAs == miAsNamespace modNS
                      then Nothing
                      else Just importAs
-         case importStep modNS as (allImported defs) of
-            VisibilityOnly => pure (loading, Nothing, [])
+         case importStep readAs as of
+            VisibilityOnly => pure (Nothing, [])
             step => do
                ex <- decodeBlob file.tables file.syntax
                traverse_ (addGlobalDef step modNS as) file.definitions
@@ -561,10 +535,9 @@ readTTCAs nestedns loc modNS reexp importAs checked
                when nestedns $ setNestedNS file.nested
                case step of
                  FirstImport => do
-                    case (localSource, file.spelling.holes) of
-                      (Just _, _) => pure ()
-                      (_, []) => pure ()
-                      (_, sites) => update Ctxt { externalHoleSites $= (sites ++) }
+                    case checkedOrigin checked of
+                      InBuild => pure ()
+                      _ => update Ctxt { externalHoleSites $= (file.spelling.holes ++) }
                     traverse_ (\(ty, n, direct) => addHintFor loc ty n direct True) file.hints
                     traverse_ addAutoHint file.autos
                     -- Set up pair/rewrite etc names
@@ -574,4 +547,4 @@ readTTCAs nestedns loc modNS reexp importAs checked
                  _ => pure ()
 
                update UST { nextName $= max file.nextVar }
-               pure (loading, Just ex, file.imports)
+               pure (Just ex, file.imports)

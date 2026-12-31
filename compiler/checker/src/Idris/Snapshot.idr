@@ -33,6 +33,7 @@ import Data.String
 import Decidable.Equality
 import Libraries.Data.IntMap
 import Libraries.Data.NameMap
+import Libraries.Data.NatSet
 import System.File.Error
 import public Typecomb.Core.Cursor
 
@@ -554,7 +555,7 @@ loadRoot (Just root) opts ids settled = traceCore "checker.freeze" "checker" [] 
   u <- newRef UST initUState
   main <- settledFile files EmptyFC root
   InBuild <- pure (checkedOrigin main) | _ => throw (ModuleNotFound EmptyFC root)
-  (_, prims) <- traceCore "checker.read_main" "checker" [] (readAsMain main)
+  prims <- traceCore "checker.read_main" "checker" [] (readAsMain main)
   defs <- get Ctxt
   ready <- get Files @{files}
   Just rootKey <- pure (settledKey ready root) | Nothing => throw (ModuleNotFound EmptyFC root)

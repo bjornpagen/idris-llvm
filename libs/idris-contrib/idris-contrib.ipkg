@@ -5,4 +5,4 @@ version = 0.1.0
 license = "BSD-3-Clause"
 depends = base
 opts = "--total"
-modules = System.Path
+modules = System.File.Rename, System.Path

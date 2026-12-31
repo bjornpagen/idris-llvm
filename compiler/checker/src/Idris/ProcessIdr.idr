@@ -206,11 +206,10 @@ readModule : {auto c : Ref Ctxt Defs} ->
              Core ()
 readModule full loc vis imp as
     = do defs <- get Ctxt
-         let False = any (\l => l.ident == imp && l.reexported == vis && l.readAs == as)
-                         (allImported defs)
-             | True => when vis (update Ctxt { gamma->visibleNS $= SortedMap.insert (miAsNamespace imp) () })
          checked <- settledFile defs.files loc imp
-         (_, syn, more) <- readTTCAs False {extra = SyntaxInfo} loc imp vis as checked
+         let False = elem (vis, as) (fromMaybe [] (lookup (checkedNumber checked).number defs.importedAs))
+             | True => when vis (update Ctxt { gamma->visibleNS $= SortedMap.insert (miAsNamespace imp) () })
+         (syn, more) <- readTTCAs False {extra = SyntaxInfo} loc imp vis as checked
          whenJust syn extendSyn
 
          defs <- get Ctxt
@@ -253,13 +252,13 @@ readAsMain : {auto c : Ref Ctxt Defs} ->
              {auto u : Ref UST UState} ->
              {auto s : Ref Syn SyntaxInfo} ->
              CheckedFile ->
-             Core (Loaded, NameMap (arity : Nat ** PrimFn arity))
+             Core (NameMap (arity : Nat ** PrimFn arity))
 readAsMain checked
     = do prims <- traceCore "checker.primitives" "checker" [] $
                     resetContext {a = NameMap (arity : Nat ** PrimFn arity)}
                       (\acc, n, ar, op => NameMap.insert n (ar ** op) acc) NameMap.empty
          let mainIdent = (checkedNumber checked).moduleName
-         (loading, syn, more) <- readTTCAs {extra = SyntaxInfo} True EmptyFC
+         (syn, more) <- readTTCAs {extra = SyntaxInfo} True EmptyFC
                                   mainIdent True (miAsNamespace mainIdent)
                                   checked
 
@@ -285,20 +284,14 @@ readAsMain checked
               readModule True emptyFC True preludeMod preludeNS
 
          -- Verify cross-module clash freedom across the loaded program.
-         defsNow <- get Ctxt
-         mainSettled <- isJust . foundFile !(get Files @{defsNow.files}) <$> pure mainIdent
-         let allMods = (if mainSettled then [mainIdent] else [])
-                       ++ map path more
-                       ++ (if needPrelude then [preludeMod] else [])
-         when (not (null allMods)) $
-              holdProgram EmptyFC allMods
+         holdProgram EmptyFC (mainIdent :: map path more ++ (if needPrelude then [preludeMod] else []))
 
          -- `readTTCAs` advances `UST.nextName` monotonically with `max`, so no
          -- fresh metavariable name can collide with main or any loaded import.
          setNS replNS
          update Ctxt { ownNS := miAsNamespace mainIdent }
          setNestedNS replNestedNS
-         pure (loading, prims)
+         pure prims
 
 -- Build ordering and TTC freshness depend on the imports elaboration reads.
 effectiveImports : Session -> Module -> List Import

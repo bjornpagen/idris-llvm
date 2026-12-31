@@ -198,6 +198,7 @@ pub const RUNTIME_CATALOG: &[RuntimeEntry] = &[
     rt_io("System.File.Process.prim__flush", "idris_rt_io_file_flush", &[OP_HANDLE_B], RES_I64, IO, M_WRITE, false, false),
     rt_io("System.File.ReadWrite.prim__seekLine", "idris_rt_io_file_seek_line", &[OP_HANDLE_B], RES_I64, IO, M_WRITE, false, false),
     rt_io("System.File.ReadWrite.prim__removeFile", "idris_rt_io_file_remove", &[OP_STR_B], RES_I64, IO, M_WRITE, false, false),
+    rt_io("System.File.Rename.prim__rename", "idris_rt_io_file_rename", &[OP_STR_B, OP_STR_B], RES_I64, IO, M_WRITE, false, false),
     rt_io("System.File.Meta.prim__fileSize", "idris_rt_io_file_size", &[OP_HANDLE_B], RES_I64, IO, M_WRITE, false, false),
     rt_io("System.File.Meta.prim__fPoll", "idris_rt_io_file_poll", &[OP_HANDLE_B], RES_I64, IO, M_WRITE, false, false),
     rt_io("System.File.Meta.prim__fileIsTTY", "idris_rt_io_file_is_tty", &[OP_HANDLE_B], RES_I64, IO, M_WRITE, false, false),

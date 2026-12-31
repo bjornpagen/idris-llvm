@@ -120,6 +120,8 @@ int64_t idris_rt_io_file_flush(int64_t handle);
 int64_t idris_rt_io_file_seek_line(int64_t handle);
 // idr.io.file_remove
 int64_t idris_rt_io_file_remove(const idris_rt_str *path);
+// idr.io.file_rename
+int64_t idris_rt_io_file_rename(const idris_rt_str *from, const idris_rt_str *to);
 // idr.io.file_size
 int64_t idris_rt_io_file_size(int64_t handle);
 // idr.io.file_poll
