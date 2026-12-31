@@ -292,25 +292,6 @@ returnHead tm = case unwindApp (stripWrap tm) of (Ref _ (TyCon _) n, _) => Just 
 headFunc : Term vs -> Maybe Name
 headFunc tm = case unwindApp (stripWrap tm) of (Ref _ Func n, _) => Just n; _ => Nothing
 
-export
-carrierShapeOf : {0 ws : Scope} -> Nat -> Term ws -> Maybe (Name, BoundaryDirection, Nat)
-carrierShapeOf ar = go 0 Nothing
-  where
-    headTy : Term us -> Maybe Name
-    headTy tm = case unwindApp (stripWrap tm) of (Ref _ (TyCon _) n, _) => Just n; _ => Nothing
-
-    go : {0 us : Scope} -> Nat -> Maybe (Nat, Name) -> Term us -> Maybe (Name, BoundaryDirection, Nat)
-    go d hit (Bind _ _ (Pi _ r _ dom) sc) =
-      if isErased r then go (S d) hit sc
-      else if isLinear r || isJust hit then Nothing
-      else go (S d) ((d,) <$> headTy dom) sc
-    go d (Just (opIdx, domN)) ret = do
-      guard (d == ar)
-      retN <- headTy ret
-      guard (not (exactNameEq domN retN))
-      pure (domN, ToCarrier, opIdx)
-    go _ Nothing _ = Nothing
-
 compileTargetArg : Nat -> ClosedTerm -> Maybe TargetArg
 compileTargetArg famAr = go []
   where

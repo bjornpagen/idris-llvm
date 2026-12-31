@@ -171,12 +171,18 @@ snapshotSolver ids = do
     stateOf Unsolved = "unsolved"
     stateOf (Solved rhs deps) = "solved " ++ show rhs ++ " " ++ show deps
 
+    -- Every definition watched here is a function, so anything else is a change.
+    functionOf : Def -> String
+    functionOf (PMDef _ args (PendingCase tree _)) = show args ++ show tree
+    functionOf (PMDef _ args (LiveBody tree _)) = show args ++ show tree
+    functionOf _ = "no function read from source"
+
     snapEntry : Defs -> Watched -> Core (Maybe (List String))
     snapEntry defs (Unknown i) =
       map (\e => [ show e.rig, show e.type, show e.ambient, show e.invertible
                  , show e.transparent, kindOf e.kind, stateOf e.state ]) <$> lookupMeta i
     snapEntry defs (Defined i) =
-      map (\g => [show g.type, show g.definition, show (NatSet.toList g.eraseArgs)])
+      map (\g => [show g.type, functionOf g.definition, show (NatSet.toList g.eraseArgs)])
         <$> lookupCtxtExact (Resolved i) defs.gamma
 
 covering
