@@ -44,7 +44,8 @@ runCompiler budget cwd args = do
 writeChain : String -> String -> List String -> List String -> String -> String -> String -> IO ()
 writeChain dir leafVal viaLines mainHead subject expectVal action = do
   writeStr (dir ++ "/Leaf.idr")
-    (unlines ["module Leaf", "public export", "value : Nat", "value = " ++ leafVal])
+    (unlines ["module Leaf", "public export", "value : Nat", "value = " ++ leafVal,
+              "export partial", "a, b, c, d : Nat -> Nat", "a n = a n", "b n = b n", "c n = c n", "d n = d n"])
   writeStr (dir ++ "/Via.idr") (unlines viaLines)
   writeStr (dir ++ "/Main.idr")
     (unlines (mainHead ++ ["ok : " ++ subject ++ " = " ++ expectVal, "ok = Refl", "main : IO ()", "main = " ++ action]))
@@ -53,7 +54,7 @@ writeT02 : String -> String -> String -> IO ()
 writeT02 dir leafVal expectVal = do
   writeStr (dir ++ "/Sibling.idr")
     (unlines ["module Sibling", "public export", "sib : Nat", "sib = 99"])
-  writeChain dir leafVal ["module Via", "import public Leaf"]
+  writeChain dir leafVal ["module Via", "import public Leaf", "export partial", "uses : Nat -> Nat", "uses n = d (b (a (c n)))"]
     ["module Main", "import Via", "import Sibling", "%unbound_implicits off", "sibOk : sib = 99", "sibOk = Refl"]
     "value" expectVal "putStrLn \"ok\""
 
@@ -127,7 +128,8 @@ testCorruptAndTruncatedTtc budget cli tmp = inDir tmp "corrupt" $ \dir => do
   writeT02 dir "1" "1"
   True <- expectReq budget cli "corrupt" dir ["--total"] (\rc, _ => rc == 0) "valid rebuild failed" | False => pure False
   -- Change the version after the TT2 marker, then the payload. Successful
-  -- compilation alone cannot distinguish a repair from a skipped read.
+  -- compilation alone cannot distinguish a repair from a skipped read. Via
+  -- calls four names out of order, and a repair meets them in another one.
   good <- bytes viaTtc
   let sz : Int = cast (length good)
   when (sz <= 100) (die "short Via.ttc")

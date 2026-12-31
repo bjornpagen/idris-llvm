@@ -51,13 +51,17 @@ unknownsIn = foldMetas (\n, i, found => (n, i) :: found)
 -- An unknown is no definition, so its name leads nowhere: what its solution
 -- refers to stands in its place, under every use the unknown is put to. One
 -- still open keeps its name. A solution is read again only under a use it was
--- not read under.
+-- not read under. A tree names definitions by number and in full, some both
+-- ways, so each is told once, by its full name.
 throughUnknowns : {auto c : Ref Ctxt Defs} -> (aTotal : Name) ->
                   NameMap RefUse -> List (Name, MetaId) -> Core (NameMap RefUse)
 throughUnknowns at = go empty
   where
     go : MetaMap (Name, RefUse) -> NameMap RefUse -> List (Name, MetaId) -> Core (NameMap RefUse)
-    go read refs [] = pure (foldl (\left, solved => delete (fst solved) left) refs (values read))
+    go read refs []
+        = do gam <- gamma <$> get Ctxt
+             foldlC (\told, (n, use) => pure (insertWith mergeUse !(full gam n) use told)) empty
+                    (NameMap.toList (foldl (\left, solved => delete (fst solved) left) refs (values read)))
     go read refs ((n, i) :: rest)
         = do let use = fromMaybe PatternOnly (lookup n refs)
              let False = maybe False (\(_, was) => mergeUse was use == was) (lookup i read)

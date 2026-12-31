@@ -249,7 +249,7 @@ parameters {auto c : Ref Ctxt Defs} {auto u : Ref UST UState} {auto k : Ref Unkn
           let d = newDef e.loc name e.rig Scope.empty e.type (specified Public) def
           d <- case def of
             PMDef _ _ (LiveBody tree _) => do
-              let d = { refersToM := Just (NameMap.toList (CaseTree.addRefs aTotal empty tree)) } d
+              let d = { refersToM := Just (NameMap.toList !(treeRefs aTotal tree)) } d
               pure ({ totality := !(solutionTotality known d) } d)
             _ => pure d
           update Unknowns { declared $= insert name d, unwritten $= (d ::) }
@@ -269,7 +269,7 @@ filledDef atotal d = do
   let d = { type := type, totality.isCovering := covers } d
   let PMDef info args body = d.definition | _ => pure d
   tree <- traverseTerms @{Applicative.CORE} pure (filled atotal) !(treeOf body)
-  let refs = NameMap.toList (CaseTree.addRefs atotal empty tree)
+  refs <- NameMap.toList <$> treeRefs atotal tree
   body <- case body of
     PendingCase _ cs => PendingCase tree <$> traverse filledClause cs
     LiveBody _ cs => LiveBody tree <$> traverse filledClause (if caseFn d.fullname then cs else [])

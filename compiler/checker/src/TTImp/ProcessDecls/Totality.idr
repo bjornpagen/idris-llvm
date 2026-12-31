@@ -67,7 +67,7 @@ getTotalityErrors : {auto c : Ref Ctxt Defs} ->
                     Core (List Error)
 getTotalityErrors
     = do defs <- get Ctxt
-         let names = savedNames defs
+         let names = keys defs.toSave
          traceCore "checker.totality.reopen" "checker" [] (traverse_ reopen names)
          traceCore "checker.totality.refute_type" "checker" [] (traverse_ refuteType names)
          errs <- traceEach "checker.totality_def" show checkTotalityOK names

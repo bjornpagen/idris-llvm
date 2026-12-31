@@ -1487,13 +1487,6 @@ addToSave n_in
        n <- full (gamma defs) n_in
        put Ctxt ({ toSave $= insert n () } defs)
 
-||| The names the module saves, in the order of their content: the order
-||| its file holds their definitions in and its totality check meets them
-||| in, the same in every session, whichever name the session met first.
-export
-savedNames : Defs -> List Name
-savedNames defs = sortBy contentOrder (keys (toSave defs))
-
 -- Specific lookup functions
 lookupExactBy : (GlobalDef -> a) -> Name -> Context ->
               Core (Maybe a)

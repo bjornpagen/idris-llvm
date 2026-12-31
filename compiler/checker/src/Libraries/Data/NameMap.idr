@@ -7,6 +7,7 @@ module Libraries.Data.NameMap
 -- (`DN _ n` ignores its display identifier).
 
 import Core.Name
+import Data.List
 import Libraries.Data.IntMap
 
 %default total
@@ -81,10 +82,6 @@ insert : Name -> v -> NameMap v -> NameMap v
 insert = insertWith const
 
 export
-insertFrom : List (Name, v) -> NameMap v -> NameMap v
-insertFrom xs m = foldl (\acc, (k, v) => insert k v acc) m xs
-
-export
 delete : Name -> NameMap v -> NameMap v
 delete k (MkNM m) =
   let h = hashName k in
@@ -96,11 +93,17 @@ delete k (MkNM m) =
 
 export
 fromList : List (Name, v) -> NameMap v
-fromList xs = insertFrom xs empty
+fromList = foldl (\acc, (k, v) => insert k v acc) empty
 
+-- The buckets are keyed by the numbers the session gave identifiers as it met
+-- them, so their order says what else it has read.
+entries : NameMap v -> List (Name, v)
+entries (MkNM m) = concat (IntMap.values m)
+
+||| The entries in the order of their names' texts, the same in every session.
 export
 toList : NameMap v -> List (Name, v)
-toList (MkNM m) = concat (IntMap.values m)
+toList = sortBy (\x, y => contentOrder (fst x) (fst y)) . entries
 
 export
 keys : NameMap v -> List Name
@@ -114,9 +117,10 @@ export
 implementation Functor NameMap where
   map f (MkNM m) = MkNM (map (map (\(k, v) => (k, f v))) m)
 
+||| A fold in the session's order: only for a result that no order changes.
 export
 foldlNames : (acc -> Name -> v -> acc) -> acc -> NameMap v -> acc
-foldlNames f z m = foldl (\st, (k, v) => f st k v) z (NameMap.toList m)
+foldlNames f z m = foldl (\st, (k, v) => f st k v) z (entries m)
 
 export
 mergeLeft : NameMap v -> NameMap v -> NameMap v
@@ -124,7 +128,7 @@ mergeLeft (MkNM x) (MkNM y) = MkNM (IntMap.mergeWith bucketMerge x y)
 
 export
 mapMaybeM : Monad m => (Name -> m (Maybe a)) -> NameMap v -> m (NameMap a)
-mapMaybeM test nm = go empty (keys nm)
+mapMaybeM test nm = go empty (map fst (entries nm))
   where
     go : NameMap a -> List Name -> m (NameMap a)
     go acc [] = pure acc

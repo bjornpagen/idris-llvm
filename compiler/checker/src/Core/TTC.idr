@@ -1117,8 +1117,7 @@ writeGlobal gam gdef
          case refersToM gdef of
               Nothing => tag 0
               Just refs => do tag 1
-                              let rs = sortBy (\x, y => contentOrder (fst x) (fst y)) refs
-                              writeCounted (\(n, v) => do writeFull gam n; toBuf v) rs
+                              writeCounted (\(n, v) => do writeFull gam n; toBuf v) refs
          writeDef
          toBuf (eraseArgs gdef)
          toBuf (localVars gdef)

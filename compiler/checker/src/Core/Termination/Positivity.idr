@@ -90,14 +90,11 @@ reachesAny : {auto c : Ref Ctxt Defs} ->
              (checked : List Name) -> IORef (NameMap ()) -> List Name -> Core Bool
 reachesAny checked reachingNone start = go empty start
   where
-    keep : List Name -> NameMap () -> NameMap ()
-    keep ns kept = foldl (\m, n => insert n () m) kept ns
-
     go : NameMap () -> List Name -> Core Bool
     go met [] = do
       gam <- gamma <$> get Ctxt
-      coreLift (modifyIORef gam.unimported { apart $= map (keep (filter (not . ownName gam) (keys met))) })
-      coreLift (modifyIORef reachingNone (keep (keys met)))
+      coreLift (modifyIORef gam.unimported { apart $= map (\kept => foldlNames (\m, n, _ => if ownName gam n then m else insert n () m) kept met) })
+      coreLift (modifyIORef reachingNone (mergeLeft met))
       pure False
     go met (n_in :: ns) = do
       n <- getFullName n_in
