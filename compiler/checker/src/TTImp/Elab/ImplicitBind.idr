@@ -125,13 +125,13 @@ bindUnsolved {vars} fc elabmode impmode venv = do
           tmn <- toFullNames expected
           throw (GenericMsg fc ("Can't bind implicit " ++ show n ++ " of type " ++ show tmn))
         Just (type, args) => do
-          let exp' = compatNs out type
+          let exp' = compatTerm out type
           impn <- genVarName !(rootIdent n)
           (mid, tm) <- metaVarWithId fc rig oenv impn exp'
           let p' : PiInfo (Term vars) = forgetDef p
               ib = mkImplBinding venv (NameBinding mid loc rig p' (thin tm subvars) (thin exp' subvars))
           update EST { toBind $= ((impn, ib) ::) }
-          pure (apply fc (thin (compatNs back tm) sub) args)
+          pure (apply fc (thin (compatTerm back tm) sub) args)
 
     mkImplicit : {outer : _} ->
                  Defs -> Env Term outer -> Thin outer vars ->

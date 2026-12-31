@@ -154,9 +154,6 @@ locateVar s (MkVar (MkIx i)) =
 insertVarNames : GenWeakenable Var
 insertVarNames p q (MkVar ix) = MkVar (shiftIx p.sizeInt q.sizeInt ix)
 
-compatVar : (0 _ : CompatibleVars xs ys) -> Var xs -> Var ys
-compatVar _ (MkVar ix) = MkVar ix
-
 export
 thinVar : Var xs -> Thin xs ys -> Var ys
 thinVar v Refl = v
@@ -184,12 +181,6 @@ WeakenVar = GenWeakenWeakens
 export
 FreelyEmbeddable (Var {a = Name}) where
   embed (MkVar ix) = MkVar ix
-
-export
-IsScoped (Var {a = Name}) where
-  compatNs prf = compatVar prf
-  thin = thinVar
-  shrink = shrinkVarIx
 
 ------------------------------------------------------------------------
 -- Inductive `IsVar` & `NVar` (retained for `CaseTree` / `CaseBuilder` columns)

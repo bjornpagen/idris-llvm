@@ -119,7 +119,7 @@ weakenBindingAt fc (MkImplBinding _ {bindVars} b) = do
   let Just (_ ** (same, sub)) = within bindVars vars
         | Nothing => throw (InternalError "An implicit binding is of another scope")
   let into : Term bindVars -> Term vars
-      into tm = thin (compatNs same tm) sub
+      into tm = thin (compatTerm same tm) sub
   pure $ case b of
     NameBinding mid loc c p tm ty => NameBinding mid loc c (map into p) (into tm) (into ty)
     AsBinding mid c p tm ty pat => AsBinding mid c (map into p) (into tm) (into ty) (into pat)
@@ -226,7 +226,7 @@ outerScope est = do
 
     renamedEnv : CompatibleVars xs ys -> Env Term xs -> Env Term ys
     renamedEnv Pre env = env
-    renamedEnv (Ext same) (b :: env) = map (compatNs same) b :: renamedEnv same env
+    renamedEnv (Ext same) (b :: env) = map (compatTerm same) b :: renamedEnv same env
 
 ||| Unbound implicits have access to whatever is in scope here.
 export

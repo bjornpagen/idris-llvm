@@ -210,9 +210,9 @@ mutual
     st <- get LSt
     let loc = fcToLoc fc
         isWit = case basis of ByWitness => True; SameType => False
-        building = "__idr_transport_sum[" ++ show srcInfo.sumId ++ "," ++ show dstInfo.sumId
-              ++ "," ++ show isWit ++ "," ++ show (NatSet.toList unchanged) ++ "@" ++ show loc ++ "]"
-        key = building ++ show (src, dst)
+        building = MkHelperKey ("__idr_transport_sum[" ++ show srcInfo.sumId ++ "," ++ show dstInfo.sumId
+              ++ "," ++ show isWit ++ "," ++ show (NatSet.toList unchanged) ++ "@" ++ show loc ++ "]") Nothing
+        key = { shapes := Just (src, dst) } building
         pairFields : List (ClosedTerm, Ty) -> List (ClosedTerm, Ty) -> List Bool ->
                      List (UOpId -> FnBuilder -> Core (Either FrontErr (UOpId, FnBuilder)))
         pairFields ((sTm, sTy) :: ss) ((dTm, dTy) :: ds) fs =

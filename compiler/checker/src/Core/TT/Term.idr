@@ -242,9 +242,14 @@ compatTerm _ (TType fc u) = TType fc u
 compatTerm _ (Local fc r ix) = Local fc r ix
 compatTerm prf tm = scopeTerm (RenCompat prf) tm
 
-thinTerm : Thinnable Term
-thinTerm tm Refl = tm
-thinTerm tm th = scopeTerm (RenThin th) tm
+export
+compat : Term (m :: xs) -> Term (n :: xs)
+compat = compatTerm (Ext Pre)
+
+export
+thin : Thinnable Term
+thin tm Refl = tm
+thin tm th = scopeTerm (RenThin th) tm
 
 ------------------------------------------------------------------------
 -- Shrinking
@@ -285,16 +290,17 @@ foldDependencies meta slot = go
     go _ ns _ = ns
 
 -- A term shrinks when the scope keeps each variable it reads.
-shrinkTerm : Shrinkable Term
-shrinkTerm tm Refl = Just tm
-shrinkTerm tm th =
+export
+shrink : Shrinkable Term
+shrink tm Refl = Just tm
+shrink tm th =
   if foldDependencies (\_, _ => id) (\i, ok => ok && isJust (shrinkVarIx (MkVar (MkIx i)) th)) 0 True tm
     then Just (scopeTerm (RenShrink th) tm)
     else Nothing
 
 export
 shrinkPi : Shrinkable (PiInfo . Term)
-shrinkPi (DefImplicit t) th = DefImplicit <$> shrinkTerm t th
+shrinkPi (DefImplicit t) th = DefImplicit <$> shrink t th
 shrinkPi p _ = Just (forgetDef p)
 
 public export
@@ -308,12 +314,6 @@ WeakenTerm = GenWeakenWeakens
 public export
 FreelyEmbeddable Term where
   embed = embedTerm
-
-export
-IsScoped Term where
-  shrink = shrinkTerm
-  thin = thinTerm
-  compatNs = compatTerm
 
 ------------------------------------------------------------------------
 -- Substitution

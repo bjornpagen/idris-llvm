@@ -39,7 +39,7 @@ import UOp.Types
 withSynthFn : {0 world : CheckedWorld} -> String -> String -> List (Ty, OwnershipMode) -> Ty ->
               (FnInfo -> List UOpId -> FnBuilder -> Either FrontErr RegionEnd) -> LowerM {world} FnInfo
 withSynthFn key stem params retTy build =
-  withMemoFn key ("idr___" ++ stem) params retTy $ \info =>
+  withMemoFn (MkHelperKey key Nothing) ("idr___" ++ stem) params retTy $ \info =>
     let (pIds, b0) = initFnBuilder info in
     case build info pIds b0 >>= finishRoot of
       Left err => failE err

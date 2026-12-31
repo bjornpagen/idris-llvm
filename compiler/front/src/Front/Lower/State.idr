@@ -110,6 +110,23 @@ data SpecStatus
   | SpecResolved FnInfo
   | SpecRejected FrontErr
 
+||| What a helper written by the compiler is known by: what it does, and the
+||| shapes it turns into one another. A transport stands without its shapes
+||| for as long as its body is being written.
+public export
+record HelperKey where
+  constructor MkHelperKey
+  made   : String
+  shapes : Maybe (Nat, Nat)
+
+export
+Eq HelperKey where
+  a == b = a.made == b.made && a.shapes == b.shapes
+
+export
+Ord HelperKey where
+  compare a b = compare (a.made, a.shapes) (b.made, b.shapes)
+
 public export
 data StaticArg
   = SAErased
@@ -490,7 +507,7 @@ record LowerState (0 world : CheckedWorld) where
   layoutPath  : (NameMap (List LayoutVisit), NameMap (List LayoutVisit))
   closTable   : ClosTable
   nextFn      : Bound Functions
-  fnMap       : SortedMap String SpecStatus
+  fnMap       : SortedMap HelperKey SpecStatus
   instances   : Specializations
   operandMap  : SortedMap Operand Operand
   actionFlows : SortedMap FnId ActionFlow
@@ -664,7 +681,7 @@ newFn stem params retTy = do
 ||| (`SpecPending` -> `SpecResolved` / `SpecRejected`).
 export
 withMemoFn : {0 world : CheckedWorld} -> {auto ls : Ref LSt (LowerState world)} ->
-             String -> String -> List (Ty, OwnershipMode) -> Ty ->
+             HelperKey -> String -> List (Ty, OwnershipMode) -> Ty ->
              (FnInfo -> Core (Either FrontErr ())) -> Core (Either FrontErr FnInfo)
 withMemoFn key stem params retTy build = do
   st <- get LSt
@@ -675,13 +692,9 @@ withMemoFn key stem params retTy build = do
     Nothing => do
       info <- newFn stem params retTy
       update LSt { fnMap $= SortedMap.insert key (SpecPending info) }
-      case !(build info) of
-        Left err => do
-          update LSt { fnMap $= SortedMap.insert key (SpecRejected err) }
-          pure (Left err)
-        Right () => do
-          update LSt { fnMap $= SortedMap.insert key (SpecResolved info) }
-          pure (Right info)
+      made <- build info
+      update LSt { fnMap $= SortedMap.insert key (either SpecRejected (const (SpecResolved info)) made) }
+      pure (info <$ made)
 
 ||| Reserve a worker `FnInfo` via `Front.Builder.reserveWorker`.
 export

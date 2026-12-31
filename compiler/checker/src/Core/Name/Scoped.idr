@@ -85,7 +85,7 @@ public export
 Embeddable tm = {0 outer, vars : Scope} -> tm vars -> tm (vars ++ outer)
 
 ------------------------------------------------------------------------
--- IsScoped interface
+-- What a scoped thing can do
 
 public export
 interface Weaken (0 tm : Scoped) where
@@ -114,15 +114,3 @@ interface FreelyEmbeddable (0 tm : Scoped) where
 public export
 GenWeakenWeakens : GenWeaken tm => Weaken tm
 GenWeakenWeakens = MkWeaken (genWeakenNs zero (suc zero)) (genWeakenNs zero)
-
-public export
-interface Weaken tm => IsScoped (0 tm : Scoped) where
-  -- methods
-  compatNs : CompatibleVars xs ys -> tm xs -> tm ys
-
-  thin : Thinnable tm
-  shrink : Shrinkable tm
-
-export
-compat : IsScoped tm => tm (m :: xs) -> tm (n :: xs)
-compat = compatNs (Ext Pre)
