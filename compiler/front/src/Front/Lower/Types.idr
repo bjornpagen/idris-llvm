@@ -150,10 +150,8 @@ shapeSkeleton tm =
 
 isNonRecTypeAlias : {auto c : Ref Ctxt Defs} -> Name -> Core Bool
 isNonRecTypeAlias fullN = do
-  defs <- get Ctxt
-  Just gdef <- lookupCtxtExact fullN defs.gamma | Nothing => pure False
+  Just gdef <- indexDefinition fullN | Nothing => pure False
   PMDef {} <- pure gdef.definition | _ => pure False
-  True <- pure (isTrustedTotal gdef) | False => pure False
   True <- returnsType gdef.type | False => pure False
   not . elem fullN <$> traverse toFullNames (map fst (refersTo gdef))
 

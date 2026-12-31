@@ -909,8 +909,7 @@ mutual
   lowerTypeFnUnion : FC -> Name -> List ClosedTerm -> ClosedTerm -> LowerM Representation
   lowerTypeFnUnion fc fn args origTy = do
     fullN <- toFullNames fn
-    snapshot <- get LSt
-    Just leavesFull <- layoutLeaves snapshot.checkedWorld fc fullN args | Nothing => failUnk
+    Just leavesFull <- layoutLeaves fc fullN args | Nothing => failUnk
     bindL (withinLayout OpenHead fc fullN (map termKey args) (lowerAll leavesFull)) $ \case
       [] => failUnk
       x :: xs => case commonRep x xs of

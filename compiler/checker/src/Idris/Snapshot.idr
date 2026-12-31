@@ -572,7 +572,9 @@ loadRoot (Just root) opts ids settled = traceCore "checker.freeze" "checker" [] 
   (rawSlots, localSourcesRev) <- traceCore "checker.load_producers" "checker" [] $
     foldlC (loadProducer label files ids defs.gamma images) (emptySlots, []) rawClosure
   settledSlots <- settleSlotTotality rawSlots
-  issue rootKey images closure (finalizeSlotIndices settledSlots) prims (reverse localSourcesRev) defs.externalHoleSites
+  openWritten settledSlots
+  slots <- foldlC saveSpine settledSlots (IntMap.toList settledSlots.entries)
+  issue rootKey images closure (finalizeSlotIndices slots) prims (reverse localSourcesRev) defs.externalHoleSites
   where
     pushListMap : Ord k => k -> v -> SortedMap k (List v) -> SortedMap k (List v)
     pushListMap k v m = SortedMap.insert k (v :: fromMaybe [] (SortedMap.lookup k m)) m
@@ -602,8 +604,8 @@ loadRoot (Just root) opts ids settled = traceCore "checker.freeze" "checker" [] 
 
     -- Constructor layouts and external ABIs must see the arrows behind
     -- aliases. Only open a hidden head, keeping the original declaration.
-    saveSpine : {0 imgs : Images} -> Int -> GlobalDef -> SlotTable imgs -> Core (SlotTable imgs)
-    saveSpine slot gd table = case gd.definition of
+    saveSpine : {0 imgs : Images} -> SlotTable imgs -> (Int, SlotEntry imgs) -> Core (SlotTable imgs)
+    saveSpine table (slot, (_, gd)) = case gd.definition of
       DCon _ ar _ => if exposed ar gd.type then pure table else store ar
       ForeignDef ar cs => if any (Data.String.isPrefixOf "idris-llvm:") cs then store ar else pure table
       ExternDef ar => store ar
@@ -638,8 +640,7 @@ loadRoot (Just root) opts ids settled = traceCore "checker.freeze" "checker" [] 
           case IntMap.lookup existingSlot table.entries of
             Just (prev, existingGd) =>
               if not (isDefined existingGd.definition) && isDefined gd.definition
-                then do
-                  saveSpine existingSlot gd ({ entries $= IntMap.insert existingSlot (owner, gd) } table)
+                then pure ({ entries $= IntMap.insert existingSlot (owner, gd) } table)
                 else if isDefined existingGd.definition && isDefined gd.definition &&
                         (prev.producer /= owner.producer || prev.digest /= owner.digest)
                   then throw (GenericMsg EmptyFC ("duplicate definition " ++ show nm ++ " across " ++ show prev.producer ++ " and " ++ show owner.producer))
@@ -647,8 +648,7 @@ loadRoot (Just root) opts ids settled = traceCore "checker.freeze" "checker" [] 
             Nothing => pure table
         Nothing =>
           let i : Int = cast table.next
-              inserted = { entries $= IntMap.insert i (owner, gd), names $= NameMap.insert nm i, next $= S } table
-          in saveSpine i gd inserted
+          in pure ({ entries $= IntMap.insert i (owner, gd), names $= NameMap.insert nm i, next $= S } table)
 
     loadProducer : (ModuleIdent -> List (String, String)) ->
                    Ref Files ModuleFiles -> Ref Interned Idents -> Context -> (images : Images) ->
@@ -713,6 +713,38 @@ loadRoot (Just root) opts ids settled = traceCore "checker.freeze" "checker" [] 
                 pure (markSlot slot tot acc)
               _ => pure acc
           _ => pure acc
+
+    -- A type function whose body is a type written out, over types and
+    -- functions known to end, ends itself, whatever its verdict says of the
+    -- values of the types it names. Every reader of a type may open it.
+    openWritten : {0 imgs : Images} -> SlotTable imgs -> Core ()
+    openWritten table = ignore $ foldlC (\met, slot => fst <$> opens met slot) IntMap.empty (keys table.entries)
+      where
+        givesType : Term vs -> Bool
+        givesType (Bind _ _ (Pi {}) sc) = givesType sc
+        givesType tm = case tm of TType {} => True; _ => False
+
+        -- A function met again while its own body is read calls itself.
+        opens : IntMap Bool -> Int -> Core (IntMap Bool, Bool)
+        opens met slot = case (IntMap.lookup slot met, IntMap.lookup slot table.entries) of
+          (Nothing, Just (_, gd)) => case gd.definition of
+            TCon {} => pure (met, not gd.isEscapeHatch)
+            PMDef _ _ body => do
+              let False = isTrustedTotal gd | True => pure (met, True)
+                  True = givesType gd.type && not gd.isEscapeHatch && not (any (usesAssertion . snd) (refersTo gd))
+                    | False => pure (met, False)
+              written <- walkTree body (\_, tree => pure (case tree of STerm {} => True; _ => False))
+              (met', True) <- foldlC (\(seen, ok), (n, _) => case (ok, NameMap.lookup n table.names) of
+                  (True, Just s) => opens seen s
+                  _ => pure (seen, False)) (IntMap.insert slot False met, written) (refersTo gd)
+                | refused => pure refused
+              Just _ <- lookupCtxtExact gd.fullname (!(get Ctxt)).gamma | Nothing => pure (met', False)
+              changeDef gd.location gd.fullname { definition $= \case
+                PMDef info ps body => PMDef ({ isSolution := True } info) ps body
+                def => def }
+              pure (IntMap.insert slot True met', True)
+            _ => pure (met, isTrustedTotal gd)
+          (answer, _) => pure (met, answer == Just True)
 
     issue : Digest -> (images : Images) -> List (ModuleIdent, Digest, Found) ->
             SlotTable images -> NameMap (arity : Nat ** PrimFn arity) ->

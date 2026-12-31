@@ -475,29 +475,3 @@ startSealRep w ledger tgd tdecl = do
 
 export indexOpts : Evaluation
 indexOpts = MkEvaluation TotalDefinitions RunsAllPrimitives RemovesAs
-
-export
-layoutEquation : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> Declaration w gd -> Core (Maybe (ps : Scope ** Body ps))
-layoutEquation w decl = do
-  let def = declarationDef decl
-  PMDef _ ps body <- pure def.definition | _ => pure Nothing
-  False <- pure (unfolds !(get Ctxt) indexOpts def) | True => pure (Just (ps ** body))
-  MkTotality (NotTerminating (BadCall (n :: ns))) IsCovering <- pure def.totality | _ => pure Nothing
-  False <- pure (def.isEscapeHatch || isForbiddenHatch (declarationName decl) || any (usesAssertion . snd) (refersTo def)) | True => pure Nothing
-  True <- pure (typeAt ps def.type) | False => pure Nothing
-  True <- allM nominal (n :: ns) | False => pure Nothing
-  inert <- walkTree body (\leaf, tree => case tree of STerm _ rhs => shape True <$> leafTerm leaf rhs; _ => pure False)
-  pure (toMaybe inert (ps ** body))
-  where
-    typeAt : Scope -> Term vs -> Bool
-    typeAt [] (TType {}) = True
-    typeAt (_ :: ps) (Bind _ _ (Pi {}) sc) = typeAt ps sc
-    typeAt _ _ = False
-    nominal : Name -> Core Bool
-    nominal n = maybe (pure False) (\(d ** _) => pure (case d.definition of TCon {} => not d.isEscapeHatch; _ => False)) !(resolveDeclaration w !(toFullNames n))
-    shape : Bool -> Term vs -> Bool
-    shape _ (Ref _ (TyCon _) _) = True
-    shape _ (App _ f a) = shape True f && shape False a
-    shape False (Local {}) = True
-    shape False (PrimVal {}) = True
-    shape _ _ = False

@@ -371,20 +371,16 @@ collectTyFnLeaves fc leaf env extra (Case _ _ _ alts) acc =
     DefaultCase sc    => collectTyFnLeaves fc leaf env extra sc out) acc alts
 collectTyFnLeaves _ _ _ _ _ acc = pure acc
 
-evalTyFnLeaves : {auto c : Ref Ctxt Defs} -> FC -> (ps : Scope) -> Body ps -> List ClosedTerm -> Core (Maybe (List ClosedTerm))
-evalTyFnLeaves fc ps body args = do
+export
+layoutLeaves : {auto c : Ref Ctxt Defs} -> FC -> Name -> List ClosedTerm -> Core (Maybe (List ClosedTerm))
+layoutLeaves fc fullN args = do
+  Just gd <- indexDefinition fullN | Nothing => pure Nothing
+  PMDef _ ps body <- pure gd.definition | _ => pure Nothing
   let (pArgs, extra) = splitAt (length ps) args
       toVal = \a => case a of Erased _ _ => VErased; _ => VStatic a
   Just env <- pure (prependLocalsExact ps (map toVal pArgs) LNil) | Nothing => pure Nothing
   let initEnv : LocalEnv ps = replace {p = LocalEnv} (appendNilRightNeutral ps) env
   Just . reverse <$> walkTree body (\leaf, tree => collectTyFnLeaves fc leaf initEnv extra tree [])
-
-export
-layoutLeaves : {auto c : Ref Ctxt Defs} -> CheckedWorld -> FC -> Name -> List ClosedTerm -> Core (Maybe (List ClosedTerm))
-layoutLeaves w fc fullN args = do
-  Just (_ ** decl) <- resolveDeclaration w fullN | Nothing => pure Nothing
-  Just (ps ** body) <- layoutEquation w decl | Nothing => pure Nothing
-  evalTyFnLeaves fc ps body args
 
 public export
 data IndexDemand = WrittenIndex | ScrutineeIndex | LayoutIndex FC NatSet
@@ -450,9 +446,7 @@ bindersAt demand ctorTy tyArgs = peel 0 ctorTy
         case (ph, vh) of
           (Ref _ Func fn, _) => do
             LayoutIndex fc _ <- pure how | _ => pure (Just acc)
-            Just gd <- indexDefinition !(toFullNames fn) | Nothing => pure (Just acc)
-            PMDef _ ps body <- pure gd.definition | _ => pure (Just acc)
-            Just (x :: xs) <- evalTyFnLeaves fc ps body (map closedPatArg pArgs) | _ => pure (Just acc)
+            Just (x :: xs) <- layoutLeaves fc !(toFullNames fn) (map closedPatArg pArgs) | _ => pure (Just acc)
             anyM (\leaf => (\t => termCompat t val) <$> normaliseHead leaf) (x :: xs) >>= \fits => unlessConflict (not fits) acc
           (Ref _ (TyCon _) pn, Ref _ (TyCon _) vn) => within (!(toFullNames pn) == !(toFullNames vn))
           (Ref _ (DataCon pt _) pn, Ref _ (DataCon vt _) vn) => within (pt == vt && !(toFullNames pn) == !(toFullNames vn))

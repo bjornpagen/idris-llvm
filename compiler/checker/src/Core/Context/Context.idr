@@ -43,7 +43,7 @@ public export
 record PMDefInfo where
   constructor MkPMDefInfo
   alwaysReduce : Bool -- always reduce, even when quoting etc
-  isSolution : Bool -- what an unknown stands for, so no verdict of its own counts
+  isSolution : Bool -- what an unknown stands for, or a type written out: no verdict of its own counts
 %name PMDefInfo pminfo
 
 export
