@@ -1920,10 +1920,12 @@ withExtendedNS : {auto c : Ref Ctxt Defs} ->
 withExtendedNS ns act
     = do defs <- get Ctxt
          let cns = currentNS defs
+             -- A record opens its projections to the enclosing namespace.
+             -- That access ends with the scope, even on a failed declaration.
+             nns = nestedNS defs
          put Ctxt ({ currentNS := cns <.> ns } defs)
          ma <- catch (Right <$> act) (pure . Left)
-         defs <- get Ctxt
-         put Ctxt ({ currentNS := cns } defs)
+         update Ctxt { currentNS := cns, nestedNS := nns }
          case ma of
            Left err => throw err
            Right a  => pure a

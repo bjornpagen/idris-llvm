@@ -676,3 +676,59 @@ f False _ SFalse = 0
 
 ok : Nat
 ok = 1
+
+-- CASE refused auto-lazy-off-delay
+%auto_lazy off
+
+-- REFUSED
+bad : Lazy ()
+bad = ()
+
+-- CASE refused auto-lazy-off-force
+%auto_lazy off
+
+-- REFUSED
+bad : Lazy Nat -> Nat
+bad x = x
+
+-- CASE refused auto-lazy-off-argument
+%auto_lazy off
+
+-- REFUSED
+bad : Nat -> Nat
+bad x = force x
+
+-- CASE refused auto-lazy-off-application
+%auto_lazy off
+
+-- REFUSED
+bad : Lazy (Nat -> Nat) -> Nat
+bad f = f 0
+
+-- CASE accepted auto-lazy-explicit-and-restored
+%auto_lazy off
+
+explicit : Lazy (Nat -> Nat) -> Lazy Nat
+explicit f = Delay ((Force f) 0)
+
+%auto_lazy on
+
+implicitCall : Lazy (Nat -> Nat) -> Lazy Nat
+implicitCall f = f 0
+
+-- CASE refused record-private-namespace
+namespace Inner
+  private
+  Hidden : Type
+  Hidden = Nat
+
+  record Box where
+    constructor MkBox
+    value : Hidden
+
+  inside : Box -> Hidden
+  inside b = b.value
+
+-- REFUSED
+outside : Type
+outside = Hidden

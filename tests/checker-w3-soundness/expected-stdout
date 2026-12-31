@@ -52,3 +52,9 @@ coverage-missing-erased-index refused (elaboration)
 coverage-calls-noncovering refused (elaboration)
 coverage-complete-erased-index-ok accepted
 logging-pragma-noop-ok accepted
+auto-lazy-off-delay refused (elaboration)
+auto-lazy-off-force refused (elaboration)
+auto-lazy-off-argument refused (elaboration)
+auto-lazy-off-application refused (elaboration)
+auto-lazy-explicit-and-restored accepted
+record-private-namespace refused (elaboration)

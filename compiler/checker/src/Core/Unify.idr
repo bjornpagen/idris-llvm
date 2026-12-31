@@ -290,7 +290,10 @@ postpone misuse loc mode env x y = do
   defs <- get Ctxt
   checkDefined defs x
   checkDefined defs y
-  constrain <$> addConstraint (MkConstraint loc (atTop mode) misuse env x y)
+  -- A retry inherits permission to insert a force or delay from the
+  -- original equation, even if a later pragma changes the default.
+  let withLazy = atTop mode && defs.options.elabDirectives.lazyActive
+  constrain <$> addConstraint (MkConstraint loc withLazy misuse env x y)
   where
     checkDefined : Defs -> NF vars -> Core ()
     checkDefined defs (NApp _ (NRef _ n) _) = do

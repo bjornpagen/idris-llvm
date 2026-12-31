@@ -465,18 +465,21 @@ parameters {vars : Scope}
         (Nothing, Just arg) =>
           checkRestApp (rigMult rig rigb) tm x aty sc arg [] autoargs namedargs rest
         (Nothing, Nothing) => finishApp tm ty autoargs namedargs rest
-    -- Function type is delayed:
-    --   RHS: force the term
-    --   LHS: strip off delay but only for explicit functions and disallow any further patterns
-    checkAppWith' tm (NDelayed dfc r ty@(NBind _ _ (Pi _ _ i _) _)) expargs autoargs namedargs rest =
+    -- Only application demands the function. A bare value keeps its delay
+    -- for an explicit Force or a conversion at the expected type.
+    checkAppWith' tm delayed@(NDelayed dfc r ty@(NBind _ _ (Pi _ _ i _) _)) expargs autoargs namedargs rest = do
+      let noArgs = isNil expargs && isNil autoargs && isNil namedargs
       if onLHS (elabMode elabinfo)
         then do
           when (isImplicit i) (throw (LazyImplicitFunction fc))
-          unless (isNil expargs && isNil autoargs && isNil namedargs) (throw (LazyPatternVar fc))
+          unless noArgs (throw (LazyPatternVar fc))
           Applied tm' gfty pending <- checkAppWith' tm ty expargs autoargs namedargs rest
           fty <- getTerm gfty
           pure (Applied tm' (gnf env (TDelayed dfc r fty)) pending)
-        else checkAppWith' (TForce dfc r tm) ty expargs autoargs namedargs rest
+        else if noArgs then finishApp tm delayed [] [] rest
+        else do
+          True <- isLazyActive | False => throw (GenericMsg fc "Use Force to apply a delayed function with %auto_lazy off")
+          checkAppWith' (TForce dfc r tm) ty expargs autoargs namedargs rest
     checkAppWith' tm (NBind _ x (Pi _ rigb AutoImplicit aty) sc) expargs (arg :: autoargs') namedargs rest =
       checkRestApp (rigMult rig rigb) tm x aty sc arg expargs autoargs' namedargs rest
     checkAppWith' tm ty@(NBind _ x (Pi _ rigb Implicit aty) sc) expargs autoargs namedargs rest =
