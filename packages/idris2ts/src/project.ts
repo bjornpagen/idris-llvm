@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
 import { createHash } from "node:crypto"
-import { readFileSync, realpathSync } from "node:fs"
-import { delimiter, join, resolve } from "node:path"
+import { closeSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from "node:fs"
+import { join, resolve } from "node:path"
 import { isRecord, scalarTypes, Unsupported, type Contract, type Shape, type Span } from "./contract.js"
 
 export type Encoding = "utf-8" | "utf-16"
@@ -15,20 +15,31 @@ const reserved = new Set(("arguments await break case catch class const continue
 
 export const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex")
 
+function nativeRelease(root: string) {
+  const store = join(root, "build/self"), marker = join(store, "native.run")
+  const name = lstatSync(marker, { throwIfNoEntry: false })?.isFile() ? readFileSync(marker, "utf8").trim() : ""
+  if (!/^run\.[A-Za-z0-9]{8}$/.test(name) || !lstatSync(join(store, name), { throwIfNoEntry: false })?.isDirectory())
+    throw new Error("No native compiler selected. Run ./dev self.")
+  return join(store, name)
+}
+
 export function toolchain(root: string | undefined, source: string, packages: readonly string[] = []) {
   const base = resolve(root ?? process.env["IDRIS_LLVM_ROOT"] ?? resolve(import.meta.dirname, "../../.."))
-  const hosted = realpathSync(process.env["IDRIS_LLVM_HOSTED"] || (() => {
-    const name = readFileSync(join(base, "build/hosted/current.run"), "utf8").trim()
-    if (!/^run\.[A-Za-z0-9]{8}$/.test(name)) throw new Error("Invalid hosted compiler selection")
-    return join(base, "build/hosted", name)
-  })())
+  // The test driver stages one native release in a private directory.
+  const staged = process.env["IDRIS_LLVM_HOSTED"]
+  const dir = staged ? realpathSync(staged) : nativeRelease(base)
+  const checker = join(dir, staged ? "exec/idris-llvm" : "stage3/idris-llvm")
+  const prefix = join(dir, staged ? "prefix" : "stage3/prefix")
+  const runtime = join(dir, staged ? "runtime" : "build/dev/runtime")
+  const fd = openSync(checker, "r"), head = Buffer.alloc(2)
+  try {
+    if (readSync(fd, head) !== head.length || head.toString() === "#!")
+      throw new Error("Expected a native idris-llvm executable. Run ./dev self.")
+  } finally { closeSync(fd) }
   return {
-    source,
-    checker: join(hosted, "exec/idris-llvm"),
-    args: ["--source-dir", source, "--prefix", join(hosted, "prefix"), ...packages.flatMap(p => ["-p", p])],
-    env: { ...process.env, IDRIS_LLVM_ROOT: base, IDRIS_LLVM_HOSTED: hosted,
-      IDRIS_LLVM_RUNTIME_DIR: join(hosted, "runtime"),
-      PATH: join(base, ".toolchain/chez/bin") + delimiter + process.env["PATH"] }
+    source, checker,
+    args: ["--source-dir", source, "--prefix", prefix, ...packages.flatMap(p => ["-p", p])],
+    env: { ...process.env, IDRIS_LLVM_ROOT: base, IDRIS_LLVM_RUNTIME_DIR: runtime }
   }
 }
 

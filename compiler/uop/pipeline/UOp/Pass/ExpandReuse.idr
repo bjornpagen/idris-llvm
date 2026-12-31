@@ -1056,7 +1056,7 @@ cloneSubtreeArmST : Bool -> UOpId -> KnownTag -> RegionNode -> RegionId -> Clone
 cloneSubtreeArmST isHot resetId kt rn armR (Cloned midIds nodes _) descRgns tokHot pfxStmts st = do
   let curR = rn.rgnId
   rCap <- txRgnBoundST st.tx; nCap <- txNodeBoundST st.tx
-  rMap <- fromListNatMap rCap [(curR, armR)]
+  rMap <- newSTNatMap rCap
   forEachST descRgns (\r => txFreshRegionST st.tx >>= insertST rMap r.rgnId)
   let skipCold = \n => not isHot && n.instr == InstDrop DropMaybeToken && n.src == [resetId]
       keptNodes = if isHot then nodes else filter (not . skipCold) nodes
@@ -1064,7 +1064,7 @@ cloneSubtreeArmST isHot resetId kt rn armR (Cloned midIds nodes _) descRgns tokH
   forEachST keptNodes (numberClone st nMap . (.nodeId))
   forEachST descRgns (\r => forEachST r.args (numberClone st nMap . argId))
   forEachST keptNodes (\nd => do
-    nid <- lookupNatMapOr nMap nd.nodeId nd.nodeId; hm <- lookupNatMapOr rMap nd.home nd.home
+    nid <- lookupNatMapOr nMap nd.nodeId nd.nodeId; hm <- lookupNatMapOr rMap nd.home armR
     let copyNode = do ss <- remapSrcM (\u => lookupNatMapOr nMap u u) nd.src
                       traverseNodeRegions (\r => lookupNatMapOr rMap r r) (relabelNode nid hm nd ss) >>= putNodeST st
     case (nd.instr, nd.src) of
@@ -1077,6 +1077,9 @@ cloneSubtreeArmST isHot resetId kt rn armR (Cloned midIds nodes _) descRgns tokH
         (putNodeST st (mkStmtNode nid TUnit hm [tokHot] (InstDrop DropToken)).node) copyNode
       _ => copyNode)
   txPutRegionST st.tx (MkRegionNode armR (Just curR) RgnSwitchArm [] [] (pfxStmts ++ !(remapIdsST nMap midIds)) !(lookupNatMapOr nMap rn.term rn.term))
+  -- The arm owns the copied suffix. Backedges still enter the original
+  -- region with its arguments, so reparent only after copying the jumps.
+  insertST rMap curR armR
   forEachST descRgns (\r => do
     ids <- if isHot then pure r.stmts else filterListST (map (not . maybe False skipCold) . txNodeST st.tx) r.stmts
     Right mv <- relocateRegionST nMap rMap ({ parent := Just (fromMaybe curR r.parent) } (retainBindings r ids)) | Left _ => pure ()

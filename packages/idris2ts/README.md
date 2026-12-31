@@ -2,33 +2,31 @@
 <!-- Copyright (c) 2026 Bjorn Pagen -->
 # idris2ts
 
-TypeScript 7.1 content mapper and scoped Effect 4 host for Idris 2 libraries compiled to freestanding Wasm64+SIMD128.
+Import Idris libraries from TypeScript 7.1 and run them through Effect 4 on Node.js or in a browser with Wasm Memory64 and SIMD128.
 
-## Setup & Usage
+## Build and test
 
-From the repository root run `./dev build`, then in `packages/idris2ts` run `pnpm install --frozen-lockfile && pnpm build`. Consume with `effect` (`4.0.0-rc.118` or `4.1.7`) and `typescript` (`7.1.1-rc`). Browser bundles resolve `dist/browser.js` without Node imports.
-
-Configure `tsconfig.json` with `noEmit: true` for editing:
-
-```json
-{
-  "contentMappers": [{ "package": "@idris-llvm/idris2ts", "extensions": [".idr"], "options": { "sourceDir": "src" } }]
-}
-```
-
-Run `pnpm exec tsc --runExternalCode -p tsconfig.json`. Import `.idr` modules directly: each exports `{ open: Effect.Effect<Service, ModuleLoadError, Scope.Scope> }` where Idris `Either e a` maps to `Effect.Effect<a, e, never>`.
-
-## Shipping & Verification
-
-Extend `tsconfig.json` with `declaration: true`, `noEmit: false`, `rewriteRelativeImportExtensions: true`, and `outputExtensions: { ".idr": ".idr.js" }`, then run:
+Start in the repository root after [bootstrap](../../README.md#build-the-native-compiler). Use Node.js with Memory64 and TypeScript execution support, such as Node 26, and pnpm.
 
 ```sh
-pnpm exec tsc --runExternalCode -p tsconfig.emit.json
-pnpm exec idris2ts build src dist [-p package] src/Lib.idr
+./dev self
+unset IDRIS_LLVM_HOSTED
+export IDRIS_LLVM_ROOT="$(pwd -P)"
+(cd packages/idris2ts && pnpm install --frozen-lockfile && pnpm build)
 ```
 
-For Node dev without emit, call `register("src", "dist")` from `@idris-llvm/idris2ts/register` before importing callers.
+The mapper and CLI use the stage 3 compiler, package prefix and runtime selected by `build/self/native.run`. Keep `IDRIS_LLVM_ROOT` set when working in another project. For the package tests, set `CHROMIUM` to a headless browser executable and run `./dev test --filter 'idris2ts*'` from the repository root. The optional `EFFECT_VERSION=4.1.7` consumer test needs that version in the pnpm store for offline installation.
 
-`idris2ts` verifies SHA-256 digests of the Wasm image and `idris2ts` section, validates IDRC v1 contracts, and uses packed little-endian wire encoding (`Int`/`Int64`/`Bits64` -> `bigint`, `Int8..32`/`Bits8..32`/`Double` -> `number`, `String` -> UTF-8, `List Bits8`/`Linear.Packed` -> `Uint8Array`, `List a` -> `ReadonlyArray`, `Maybe a` -> `_tag: "Nothing"|"Just"`, records/tagged sums).
+## Use in a project
 
-Run `./dev test --filter 'idris2ts*'` (set `CHROMIUM` for browser tests, `EFFECT_VERSION=4.1.7` for the alternate peer).
+Install the built `@idris-llvm/idris2ts` package, `typescript@7.1.1-rc` and `effect@4.0.0-rc.118` or `effect@4.1.7`. See the [working configuration](test/project.mjs) for the `.idr` content mapper, source directory, package imports and output extensions.
+
+```sh
+pnpm exec tsc --runExternalCode -p tsconfig.json
+pnpm exec tsc --runExternalCode -p tsconfig.emit.json
+pnpm exec idris2ts build src dist src/Lib.idr
+```
+
+The first command checks the project. The next two emit TypeScript outputs and build the corresponding Wasm and JavaScript files. Add `-p PACKAGE` before the Idris filenames for each imported package. In Node, `register("src", "dist")` from `@idris-llvm/idris2ts/register` resolves source imports to those built files.
+
+Each default export provides `open: Effect.Effect<Service, ModuleLoadError, Scope.Scope>`. An Idris `Either e a` becomes `Effect.Effect<a, e, never>`. The loader verifies SHA-256 digests of the Wasm image and its `idris2ts` section and checks the IDRC v1 contract. Browser bundles use `dist/browser.js` without Node imports.

@@ -2,67 +2,66 @@
 <!-- Copyright (c) 2026 Bjorn Pagen -->
 # Rust2Idris
 
-Generate typed Idris 2 imports from a locked Cargo crate. Pinned `rustc`
-resolves each selected path and supplies its types, lifetimes, and ABI; a single
-sealed contract drives Rust wrapper generation, Idris bindings, and ABI checks
-(Chez `cdylib` or LLVM bitcode via `--rust-package`).
+Rust2Idris generates typed Idris imports from a locked Cargo project. The
+pinned Rust compiler resolves each public path, including its types, lifetimes
+and ABI. One contract drives both the Idris bindings and the Rust wrappers.
 
-## Build
+## Build, test and run the native examples
 
-From `packages/rust2idris` (after `./dev bootstrap` with populated Cargo cache):
-
-```sh
-root=$(cd ../.. && pwd)
-. "$root/tools/toolchain.sh"
-export RUSTUP_HOME="$toolchain/rustup" CARGO_HOME="$toolchain/cargo"
-export RUSTC="$(project_rustc)" LLVM_BIN="$toolchain/llvm/bin"
-export PATH="${RUSTC%/*}:$LLVM_BIN:$toolchain/chez/bin:$PATH"
-export CARGO_NET_OFFLINE=true
-project="$PWD" work=$(mktemp -d)
-export CARGO_TARGET_DIR="$work/cargo"
-cargo build --locked --offline
-export PATH="$CARGO_TARGET_DIR/debug:$PATH"
-stock="$toolchain/idris2/bin/idris2"
-```
-
-## `RustImports.toml`
-
-Placed beside `Cargo.toml` and `Cargo.lock` with `version = 1`, `module`,
-optional `package`, and `[[import]]` entries:
-
-| Key | Meaning |
-| --- | --- |
-| `path`, `as` | public Rust path and Idris name |
-| `args`, `self` | generic arguments and trait `Self` type |
-| `result = "index-of:#2"` | returned index lies inside slice param |
-| `result = "prefix-of:#1:#2"` | returned slice is prefix of `#1` of length `#2` |
-| `result = "owned-copy:#1"` | copy `&mut [u8]` param and return owned buffer |
-| `result = "handle:Name"` | constructor of an opaque Rust owner |
-| `handle = "Name"` | method borrowing that owner |
-| `driver = "owner"` | async function polled by the program's reactor |
-
-`driver = "owner"` attests that construction, polling, and drop never block or
-reenter dispatch. `--host` defaults to `both`; `inspect` prints the contract
-without generating; `verify` checks published artifacts and runtime profile.
-
-## Examples (`wake` and `search`)
+Start in the repository root after `./dev bootstrap` has populated the Cargo
+cache and `./dev self` has published a native compiler. Run this block in a
+POSIX shell with `rustup` on `PATH`. `use_native_compiler` selects stage 3,
+its package prefix and its matching runtime from a single completed run.
+The importer checks that the bootstrap tools are installed. Pass
+`--host native` explicitly because the default is `both`.
 
 ```sh
-hosted=$(selected_run "$root/build/hosted" current)
-export IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_HOSTED="$hosted" IDRIS_LLVM_RUNTIME_DIR="$hosted/runtime"
-rust2idris generate --host both --manifest "$project/examples/wake/project/RustImports.toml" --out "$work/wake"
-rust2idris verify --out "$work/wake"
-mkdir "$work/client" && cp "$project/examples/wake/Main.idr" "$work/client/" && cd "$work/client"
-sh "$work/wake/upstream/with-package.sh" "$stock" --cg chez --total -Werror -p rust-timers -o wake-host Main.idr
-sh "$work/wake/upstream/with-package.sh" build/exec/wake-host
-"$hosted/exec/idris-llvm" --prefix "$hosted/prefix" --tool-processes=1 --rust-package "$work/wake" --total --checked Main.idr -o wake && ./wake
+(
+  set -eu
+  root=$(pwd -P)
+  . "$root/tools/toolchain.sh"
+  use_native_compiler
+  RUSTC=$(project_rustc)
+  export RUSTC RUSTUP_HOME="$toolchain/rustup" LLVM_BIN="$llvm_bin"
+  export CARGO_HOME="$toolchain/cargo" CARGO_NET_OFFLINE=true
+  work=$(mktemp -d "${TMPDIR:-/tmp}/rust2idris.XXXXXXXX")
+  trap 'rm -rf "$work"' EXIT
+  export CARGO_TARGET_DIR="$work/target"
+  export PATH="$CARGO_TARGET_DIR/debug:${RUSTC%/*}:$LLVM_BIN:$PATH"
+
+  cd "$rust_project"
+  cargo build --locked --offline --bin rust2idris
+  cargo test --workspace --locked --offline
+
+  wake="$rust_project/examples/wake"
+  cd "$work"
+  run_wake_example() {
+    rust2idris generate --host native --manifest "$wake/project/$1.toml" --out "$work/$1"
+    rust2idris verify --out "$work/$1"
+    "$idris_llvm" --prefix "$checkout_prefix" --tool-processes=1 --rust-package "$work/$1" \
+      --total --checked "$wake/$2" -o "$work/$1-bin"
+    "$work/$1-bin"
+  }
+  run_wake_example RustImports Main.idr
+  run_wake_example Countdown countdown/Main.idr
+)
 ```
 
-* `examples/wake/Main.idr` (`rust-timers`) and `examples/wake/countdown/Main.idr`
-  (`Countdown.toml`, `rust-countdown`) run on both hosts.
-* `examples/search/Main.idr` (`rust-search`) and `examples/search/finder/Main.idr`
-  (`Finder.toml`, `rust-finder`) use `--host chez` (synchronous handles and owned
-  results are Chez-only).
-* Native and owner imports require `#![no_std]`, matching `IDRIS_LLVM_RUNTIME_DIR`,
-  and bounded acyclic machine frames. Cross-compilation and non-reactor async
-  executors are not supported.
+The timer example prints `pending`, `-7`, `42` and `cancelled` on separate
+lines. The countdown example prints `(55, 21)` after checking full consumption,
+early close and cancellation. The temporary directory holds both generated
+packages and executables until the block exits.
+
+## Native imports
+
+Place a manifest beside `Cargo.toml` and `Cargo.lock`. Set `version = 1`,
+`module` and optionally `package`. Each `[[import]]` names a public Rust
+`path` and its Idris name with `as`. See [RustImports.toml](examples/wake/project/RustImports.toml)
+for timers and [Countdown.toml](examples/wake/project/Countdown.toml) for a
+handle constructor and methods.
+
+Use a freestanding `#![no_std]` dependency graph without a panic handler.
+Native calls require fixed stack frames and an acyclic direct call graph.
+Synchronous handles, owned results and cross-compilation are unsupported.
+For async imports, `driver = "owner"` promises that construction, polling and
+drop never block or reenter dispatch. The runtime reactor drives these tasks.
