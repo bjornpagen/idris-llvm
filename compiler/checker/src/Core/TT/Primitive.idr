@@ -55,22 +55,7 @@ primType WorldVal = Just WorldType
 ||| back.
 export
 isConstantType : Name -> Maybe PrimType
-isConstantType n = case knownRoot n of
-  Just KInt          => Just IntType
-  Just KInt8         => Just Int8Type
-  Just KInt16        => Just Int16Type
-  Just KInt32        => Just Int32Type
-  Just KInt64        => Just Int64Type
-  Just KInteger      => Just IntegerType
-  Just KBits8        => Just Bits8Type
-  Just KBits16       => Just Bits16Type
-  Just KBits32       => Just Bits32Type
-  Just KBits64       => Just Bits64Type
-  Just KString       => Just StringType
-  Just KChar         => Just CharType
-  Just KDouble       => Just DoubleType
-  Just KPercentWorld => Just WorldType
-  _ => Nothing
+isConstantType n = knownRoot n >>= \k => find ((ordinal k ==) . ordinal . primTypeKnown) primTypes
 
 export
 Show PrimType where
@@ -167,25 +152,6 @@ Ord Constant where
         tag (Db _) = 12
         tag (PrT _) = 13
         tag WorldVal = 14
-
-||| Precision of integral types.
-public export
-data Precision = P Int | Unlimited
-
-%name Precision prec
-
-export
-Eq Precision where
-  (P m) == (P n)         = m == n
-  Unlimited == Unlimited = True
-  _         == _         = False
-
-export
-Ord Precision where
-  compare (P m) (P n)         = compare m n
-  compare Unlimited Unlimited = EQ
-  compare Unlimited _         = GT
-  compare _         Unlimited = LT
 
 primOpName : Bool -> PrimFn arity -> String
 primOpName s (Add ty)       = if s then "+" else "+" ++ show ty

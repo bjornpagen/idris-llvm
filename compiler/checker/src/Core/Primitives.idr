@@ -2,7 +2,6 @@
 -- Copyright (c) 2020 Edwin Brady
 module Core.Primitives
 
-import Core.Primitives.Host
 import Core.TT
 import Core.Value
 
@@ -21,6 +20,20 @@ record Prim where
   type : ClosedTerm
   totality : Totality
   escapeHatch : Bool
+
+-- Two hosts run the checker, Chez Scheme under stock Idris and idris-llvm's
+-- own code, and a primitive is partial in both where it is undefined. Each
+-- of these gives nothing there, and reaches the primitive through the
+-- prelude, which states that once for both.
+stringIndex : String -> Int -> Maybe Char
+stringIndex str i
+    = if i >= 0 && integerToNat (cast i) < length str
+         then fst <$> strUncons (prim__strSubstr i 1 str)
+         else Nothing
+
+quotient, remainder : Integral a => Eq a => a -> a -> Maybe a
+quotient x y = if y == 0 then Nothing else Just (div x y)
+remainder x y = if y == 0 then Nothing else Just (mod x y)
 
 binOp : (Constant -> Constant -> Maybe Constant) ->
         Vect 2 (NF vars) -> Maybe (NF vars)
@@ -132,20 +145,13 @@ neg (Db x) = number (prim__negate_Double x)
 neg _      = Nothing
 
 ordering : Constant -> Constant -> Maybe Ordering
-ordering (I x)   (I y)   = Just (compare x y)
-ordering (I8 x)  (I8 y)  = Just (compare x y)
-ordering (I16 x) (I16 y) = Just (compare x y)
-ordering (I32 x) (I32 y) = Just (compare x y)
-ordering (I64 x) (I64 y) = Just (compare x y)
-ordering (BI x)  (BI y)  = Just (compare x y)
-ordering (B8 x)  (B8 y)  = Just (compare x y)
-ordering (B16 x) (B16 y) = Just (compare x y)
-ordering (B32 x) (B32 y) = Just (compare x y)
-ordering (B64 x) (B64 y) = Just (compare x y)
 ordering (Str x) (Str y) = Just (compare x y)
 ordering (Ch x)  (Ch y)  = Just (compare x y)
 ordering (Db x)  (Db y)  = Just (compare x y)
-ordering _       _       = Nothing
+ordering x y = do
+  (tx, i) <- intTypeOf x
+  (ty, j) <- intTypeOf y
+  if tx == ty then Just (compare i j) else Nothing
 
 cmpOp : (Ordering -> Bool) -> Constant -> Constant -> Maybe Constant
 cmpOp p x y = (\o => I (if p o then 1 else 0)) <$> ordering x y
@@ -192,8 +198,8 @@ getOp (EQ _)        = binOp (cmpOp (== EQ))
 getOp (GTE _)       = binOp (cmpOp (/= LT))
 getOp (GT _)        = binOp (cmpOp (== GT))
 getOp StrLength     = unaryOp (\case Str s => Just (I (prim__strLength s)); _ => Nothing)
-getOp StrHead       = unaryOp (\case Str s => Ch <$> stringHead s; _ => Nothing)
-getOp StrTail       = unaryOp (\case Str s => Str <$> stringTail s; _ => Nothing)
+getOp StrHead       = unaryOp (\case Str s => Ch . fst <$> strUncons s; _ => Nothing)
+getOp StrTail       = unaryOp (\case Str s => Str . snd <$> strUncons s; _ => Nothing)
 getOp StrIndex      = binOp (\case Str s => \case { I i => Ch <$> stringIndex s i; _ => Nothing }; _ => const Nothing)
 getOp StrCons       = binOp (\case Ch x => \case { Str y => Just (Str (prim__strCons x y)); _ => Nothing }; _ => const Nothing)
 getOp StrAppend     = binOp (\case Str x => \case { Str y => Just (Str (prim__strAppend x y)); _ => Nothing }; _ => const Nothing)

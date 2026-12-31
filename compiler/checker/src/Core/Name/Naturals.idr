@@ -54,40 +54,30 @@ data NaturalOperation
   | ||| base's `modNatNZ`: the remainder, as `Quotient`.
     Remainder
 
+||| The name it is defined under.
+operationName : NaturalOperation -> Known
+operationName OfInteger = KintegerToNat
+operationName ToInteger = KnatToInteger
+operationName Plus = Kplus
+operationName Mult = Kmult
+operationName Minus = Kminus
+operationName Power = Kpower
+operationName Equal = KequalNat
+operationName Compare = KcompareNat
+operationName AtMost = Klte
+operationName AtLeast = Kgte
+operationName Below = Klt
+operationName Above = Kgt
+operationName Quotient = KdivNatNZ
+operationName Remainder = KmodNatNZ
+
 export
 Eq NaturalOperation where
-  OfInteger == OfInteger = True
-  ToInteger == ToInteger = True
-  Plus == Plus = True
-  Mult == Mult = True
-  Minus == Minus = True
-  Power == Power = True
-  Equal == Equal = True
-  Compare == Compare = True
-  AtMost == AtMost = True
-  AtLeast == AtLeast = True
-  Below == Below = True
-  Above == Above = True
-  Quotient == Quotient = True
-  Remainder == Remainder = True
-  _ == _ = False
+  x == y = known (operationName x) == known (operationName y)
 
 export
 Show NaturalOperation where
-  show OfInteger = "integerToNat"
-  show ToInteger = "natToInteger"
-  show Plus = "plus"
-  show Mult = "mult"
-  show Minus = "minus"
-  show Power = "power"
-  show Equal = "equalNat"
-  show Compare = "compareNat"
-  show AtMost = "lte"
-  show AtLeast = "gte"
-  show Below = "lt"
-  show Above = "gt"
-  show Quotient = "divNatNZ"
-  show Remainder = "modNatNZ"
+  show op = show (known (operationName op))
 
 ||| What an operation's value is: a natural, a truth value, an ordering,
 ||| or an `Integer`.
@@ -97,20 +87,14 @@ data NaturalValued = ValuedNatural | ValuedTruth | ValuedOrdering | ValuedIntege
 ||| What an operation's value is.
 public export
 operationValued : NaturalOperation -> NaturalValued
-operationValued OfInteger = ValuedNatural
 operationValued ToInteger = ValuedInteger
-operationValued Plus = ValuedNatural
-operationValued Mult = ValuedNatural
-operationValued Minus = ValuedNatural
-operationValued Power = ValuedNatural
 operationValued Equal = ValuedTruth
 operationValued Compare = ValuedOrdering
 operationValued AtMost = ValuedTruth
 operationValued AtLeast = ValuedTruth
 operationValued Below = ValuedTruth
 operationValued Above = ValuedTruth
-operationValued Quotient = ValuedNatural
-operationValued Remainder = ValuedNatural
+operationValued _ = ValuedNatural
 
 ||| What an operation reads of each operand: an `Integer` constant, which
 ||| `OfInteger` makes the natural of, or a closed natural, which every other
@@ -122,19 +106,7 @@ data OperandKind = IntegerOperand | NaturalOperand
 public export
 operandKind : NaturalOperation -> OperandKind
 operandKind OfInteger = IntegerOperand
-operandKind ToInteger = NaturalOperand
-operandKind Plus = NaturalOperand
-operandKind Mult = NaturalOperand
-operandKind Minus = NaturalOperand
-operandKind Power = NaturalOperand
-operandKind Equal = NaturalOperand
-operandKind Compare = NaturalOperand
-operandKind AtMost = NaturalOperand
-operandKind AtLeast = NaturalOperand
-operandKind Below = NaturalOperand
-operandKind Above = NaturalOperand
-operandKind Quotient = NaturalOperand
-operandKind Remainder = NaturalOperand
+operandKind _ = NaturalOperand
 
 ||| The Prelude's constructors a value of each kind is built of, each named
 ||| as the context names it, the way a definition's terms name it: a

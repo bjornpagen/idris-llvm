@@ -48,23 +48,17 @@ primTypeKnown CharType = KChar
 primTypeKnown DoubleType = KDouble
 primTypeKnown WorldType = KPercentWorld
 
-public export
+||| Every primitive type.
+export
+primTypes : List PrimType
+primTypes =
+  [ IntType, Int8Type, Int16Type, Int32Type, Int64Type, IntegerType
+  , Bits8Type, Bits16Type, Bits32Type, Bits64Type, StringType, CharType, DoubleType, WorldType
+  ]
+
+export
 Eq PrimType where
-  IntType == IntType = True
-  Int8Type == Int8Type = True
-  Int16Type == Int16Type = True
-  Int32Type == Int32Type = True
-  Int64Type == Int64Type = True
-  IntegerType == IntegerType = True
-  Bits8Type == Bits8Type = True
-  Bits16Type == Bits16Type = True
-  Bits32Type == Bits32Type = True
-  Bits64Type == Bits64Type = True
-  StringType == StringType = True
-  CharType == CharType = True
-  DoubleType == DoubleType = True
-  WorldType == WorldType = True
-  _ == _ = False
+  (==) = (==) `on` (ordinal . primTypeKnown)
 
 export
 Ord PrimType where

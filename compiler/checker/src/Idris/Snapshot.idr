@@ -347,16 +347,15 @@ reportGoals report =
          report fc name e.ambient e.type
 
 data Discovery = Declared (Maybe FileName) | Visiting | Settled
-data Work = Discover FC (Maybe ModuleIdent) ModuleIdent | Finish PlannedMod
+data Work = Discover FC ModuleIdent | Finish PlannedMod
 
 resolveSnapshotSource : {auto c : Ref Ctxt Defs} ->
                         SourceSnapshot ->
                         FC ->
-                        Maybe ModuleIdent ->
                         Maybe FileName ->
                         ModuleIdent ->
                         Core (Maybe (String, SourceBuf, Bool))
-resolveSnapshotSource snap loc importer declaredPath ident =
+resolveSnapshotSource snap loc declaredPath ident =
   case SortedMap.lookup ident snap.overlays of
     Just (p, sb) => pure (Just (p, sb, True))
     Nothing =>
@@ -365,7 +364,7 @@ resolveSnapshotSource snap loc importer declaredPath ident =
         else do
           mPath <- case declaredPath of
                      Just p  => pure (the (Maybe String) (Just p))
-                     Nothing => projectSourceFor loc importer ident
+                     Nothing => projectSource ident
           case mPath of
             Nothing => pure Nothing
             Just p => do
@@ -383,17 +382,17 @@ walkSnapshot : {auto c : Ref Ctxt Defs} ->
                Core (List PlannedMod)
 walkSnapshot snap roots =
   let declared = foldr (\(nm, mp), acc => SortedMap.insert nm (Declared mp) acc) SortedMap.empty roots
-  in go (map (Discover EmptyFC Nothing . fst) roots) declared []
+  in go (map (Discover EmptyFC . fst) roots) declared []
   where
     active : Work -> Maybe ModuleIdent
     active (Finish m)   = Just m.modIdent
-    active (Discover _ _ _) = Nothing
+    active (Discover _ _) = Nothing
 
     go : List Work -> SortedMap ModuleIdent Discovery -> List PlannedMod -> Core (List PlannedMod)
     go [] _ done = pure (reverse done)
     go (Finish m :: rest) seen done =
       go rest (SortedMap.insert m.modIdent Settled seen) (m :: done)
-    go (Discover loc importer ident :: rest) seen done =
+    go (Discover loc ident :: rest) seen done =
       case SortedMap.lookup ident seen of
         Just Settled => go rest seen done
         Just Visiting =>
@@ -403,12 +402,12 @@ walkSnapshot snap roots =
           let (isDecl, file) = case entry of
                 Just (Declared f) => (True, f)
                 _                 => (False, Nothing)
-          source <- resolveSnapshotSource snap loc importer file ident
+          source <- resolveSnapshotSource snap loc file ident
           case source of
             Just (path, sb, _) => do
               header <- headerFrom path ident sb
               let close = Finish (MkPlannedMod path ident sb header.imports)
-              go (map (\i => Discover i.loc (Just ident) i.path) header.imports ++ close :: rest)
+              go (map (\i => Discover i.loc i.path) header.imports ++ close :: rest)
                  (SortedMap.insert ident Visiting seen) done
             Nothing =>
               if isDecl

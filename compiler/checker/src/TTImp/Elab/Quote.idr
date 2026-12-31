@@ -70,7 +70,7 @@ checkQuote rig elabinfo nest env fc tm exp = do
   defs <- get Ctxt
   q <- newRef Unq []
   tm' <- walkTerm WalkAll escapeUnquote tm
-  qtm <- reflect fc defs (onLHS (elabMode elabinfo)) env tm'
+  qtm <- quoted fc defs (onLHS (elabMode elabinfo)) (reflect tm')
   unqs <- get Unq
   qty <- getCon fc defs (reflectionttimp KTTImp)
   qtm' <- bindUnqs unqs rig elabinfo nest env qtm
@@ -87,7 +87,7 @@ checkQuoteName : {vars : _} ->
                  Core (Term vars, Glued vars)
 checkQuoteName rig elabinfo _ env fc n exp = do
   defs <- get Ctxt
-  qnm <- reflect fc defs (onLHS (elabMode elabinfo)) env n
+  qnm <- quoted fc defs (onLHS (elabMode elabinfo)) (reflect n)
   qty <- getCon fc defs (reflectiontt KName)
   checkExp rig elabinfo env fc qnm (gnf env qty) exp
 
@@ -106,7 +106,7 @@ checkQuoteDecl rig elabinfo nest env fc ds exp = do
   defs <- get Ctxt
   q <- newRef Unq []
   ds' <- walkDecls WalkAll escapeUnquote ds
-  qds <- reflect fc defs (onLHS (elabMode elabinfo)) env ds'
+  qds <- quoted fc defs (onLHS (elabMode elabinfo)) (reflect ds')
   unqs <- get Unq
   qd <- getCon fc defs (reflectionttimp KDecl)
   qty <- appCon fc defs (basics KList) [qd]

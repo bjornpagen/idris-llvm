@@ -25,6 +25,23 @@ import public Core.TT.Var
 
 %default total
 
+||| The role a constructor plays in a `Nat`-like type, one of its flags, which
+||| elaboration decides and a TTC keeps, read where a type is taken as a
+||| natural (the checker's literals, the frontend's numerals).
+public export
+data ConInfo = ZERO | SUCC
+
+export
+Show ConInfo where
+  show ZERO = "[zero]"
+  show SUCC = "[succ]"
+
+export
+Eq ConInfo where
+  ZERO == ZERO = True
+  SUCC == SUCC = True
+  _ == _ = False
+
 public export
 record KindedName where
   constructor MkKindedName
@@ -36,11 +53,6 @@ record KindedName where
 
 export
 Show KindedName where show = show . rawName
-
-export
-[Raw] Show KindedName where
-  showPrec d (MkKindedName nm fn rn) =
-    showCon d "MkKindedName" $ showArg nm ++ showArg @{Raw} fn ++ showArg @{Raw} rn
 
 public export
 data Visibility = Private | Export | Public

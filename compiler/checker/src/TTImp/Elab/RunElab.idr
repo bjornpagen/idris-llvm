@@ -45,7 +45,7 @@ elabScript rig fc nest env (NDCon _ n _ _ args) = do
     result : Reflect a => a -> Core (NF vars)
     result x = do
       defs <- get Ctxt
-      nfOpts withAll defs env !(reflect fc defs False env x)
+      nfOpts withAll defs env !(quoted fc defs False (reflect x))
 
     run : Closure vars -> Core (NF vars)
     run act = do

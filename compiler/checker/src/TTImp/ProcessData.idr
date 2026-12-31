@@ -2,7 +2,6 @@
 -- Copyright (c) 2020 Edwin Brady
 module TTImp.ProcessData
 
-import Core.CompileExpr
 import Core.Context.Data
 import Core.Env
 import Core.UnifyState

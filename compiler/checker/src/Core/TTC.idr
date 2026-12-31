@@ -4,7 +4,6 @@ module Core.TTC
 
 import Core.Binary.Prims
 import Core.Case.CaseTree
-import Core.CompileExpr
 import Core.Context
 import Core.Env
 import Core.Options
@@ -301,12 +300,6 @@ TTC a => TTC (WithFCRigName a) where
   toBuf (MkWithFCRigName fc rig n x)
     = toBuf fc +> rig +> n +> x
   fromBuf = [| MkWithFCRigName fromBuf fromBuf fromBuf fromBuf |]
-
-primTypes : List PrimType
-primTypes =
-  [ IntType, Int8Type, Int16Type, Int32Type, Int64Type, IntegerType
-  , Bits8Type, Bits16Type, Bits32Type, Bits64Type, StringType, CharType, DoubleType, WorldType
-  ]
 
 export
 TTC PrimType where

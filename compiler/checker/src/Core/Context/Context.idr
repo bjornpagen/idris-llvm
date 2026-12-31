@@ -3,7 +3,6 @@
 module Core.Context.Context
 
 import        Core.Case.CaseTree
-import        Core.CompileExpr
 import        Core.Env
 import        Core.Binary.Tables
 import        Core.TT.Stored

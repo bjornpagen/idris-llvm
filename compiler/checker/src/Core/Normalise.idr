@@ -7,7 +7,6 @@ import public Core.Normalise.Eval
 import public Core.Normalise.Quote
 
 import Core.Case.CaseTree
-import Core.CompileExpr
 import Core.Context
 import Core.Env
 import Core.Name.Naturals

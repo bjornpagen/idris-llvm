@@ -62,25 +62,6 @@ extraSearchDirectories =
      pure (map (\x => (x </> show ttcVersion, InExtraDir x)) (extra_dirs d)
            ++ map (\(p, ttc) => (ttc, InPackage p)) (package_dirs d))
 
-------------------------------------------------------------------------
-
-||| List of valid Idris source extensions.
-listOfExtensionsStr : List String
-listOfExtensionsStr = [".idr"]
-
--- Collect every readable candidate matching a module's source extensions.
--- Reject non-absence I/O errors immediately instead of conflating them with
--- missing modules, so callers never silently fall back on unreadable files.
-collectLocalSources : {auto c : Ref Ctxt Defs} ->
-                      List String -> List String -> Core (List String)
-collectLocalSources [] acc = pure (reverse acc)
-collectLocalSources (f :: fs) acc
-    = do Right ok <- coreLift $ openFile f Read
-               | Left FileNotFound => collectLocalSources fs acc
-               | Left err => throw (FileErr f err)
-         coreLift $ closeFile ok
-         collectLocalSources fs (f :: acc)
-
 -- The TTC of a module the project holds no source of, which is installed.
 -- The build directory is not searched: a TTC there of such a module is left
 -- from a source since removed. If two distinct installed paths hold different
@@ -119,39 +100,25 @@ installedFile loc ns = do
              coreLift $ closeFile ok
              collectFound file dirs ((OnDisk path, w) :: acc)
 
-||| List every readable local source candidate matching `ns` under `source_dir`.
-export
-localSourceCandidates : {auto c : Ref Ctxt Defs} -> ModuleIdent -> Core (List String)
-localSourceCandidates ns
-    = do d <- getDirs
-         let fnameBase = cleanPath $ fromMaybe "" (source_dir d) </> ModuleIdent.toPath ns
-         collectLocalSources (map ((fnameBase ++)) listOfExtensionsStr) []
-
-||| Resolve the unique source file of a module in the project, preserving the
-||| importer's source location and module name on competing-extension ambiguity.
-export
-projectSourceFor : {auto c : Ref Ctxt Defs} -> FC -> Maybe ModuleIdent -> ModuleIdent -> Core (Maybe String)
-projectSourceFor loc importer ns
-    = do hits <- localSourceCandidates ns
-         case hits of
-           [] => pure Nothing
-           [only] => pure (Just only)
-           (a :: b :: more) => do
-             let by = maybe "" (\imp => ", imported by " ++ show imp) importer
-             throw (GenericMsg loc ("ambiguous local module " ++ show ns ++ by ++
-                                    ": competing source files " ++
-                                    joinBy ", " (a :: b :: more)))
-
+||| The source file of a module in the project, if it has one. One that is
+||| there and cannot be read is an error, never a missing module.
 export
 projectSource : {auto c : Ref Ctxt Defs} -> ModuleIdent -> Core (Maybe String)
-projectSource = projectSourceFor EmptyFC Nothing
+projectSource ns
+    = do d <- getDirs
+         let f = cleanPath (fromMaybe "" (source_dir d) </> ModuleIdent.toPath ns) ++ ".idr"
+         Right ok <- coreLift $ openFile f Read
+           | Left FileNotFound => pure Nothing
+           | Left err => throw (FileErr f err)
+         coreLift $ closeFile ok
+         pure (Just f)
 
 -- Given a namespace, return the path to the source module relative
 -- to the working directory, where a module named must be the project's.
 export
 nsToSource : {auto c : Ref Ctxt Defs} ->
              FC -> ModuleIdent -> Core String
-nsToSource loc ns = projectSourceFor loc Nothing ns >>= maybe (throw (ModuleNotFound loc ns)) pure
+nsToSource loc ns = projectSource ns >>= maybe (throw (ModuleNotFound loc ns)) pure
 
 -- A directory as the system names it: entered, and its name read back
 -- (`currentDir`), as `getWorkingDir` names the working directory, which

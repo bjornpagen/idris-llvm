@@ -185,16 +185,23 @@ Show UserName where
   show (Field n) = "." ++ n.text
   show Underscore = "_"
 
+||| Will it be an operation once prettily displayed?
+||| The first boolean states whether the operator is prefixed.
+isPrettyOp : Bool -> Name -> Bool
+isPrettyOp b (UN (Field _)) = b -- prefixed fields need to be parenthesised
+isPrettyOp _ (UN nm@(Basic _)) = isOpUserName nm
+isPrettyOp _ (DN str _) = isOpUserName (Basic str)
+isPrettyOp _ _ = False
+
 -- Whether leading `NS` prefixes are printed (`Qualified`) or stripped as in
 -- `case`/`with` block headers (`Unqualified`).
 data NameQual = Qualified | Unqualified
 
 showName : NameQual -> Name -> String
 showName Unqualified (NS _ n) = showName Unqualified n
-showName Qualified (NS ns n@(UN (Field _))) = show ns ++ ".(" ++ showName Qualified n ++ ")"
-showName Qualified (NS ns (UN (Basic n))) =
-  if identClass n == Operator then "\{show ns}.(\{n.text})" else "\{show ns}.\{n.text}"
-showName Qualified (NS ns n) = "\{show ns}.\{showName Qualified n}"
+showName Qualified (NS ns n) =
+  let shown = showName Qualified n in
+  if isPrettyOp True n then "\{show ns}.(\{shown})" else "\{show ns}.\{shown}"
 showName _ (UN x) = show x
 showName _ (MN x y) = "{" ++ x.text ++ ":" ++ show y ++ "}"
 showName _ (PV n d) = "{P:" ++ showName Qualified n ++ ":" ++ show d ++ "}"
@@ -209,58 +216,16 @@ Show Name where
   show = showName Qualified
 
 export
-[RawUN] Show UserName where
-  showPrec d (Basic n) = showCon d "Basic " n.text
-  showPrec d (Field n) = showCon d "Field " n.text
-  showPrec d Underscore = "Underscore"
-
-export
-[Raw] Show Name where
-  showPrec d (NS ns n) = showCon d "NS" $ showArg ns ++ showArg n
-  showPrec d (UN x) = showCon d "UN" $ showArg @{RawUN} x
-  showPrec d (MN x y) = showCon d "MN" $ showArg x ++ showArg y
-  showPrec d (PV n i) = showCon d "PV" $ showArg n ++ showArg i
-  showPrec d (DN str n) = showCon d "DN" $ showArg str ++ showArg n
-  showPrec d (Nested ij n) = showCon d "Nested" $ showArg ij ++ showArg n
-  showPrec d (CaseBlock outer i) = showCon d "CaseBlock" $ showArg outer ++ showArg i
-  showPrec d (WithBlock outer i) = showCon d "WithBlock" $ showArg outer ++ showArg i
-  showPrec d (Resolved i) = showCon d "Resolved" $ showArg i
-
-export
 Pretty UserName where
-  pretty (Basic n) = pretty n
-  pretty (Field n) = "." <+> pretty n
-  pretty Underscore = "_"
-
-||| Will it be an operation once prettily displayed?
-||| The first boolean states whether the operator is prefixed.
-isPrettyOp : Bool -> Name -> Bool
-isPrettyOp b (UN (Field _)) = b -- prefixed fields need to be parenthesised
-isPrettyOp _ (UN nm@(Basic _)) = isOpUserName nm
-isPrettyOp _ (DN str _) = isOpUserName (Basic str)
-isPrettyOp _ _ = False
-
-prettyName : NameQual -> Name -> Doc
-prettyName Unqualified (NS _ n) = prettyName Unqualified n
-prettyName Qualified (NS ns n) =
-  pretty ns <+> dot <+> parenthesise (isPrettyOp True n) (prettyName Qualified n)
-prettyName _ (UN x) = pretty x
-prettyName _ (MN x y) = braces (pretty x <+> colon <+> byShow y)
-prettyName _ (PV n d) = braces (pretty 'P' <+> colon <+> prettyName Qualified n <+> colon <+> byShow d)
-prettyName _ (DN str _) = pretty str
-prettyName _ (Nested (outer, idx) inner) =
-  byShow outer <+> colon <+> byShow idx <+> colon <+> prettyName Qualified inner
-prettyName _ (CaseBlock outer _) = reflow "case block in" <++> prettyName Unqualified outer
-prettyName _ (WithBlock outer _) = reflow "with block in" <++> prettyName Unqualified outer
-prettyName _ (Resolved x) = pretty "$resolved" <+> pretty (show x)
+  pretty = byShow
 
 export
 Pretty Name where
-  pretty = prettyName Qualified
+  pretty = byShow
 
 export
 prettyOp : Bool -> Name -> Doc
-prettyOp b nm = parenthesise (isPrettyOp b nm) (prettyName Qualified nm)
+prettyOp b nm = parenthesise (isPrettyOp b nm) (pretty nm)
 
 -- Public, so that a proof reads off what comparing two names compares.
 public export %inline

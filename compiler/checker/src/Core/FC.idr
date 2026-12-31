@@ -130,23 +130,10 @@ Eq FC where
 
 export
 Show FC where
-  show EmptyFC = "EmptyFC"
-  show (MkFC ident startPos endPos) = show ident ++ ":" ++
-             showPos startPos ++ "--" ++
-             showPos endPos
-  show (MkVirtualFC ident startPos endPos) = show ident ++ ":" ++
-             showPos startPos ++ "--" ++
-             showPos endPos
-
-prettyPos : FilePos -> Doc
-prettyPos = pretty . showPos
+  show fc = case isNonEmptyFC fc of
+    Nothing => "EmptyFC"
+    Just (ident, start, end) => show ident ++ ":" ++ showPos start ++ "--" ++ showPos end
 
 export
 Pretty FC where
-  pretty EmptyFC = pretty "EmptyFC"
-  pretty (MkFC ident startPos endPos) = byShow ident <+> colon
-                 <+> prettyPos startPos <+> pretty "--"
-                 <+> prettyPos endPos
-  pretty (MkVirtualFC ident startPos endPos) = byShow ident <+> colon
-                 <+> prettyPos startPos <+> pretty "--"
-                 <+> prettyPos endPos
+  pretty = byShow

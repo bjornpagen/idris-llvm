@@ -4,7 +4,6 @@ module Core.Binary.Prims
 
 import Core.Context.Context
 import Core.Core
-import Core.Primitives.Host
 import public Core.Binary.Tables
 
 import Array.World

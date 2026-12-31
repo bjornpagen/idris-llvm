@@ -5,7 +5,6 @@ module Core.Reflect
 import Data.List1
 
 import Core.Context
-import Core.Env
 import Core.Normalise
 import Core.Value
 
@@ -14,11 +13,28 @@ import Libraries.Data.WithDefault
 %default covering
 
 
+||| How base's reflection spells a value: the constructors it is built of,
+||| their type arguments erased. `quoted` alone makes a term of it, so what a
+||| value's spelling is needs no context and cannot fail.
+public export
+data Spelled
+  = Con Name (List Spelled)
+  | Lit Constant
+  | ||| An argument the spelling erases.
+    Gone
+  | ||| What a pattern leaves open: a location, or an implicit's own mark.
+    OpenInPattern Spelled
+  | ||| The variable an escaped term was bound to.
+    Escaped FC Name
+  | ||| A name by its number in this checker's context.
+    Numbered Int
+  | ||| What base has no spelling for, at the quotation.
+    Unspelled String
+  | Refused Error
+
 public export
 interface Reflect a where
-  reflect : {vars : _} ->
-            FC -> Defs -> (onLHS : Bool) ->
-            Env Term vars -> a -> Core (Term vars)
+  reflect : a -> Spelled
 
 export
 getCon : {vars : _} ->
@@ -55,11 +71,6 @@ reflectiontt k = NS reflectionTTNS (knownUN k)
 export
 reflectionttimp : Known -> Name
 reflectionttimp k = NS reflectionTTImpNS (knownUN k)
-
-export
-cantReflect : FC -> String -> Core a
-cantReflect fc ty
-    = throw (GenericMsg fc ("Can't reflect as " ++ ty))
 
 ||| A macro's Check action supplies base's reflected data. Read its syntax
 ||| before handing it to the ordinary elaborator.
@@ -185,110 +196,84 @@ Reify FC where
 
 export
 Reflect String where
-  reflect fc defs lhs env x = pure (PrimVal fc (Str x))
+  reflect x = Lit (Str x)
 
 ||| Base spells every identifier of a reflected name as a `String`: the text
 ||| enters the session's table of identifiers where a script hands it to the
 ||| compiler, and an identifier goes back to a script as its text.
 export
 Reflect Ident where
-  reflect fc defs lhs env i = reflect fc defs lhs env i.text
+  reflect i = reflect i.text
 
 export
 Reflect Int where
-  reflect fc defs lhs env x = pure (PrimVal fc (I x))
+  reflect x = Lit (I x)
 
 export
 Reflect Bool where
-  reflect fc defs lhs env True = getCon fc defs (basics KTrue)
-  reflect fc defs lhs env False = getCon fc defs (basics KFalse)
+  reflect True = Con (basics KTrue) []
+  reflect False = Con (basics KFalse) []
 
 export
 Reflect Nat where
-  reflect fc defs lhs env Z = getCon fc defs (preludetypes KZ)
-  reflect fc defs lhs env (S k)
-      = appCon fc defs (preludetypes KS) [!(reflect fc defs lhs env k)]
+  reflect Z = Con (preludetypes KZ) []
+  reflect (S k) = Con (preludetypes KS) [reflect k]
 
 export
 Reflect a => Reflect (List a) where
-  reflect fc defs lhs env [] = appCon fc defs (basics KNil) [Erased fc Placeholder]
-  reflect fc defs lhs env (x :: xs)
-      = appCon fc defs (basics KCons) [Erased fc Placeholder, !(reflect fc defs lhs env x), !(reflect fc defs lhs env xs)]
+  reflect [] = Con (basics KNil) [Gone]
+  reflect (x :: xs) = Con (basics KCons) [Gone, reflect x, reflect xs]
 
 export
 Reflect a => Reflect (List1 a) where
-  reflect fc defs lhs env xxs
-      = appCon fc defs (NS list1NS (knownUN KCons1))
-          [Erased fc Placeholder, !(reflect fc defs lhs env (head xxs)), !(reflect fc defs lhs env (tail xxs))]
+  reflect xxs = Con (NS list1NS (knownUN KCons1)) [Gone, reflect (head xxs), reflect (tail xxs)]
 
 export
 Reflect a => Reflect (Maybe a) where
-  reflect fc defs lhs env Nothing = appCon fc defs (preludetypes KNothing) [Erased fc Placeholder]
-  reflect fc defs lhs env (Just x)
-      = appCon fc defs (preludetypes KJust) [Erased fc Placeholder, !(reflect fc defs lhs env x)]
-
+  reflect Nothing = Con (preludetypes KNothing) [Gone]
+  reflect (Just x) = Con (preludetypes KJust) [Gone, reflect x]
 
 export
 Reflect a => Reflect (WithDefault a def) where
-  reflect fc defs lhs env def
+  reflect def
     = onWithDefault
-        (appCon fc defs (reflectionttimp KDefaultedValue) [Erased fc Placeholder, Erased fc Placeholder])
-        (\x => appCon fc defs (reflectionttimp KSpecifiedValue)
-                 [Erased fc Placeholder, Erased fc Placeholder, !(reflect fc defs lhs env x)])
+        (Con (reflectionttimp KDefaultedValue) [Gone, Gone])
+        (\x => Con (reflectionttimp KSpecifiedValue) [Gone, Gone, reflect x])
         def
 
 export
 (Reflect a, Reflect b) => Reflect (a, b) where
-  reflect fc defs lhs env (x, y)
-      = appCon fc defs (builtin KMkPair)
-          [Erased fc Placeholder, Erased fc Placeholder, !(reflect fc defs lhs env x), !(reflect fc defs lhs env y)]
+  reflect (x, y) = Con (builtin KMkPair) [Gone, Gone, reflect x, reflect y]
 
 export
 Reflect Namespace where
-  reflect fc defs lhs env ns
-    = appCon fc defs (reflectiontt KMkNS) [!(reflect fc defs lhs env (unsafeUnfoldNamespace ns))]
+  reflect ns = Con (reflectiontt KMkNS) [reflect (unsafeUnfoldNamespace ns)]
 
 export
 Reflect ModuleIdent where
-  reflect fc defs lhs env ns
-    = appCon fc defs (reflectiontt KMkMI) [!(reflect fc defs lhs env (unsafeUnfoldModuleIdent ns))]
+  reflect ns = Con (reflectiontt KMkMI) [reflect (unsafeUnfoldModuleIdent ns)]
 
 export
 Reflect UserName where
-  reflect fc defs lhs env (Basic x)
-      = appCon fc defs (reflectiontt KBasic) [!(reflect fc defs lhs env x)]
-  reflect fc defs lhs env (Field x)
-      = appCon fc defs (reflectiontt KField) [!(reflect fc defs lhs env x)]
-  reflect fc defs lhs env Underscore
-      = appCon fc defs (reflectiontt KUnderscore) []
+  reflect (Basic x) = Con (reflectiontt KBasic) [reflect x]
+  reflect (Field x) = Con (reflectiontt KField) [reflect x]
+  reflect Underscore = Con (reflectiontt KUnderscore) []
 
 export
 Reflect Name where
-  reflect fc defs lhs env (UN x)
-      = appCon fc defs (reflectiontt KUN) [!(reflect fc defs lhs env x)]
-  reflect fc defs lhs env (MN x i)
-      = appCon fc defs (reflectiontt KMN) [!(reflect fc defs lhs env x), !(reflect fc defs lhs env i)]
-  reflect fc defs lhs env (NS ns n)
-      = appCon fc defs (reflectiontt KNS) [!(reflect fc defs lhs env ns), !(reflect fc defs lhs env n)]
-  reflect fc defs lhs env (DN str n)
-      = appCon fc defs (reflectiontt KDN) [!(reflect fc defs lhs env str), !(reflect fc defs lhs env n)]
-  reflect fc defs lhs env (Nested ix n)
-      = appCon fc defs (reflectiontt KNested) [!(reflect fc defs lhs env ix), !(reflect fc defs lhs env n)]
+  reflect (UN x) = Con (reflectiontt KUN) [reflect x]
+  reflect (MN x i) = Con (reflectiontt KMN) [reflect x, reflect i]
+  reflect (NS ns n) = Con (reflectiontt KNS) [reflect ns, reflect n]
+  reflect (DN str n) = Con (reflectiontt KDN) [reflect str, reflect n]
+  reflect (Nested ix n) = Con (reflectiontt KNested) [reflect ix, reflect n]
   -- Reflected as base's form: the parent printed (without its namespace,
   -- as a block's message prints it), the ordinal an `Int`.
-  reflect fc defs lhs env (CaseBlock outer i)
-      = appCon fc defs (reflectiontt KCaseBlock)
-          [!(reflect fc defs lhs env (show (snd (splitNS outer)))), !(reflect fc defs lhs env (the Int (cast i)))]
-  reflect fc defs lhs env (WithBlock outer i)
-      = appCon fc defs (reflectiontt KWithBlock)
-          [!(reflect fc defs lhs env (show (snd (splitNS outer)))), !(reflect fc defs lhs env (the Int (cast i)))]
-  reflect fc defs lhs env (Resolved i)
-      = case !(full (gamma defs) (Resolved i)) of
-             Resolved _ => cantReflect fc
-                      "Name directly, Resolved is intentionally internal"
-             n => reflect fc defs lhs env n
-  reflect fc defs lhs env n = cantReflect fc
-    "Name, reflecting it is unimplemented or intentionally internal"
+  reflect (CaseBlock outer i)
+      = Con (reflectiontt KCaseBlock) [reflect (show (snd (splitNS outer))), reflect (the Int (cast i))]
+  reflect (WithBlock outer i)
+      = Con (reflectiontt KWithBlock) [reflect (show (snd (splitNS outer))), reflect (the Int (cast i))]
+  reflect (Resolved i) = Numbered i
+  reflect _ = Unspelled "as Name, reflecting it is unimplemented or intentionally internal"
 
 primTypeCon : PrimType -> Known
 primTypeCon IntType     = KIntType
@@ -308,23 +293,13 @@ primTypeCon WorldType   = KWorldType
 
 export
 Reflect PrimType where
-  reflect fc defs _ _ t = getCon fc defs (reflectiontt (primTypeCon t))
-
-allPrimTypes : List PrimType
-allPrimTypes =
-  [ IntType, Int8Type, Int16Type, Int32Type, Int64Type, IntegerType
-  , Bits8Type, Bits16Type, Bits32Type, Bits64Type, StringType, CharType, DoubleType, WorldType
-  ]
+  reflect t = Con (reflectiontt (primTypeCon t)) []
 
 export
 Reify PrimType where
   reify defs val = case !(reifyCon defs reflectionTTNS "PrimType" val) of
-    (k, []) => maybe (cantReify val "PrimType") pure (findCon k allPrimTypes)
+    (k, []) => maybe (cantReify val "PrimType") pure (find ((ordinal k ==) . ordinal . primTypeCon) primTypes)
     _ => cantReify val "PrimType"
-   where
-    findCon : Known -> List PrimType -> Maybe PrimType
-    findCon _ [] = Nothing
-    findCon k (t :: ts) = if ordinal (primTypeCon t) == ordinal k then Just t else findCon k ts
 
 -- A literal keeps its exact width and signedness in both directions.
 -- Only a reflected type has a constructor in place of a primitive payload.
@@ -357,79 +332,71 @@ Reify Constant where
 
 export
 Reflect Constant where
-  reflect fc defs lhs env lit =
-    let con = reflectiontt (constantCon lit) in
-    case lit of
-      WorldVal => getCon fc defs con
-      PrT ty => appCon fc defs con [!(reflect fc defs lhs env ty)]
-      _ => appCon fc defs con [PrimVal fc lit]
+  reflect lit = Con (reflectiontt (constantCon lit)) $ case lit of
+    WorldVal => []
+    PrT ty => [reflect ty]
+    _ => [Lit lit]
 
 export
 Reflect Visibility where
-  reflect fc defs lhs env Private = getCon fc defs (reflectiontt KPrivate)
-  reflect fc defs lhs env Export = getCon fc defs (reflectiontt KExport)
-  reflect fc defs lhs env Public = getCon fc defs (reflectiontt KPublic)
+  reflect Private = Con (reflectiontt KPrivate) []
+  reflect Export = Con (reflectiontt KExport) []
+  reflect Public = Con (reflectiontt KPublic) []
 
 export
 Reflect TotalReq where
-  reflect fc defs lhs env Total = getCon fc defs (reflectiontt KTotal)
-  reflect fc defs lhs env CoveringOnly = getCon fc defs (reflectiontt KCoveringOnly)
-  reflect fc defs lhs env PartialOK = getCon fc defs (reflectiontt KPartialOK)
+  reflect Total = Con (reflectiontt KTotal) []
+  reflect CoveringOnly = Con (reflectiontt KCoveringOnly) []
+  reflect PartialOK = Con (reflectiontt KPartialOK) []
 
 export
 Reflect RigCount where
-  reflect fc defs lhs env r
-      = elimSemi (getCon fc defs (reflectiontt KM0))
-                 (getCon fc defs (reflectiontt KM1))
-                 (const (getCon fc defs (reflectiontt KMW)))
-                 r
+  reflect r = Con (reflectiontt (elimSemi KM0 KM1 (const KMW) r)) []
 
 export
 Reflect t => Reflect (PiInfo t) where
-  reflect fc defs lhs env Implicit
-      = appCon fc defs (reflectiontt KImplicitArg) [Erased fc Placeholder]
-  reflect fc defs lhs env Explicit
-      = appCon fc defs (reflectiontt KExplicitArg) [Erased fc Placeholder]
-  reflect fc defs lhs env AutoImplicit
-      = appCon fc defs (reflectiontt KAutoImplicit) [Erased fc Placeholder]
-  reflect fc defs lhs env (DefImplicit t)
-      = appCon fc defs (reflectiontt KDefImplicit) [Erased fc Placeholder, !(reflect fc defs lhs env t)]
+  reflect Implicit = Con (reflectiontt KImplicitArg) [Gone]
+  reflect Explicit = Con (reflectiontt KExplicitArg) [Gone]
+  reflect AutoImplicit = Con (reflectiontt KAutoImplicit) [Gone]
+  reflect (DefImplicit t) = Con (reflectiontt KDefImplicit) [Gone, reflect t]
 
 export
 Reflect LazyReason where
-  reflect fc defs lhs env LInf = getCon fc defs (reflectiontt KLInf)
-  reflect fc defs lhs env LLazy = getCon fc defs (reflectiontt KLLazy)
-  reflect fc defs lhs env LUnknown = getCon fc defs (reflectiontt KLUnknown)
+  reflect LInf = Con (reflectiontt KLInf) []
+  reflect LLazy = Con (reflectiontt KLLazy) []
+  reflect LUnknown = Con (reflectiontt KLUnknown) []
 
 export
 Reflect VirtualIdent where
-  reflect fc defs lhs env Interactive
-      = getCon fc defs (reflectiontt KInteractive)
+  reflect Interactive = Con (reflectiontt KInteractive) []
 
 export
 Reflect OriginDesc where
-  reflect fc defs lhs env (PhysicalIdrSrc ident)
-      = appCon fc defs (reflectiontt KPhysicalIdrSrc) [!(reflect fc defs lhs env ident)]
-  reflect fc defs lhs env (PhysicalPkgSrc fname)
-      = appCon fc defs (reflectiontt KPhysicalPkgSrc) [!(reflect fc defs lhs env fname)]
-  reflect fc defs lhs env (Virtual ident)
-      = appCon fc defs (reflectiontt KVirtual) [!(reflect fc defs lhs env ident)]
-
-reflectFC : {vars : _} -> FC -> Defs -> Bool -> Env Term vars ->
-            OriginDesc -> (Int, Int) -> (Int, Int) -> Core (Term vars)
-reflectFC fc defs lhs env fn start end
-    = appCon fc defs (reflectiontt KMkFC)
-        [!(reflect fc defs lhs env fn), !(reflect fc defs lhs env start), !(reflect fc defs lhs env end)]
+  reflect (PhysicalIdrSrc ident) = Con (reflectiontt KPhysicalIdrSrc) [reflect ident]
+  reflect (PhysicalPkgSrc fname) = Con (reflectiontt KPhysicalPkgSrc) [reflect fname]
+  reflect (Virtual ident) = Con (reflectiontt KVirtual) [reflect ident]
 
 export
 Reflect FC where
-  reflect fc defs True env _ = pure $ Erased fc Placeholder
-  reflect fc defs lhs env (MkFC fn start end) = reflectFC fc defs lhs env fn start end
-  reflect fc defs lhs env (MkVirtualFC fn start end) = reflectFC fc defs lhs env fn start end
-  reflect fc defs lhs env EmptyFC = getCon fc defs (reflectiontt KEmptyFC)
+  reflect EmptyFC = OpenInPattern (Con (reflectiontt KEmptyFC) [])
+  reflect (MkFC fn start end)
+      = OpenInPattern (Con (reflectiontt KMkFC) [reflect fn, reflect start, reflect end])
+  reflect (MkVirtualFC fn start end) = reflect (MkFC fn start end)
 
 export
 Reflect a => Reflect (WithFC a) where
-  reflect fc defs lhs env value
-      = appCon fc defs (reflectiontt KMkFCVal)
-          [Erased fc Placeholder, !(reflect fc defs lhs env value.fc), !(reflect fc defs lhs env value.val)]
+  reflect value = Con (reflectiontt KMkFCVal) [Gone, reflect value.fc, reflect value.val]
+
+||| The term a spelling stands for, at the quotation's location.
+export
+quoted : {vars : _} -> FC -> Defs -> (onLHS : Bool) -> Spelled -> Core (Term vars)
+quoted fc defs lhs (Con n args) = appCon fc defs n !(traverse (quoted fc defs lhs) args)
+quoted fc _ _ (Lit c) = pure (PrimVal fc c)
+quoted fc _ _ Gone = pure (Erased fc Placeholder)
+quoted fc defs lhs (OpenInPattern x) = if lhs then pure (Erased fc Placeholder) else quoted fc defs lhs x
+quoted _ _ _ (Escaped fc n) = pure (Ref fc Bound n)
+quoted fc defs lhs (Numbered i) = case !(full (gamma defs) (Resolved i)) of
+  Resolved _ => quoted fc defs lhs (Unspelled "as Name directly, Resolved is intentionally internal")
+  n => quoted fc defs lhs (reflect n)
+quoted fc _ _ (Unspelled what) = throw (GenericMsg fc ("Can't reflect " ++ what))
+quoted _ _ _ (Refused err) = throw err
