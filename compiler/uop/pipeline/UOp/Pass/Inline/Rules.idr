@@ -26,7 +26,7 @@ import UOp.Types
 -- ---------------------------------------------------------------------------
 
 public export data SwitchInput = OtherSwitch | FormalSwitch | TagOf Nat UOpId
-public export data OpClass = HardBlocked | SoftBlocked | SingleDelay | Clean
+public export data OpClass = HardBlocked | SoftBlocked | Clean
 public export data UniqueUse = NoUnique | Preserved | ConsumesUnique
 
 public export
@@ -79,8 +79,6 @@ stepScan (MkScan cur ex end) nd =
   let op = nd.op
       next = case (cur, nd.instr) of
         (HardBlocked, _) => HardBlocked
-        (Clean, InstMemoDelay False _) => SingleDelay
-        (_, InstMemoDelay False _) => SoftBlocked
         (_, InstCrash CrashPremiseFalse _) => cur
         _ => if op == OpSync || isNoClauseCrash nd then HardBlocked
              else if isBlockOp op then SoftBlocked
@@ -109,18 +107,13 @@ classify bodies site fg = case foldl (regionStep fg.root) (Scopes Nothing Clean 
       (forEachST fg.nodes (\n => insertST nm n.nodeId n) >> pure Nothing)
       (do readers <- newSTTable end; forEachST fg.nodes (\nd => insertST nm nd.nodeId nd >> indexReaders readers nd); pure (Just readers))
     rt <- lookupST nm root.term
-    opCls <- case sop of
-      SingleDelay => case (fg.regions, map viewNode rt) of
-        ([_, _], Just (_, [v], InstReturn)) => map (maybe SoftBlocked (\nd => if nd.op == OpMemoDelay then SingleDelay else SoftBlocked)) (lookupST nm v)
-        _ => pure SoftBlocked
-      other => pure other
     uUse <- case indexed of
       Nothing => pure (if nested then ConsumesUnique else NoUnique)
       Just readers => foldListST (\cur, a => case cur of
         ConsumesUnique => pure ConsumesUnique
         _ => do ok <- allListST (\u => lookupST nm u >>= maybe (pure False) (forwards bodies site a.argId)) !(lookupNatMapOr readers a.argId [])
                 pure (combineUnique cur (if ok then Preserved else ConsumesUnique))) NoUnique rootUniques
-    pure (MkFnInlineInfo opCls uUse hasExit (bodySize fg.nodes) !(classifySwitch nm root rt))
+    pure (MkFnInlineInfo sop uUse hasExit (bodySize fg.nodes) !(classifySwitch nm root rt))
 
 public export classifyFnST : (FnId -> ST s (Maybe FnGraph)) -> FnGraph -> ST s FnInlineInfo
 classifyFnST bodies = classify bodies Detached

@@ -278,7 +278,6 @@ record BodyIndex (0 s : Type) where
   spines : STMap RegionId s Cursor
   pending : STRef s (List UOpNode)
   readers : STMap UOpId s (List UOpId)
-  seen : STMap UOpId s ()
   ancestors : STRef s (Maybe (Bits32, STSet RegionId s))
   retired : STSet UOpId s
   nextNode : STRef s (Bound Definitions)
@@ -292,7 +291,7 @@ requireReaders ix = do
 export indexBody : FnGraph -> ST s (BodyIndex s)
 indexBody g = let n = definitionCapacity g; rCap = regionCapacity g in
   pure (IndexedBody !(loadNodeTblST g.nodes) !(loadRgnTblST g.regions) !(newSTTable rCap) !(newSTRef g.nodes)
-          !(newSTTable n) !(newSTTable n) !(newSTRef Nothing) !(newSTBitSet n) !(newSTRef n) !(newSTRef rCap))
+          !(newSTTable n) !(newSTRef Nothing) !(newSTBitSet n) !(newSTRef n) !(newSTRef rCap))
 
 export originalSite : BodyIndex s -> UOpId -> ST s Bool
 originalSite ix u = map not (testBitST ix.retired u)
@@ -314,21 +313,6 @@ indexedConstructor ix r u = do
   findKnownConST rCap rVis ix.nodes ix.regions r u
 
 liveReaders : BodyIndex s -> UOpId -> ST s (List UOpId); liveReaders ix u = lookupNatMapOr ix.readers u [] >>= filterListST (originalSite ix)
-uniqueReaders : BodyIndex s -> List UOpId -> ST s (List UOpId)
-uniqueReaders _ [] = pure []; uniqueReaders _ [u] = pure [u]
-uniqueReaders ix us = do
-  ids <- filterListST (\u => ifST !(containsST ix.seen u) (pure False) (insertST ix.seen u () >> pure True)) us
-  forEachST ids (deleteST ix.seen); pure ids
-
-skipRetired : BodyIndex s -> List UOpId -> ST s (List UOpId)
-skipRetired _ [] = pure []; skipRetired ix xs@(u :: us) = ifST !(testBitST ix.retired u) (skipRetired ix us) (pure xs)
-
-export onlyReader : BodyIndex s -> UOpId -> UOpId -> ST s Bool
-onlyReader ix arg user = do
-  requireReaders ix; rows <- lookupNatMapOr ix.readers arg []
-  first :: more <- skipRetired ix rows | [] => deleteST ix.readers arg >> pure False
-  rest <- skipRetired ix more; insertST ix.readers arg (first :: rest); pure (null rest && first == user)
-
 position : BodyIndex s -> RegionNode -> ST s (Maybe Cursor)
 position ix r = case !(lookupST ix.spines r.rgnId) of
   Just c => pure (Just c); Nothing => pure (either (const Nothing) (Just . AtCut []) (orderedSpine r))
@@ -425,8 +409,7 @@ spliceAt ix callee site entry arm = do
       Just hit <- pure (seek site.nodeId back rest) | Nothing => pure Nothing
       let joined = maybe (length callee.regions > 1) (\p => length p.armRegions > 1) arm
       ifST joined
-        (do
-            let (param, free) = allot first
+        (do let (param, free) = allot first
                 (join, freeRegions) = allot fresh
             Just fragment <- copy CloneExit free freeRegions | Nothing => pure Nothing
             requireReaders ix; part <- resumeAt r.rgnId join site.ty fragment
@@ -436,8 +419,8 @@ spliceAt ix callee site entry arm = do
             pure (Just (Insert site (Just (param, direct)) updates part.code ({ term := part.result } r)
                                (AtCut (Declare join :: hit.leftRev) part.entry) (dest :: (parents ++ part.nested)) part.next part.clonedMap (programOrder part))))
         (do Just part <- copy (BindCall site.ty) first fresh | Nothing => pure Nothing
-            requireReaders ix; direct <- liveReaders ix site.nodeId; users <- uniqueReaders ix direct
-            Just changed <- mapStrictST (\u => map (map (redirect site.nodeId part.result)) (lookupST ix.nodes u)) users | Nothing => pure Nothing
+            requireReaders ix; direct <- liveReaders ix site.nodeId
+            Just changed <- mapStrictST (\u => map (map (redirect site.nodeId part.result)) (lookupST ix.nodes u)) direct | Nothing => pure Nothing
             pure (Just (Insert site (Just (part.result, direct)) changed part.code r (AtCut hit.leftRev (part.entry ++ hit.right)) part.nested part.next part.clonedMap (programOrder part))))
     _ => pure Nothing
 

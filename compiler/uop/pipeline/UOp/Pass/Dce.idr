@@ -158,11 +158,66 @@ dceAndCompactWith mCarry permit fg =
           Just srcMap => foldListST (\acc, (oldId, val) => map (maybe acc (\newId => SM.insert newId val acc)) (relocate nodes.ranks oldId)) SM.empty (SM.toList srcMap)
         pure (packed, minus (length defs) nodes.count, carried'))
 
+-- A region under those around it. `skip` leads further up, so two places meet
+-- in logarithmic steps. What stands behind `gate` may run later or again.
+data Place = Top RegionId | Under RegionId Nat (Maybe Place) Place Place
+
+placeOf : Place -> (RegionId, Nat, Place)
+placeOf p@(Top r) = (r, 0, p)
+placeOf (Under r n _ _ skip) = (r, n, skip)
+
+under : Maybe Place -> RegionNode -> Place
+under Nothing rn = Top rn.rgnId
+under (Just up) rn =
+  let (_, n, s) = placeOf up; (_, m, t) = placeOf s; (_, k, _) = placeOf t
+      gate = case up of { Under _ _ g _ _ => g; Top _ => Nothing }
+      inner = rn.kind == RgnSwitchArm || rn.kind == RgnJoin
+  in Under rn.rgnId (S n) (if inner then gate else Just up) up (if minus n m == minus m k then t else up)
+
+meet : Place -> Place -> Place
+meet a b = let (_, m, _) = placeOf a; (_, n, _) = placeOf b in level (climb n a) (climb m b) where
+  climb : Nat -> Place -> Place
+  climb d p@(Under _ n _ up skip) = let (_, k, _) = placeOf skip in if n <= d then p else if k >= d then climb d skip else climb d up
+  climb _ p = p
+  level : Place -> Place -> Place
+  level a@(Under r _ _ up s) (Under q _ _ vp t) = if r == q then a else if fst (placeOf s) /= fst (placeOf t) then level s t else level up vp
+  level a _ = a
+
+||| A cell is made in the arm or join that reads it, not before the choice: the
+||| other paths would make it only to drop it.
+sinkCells : FnGraph -> FnGraph
+sinkCells fg = if not (any (\n => n.op == OpCon) fg.nodes && any (\n => n.op == OpSwitch) fg.nodes) then fg else runST (\s => do
+  nodes <- loadNodeTblST {s} fg.nodes; regions <- loadRgnTblST fg.regions
+  readers <- newSTTable (definitionCapacity fg); forEachST fg.nodes (indexReaders readers)
+  places <- inheritST (\up, rn => pure (under up rn)) regions fg.regions (regionCapacity fg)
+  arrived <- newSTTable (regionCapacity fg)
+  order <- collectSubtreeRegionsST (regionCapacity fg) !(buildChildRgnTblST False fg.regions) fg.root
+  let site : UOpId -> ST s (Maybe Place)
+      site u = lookupST nodes u >>= maybe (pure Nothing) (lookupST places . (.home))
+      stays : RegionId -> UOpId -> ST s Bool
+      stays r u = do
+        Just n <- lookupST nodes u | Nothing => pure True
+        let InstCon _ _ FreshCell = n.instr | _ => pure True
+        Just (p :: ps) <- mapStrictST site !(lookupNatMapOr readers u []) | _ => pure True
+        Just here <- lookupST places r | Nothing => pure True
+        let open' : Place -> Place
+            open' p@(Under _ _ (Just g) _ _) = if fst (snd (placeOf g)) >= fst (snd (placeOf here)) then open' g else p
+            open' p = p
+            to = fst (placeOf (open' (foldl meet p ps)))
+        if to == r then pure True else insertST nodes u (rehomeNode to n) >> consNatMap arrived to u >> pure False
+  forEachST order (\r => whenJustST !(lookupST regions r) (\before => do
+    let rn = insertBindings before (!(lookupNatMapOr arrived r []) ++ before.stmts)
+    kept <- filterListST (stays r) (reverse rn.stmts)
+    insertST regions r (retainBindings rn (reverse kept))))
+  ns <- mapListST (\n => lookupNatMapOr nodes n.nodeId n) fg.nodes
+  rs <- mapListST (\rn => lookupNatMapOr regions rn.rgnId rn) fg.regions
+  pure (withGraphBody ns rs fg))
+
 export dceAndCompact : CallPermissions q -> FnGraph -> (FnGraph, Nat)
-dceAndCompact permit fg = let (packed, removed, _) = dceAndCompactWith {a = ()} Nothing permit fg in (packed, removed)
+dceAndCompact permit fg = let (packed, removed, _) = dceAndCompactWith {a = ()} Nothing permit fg in (sinkCells packed, removed)
 
 export compactInline : FnGraph -> FnGraph
 compactInline = fst . dceAndCompact noCallPermissions
 
 export compactInlineMap : SM.SortedMap UOpId a -> FnGraph -> CompactedMap a
-compactInlineMap carry fg = let (packed, _, carried') = dceAndCompactWith (Just carry) noCallPermissions fg in MkCompactedMap packed carried'
+compactInlineMap carry fg = let (packed, _, carried') = dceAndCompactWith (Just carry) noCallPermissions fg in MkCompactedMap (sinkCells packed) carried'

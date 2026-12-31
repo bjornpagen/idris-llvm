@@ -37,7 +37,6 @@ admitWholeBody info tail ret cnt cyc = case (info.opClass, info.uniqueUse) of
   (_, ConsumesUnique) => Left DeclInlineRetained
   (cls, _) => if not info.hasExitVal then Left DeclInlineNoExitVal else if ret then Left DeclInlineRetained else case cls of
     SoftBlocked => if tail && cnt == 1 then Right True else Left DeclInlineHasBlockOp
-    SingleDelay => copy
     _ => if cnt == 1 then Right True else copy
   where
     copy : Either OptDeclineReason Bool
@@ -54,30 +53,6 @@ cleanupAfterInlineST sess conMap fg = do
   Right folded <- foldLocalST sess.rows g2 | Left err => pure (Left err)
   let MkCompactedMap c carried = compactInlineMap conMap folded.graph
   pure (Right (c, carried, mCnt, j1))
-
-preserveFieldOwners : InlineSession s -> BodyIndex s -> UOpNode -> UOpId -> Maybe (PeelPlan UOpId) -> ST s (Maybe (PeelPlan UOpId))
-preserveFieldOwners sess caller site arg plan@(Just (MkPeelPlan fields@(_ :: _) nodes _)) = do
-  let exposed = \ty, u => (isManagedTy ty || isStrictlyLinearTy ty) && any ((== u) . fst) fields
-      hasUniq : List (Ty, OwnershipMode) -> List UOpId -> Bool
-      hasUniq ((t, m) :: ps) (u :: us) = (m == Unique && exposed t u) || hasUniq ps us
-      hasUniq _ _ = False
-  forwards <- anyListST (\nd => case directCall nd of Just ct => maybe (pure True) (\t => pure (hasUniq t.params nd.src)) !(lookupST sess.bodies ct.callee); _ => pure False) nodes
-  ifST forwards (map (\u => if u then plan else Nothing) (onlyReader caller arg site.nodeId)) (pure plan)
-preserveFieldOwners _ _ _ _ plan = pure plan
-
-peelAtDefinition : InlineSession s -> FnGraph -> RegionNode -> Nat -> ST s Bool
-peelAtDefinition sess cal root cid = do
-  [tag] <- pure root.stmts | _ => pure False
-  let known = map (\n => if n.nodeId == tag then knownTag n cid else n) cal.nodes
-      roots = replaceRegion (retainBindings root []) cal.regions
-  Right folded <- foldLocalST sess.rows (withGraphBody known roots cal) | Left _ => pure False
-  True <- pure folded.changed | False => pure False
-  calCons <- lookupNatMapOr sess.conOrigins cal.fnId SM.empty
-  let MkCompactedMap g carried = compactInlineMap calCons folded.graph
-  True <- pure (hasUniqueSumParam g) | False => pure False
-  commitBodyST sess True True cal.fnId g carried
-  modifySTRef sess.statsRef (\a => { armsPeeled $= S } a)
-  pure True
 
 data Expansion = Body Bool | Arm Nat RegionId (PeelPlan UOpId)
 
@@ -150,7 +125,7 @@ sweepCaller sess countVisit i = do
   Just f <- lookupST sess.bodies i | Nothing => pure (Right False)
   recordDirtyVisitST sess i countVisit
   True <- pure (anyList isCallNode f.nodes) | False => pure (Right False)
-  scope <- indexBody f; spliced <- newSTRef False; peeledDef <- newSTRef False
+  scope <- indexBody f; spliced <- newSTRef False
   callerKey <- specKeyOf sess f
   opened <- newSTRef (the (List UOpId) [])
   let visit : UOpId -> ST s ()
@@ -170,21 +145,15 @@ sweepCaller sess countVisit i = do
         True <- originalSite scope u | False => pure ()
         count <- lookupNatMapOr sess.callCount ci 0
         retained <- isRetainedSessST sess ci; cyclic <- containsST sess.recursive ci
-        False <- pure (case info.uniqueUse of ConsumesUnique => True; _ => False)
-          | True => case (count, cyclic, info.switchInput, key) of
-              (1, False, TagOf _ _, Just arg) => do
-                Just (_, cid, _) <- indexedConstructor scope n.home arg | Nothing => note (OptDeclined DeclInlineRetained)
-                ifST !(peelAtDefinition sess cal root cid) (writeSTRef peeledDef True >> note (OptApplied AppInlinePeel)) (note (OptDeclined DeclInlineRetained))
-              _ => note (OptDeclined DeclInlineRetained)
         let whole = admitWholeBody info tail retained count cyclic
-        peeled <- case (info.switchInput, key) of
-          (TagOf _ p, Just arg) => do
+        peeled <- case (info.uniqueUse, info.switchInput, key) of
+          (ConsumesUnique, _, _) => pure Nothing
+          (_, TagOf _ p, Just arg) => do
             Just (sid, cid, fs) <- indexedConstructor scope n.home arg | Nothing => pure Nothing
             Just sw <- pure (find (\nd => nd.nodeId == root.term) cal.nodes) | Nothing => pure Nothing
             InstSwitch arms fall <- pure sw.instr | _ => pure Nothing
             let r = dispatch (cast cid) arms fall
-            cand <- canPeelArmST cal r p sid cid fs (n.op == OpCall)
-            map (map (Arm cid r)) (preserveFieldOwners sess scope n arg cand)
+            map (map (Arm cid r)) (canPeelArmST cal r p sid cid fs (n.op == OpCall))
           _ => pure Nothing
         Just choice <- pure (peeled <|> either (const Nothing) (Just . Body) whole)
           | Nothing => note (OptDeclined (either id (const DeclInlineSpliceFailed) whole))
@@ -232,9 +201,7 @@ sweepCaller sess countVisit i = do
       commitBodyST sess False False i clean carriedCons
       modifySTRef sess.statsRef (\a => { memosInlined $= (+ m), joinsSimplified $= (+ j) } a)
       pure (Right True)
-    else do
-      peeled <- readSTRef peeledDef
-      pure (Right peeled)
+    else pure (Right False)
 
 ensureDenseST : FnId -> FnGraph -> SM.SortedMap UOpId OrigConId ->
                 ST s (Either RewriteError (FnGraph, SM.SortedMap UOpId OrigConId, Bool))
