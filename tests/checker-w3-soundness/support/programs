@@ -236,6 +236,22 @@ needErased = 1
 ok : (0 w : Witness) -> Nat
 ok w = needErased
 
+-- CASE accepted qtt-0-auto-search-passes-over-erased
+-- An erased local is no witness for a runtime search, so the other one is
+-- the only answer. Counting both would leave the search with two.
+data Witness : Type where
+  [noHints]
+  MkWitness : Nat -> Witness
+
+needRuntime : {auto w : Witness} -> Nat
+needRuntime {w = MkWitness n} = n
+
+ok : (0 w : Witness) -> (v : Witness) -> Nat
+ok w v = needRuntime
+
+swapped : (v : Witness) -> (0 w : Witness) -> Nat
+swapped v w = needRuntime
+
 -- CASE refused qtt-deferred-pending-type-obligation
 -- erased (0 x) unified with runtime {v : Pick ?b} while
 -- ?b is still unsolved (producing a TypeObligation), then ?b settles to True.

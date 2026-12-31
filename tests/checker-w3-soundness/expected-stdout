@@ -12,6 +12,7 @@ qtt-0-leak-via-linear-meta refused (elaboration)
 qtt-0-erased-meta-ok accepted
 qtt-0-leak-via-auto-search refused (elaboration)
 qtt-0-auto-search-erased-ok accepted
+qtt-0-auto-search-passes-over-erased accepted
 qtt-deferred-pending-type-obligation refused (elaboration)
 occurs-rigid-under-pi refused (elaboration)
 occurs-rigid-under-lam refused (elaboration)

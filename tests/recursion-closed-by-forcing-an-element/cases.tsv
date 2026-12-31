@@ -1,0 +1,4 @@
+name	stdin	stdout
+lower	hello\n	True\n
+upper	heLlo\n	False\n
+empty	\n	False\n

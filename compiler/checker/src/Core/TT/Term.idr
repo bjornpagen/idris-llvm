@@ -172,7 +172,7 @@ mapLocal (ReplaceVars {ds} {vars} w o d env) fc r ix =
 mapLocal (FillScope {ds} {vars} w o env) fc r ix =
   case locateVar {outer = ds} o (MkVar ix) of
     Left v  => localOf fc r (embed {outer = vars} v)
-    Right v => weakenNs @{w} o (valueAt (localOf fc r) v.varIx env)
+    Right v => weakenNs @{w} o (valueAt (const (Local fc r nowhere)) v.varIx env)
 
 mutual
   public export

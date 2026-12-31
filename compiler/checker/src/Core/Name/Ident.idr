@@ -35,6 +35,7 @@ record Ident where
   index : Int
   spelled : String
   lexical : IdentClass
+  knownAs : Maybe Known
 
 ||| How the identifier is spelled, for a human.
 export
@@ -116,12 +117,20 @@ Pretty Ident where
 ||| The known identifier: its ordinal is its id in every session's table.
 export
 known : Known -> Ident
-known k = let MkKnownIdent i s c = knownIdent k in MkIdent i s c
+known k = let MkKnownIdent i s c _ = knownIdent k in MkIdent i s c (Just k)
+
+-- Every known identifier, once.
+vocabulary : List Ident
+vocabulary = from (cast knownCount) K_
+  where
+    from : Nat -> Known -> List Ident
+    from Z _ = []
+    from (S n) k = let MkKnownIdent _ _ _ next = knownIdent k in known k :: from n next
 
 ||| Which known identifier this is, if it is one.
 export
 knownOf : Ident -> Maybe Known
-knownOf i = fromOrdinal i.index
+knownOf i = i.knownAs
 
 fnvOffset : Bits64
 fnvOffset = 14695981039346656037
@@ -355,12 +364,6 @@ allocBuf sz = case !(newBuffer sz) of
   Just b => pure b
   Nothing => die "Core.Name.Ident: out of memory allocating session buffer"
 
-seedSession : SessionTable -> Nat -> IO SessionTable
-seedSession tbl Z = pure tbl
-seedSession tbl (S n) = case fromOrdinal (cast n) of
-  Just k => seedSession !(insertPreassigned tbl (known k)) n
-  Nothing => seedSession tbl n
-
 ||| A fresh open-addressed session interner pre-seeded with `Core.Name.Known`.
 export
 newSessionIdents : IO SessionIdents
@@ -369,7 +372,7 @@ newSessionIdents = do
   buf <- allocBuf initScratchSize
   arena <- allocBuf initArenaSize
   let tbl0 = MkSessionTable initSessionCap (initSessionCap - 1) initSessionLimit 0 slots buf arena initArenaSize 0
-  tbl <- seedSession tbl0 (cast {to = Nat} knownCount)
+  tbl <- flushPending tbl0 vocabulary
   pure (MkSessionIdents !(newIORef tbl))
 
 ||| Every identifier the session has met, by its text, and the id the next
@@ -388,13 +391,7 @@ record Idents where
 ||| ordinal, and every later text at an id after them.
 export
 seeded : Idents
-seeded = MkIdents (seed (cast knownCount) empty) knownCount [] Nothing
-  where
-    seed : Nat -> StringMap Ident -> StringMap Ident
-    seed Z m = m
-    seed (S n) m = seed n $ case fromOrdinal (cast n) of
-      Just k => insert (spelling k) (known k) m
-      Nothing => m
+seeded = MkIdents (foldl (\m, i => insert i.spelled i m) empty vocabulary) knownCount [] Nothing
 
 ||| A live session's identifier table, pre-seeded with `Core.Name.Known` in
 ||| both the pure map and the flat open-addressed `SessionIdents` table.
@@ -411,7 +408,7 @@ internIn : String -> Idents -> (Ident, Idents)
 internIn s t = case lookup s t.byText of
   Just i => (i, t)
   Nothing =>
-    let i = MkIdent t.next s (classOf s)
+    let i = MkIdent t.next s (classOf s) Nothing
         pend = case t.session of { Nothing => []; Just _ => i :: t.pending }
     in (i, MkIdents (insert s i t.byText) (t.next + 1) pend t.session)
 
@@ -436,7 +433,7 @@ publishFresh : IORef SessionTable -> Idents -> (tbl : SessionTable) ->
                (1 _ : MissSlot tbl.slots) -> Bits64 -> String -> Buffer -> (off, len : Int) ->
                IO (Ident, Maybe Idents)
 publishFresh ref t tbl miss h s srcBuf off len =
-  let i = MkIdent t.next s (classOf s) in
+  let i = MkIdent t.next s (classOf s) Nothing in
   io_bind (placeEntry tbl miss h srcBuf off len i) (\tbl' =>
     io_bind (writeIORef ref tbl') (\_ =>
       pure (i, Just (MkIdents (insert s i t.byText) (t.next + 1) [] t.session))))

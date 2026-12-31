@@ -17,7 +17,7 @@ SubstEnv = Subst Term
 
 public export %inline
 index : SubstEnv ds vars -> Var ds -> Term vars
-index s v = valueAt (localOf EmptyFC Nothing) v.varIx s
+index s v = valueAt (const (Local EmptyFC Nothing nowhere)) v.varIx s
 
 public export
 instantiateAll : SubstEnv ds vars -> Term ds -> Term vars

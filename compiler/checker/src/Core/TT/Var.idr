@@ -67,6 +67,23 @@ public export %inline
 shiftIx : (cut, width : Int) -> Ix -> Ix
 shiftIx cut width (MkIx i) = MkIx (if i < cut then i else i + width)
 
+||| The variable of no scope: what an index names that is past the end of a
+||| substitution for its whole scope (`Core.TT.Term.FillScope`). Every scope
+||| counts from 0, so it is no variable while it stays negative, and it does:
+||| `shiftIx` (weakening, and thinning past a dropped binder) leaves a
+||| negative index as it is; `locateVar` finds it left of any split, so
+||| `embed` and a substitution give it back; and what counts down to a
+||| variable (`thinVar`, `shrinkVarIx`, `valueAt`, `nameAt`, `finIdx`) starts
+||| below 0 and moves it by one for a binder. Evaluation turns it into a level,
+||| `depth - i - 1`, and reads that back at another depth, which moves it by
+||| the binders between: from -1 that could reach 0, from here only 2^62
+||| binders could. As a natural it is above every scope's length (`ixNat`), so
+||| the linearity check and a stored term's root (`Core.TT.Stored.rootIn`)
+||| refuse it, and a TTC's writer does before either.
+public export
+nowhere : Ix
+nowhere = MkIx (-0x4000000000000000)
+
 ------------------------------------------------------------------------
 -- Phantom-scoped unboxed `Var`
 
@@ -160,7 +177,7 @@ compatVar _ (MkVar ix) = MkVar ix
 export
 thinVar : Var xs -> Thin xs ys -> Var ys
 thinVar v Refl = v
-thinVar v (Drop th) = Var.later (thinVar v th)
+thinVar v (Drop th) = MkVar (shiftIx 0 1 (thinVar v th).varIx)
 thinVar (MkVar (MkIx i)) (Keep th) =
   if i == 0 then Var.first else Var.later (thinVar (MkVar (MkIx (i - 1))) th)
 
