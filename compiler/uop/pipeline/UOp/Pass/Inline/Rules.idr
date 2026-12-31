@@ -26,19 +26,27 @@ import UOp.Types
 -- ---------------------------------------------------------------------------
 
 public export data SwitchInput = OtherSwitch | FormalSwitch | TagOf Nat UOpId
-public export data OpClass = HardBlocked | SoftBlocked | SingleDelay | BranchingClean | NonLeafClean | LeafClean
-public export data ScopeShape = PlainScope | HasJoins | HasScopedArgs
+public export data OpClass = HardBlocked | SoftBlocked | SingleDelay | Clean
 public export data UniqueUse = NoUnique | Preserved | ConsumesUnique
 
 public export
 record FnInlineInfo where
   constructor MkFnInlineInfo
   opClass : OpClass
-  scopeShape : ScopeShape
   uniqueUse : UniqueUse
   hasExitVal : Bool
-  rgnCount : Nat
+  size : Nat
   switchInput : SwitchInput
+
+||| The largest body that a call takes a copy of. Up to here a program gets
+||| faster and its code does not grow.
+export copyLimit : Nat
+copyLimit = 8
+
+||| What a copy adds: a constant is shared, and the end of a body becomes the
+||| end of the call.
+export bodySize : List UOpNode -> Nat
+bodySize = foldl (\n, nd => if elem nd.op [OpConst, OpReturn, OpJump] then n else S n) 0
 
 combineUnique : UniqueUse -> UniqueUse -> UniqueUse
 combineUnique NoUnique x = x; combineUnique x NoUnique = x
@@ -57,36 +65,29 @@ classifySwitch nm root (Just term) = do
     _ => pure OtherSwitch
 classifySwitch _ _ Nothing = pure OtherSwitch
 
-data RegionScan = Scopes (Maybe RegionNode) Nat OpClass ScopeShape Bool
-data ScanSt = MkScan OpClass ScopeShape Bool (Bound Definitions)
+data RegionScan = Scopes (Maybe RegionNode) OpClass Bool
+data ScanSt = MkScan OpClass Bool (Bound Definitions)
 
 regionStep : RegionId -> RegionScan -> RegionNode -> RegionScan
-regionStep root (Scopes found n op scope unique) r =
+regionStep root (Scopes found op unique) r =
   let child = r.rgnId /= root
-      shape = case (scope, r.kind) of
-        (HasJoins, _) => HasJoins; (_, RgnJoin) => HasJoins
-        _ => if child && not (null r.args) then HasScopedArgs else scope
-  in Scopes (if child then found else found <|> Just r) (S n) (if r.kind == RgnLoop then SoftBlocked else op)
-            shape (unique || (child && any (isJust . uniqueSumId) r.args))
+  in Scopes (if child then found else found <|> Just r) (if r.kind == RgnLoop then SoftBlocked else op)
+            (unique || (child && any (isJust . uniqueSumId) r.args))
 
-stepScan : UOpId -> ScanSt -> UOpNode -> ScanSt
-stepScan rootTerm (MkScan cur scope ex end) nd =
+stepScan : ScanSt -> UOpNode -> ScanSt
+stepScan (MkScan cur ex end) nd =
   let op = nd.op
       next = case (cur, nd.instr) of
         (HardBlocked, _) => HardBlocked
-        (LeafClean, InstMemoDelay False _) => SingleDelay
+        (Clean, InstMemoDelay False _) => SingleDelay
         (_, InstMemoDelay False _) => SoftBlocked
         (_, InstCrash CrashPremiseFalse _) => cur
-        (_, InstSwitch arms def) =>
-          let flat = case (scope, arms) of { (PlainScope, [_]) => nd.nodeId == rootTerm; _ => False }
-          in if flat || all ((== def) . snd) arms then cur
-             else case cur of LeafClean => BranchingClean; NonLeafClean => BranchingClean; _ => cur
         _ => if op == OpSync || isNoClauseCrash nd then HardBlocked
              else if isBlockOp op then SoftBlocked
              else if op == OpCall || op == OpTailCall || op == OpCrash then
-               case cur of LeafClean => NonLeafClean; NonLeafClean => BranchingClean; BranchingClean => BranchingClean; _ => SoftBlocked
+               case cur of Clean => Clean; _ => SoftBlocked
              else cur
-  in MkScan next (if op == OpJump then HasJoins else scope) (ex || op == OpReturn || op == OpTailCall) (widen end nd.nodeId)
+  in MkScan next (ex || op == OpReturn || op == OpTailCall) (widen end nd.nodeId)
 
 data OwnershipSite = Detached | InOwner
 
@@ -98,10 +99,10 @@ forwards bodies site u n = do
   pure (length n.src == length args && all (\(v, a) => v /= u || a.argMode == Unique) (zip n.src args))
 
 classify : (FnId -> ST s (Maybe FnGraph)) -> OwnershipSite -> FnGraph -> ST s FnInlineInfo
-classify bodies site fg = case foldl (regionStep fg.root) (Scopes Nothing 0 LeafClean PlainScope False) fg.regions of
-  Scopes Nothing _ _ _ _ => pure (MkFnInlineInfo HardBlocked HasScopedArgs ConsumesUnique False 0 OtherSwitch)
-  Scopes (Just root) nRgns seed scope nested => do
-    let MkScan sop shape hasExit end = foldl (stepScan root.term) (MkScan seed scope False emptyBound) fg.nodes
+classify bodies site fg = case foldl (regionStep fg.root) (Scopes Nothing Clean False) fg.regions of
+  Scopes Nothing _ _ => pure (MkFnInlineInfo HardBlocked ConsumesUnique False 0 OtherSwitch)
+  Scopes (Just root) seed nested => do
+    let MkScan sop hasExit end = foldl stepScan (MkScan seed False emptyBound) fg.nodes
         rootUniques = if nested then [] else filter (isJust . uniqueSumId) root.args
     nm <- newSTTable end
     indexed <- ifST (null rootUniques)
@@ -109,8 +110,8 @@ classify bodies site fg = case foldl (regionStep fg.root) (Scopes Nothing 0 Leaf
       (do readers <- newSTTable end; forEachST fg.nodes (\nd => insertST nm nd.nodeId nd >> indexReaders readers nd); pure (Just readers))
     rt <- lookupST nm root.term
     opCls <- case sop of
-      SingleDelay => case (nRgns, map viewNode rt) of
-        (2, Just (_, [v], InstReturn)) => map (maybe SoftBlocked (\nd => if nd.op == OpMemoDelay then SingleDelay else SoftBlocked)) (lookupST nm v)
+      SingleDelay => case (fg.regions, map viewNode rt) of
+        ([_, _], Just (_, [v], InstReturn)) => map (maybe SoftBlocked (\nd => if nd.op == OpMemoDelay then SingleDelay else SoftBlocked)) (lookupST nm v)
         _ => pure SoftBlocked
       other => pure other
     uUse <- case indexed of
@@ -119,7 +120,7 @@ classify bodies site fg = case foldl (regionStep fg.root) (Scopes Nothing 0 Leaf
         ConsumesUnique => pure ConsumesUnique
         _ => do ok <- allListST (\u => lookupST nm u >>= maybe (pure False) (forwards bodies site a.argId)) !(lookupNatMapOr readers a.argId [])
                 pure (combineUnique cur (if ok then Preserved else ConsumesUnique))) NoUnique rootUniques
-    pure (MkFnInlineInfo opCls shape uUse hasExit nRgns !(classifySwitch nm root rt))
+    pure (MkFnInlineInfo opCls uUse hasExit (bodySize fg.nodes) !(classifySwitch nm root rt))
 
 public export classifyFnST : (FnId -> ST s (Maybe FnGraph)) -> FnGraph -> ST s FnInlineInfo
 classifyFnST bodies = classify bodies Detached

@@ -74,8 +74,8 @@ Show OptAppliedKind where
 
 public export
 data OptDeclineReason
-  = DeclInlineSelfRec | DeclInlineFixed | DeclInlineRetained | DeclInlineSingleUseBlock
-  | DeclInlineHasBlockOp | DeclInlineHasJoin | DeclInlineNoExitVal | DeclInlineSpliceFailed
+  = DeclInlineSelfRec | DeclInlineFixed | DeclInlineRetained | DeclInlineSingleUseBlock | DeclInlineTooLarge
+  | DeclInlineHasBlockOp | DeclInlineNoExitVal | DeclInlineSpliceFailed
   | DeclInlineHistorySeen | DeclClosFieldNotAllowed | DeclClosMultiUseVal
   | DeclBorrowNonPrivate | DeclBorrowFbipReserved Nat | DeclBorrowConsumed | DeclBorrowTailCycle
   | DeclReuseNoMatchingCon Nat | DeclReuseCtorMismatch | DeclReuseUnknownTag
@@ -90,8 +90,8 @@ declineSpec r = case r of
   DeclInlineFixed            => same "inline.fixed-abi"
   DeclInlineRetained         => same "inline.retained-unique-boundary"
   DeclInlineSingleUseBlock   => same "inline.single-use-block"
+  DeclInlineTooLarge         => same "inline.too-large"
   DeclInlineHasBlockOp       => same "inline.has-block-op"
-  DeclInlineHasJoin          => same "inline.has-join"
   DeclInlineNoExitVal        => same "inline.no-exit-val"
   DeclInlineSpliceFailed     => same "inline.splice-failed"
   DeclInlineHistorySeen      => same "inline.history-seen"

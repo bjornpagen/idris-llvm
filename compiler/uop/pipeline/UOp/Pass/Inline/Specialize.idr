@@ -95,7 +95,7 @@ FormalPath = (Nat, List Nat)
 public export SpecKey : Type
 SpecKey = (FnId, List SpecPat)
 public export InlineKey : Type
-InlineKey = (SpecKey, SpecKey, Maybe Nat)
+InlineKey = (SpecKey, SpecKey, Nat)
 
 ||| Positional slot origins (exact length = length root.args, never keyed by UOpId).
 public export
@@ -165,8 +165,8 @@ collectNodesInRgnsST rs byRgn = do
 
 public export record PeelPlan a where { constructor MkPeelPlan; substitutions : List (UOpId, a); armNodes : List UOpNode; armRegions : List RegionId }
 
-export canPeelArmST : FnGraph -> RegionId -> UOpId -> Nat -> Nat -> Maybe (List a) -> Bool -> Bool -> ST s (Maybe (PeelPlan a))
-canPeelArmST callee armR p0 sid cid fields isCall forbidP0Use = do
+export canPeelArmST : FnGraph -> RegionId -> UOpId -> Nat -> Nat -> List a -> Bool -> ST s (Maybe (PeelPlan a))
+canPeelArmST callee armR p0 sid cid fields isCall = do
   let rCap = regionCapacity callee
   rm <- loadRgnTblST callee.regions
   case (!(lookupST rm armR), !(lookupST rm callee.root)) of
@@ -180,17 +180,17 @@ canPeelArmST callee armR p0 sid cid fields isCall forbidP0Use = do
       ifST (not exitOk) (pure Nothing) $ do
         subBits <- newSTBitSet rCap; forEachST subRgns (setBitST subBits)
         subNodes <- buildNodesByRgnTblST callee.nodes rCap >>= collectNodesInRgnsST subRgns
-        let fieldSlots = map slotsOf fields
+        let fieldSlots = slotsOf fields
         okRef <- newSTRef True; accVec <- newSTVec 8
-        let srcAllowed = \s => ifST (forbidP0Use && s == p0) (pure False) $ do
+        let srcAllowed = \s => do
               Just def <- lookupST nm s | Nothing => pure False
               inSub <- testBitST subBits (defHome def)
               pure (inSub || case def of Argument r _ => r == callee.root; Result n => n.home == callee.root && n.op == OpConst)
         forEachST subNodes (\nd => whenST !(readSTRef okRef) $
           ifST (isBlockOp nd.op || isNoClauseCrash nd) (writeSTRef okRef False) $ case (nd.instr, nd.src) of
             (InstField asid acid afi, [src0]) =>
-              ifST (src0 == p0 && asid == sid && acid == cid && isJust fieldSlots)
-                (maybe (writeSTRef okRef False) (\fv => ignore (pushSTVec accVec (nd.nodeId, fv))) (fieldSlots >>= slotAt afi))
+              ifST (src0 == p0 && asid == sid && acid == cid)
+                (maybe (writeSTRef okRef False) (\fv => ignore (pushSTVec accVec (nd.nodeId, fv))) (slotAt afi fieldSlots))
                 (unlessST !(allListST srcAllowed nd.src) (writeSTRef okRef False))
             _ => unlessST !(allListST srcAllowed nd.src) (writeSTRef okRef False))
         ifST !(readSTRef okRef) (pure (Just (MkPeelPlan !(toListSTVec accVec) subNodes subRgns))) (pure Nothing)
@@ -351,7 +351,16 @@ record Splice where
   written : List RegionNode
   next : Bound Definitions
   originMap : List (UOpId, UOpId)
+  inOrder : List UOpId
 
+||| What a fragment brings to its region and below, in program order. The
+||| cursor of a splice stands before it, so a sweep can go on into it.
+programOrder : Fragment -> List UOpId
+programOrder p = mapMaybe (\case { Execute u => Just u; Declare _ => Nothing }) p.entry
+              ++ concatMap (\r => r.stmts ++ [r.term]) p.nested ++ [p.result]
+
+export broughtIn : Splice -> List UOpId
+broughtIn = (.inOrder)
 export additions : Splice -> List UOpNode
 additions = (.added)
 export spliceOriginMap : Splice -> List (UOpId, UOpId)
@@ -411,12 +420,13 @@ spliceAt ix callee site entry arm = do
       True <- pure (site.nodeId == r.term) | False => pure Nothing
       Just part <- copy CloneExit first fresh | Nothing => pure Nothing
       requireReaders ix
-      pure (Just (Insert site Nothing [] part.code ({ term := part.result } r) (AtCut (reverseOnto (reverseOnto back rest) part.entry) []) part.nested part.next part.clonedMap))
+      pure (Just (Insert site Nothing [] part.code ({ term := part.result } r) (AtCut (reverseOnto back rest) part.entry) part.nested part.next part.clonedMap (programOrder part)))
     InstCall _ _ => do
       Just hit <- pure (seek site.nodeId back rest) | Nothing => pure Nothing
       let joined = maybe (length callee.regions > 1) (\p => length p.armRegions > 1) arm
       ifST joined
-        (do let (param, free) = allot first
+        (do
+            let (param, free) = allot first
                 (join, freeRegions) = allot fresh
             Just fragment <- copy CloneExit free freeRegions | Nothing => pure Nothing
             requireReaders ix; part <- resumeAt r.rgnId join site.ty fragment
@@ -424,19 +434,18 @@ spliceAt ix callee site entry arm = do
             direct <- liveReaders ix site.nodeId
             Just (updates, parents) <- continuation ix site r dest param direct | Nothing => pure Nothing
             pure (Just (Insert site (Just (param, direct)) updates part.code ({ term := part.result } r)
-                               (AtCut (reverseOnto (Declare join :: hit.leftRev) part.entry) []) (dest :: (parents ++ part.nested)) part.next part.clonedMap)))
+                               (AtCut (Declare join :: hit.leftRev) part.entry) (dest :: (parents ++ part.nested)) part.next part.clonedMap (programOrder part))))
         (do Just part <- copy (BindCall site.ty) first fresh | Nothing => pure Nothing
             requireReaders ix; direct <- liveReaders ix site.nodeId; users <- uniqueReaders ix direct
             Just changed <- mapStrictST (\u => map (map (redirect site.nodeId part.result)) (lookupST ix.nodes u)) users | Nothing => pure Nothing
-            pure (Just (Insert site (Just (part.result, direct)) changed part.code r (AtCut (reverseOnto hit.leftRev part.entry) hit.right) part.nested part.next part.clonedMap)))
+            pure (Just (Insert site (Just (part.result, direct)) changed part.code r (AtCut hit.leftRev (part.entry ++ hit.right)) part.nested part.next part.clonedMap (programOrder part))))
     _ => pure Nothing
 
 export publish : BodyIndex s -> Splice -> ST s ()
 publish ix edit = do
-  let old = edit.removed.nodeId
-  setBitST ix.retired old; deleteST ix.readers old
+  setBitST ix.retired edit.removed.nodeId; deleteST ix.readers edit.removed.nodeId
   whenJustST edit.substitute (\(v, users) => unlessST (null users) (modifyST ix.readers v (\xs => Just (users ++ fromMaybe [] xs))))
-  whenJustST (Just old) (deleteST ix.nodes)
+  deleteST ix.nodes edit.removed.nodeId
   forEachST edit.changed (\x => insertST ix.nodes x.nodeId x)
   forEachST edit.added (\x => insertST ix.nodes x.nodeId x >> indexReaders ix.readers x)
   insertST ix.spines edit.owner.rgnId edit.cut
@@ -494,31 +503,18 @@ bindFormals fresh (ra :: ras) (p :: rest) =
       in map (\(mfs, mos) => (fs ++ mfs, (a.argId, sid, cid, site, map argId fs) :: mos)) (bindFormals (spanning (.argId) fresh fs) ras rest)
 bindFormals _ _ _ = Nothing
 
-specializeST : FnId -> String -> FnGraph -> List ParamArg -> SM.SortedMap UOpId OrigConId -> ST s (Either InlineFailure (FnGraph, SM.SortedMap UOpId OrigConId))
-specializeST fn name f args calConMap = do
+specializeST : ConstructorRows -> FnId -> String -> FnGraph -> List ParamArg -> SM.SortedMap UOpId OrigConId -> ST s (Either InlineFailure (FnGraph, SM.SortedMap UOpId OrigConId))
+specializeST rows fn name f args calConMap = do
   Just (formals, opened) <- pure (fastRootRegion f >>= (\r => bindFormals (definitionCapacity f) r.args args))
     | Nothing => pure (Left (PlanFailure (ErrInFunction name (ErrBadRootRegion f.root))))
-  let om = SM.fromList (map (\o@(u, _, _, _, _) => (u, o)) opened)
-      (sub, tags) = foldl (\st@(sb, tg), n => case (n.instr, n.src) of
-        (InstTag, [p]) => maybe st (\(_, _, c, _, _) => (sb, SM.insert n.nodeId c tg)) (SM.lookup p om)
-        (InstField s c fi, [p]) => maybe st (\fv => (SM.insert n.nodeId fv sb, tg)) (SM.lookup p om >>= (\(_, os, oc0, _, fs) => if os == s && oc0 == c then listNth fi fs else Nothing))
-        _ => st) (the (SM.SortedMap UOpId UOpId, SM.SortedMap UOpId Nat) (SM.empty, SM.empty)) f.nodes
-      nodes1 = mapMaybe (\n => case SM.lookup n.nodeId tags of
-        Just c => Just (knownTag n c)
-        Nothing => if isJust (SM.lookup n.nodeId sub) then Nothing
-                   else let n1 = withNodeSrc n (remapSrc (\u => fromMaybe u (SM.lookup u sub)) n.src)
-                        in Just (if isSelfCall f.fnId n1 then retargetCall n1 fn (concatMap (\u => maybe [u] (\(_, _, _, _, fs) => fs) (SM.lookup u om)) n1.src) else n1)) f.nodes
-      rgns1 = map (\r => let r1 = retainBindings r (filter (\u => isNothing (SM.lookup u sub) && isNothing (SM.lookup u tags)) r.stmts) in if r1.rgnId == f.root then { args := formals } r1 else r1) f.regions
-  Right folded <- foldLocalST LocalSwitches (MkFnGraph fn name f.retTy f.root nodes1 rgns1) | Left rwErr => pure (Left (InlineRewriteFailed rwErr))
-  let g2 = folded.graph
-      unused = if null opened then om else foldl (\m, n => foldl (flip SM.delete) m n.src) om g2.nodes
-      rebuilt = filter (\(u, _, _, _, _) => isNothing (SM.lookup u unused)) opened
-      conMap1 = foldl (\m, (u, _, _, site, _) => SM.insert u site m) calConMap rebuilt
-  pure . Right $ (, conMap1) $ case (rebuilt, fastRootRegion g2) of
-    (need@(_ :: _), Just r0) =>
-      let built = map (\(u, s, c, _, fs) => if null fs then ((mkPureNode u (TSum s) g2.root [] (InstConst (CAtom s c))).node, Nothing) else ((mkStmtNode u (TSum s) g2.root fs (InstCon s c FreshCell)).node, Just u)) need
-      in { nodes := map Builtin.fst built ++ g2.nodes, regions := replaceRegion (insertBindings r0 (mapMaybe Builtin.snd built ++ r0.stmts)) g2.regions } g2
-    _ => g2
+  -- The body builds the known cells itself, and the walk reads them there. A
+  -- call of itself hands their fields on.
+  let fields = SM.fromList (map (\(u, _, _, _, fs) => (u, fs)) opened)
+      built = map (\(u, s, c, _, fs) => if null fs then (mkPureNode u (TSum s) f.root [] (InstConst (CAtom s c))).node else (mkStmtNode u (TSum s) f.root fs (InstCon s c FreshCell)).node) opened
+      calls = map (\n => if isSelfCall f.fnId n then retargetCall n fn (concatMap (\u => fromMaybe [u] (SM.lookup u fields)) n.src) else n) f.nodes
+      regions = map (\r => if r.rgnId == f.root then insertBindings ({ args := formals } r) (mapMaybe (\n => toMaybe (n.op == OpCon) n.nodeId) built ++ r.stmts) else r) f.regions
+  Right folded <- foldLocalST rows (MkFnGraph fn name f.retTy f.root (built ++ calls) regions) | Left err => pure (Left (InlineRewriteFailed err))
+  pure (Right (folded.graph, foldl (\m, (u, _, _, site, _) => SM.insert u site m) calConMap opened))
 
 export baseOrigin : FnGraph -> SpecOrigin
 baseOrigin f = baseOriginOf f.fnId (maybe 0 (length . (.args)) (fastRootRegion f))
@@ -1059,7 +1055,7 @@ requestSpecST sess specsRef errRef body args = do
       used <- readSTRef sess.usedLabels
       let nm = freshLabel used ("__idris_demand_" ++ show fn.raw)
       calCons <- lookupNatMapOr sess.conOrigins body.fnId SM.empty
-      Right (made, madeCons) <- specializeST fn nm body args calCons | Left err => writeSTRef errRef (Just err) >> pure Nothing
+      Right (made, madeCons) <- specializeST sess.rows fn nm body args calCons | Left err => writeSTRef errRef (Just err) >> pure Nothing
       let MkCompactedMap f carriedCons = compactInlineMap madeCons made
           newOrigin = MkSpecOrigin calOrigin.origFn newPat (extendSlotPositional calOrigin.slotPaths slotOps)
       if not !(keepsPromisesST sess body f) then pure Nothing else do

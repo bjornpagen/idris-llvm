@@ -139,7 +139,7 @@ insertCseLayer e l =
   in if isBarrierSensitiveCseOp e.op then { heapCse := put l.heapCse } l else { pureCse := put l.pureCse } l
 
 barrierHeapReads : ScopeStack -> ScopeStack
-barrierHeapReads = map (\l => { heapCse := SM.empty, cons := SM.empty } l)
+barrierHeapReads = map { heapCse := SM.empty }
 
 inScope : (ScopeLayer -> Maybe a) -> ScopeStack -> Maybe a
 inScope _ []        = Nothing
@@ -195,7 +195,7 @@ data BoundsState : (0 s : Type) -> Type where
 GuardZone : Type -> Type
 GuardZone s = Maybe (BoundsState s)
 
-data Rules = Projections | SwitchesOnly | Optimizing (List Nat) (SS.SortedSet Nat) (CallPermissions ShareAndDiscard)
+data Rules = Projections | Optimizing (List Nat) (SS.SortedSet Nat) (CallPermissions ShareAndDiscard)
 
 record RwST (0 s : Type) where
   constructor MkRwST
@@ -469,7 +469,7 @@ nonRootDiscardST st u = do
     Just ok => pure ok
     Nothing => case !(lookupNatMap st.nodes u) of
       Nothing => map (maybe False (\a => a.argMode /= Unique)) (lookupNatMap st.args u)
-      Just m  => pure (not (floatingRecipe m))
+      Just m  => pure (not (floatingRecipe m) || nodeDroppable m)
 
 recipeNonRootDiscardST : RwST s -> UOpNode -> ST s Bool
 recipeNonRootDiscardST st nd =
@@ -717,6 +717,9 @@ readProjection st sc n = case (n.instr, n.src) of
     safeDiscard rawV = do
       Right v <- resolveSt st rawV | Left _ => pure False
       False <- testBitST st.keepBinding v | True => pure False
+      -- Ownership is not laid out yet when projections alone are folded: it
+      -- drops a component that nobody reads any more.
+      let Optimizing _ _ _ = st.rules | _ => pure True
       case !(lookupNatMap st.nodes v) of
         Nothing => map (maybe False (\a => independentValue a.argTy && a.argMode /= Unique)) (lookupNatMap st.args v)
         Just m  =>
@@ -806,7 +809,6 @@ eachST (x :: xs) visit = do
 
 inputsST : Nat -> ScopeStack -> GuardZone s -> (xs : List UOpId) -> RwST s -> ST s (Either RewriteError (Remap xs, ScopeStack))
 inputsST fuel sc gz xs st = case st.rules of
-  SwitchesOnly     => pure (Right (sameSrc xs, sc))
   Projections      => map (map (, sc)) (checkProj xs)
   Optimizing _ _ _ => resolvePureListST fuel sc gz xs st
   where
@@ -902,12 +904,7 @@ mutual
   rewriteRegionTailST : Nat -> RegionId -> List SpineItem -> List SpineItem -> UOpId -> ScopeStack -> GuardZone s -> RwST s -> ST s (Either RewriteError ())
   rewriteRegionTailST Z curR _ _ _ _ _ _ = pure (Left (ErrRegionCycle curR))
   rewriteRegionTailST (S fuel) curR rev (Execute u :: rest) termId sc gz st = do
-    Right (kept, next) <- case st.rules of
-      SwitchesOnly => do
-        Just n <- lookupNatMap st.nodes u | Nothing => pure (Left (ErrMissingRef u))
-        map (map (const (Just u, sc))) (eachST (childRegionsOfNode n) (\r => rewriteRegionST fuel r [] Nothing st))
-      _ => rewriteStmtST fuel curR u sc gz st
-      | Left err => pure (Left err)
+    Right (kept, next) <- rewriteStmtST fuel curR u sc gz st | Left err => pure (Left err)
     rewriteRegionTailST (S fuel) curR (maybe rev (\v => Execute v :: rev) kept) rest termId next gz st
   rewriteRegionTailST (S fuel) curR rev (Declare child :: rest) termId sc gz st = do
     Right () <- withChildRegionZoneST False gz (\z => rewriteRegionST fuel child (barrierHeapReads sc) z st) | Left err => pure (Left err)
@@ -921,14 +918,12 @@ mutual
     case (tn1.instr, tn1.src) of
       (InstSwitch arms defR, [scrut]) => do
         msn <- lookupNatMap st.nodes scrut
-        let key = case st.rules of { Projections => Nothing; _ => msn >>= switchConstKey }
-        selected <- maybe (pure Nothing) (\k => spliceArm st.moves st.rgns curR (dispatch k arms defR)) key
-        case (selected, st.rules) of
-          (Just (body, exit), _) =>
+        selected <- maybe (pure Nothing) (\k => spliceArm st.moves st.rgns curR (dispatch k arms defR)) (msn >>= switchConstKey)
+        case selected of
+          Just (body, exit) =>
             modifySTRef st.switchesRef S >> insertST st.nodes termId (mkUnitTombstoneNode termId curR)
             >> rewriteRegionTailST rgnFuel curR keptRev1 body exit sc2 gz st
-          (Nothing, SwitchesOnly) => fin >> eachST (switchTargets arms defR) (\r => rewriteRegionST rgnFuel r [] Nothing st)
-          (Nothing, _) => do
+          Nothing => do
             fin
             ty <- lookupValueTyST st.nodes st.args scrut
             keys <- case st.rules of { Projections => binaryKeys st sc2 scrut msn ty; _ => pure Nothing }
@@ -957,12 +952,10 @@ mutual
 
 public export
 data SpineMode : Type where
-  SpineSwitches    : SpineMode
   SpineProjections : ConstructorRows -> SpineMode
   SpineOptimize    : (0 plain : List Nat) -> (0 facts : CallPermissions ShareAndDiscard) -> (0 rows : ConstructorRows) -> SpineMode
 
 rulesMode : Rules -> ConstructorRows -> SpineMode
-rulesMode SwitchesOnly _                  = SpineSwitches
 rulesMode Projections rows                = SpineProjections rows
 rulesMode (Optimizing plain _ facts) rows = SpineOptimize plain facts rows
 
@@ -975,25 +968,23 @@ walkBodyST : (rules : Rules) -> (rows : ConstructorRows) -> (f : FnGraph) ->
 walkBodyST rules rows fg = do
   let nCap = definitionCapacity fg
       rCap = regionCapacity fg
-      scratch = case rules of { SwitchesOnly => emptyBound; _ => nCap }
   nodes <- newSTNatMap nCap; rgns <- newSTNatMap rCap
-  aliases <- newSTNatMap scratch; pDone <- newSTNatMap scratch; keep <- newSTBitSet scratch
+  aliases <- newSTNatMap nCap; pDone <- newSTNatMap nCap; keep <- newSTBitSet nCap
   nextRef <- newSTRef nCap; tails <- newSTTable emptyBound; moves <- newSTTable emptyBound
   fRef <- newSTRef Z; cRef <- newSTRef Z; gRef <- newSTRef Z; sRef <- newSTRef Z
   need <- foldListST (\used, nd => do
     insertNatMap nodes nd.nodeId nd
-    case (rules, nd.instr) of
-      (SwitchesOnly, _)           => pure ()
-      (_, InstReset _)            => forEachST nd.src (setBitST keep)
-      (_, InstExtCall (RustCall _)) => forEachST nd.src (setBitST keep)
+    case nd.instr of
+      InstReset _                 => forEachST nd.src (setBitST keep)
+      InstExtCall (RustCall _) => forEachST nd.src (setBitST keep)
       _                           => pure ()
     pure (used || usesBounds nd.instr)) False fg.nodes
   forEachST fg.regions (\rn => do
     insertNatMap rgns rn.rgnId rn
-    case rules of { SwitchesOnly => pure (); _ => forEachST rn.args (\a => whenST (a.argMode == Unique) (setBitST keep a.argId)) })
-  args <- case rules of { SwitchesOnly => newSTTable emptyBound; _ => argumentTableST nCap fg.regions }
-  aVis <- newSTBitSet scratch; aVisRef <- newSTRef (scratch, aVis)
-  let st = MkRwST rules rows tails nodes args rgns moves nextRef aliases aVisRef !(newSTNatMap scratch) !(newSTBitSet rCap) keep pDone fRef cRef gRef sRef
+    forEachST rn.args (\a => whenST (a.argMode == Unique) (setBitST keep a.argId)))
+  args <- argumentTableST nCap fg.regions
+  aVis <- newSTBitSet nCap; aVisRef <- newSTRef (nCap, aVis)
+  let st = MkRwST rules rows tails nodes args rgns moves nextRef aliases aVisRef !(newSTNatMap nCap) !(newSTBitSet rCap) keep pDone fRef cRef gRef sRef
   gz <- case rules of { Optimizing _ _ _ => ifST need (map Just (newBoundsState nCap)) (pure Nothing); _ => pure Nothing }
   Right () <- rewriteRegionST (S (S (length fg.regions))) fg.root [] gz st | Left err => pure (Left err)
   let stats = MkRewriteStats !(readSTRef fRef) !(readSTRef cRef) !(readSTRef gRef) !(readSTRef sRef) 0
@@ -1003,37 +994,14 @@ walkBodyST rules rows fg = do
       remapped nd = do
         let retire = case rules of { Projections => True; _ => floatingRecipe nd }
         False <- ifST retire (containsNatMap aliases nd.nodeId) (pure False) | True => pure (Right (mkUnitTombstoneNode nd.nodeId nd.home))
-        let fixed = case rules of { Projections => not (floatingRecipe nd); _ => False }
-        h <- if sC == 0 || fixed then pure nd.home else movedHome moves nd.home
+        h <- if sC == 0 then pure nd.home else movedHome moves nd.home
         Right ss <- resolveRemapCapST finalCap st.aliases remapVis (const (pure True)) nd.src | Left bad => pure (Left (ErrPureDepCycle bad))
         pure (Right (relabelNode nd.nodeId h nd ss))
-  case rules of
-    SwitchesOnly => ifST (sC == 0) (pure (Right (Nothing, stats))) $ do
-      ns <- mapListST (\n => do v <- lookupNatMapOr nodes n.nodeId n; maybe (pure v) (\r => pure (rehomeNode r v)) !(lookupST moves v.home)) fg.nodes
-      rs <- mapListST (movedParent moves) (catMaybes !(mapListST (lookupST rgns . (.rgnId)) fg.regions))
-      pure (Right (Just (EditedOps ns rs), stats))
-    Projections => ifST (stats.folded == 0 && sC == 0) (pure (Right (Nothing, stats))) $ do
-      Right ns <- mapCheckedST remapped !(valuesNatMap nodes) | Left err => pure (Left err)
-      rs <- mapListST (\r => map (fromMaybe r) (lookupNatMap rgns r.rgnId)) fg.regions
-      pure (Right (Just (EditedOps ns rs), stats))
-    Optimizing _ _ _ => ifST (stats == zeroRewriteStats) (pure (Right (Nothing, stats))) $ do
-      Right ns <- mapCheckedST remapped !(valuesNatMap nodes) | Left err => pure (Left err)
-      live <- valuesNatMap rgns
-      rs <- if sC == 0 then pure live else mapListST (movedParent moves) live
-      pure (Right (Just (EditedOps ns rs), stats))
-
-public export
-data LocalFold : SpineMode -> Type where
-  LocalFields   : (rs : ConstructorRows) -> LocalFold (SpineProjections rs)
-  LocalSwitches : LocalFold SpineSwitches
-
-localEditsST : {0 mode : SpineMode} -> LocalFold mode -> (f : FnGraph) -> ST s (Either RewriteError (Maybe (SpineEdit mode f)))
-localEditsST (LocalFields rs) g =
-  ifST (anyList (\n => n.op == OpField || n.op == OpTag || n.op == OpSwitch) g.nodes)
-    (map (map fst) (walkBodyST Projections rs g)) (pure (Right Nothing))
-localEditsST LocalSwitches g =
-  ifST (anyList (\n => n.op == OpSwitch) g.nodes)
-    (map (map fst) (walkBodyST SwitchesOnly SM.empty g)) (pure (Right Nothing))
+  ifST (stats == zeroRewriteStats) (pure (Right (Nothing, stats))) $ do
+    Right ns <- mapCheckedST remapped !(valuesNatMap nodes) | Left err => pure (Left err)
+    live <- valuesNatMap rgns
+    rs <- if sC == 0 then pure live else mapListST (movedParent moves) live
+    pure (Right (Just (EditedOps ns rs), stats))
 
 public export record FoldedBody where { constructor MkFoldedBody; graph : FnGraph; changed : Bool }
 
@@ -1041,8 +1009,10 @@ export installOps : {0 mode : SpineMode} -> (f : FnGraph) -> Maybe (SpineEdit mo
 installOps f Nothing = MkFoldedBody f False
 installOps f (Just (EditedOps ns rs)) = MkFoldedBody (withGraphBody ns rs f) True
 
-export foldLocalST : {0 mode : SpineMode} -> LocalFold mode -> FnGraph -> ST s (Either RewriteError FoldedBody)
-foldLocalST choice f = map (map (installOps f)) (localEditsST choice f)
+||| Read what a body builds itself, and take the arms this decides.
+export foldLocalST : ConstructorRows -> FnGraph -> ST s (Either RewriteError FoldedBody)
+foldLocalST rows f = if any (\n => n.op == OpField || n.op == OpTag || n.op == OpSwitch) f.nodes
+  then map (map (installOps f . fst)) (walkBodyST Projections rows f) else pure (Right (MkFoldedBody f False))
 
 export optimizeOpsWithSetST : (plain : List Nat) -> SS.SortedSet Nat -> (facts : CallPermissions ShareAndDiscard) -> (rows : ConstructorRows) -> (f : FnGraph) ->
                               ST s (Either RewriteError (Maybe (SpineEdit (SpineOptimize plain facts rows) f), RewriteStats))

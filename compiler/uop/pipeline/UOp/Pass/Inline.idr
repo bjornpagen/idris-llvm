@@ -28,28 +28,20 @@ import UOp.Types
 %hide Prelude.(>>)
 %default total
 
-||| Exact algebraic whole-body admissibility:
-||| `Right True` = retire single-use linear body, `Right False` = copy non-cyclic body.
+||| `Right True`: the only call takes the body whole, at no cost. `Right False`:
+||| the call takes a copy, small enough to replace it. A retained function
+||| carries a promise, which is judged at its calls: they stay.
 admitWholeBody : FnInlineInfo -> (tail, ret : Bool) -> (cnt : Nat) -> (cyclic : Bool) -> Either OptDeclineReason Bool
-admitWholeBody info tail ret cnt cyc = case (info.opClass, info.uniqueUse, info.hasExitVal) of
-  (HardBlocked, _, _) => Left DeclInlineSingleUseBlock
-  (_, ConsumesUnique, _) => Left DeclInlineRetained
-  (_, _, False) => Left DeclInlineNoExitVal
-  (SoftBlocked, _, _) => if tail && not ret && cnt == 1 then Right True else Left DeclInlineHasBlockOp
-  (SingleDelay, _, _) => if ret then Left DeclInlineRetained else if cyc then Left DeclInlineSelfRec else Right False
-  (cls, _, _) => case (info.scopeShape, ret) of
-    (HasScopedArgs, False) => Left DeclInlineHasJoin
-    _ => case cls of
-      BranchingClean =>
-        if (not ret || (tail && case info.scopeShape of HasJoins => True; _ => False)) && cnt == 1 then Right True
-        else if ret && not tail && (case info.scopeShape of HasJoins => True; _ => False) then Left DeclInlineRetained
-        else Left DeclInlineSingleUseBlock
-      _ =>
-        if not ret && cnt == 1 then Right True
-        else if ret && not tail && not (case (cls, info.scopeShape) of (LeafClean, PlainScope) => True; (LeafClean, HasScopedArgs) => True; _ => False)
-          then Left DeclInlineRetained
-        else if cyc then Left DeclInlineSelfRec
-        else Right False
+admitWholeBody info tail ret cnt cyc = case (info.opClass, info.uniqueUse) of
+  (HardBlocked, _) => Left DeclInlineSingleUseBlock
+  (_, ConsumesUnique) => Left DeclInlineRetained
+  (cls, _) => if not info.hasExitVal then Left DeclInlineNoExitVal else if ret then Left DeclInlineRetained else case cls of
+    SoftBlocked => if tail && cnt == 1 then Right True else Left DeclInlineHasBlockOp
+    SingleDelay => copy
+    _ => if cnt == 1 then Right True else copy
+  where
+    copy : Either OptDeclineReason Bool
+    copy = if cyc then Left DeclInlineSelfRec else if info.size > copyLimit then Left DeclInlineTooLarge else Right False
 
 specKeyOf : InlineSession s -> FnGraph -> ST s SpecKey
 specKeyOf sess fg = map (originSpecKey . fromMaybe (baseOrigin fg)) (lookupST sess.origins fg.fnId)
@@ -59,9 +51,8 @@ cleanupAfterInlineST : InlineSession s -> SM.SortedMap UOpId OrigConId -> FnGrap
 cleanupAfterInlineST sess conMap fg = do
   Right (g1, mCnt) <- cleanLocalST InlineMemos fg | Left err => pure (Left err)
   Right (g2, j1) <- cleanLocalST (SimplifyJoins sess.rows) g1 | Left err => pure (Left err)
-  Right f3 <- foldLocalST (LocalFields sess.rows) g2 | Left err => pure (Left err)
-  Right f4 <- foldLocalST LocalSwitches f3.graph | Left err => pure (Left err)
-  let MkCompactedMap c carried = compactInlineMap conMap f4.graph
+  Right folded <- foldLocalST sess.rows g2 | Left err => pure (Left err)
+  let MkCompactedMap c carried = compactInlineMap conMap folded.graph
   pure (Right (c, carried, mCnt, j1))
 
 preserveFieldOwners : InlineSession s -> BodyIndex s -> UOpNode -> UOpId -> Maybe (PeelPlan UOpId) -> ST s (Maybe (PeelPlan UOpId))
@@ -79,7 +70,7 @@ peelAtDefinition sess cal root cid = do
   [tag] <- pure root.stmts | _ => pure False
   let known = map (\n => if n.nodeId == tag then knownTag n cid else n) cal.nodes
       roots = replaceRegion (retainBindings root []) cal.regions
-  Right folded <- foldLocalST LocalSwitches (withGraphBody known roots cal) | Left _ => pure False
+  Right folded <- foldLocalST sess.rows (withGraphBody known roots cal) | Left _ => pure False
   True <- pure folded.changed | False => pure False
   calCons <- lookupNatMapOr sess.conOrigins cal.fnId SM.empty
   let MkCompactedMap g carried = compactInlineMap calCons folded.graph
@@ -90,24 +81,13 @@ peelAtDefinition sess cal root cid = do
 
 data Expansion = Body Bool | Arm Nat RegionId (PeelPlan UOpId)
 
-substitution : List UOpNode -> Bool
-substitution = go True where
-  go : Bool -> List UOpNode -> Bool
-  go _ [] = True
-  go free (n :: ns) = case n.op of
-    OpReturn => go free ns; OpConst => go free ns
-    op => free && opRole op == RolePure && go False ns
-
+-- An argument that the body leaves out is dropped where the caller made it,
+-- once ownership is laid out. Only a linear one must be used here.
 keepsDrops : BodyIndex s -> List UOpNode -> RegionNode -> UOpNode -> ST s Bool
 keepsDrops scope usedNodes root n =
   let omitted = filter (\(p, _) => not (any (\nd => elem p.argId nd.src) usedNodes)) (zip root.args n.src)
-      mayDrop = \(p, u) => case p.argMode of
-        Borrow => pure True; Unique => pure False
-        Owned => if independentValue p.argTy then pure True else do
-          Just actual <- indexedNode scope u | _ => pure False
-          InstConst (CAtom _ _) <- pure actual.instr | _ => pure False
-          pure True
-  in ifST !(allListST mayDrop omitted) (discardActuals scope (map snd omitted)) (pure False)
+  in if any (\(p, _) => classifyCapture (p.argTy, p.argMode) == LinearCap) omitted then pure False
+     else discardActuals scope (map snd omitted)
 
 export
 exposeOwnerCases : (FnId -> Bool) -> Demands -> Either VerifyError Demands
@@ -141,7 +121,7 @@ exposeOwnerCases protected d = runST (\s => do
   Right fs <- mapCheckedST (\f => do
     Just ix <- lookupST edits f.fnId | Nothing => pure (Right f)
     after <- readBody ix f
-    Right folded <- foldLocalST (LocalFields rows) after | Left err => pure (Left (ErrInFunction f.fnName (invalid err)))
+    Right folded <- foldLocalST rows after | Left err => pure (Left (ErrInFunction f.fnName (invalid err)))
     pure (Right (compactInline folded.graph))) live | Left err => pure (Left err)
   pure (Right (observeCalls ({fns := fs} m))))
   where
@@ -172,6 +152,7 @@ sweepCaller sess countVisit i = do
   True <- pure (anyList isCallNode f.nodes) | False => pure (Right False)
   scope <- indexBody f; spliced <- newSTRef False; peeledDef <- newSTRef False
   callerKey <- specKeyOf sess f
+  opened <- newSTRef (the (List UOpId) [])
   let visit : UOpId -> ST s ()
       visit u = do
         Just n <- indexedNode scope u | Nothing => pure ()
@@ -202,19 +183,19 @@ sweepCaller sess countVisit i = do
             Just sw <- pure (find (\nd => nd.nodeId == root.term) cal.nodes) | Nothing => pure Nothing
             InstSwitch arms fall <- pure sw.instr | _ => pure Nothing
             let r = dispatch (cast cid) arms fall
-            cand <- canPeelArmST cal r p sid cid (Just fs) (n.op == OpCall) False
+            cand <- canPeelArmST cal r p sid cid fs (n.op == OpCall)
             map (map (Arm cid r)) (preserveFieldOwners sess scope n arg cand)
           _ => pure Nothing
         Just choice <- pure (peeled <|> either (const Nothing) (Just . Body) whole)
           | Nothing => note (OptDeclined (either id (const DeclInlineSpliceFailed) whole))
-        calKey <- specKeyOf sess cal
-        let armKey = case choice of { Body _ => Nothing; Arm c _ _ => Just c }
-            label = (callerKey, calKey, armKey)
-            retiring = case (choice, retained) of (Body True, False) => True; _ => False
+        let retiring = case (choice, retained) of (Body True, False) => True; _ => False
             usedNodes = case choice of Body _ => cal.nodes; Arm _ _ pl => pl.armNodes
-            replicates = not (substitution cal.nodes)
+        -- Known constructors could unroll a cycle for ever: each arm of one is
+        -- opened once in a caller.
+        calKey <- specKeyOf sess cal
+        let turn = case choice of { Arm c _ _ => if cyclic then Just (callerKey, calKey, c) else Nothing; _ => Nothing }
         prior <- readSTRef sess.spentInlines
-        False <- pure (replicates && isJust (SM.lookup label prior)) | True => note (OptDeclined DeclInlineHistorySeen)
+        False <- pure (maybe False (\k => isJust (SM.lookup k prior)) turn) | True => note (OptDeclined DeclInlineHistorySeen)
         ifST !(keepsDrops scope usedNodes root n) (do
           mEdit <- case choice of Body _ => spliceAt scope cal n cal.root Nothing; Arm _ entry pl => spliceAt scope cal n entry (Just pl)
           Just edit <- pure mEdit | Nothing => note (OptDeclined DeclInlineSpliceFailed)
@@ -228,9 +209,21 @@ sweepCaller sess countVisit i = do
           whenST retiring (retireBodyST sess ci (Just i))
           note (OptApplied (case choice of Arm _ _ _ => AppInlinePeel; Body _ => if tail then AppInlineTail else AppInlineCall))
           modifySTRef sess.statsRef (\a => case choice of Arm _ _ _ => { armsPeeled $= S } a; Body _ => if tail then { tailCallsInlined $= S } a else { callsInlined $= S } a)
-          whenST (replicates && not retiring) (modifySTRef sess.spentInlines (SM.insert label ()))
+          whenJustST turn (\k => modifySTRef sess.spentInlines (SM.insert k ()))
+          writeSTRef opened (broughtIn edit)
           modifySTRef sess.novelRound S; writeSTRef spliced True; publish scope edit) (note (OptDeclined DeclInlineRetained))
-  forEachST f.regions (\r => forEachST r.stmts visit >> visit r.term)
+      -- Going on into what a splice brings in moves a chain of sole callees
+      -- once. What `steps` leaves is there for the next sweep.
+      through : (steps : Nat) -> List UOpId -> ST s ()
+      through _ [] = pure ()
+      through Z us = forEachST us visit
+      through (S less) (u :: us) = do
+        visit u
+        new <- readSTRef opened
+        writeSTRef opened []
+        if null new then through (S less) us else through less (new ++ us)
+  functions <- map (.size) (readSTRef sess.nextFn)
+  forEachST f.regions (\r => writeSTRef opened [] >> through (functions * sess.sumFactor) (r.stmts ++ [r.term]))
   if !(readSTRef spliced)
     then do
       after <- readBody scope f
@@ -259,7 +252,7 @@ prepareOneST sess countVisit fn = do
   recordDirtyVisitST sess fn countVisit
   origCons <- lookupNatMapOr sess.conOrigins fn SM.empty
   Right (f1, cons1, packed) <- ensureDenseST fn f origCons | Left err => pure (Left err)
-  Right folded <- foldLocalST (LocalFields sess.rows) f1 | Left err => pure (Left err)
+  Right folded <- foldLocalST sess.rows f1 | Left err => pure (Left err)
   Right (g, j) <- cleanLocalST (SimplifyJoins sess.rows) folded.graph | Left err => pure (Left err)
   if not (packed || folded.changed || j > 0) then pure (Right ()) else do
     let MkCompactedMap out carried = if folded.changed || j > 0 then compactInlineMap cons1 g else MkCompactedMap f1 cons1
@@ -344,12 +337,23 @@ initFirstWaveST sess = do
   ignore (takeDirtyST sess.deadSccQueue)
   map Right (toListSTVec liveComps)
 
+||| Callees come before their callers, except one that its only caller absorbs
+||| whole: settled first, every link of a chain would move all links below it.
 settleComponentsST : InlineSession s -> Bool -> List (List FnId) -> ST s (Either RewriteError Nat)
 settleComponentsST sess countVisit comps = do
   curNext <- readSTRef sess.nextFn
   let actions = curNext.size * sess.sumFactor
-  settle actions 0 comps
+  moving <- filterListST absorbed comps
+  staying <- filterListST (map not . absorbed) comps
+  settle actions 0 (staying ++ reverse moving)
   where
+    absorbed : List FnId -> ST s Bool
+    absorbed [u] = do
+      Just info <- lookupST sess.infoTbl u | Nothing => pure False
+      count <- lookupNatMapOr sess.callCount u 0
+      retained <- isRetainedSessST sess u; cyclic <- containsST sess.recursive u
+      pure (case admitWholeBody info False retained count cyclic of Right True => True; _ => False)
+    absorbed _ = pure False
     drain : List FnId -> Nat -> ST s (Either RewriteError Nat)
     drain comp Z = pure (Right (length comp))
     drain comp (S k) = do
