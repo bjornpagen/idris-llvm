@@ -28,8 +28,8 @@ retrying : {vars : _} -> {auto u : Ref UST UState} -> {auto e : Ref EST EState} 
            (binders : List Int) -> (outer : (at : Scope ** OuterScope at)) ->
            NoSolveGuard -> FC -> Env Term vars -> Term vars ->
            (Ref DLY DelayedElabs -> Glued vars -> Core (Term vars, Glued vars)) ->
-           DelayedElab
-retrying inner site nos fc env ty elab = MkDelayedElab $ \queue, publish => do
+           Ref DLY DelayedElabs -> (Nat -> ClosedTerm -> Core ()) -> Core (Core ())
+retrying inner site nos fc env ty elab = \queue, publish => do
   est <- get EST
   let left = inner /= est.binders
   when left $ put EST ({ binders := inner, outer := site } est)
@@ -70,7 +70,7 @@ delayElab fc rig env exp pri elab = do
   ty <- getTerm expected
   (ci, dtm) <- newDelayed fc rig env nm ty
   defs <- get Ctxt
-  update DLY ((pri, ci, localHints defs, retrying est.binders est.outer nos fc env ty elab) ::)
+  update DLY (MkDelayedElab pri ci (localHints defs) (retrying est.binders est.outer nos fc env ty elab) ::)
   pure (dtm, expected)
   where
     mkExpected : Maybe (Glued vars) -> Core (Glued vars)
@@ -278,7 +278,7 @@ retryDelayed' : {auto c : Ref Ctxt Defs} ->
                 DelayedElabs ->
                 Core (Bool, Failures, List (Core ()), DelayedElabs)
 retryDelayed' _ p fs undos acc [] = pure (p, fs, undos, reverse acc)
-retryDelayed' keep p fs undos acc (d@(_, i, hints, elab) :: ds) = do
+retryDelayed' keep p fs undos acc (d@(MkDelayedElab _ i hints elab) :: ds) = do
   True <- isOpenDelayedMeta i
     | False => retryDelayed' keep p fs undos acc ds
   ust <- get UST
@@ -321,7 +321,7 @@ retryDelayed' keep p fs undos acc (d@(_, i, hints, elab) :: ds) = do
       put DLY (the DelayedElabs [])
       oldHints <- localHints <$> get Ctxt
       update Ctxt { localHints := hints }
-      undoEst <- catch (runDelayedElab elab $ \amb, tm => do
+      undoEst <- catch (elab dl $ \amb, tm => do
                           update Ctxt { localHints := oldHints }
                           True <- publishDelayedSolution (getLoc tm) i amb tm
                             | False => throw (GenericMsg (getLoc tm) "Rejected delayed hole solution")
@@ -363,7 +363,7 @@ runDelays pri elab = do
   olddelayed <- get DLY
   put DLY (the DelayedElabs [])
   tm <- catch elab (\err => put DLY olddelayed *> throw err)
-  (now, later) <- partition (pri . fst) <$> get DLY
+  (now, later) <- partition (pri . reason) <$> get DLY
   put DLY (the DelayedElabs [])
   (_, _, _, waiting) <- recover [dl]
     (retryDelayed' keep False IntMap.empty [] [] (reverse now))

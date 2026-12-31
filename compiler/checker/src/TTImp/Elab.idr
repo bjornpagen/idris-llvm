@@ -137,7 +137,7 @@ elabTermSubMarked defining mode opts nest env env' sub tm ty = do
   --   is most likely just to be able to display helpful errors
   let solvemode = if onLHS mode then inLHS else inTerm
   delayed <- get DLY
-  catch (retryDelayed solvemode (sortBy (\x, y => compare (fst x) (fst y)) delayed))
+  catch (retryDelayed solvemode (sortBy (\x, y => compare x.reason y.reason) delayed))
         (\err => put DLY olddelayed *> throw err)
   put DLY olddelayed
   solveConstraintsAfter constart solvemode MatchArgs

@@ -315,7 +315,7 @@ data UST : Type where
 -- Elaborators which we need to try again later, because we didn't have
 -- enough type information to elaborate successfully yet, live in a cell of
 -- their own, beside the unification state and saved and restored with it.
--- A delayed elaborator is a function given that cell when it is retried,
+-- A delayed elaborator's `retry` is given that cell when it is run,
 -- since retrying it may delay more: if it captured the cell instead, the
 -- cell would hold closures that hold the cell, and the cell's type would
 -- reach itself. Nothing else in the cell or in what its closures capture
@@ -324,20 +324,16 @@ export
 data DLY : Type where
 
 public export
-data DelayedElab : Type where
-     MkDelayedElab : (Ref DLY (List (DelayReason, MetaId, NameMap (), DelayedElab)) ->
-                      (Nat -> ClosedTerm -> Core ()) ->
-                      Core (Core ())) ->
-                     DelayedElab
+record DelayedElab where
+  constructor MkDelayedElab
+  reason : DelayReason
+  hole : MetaId
+  hints : NameMap ()
+  retry : Ref DLY (List DelayedElab) -> (Nat -> ClosedTerm -> Core ()) -> Core (Core ())
 
 public export
 DelayedElabs : Type
-DelayedElabs = List (DelayReason, MetaId, NameMap (), DelayedElab)
-
-export
-runDelayedElab : {auto dl : Ref DLY DelayedElabs} ->
-                 DelayedElab -> (Nat -> ClosedTerm -> Core ()) -> Core (Core ())
-runDelayedElab {dl} (MkDelayedElab elab) publish = elab dl publish
+DelayedElabs = List DelayedElab
 
 export
 resetNextVar : {auto u : Ref UST UState} ->
