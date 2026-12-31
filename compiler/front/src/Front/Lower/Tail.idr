@@ -70,7 +70,7 @@ bindActArgTy : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)
 bindActArgTy gd args lenv = scrutTypeAt True gd.type args lenv >>= maybe (pure Nothing) extractUnitActionInnerTy
 
 varUseCount : Nat -> Term vars -> Nat
-varUseCount k (Local _ _ idx _)      = if idx == k then 1 else 0
+varUseCount k (Local _ _ idx)        = if ixNat idx == k then 1 else 0
 varUseCount k (App _ f a)            = varUseCount k f + varUseCount k a
 varUseCount k (Bind _ _ (Lam {}) sc) = let n = varUseCount (S k) sc in n + n
 varUseCount k (Bind _ _ b sc)        = maybe 0 (\(_, _, v, _) => varUseCount k v + varUseCount (S k) sc) (letBinder b)
@@ -170,7 +170,7 @@ deferBindLet cb fc lenv rig val ty sc extra b0 =
 ||| newtype unwrappings (such as Idris 2's inlined record projections like `runCore`).
 data InlineBody : Scope -> Type where
   IBTerm     : Term vs -> InlineBody vs
-  IBUnwrapIO : Core.TT.Var.Var vs -> Maybe (Term vs) -> (cargs : Scope) -> InlineBody (Scope.addInner vs cargs) -> InlineBody vs
+  IBUnwrapIO : (slot : Nat) -> Maybe (Term vs) -> (cargs : Scope) -> InlineBody (Scope.addInner vs cargs) -> InlineBody vs
 
 extractInlineBody : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                     {0 t : Scoped} -> {0 vs : Scope} ->
@@ -178,7 +178,7 @@ extractInlineBody : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState w
 extractInlineBody leaf (STerm _ r) = do
   tm <- leafTerm leaf r
   pure (Just (IBTerm (replace {p = Term} (appendNilRightNeutral vs) tm)))
-extractInlineBody {vs} leaf (Case idx p ty [ConCase cn 0 cargs sc]) = do
+extractInlineBody {vs} leaf (Case idx _ ty [ConCase cn 0 cargs sc]) = do
   False <- pure (isNil cargs) | True => pure Nothing
   Just ws <- lookupWrapperCon cn | Nothing => pure Nothing
   Nothing <- pure ws.wsTokIdx | _ => pure Nothing
@@ -190,7 +190,7 @@ extractInlineBody {vs} leaf (Case idx p ty [ConCase cn 0 cargs sc]) = do
       let (Ref _ (TyCon _) n, args) = unwindApp (replace {p = Term} (appendNilRightNeutral vs) raw) | _ => pure Nothing
       True <- pure (wrapperMatches ws !(toFullNames n) && length args == ws.wsNumParams) | False => pure Nothing
       pure (Just <$> getAt i args)) | Nothing => pure Nothing
-  map (IBUnwrapIO (MkVar p) unit cargs) <$> extractInlineBody leaf sc
+  map (IBUnwrapIO idx unit cargs) <$> extractInlineBody leaf sc
 extractInlineBody _ _ = pure Nothing
 
 admitInline : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
@@ -204,7 +204,8 @@ admitInline scope args body = do
     fits depth (IBUnwrapIO _ unit fields next) = do
       True <- (case unit of
         Nothing => pure True
-        Just (Local _ _ i _) => if i < depth then pure False else condHoldsForFnArgs (Just (minus i depth)) scope args
+        Just (Local _ _ ix) => let i = ixNat ix in
+          if i < depth then pure False else condHoldsForFnArgs (Just (minus i depth)) scope args
         Just ty => condHoldsForFnArgs (Just 0) InBody [ty]) | False => pure False
       fits (depth + length fields) next
 
@@ -236,18 +237,19 @@ isExecBranchBody (IBUnwrapIO _ _ _ next) = isExecBranchBody next
 
 inlineUseCount : Nat -> InlineBody vs -> Nat
 inlineUseCount k (IBTerm rhs) = varUseCount k rhs
-inlineUseCount k (IBUnwrapIO ref _ cargs next) =
+inlineUseCount k (IBUnwrapIO slot _ cargs next) =
   let n = length cargs
-      fromField = if ref.varIdx == k then inlineUseCount (minus n 1) next else 0
+      fromField = if slot == k then inlineUseCount (minus n 1) next else 0
   in fromField + inlineUseCount (k + n) next
 
 withInlineBody : {0 vs : Scope} -> LocalEnv vs -> InlineBody vs ->
                  ({0 ws : Scope} -> LocalEnv ws -> Term ws -> r) -> Maybe r
 withInlineBody env (IBTerm rhs) k = Just (k env rhs)
-withInlineBody env (IBUnwrapIO ref _ cargs next) k =
-  let lv = lookupLocal ref.varIdx env ref.varPrf
-      vals = case cargs of [] => []; _ => replicate (minus (length cargs) 1) VErased ++ [lv]
-  in prependLocalsExact cargs vals env >>= \env' => withInlineBody env' next k
+withInlineBody env (IBUnwrapIO slot _ cargs next) k =
+  do lv <- valueAt slot env
+     let vals = case cargs of [] => []; _ => replicate (minus (length cargs) 1) VErased ++ [lv]
+     env' <- prependLocalsExact cargs vals env
+     withInlineBody env' next k
 
 matchBindSpec : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                 TokenScope vars -> Name -> List (Term vars) -> Core (Maybe (IOBindSpec, Term vars, Term vars))
@@ -279,16 +281,16 @@ mutual
 
   bodyFacts : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> InlineBody vs -> Core ActionFacts
   bodyFacts (IBTerm rhs) = actionFacts InBody rhs
-  bodyFacts (IBUnwrapIO ref _ cargs next) = do
+  bodyFacts (IBUnwrapIO slot _ cargs next) = do
     facts <- bodyFacts next
     let n = length cargs
         liftSlot : Nat -> Maybe Nat
-        liftSlot i = if i == minus n 1 then Just ref.varIdx else toMaybe (i >= n) (minus i n)
+        liftSlot i = if i == minus n 1 then Just slot else toMaybe (i >= n) (minus i n)
     pure ({ firstRun := (facts.firstRun >>= liftSlot) } facts)
 
   actionFacts : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                 TokenScope vs -> Term vs -> Core ActionFacts
-  actionFacts _ (Local _ _ i _) = pure (Observed (Just i) False)
+  actionFacts _ (Local _ _ i) = pure (Observed (Just (ixNat i)) False)
   actionFacts _ (Bind _ _ (Lam {}) _) = pure (Observed Nothing True)
   actionFacts scope (As _ _ _ p) = actionFacts scope p
   actionFacts scope (TForce _ _ (TDelay _ _ _ inner)) = (\f => Observed f.firstRun False) <$> actionFacts scope inner
@@ -390,7 +392,7 @@ matchPureReceiptReturn scope tm = case unwindApp tm of
     Just ws <- lookupWrapperCon dn | Nothing => pure Nothing
     Just tokIdx <- pure ws.wsTokIdx | Nothing => pure Nothing
     True <- pure (length args == ws.wsDConArity) | False => pure Nothing
-    Just (Local _ _ 0 _) <- pure (getAt tokIdx args) | _ => pure Nothing
+    Just (Local _ _ (MkIx 0)) <- pure (getAt tokIdx args) | _ => pure Nothing
     if !(condHoldsForDConArgs ws.wsTokenCond scope args) then pure (getAt ws.wsValIdx args) else pure Nothing
   _ => pure Nothing
 
@@ -412,7 +414,7 @@ pureOperand path fn = do
       (\sole => toMaybe sole (length pmArgs, x, unit)) <$> checkRigs False (length pmArgs) x x gd.type
   where
     param : List (Term ws) -> Nat -> Maybe Nat
-    param args i = case getAt i args of Just (Local _ _ v _) => Just v; _ => Nothing
+    param args i = case getAt i args of Just (Local _ _ v) => Just (ixNat v); _ => Nothing
 
     returned : {0 ws : Scope} -> Name -> Term ws -> Core (Maybe (Nat, Maybe Nat))
     returned here rhs = case unwindApp rhs of
@@ -423,7 +425,8 @@ pureOperand path fn = do
         Just (Bind _ _ (Lam {}) sc, cond) <- unwrapIOCon dn args | _ => pure Nothing
         Just unit <- pure (case cond of TokAlwaysUnit => Just Nothing; TokParamUnit _ p => Just <$> param args p)
           | Nothing => pure Nothing
-        Just (Local _ _ (S x) _) <- matchPureReceiptReturn (maybe InBody UnderState unit) sc | _ => pure Nothing
+        Just (Local _ _ ix) <- matchPureReceiptReturn (maybe InBody UnderState unit) sc | _ => pure Nothing
+        S x <- pure (ixNat ix) | Z => pure Nothing
         pure (Just (x, unit))
       _ => pure Nothing
 
@@ -471,7 +474,7 @@ peelAppRetTys _ ty _ = ok (Just ty)
 ||| Recover the exact lowered `Ty` of an expression in head/force position when
 ||| statically determinable, avoiding approximate caller `expTy` propagation.
 inferAppHeadTy : FC -> LocalEnv vars -> Term vars -> LowerM (Maybe Ty)
-inferAppHeadTy fc lenv (Local _ _ idx p) = case lookupLocal idx lenv p of
+inferAppHeadTy fc lenv (Local _ _ ix) = bindL (pure (lookupVar fc ix lenv)) $ \case
   VStatic sTm => inferAppHeadTy fc LNil sTm
   VStaticCap capTm capVals =>
     peelCapLams lenv (weakenClosed lenv capTm) capVals [] $ \extEnv, bodyTm, _ =>
@@ -728,12 +731,12 @@ mutual
              Just (c0, t0) =>
                bindL (pure (emitField (fcToLoc fc) c0 0 scrutUid (enterArm b1))) $ \(f0Uid, b1a) =>
                  Front.Lower.Tail.lowerTail cb fc (LCons {x = MN (known Kx) 0} (VRuntime f0Uid t0) lenv)
-                   (App fc (weaken arm0Tm) (Local fc Nothing 0 First)) tgt b1a
+                   (App fc (weaken arm0Tm) (localOf fc Nothing Var.first)) tgt b1a
        in bindL buildArm0 $ \end0 =>
           bindL (pure (finishSubE end0)) $ \(rgn0, b2) =>
           bindL (pure (emitField (fcToLoc fc) c1 0 scrutUid (enterArm b2))) $ \(f1Uid, b3) =>
           bindL (Front.Lower.Tail.lowerTail cb fc (LCons {x = MN (known Kx) 0} (VRuntime f1Uid ty1) lenv)
-                   (App fc (weaken arm1Tm) (Local fc Nothing 0 First)) tgt b3) $ \end1 =>
+                   (App fc (weaken arm1Tm) (localOf fc Nothing Var.first)) tgt b3) $ \end1 =>
           bindL (pure (finishSubE end1)) $ \(rgn1, b4) =>
             ok (tagUid, rgn0, rgn1, b4)
 
@@ -800,8 +803,8 @@ mutual
   lowerValForce m cb fc lenv tfc r tm@(Bind bfc x b sc) args expTy b0 = case letBinder b of
     Just _  => lowerSpine EvalVal m cb fc lenv (Bind bfc x b (TForce tfc r sc)) args expTy b0
     Nothing => map (liftCallOut m) <$> forceEval cb fc lenv tfc tm args expTy b0
-  lowerValForce m cb fc lenv tfc r tm@(Local _ _ idx p) args expTy b0 =
-    case lookupLocal idx lenv p of
+  lowerValForce m cb fc lenv tfc r tm@(Local _ _ ix) args expTy b0 =
+    bindL (pure (lookupVar fc ix lenv)) $ \case
       VStatic sTm => lowerSpine EvalVal m cb fc lenv (TForce tfc r (weakenClosed lenv sTm)) args expTy b0
       VStaticCap capTm capVals =>
         peelCapLams lenv (weakenClosed lenv capTm) capVals args $ \extEnv, bodyTm, wArgs =>
@@ -846,8 +849,8 @@ mutual
         bindL (deferBindLet cb fc lenv rig val bty sc wArgs b0) $ \(lv, b1) =>
           lowerSpine EvalIO m cb fc (LCons {x} lv lenv) sc wArgs ty b1
     Nothing => lowerHead mode m cb fc lenv tm args ty b0
-  lowerSpine mode m cb fc lenv head@(Local _ _ idx p) args ty b0 =
-    case lookupLocal idx lenv p of
+  lowerSpine mode m cb fc lenv head@(Local _ _ ix) args ty b0 =
+    bindL (pure (lookupVar fc ix lenv)) $ \case
       VStatic sTm =>
         if isNil args then lowerSpine mode m cb fc LNil sTm [] ty b0
         else let (sh, shArgs) = unwindApp sTm
@@ -862,7 +865,7 @@ mutual
           VRefined uid lty _ => map (liftCallOut m) <$> applyAndCoerce cb fc lenv uid lty args ty b0
           _ => case ty of
             TUnit => ok (liftCallOut m (emitConst CUnit b0))
-            _ => failE (refuse RefUnsupported fc ("runtime use of erased variable #" ++ show idx ++ " expecting " ++ show ty)
+            _ => failE (refuse RefUnsupported fc ("runtime use of erased variable #" ++ show ix ++ " expecting " ++ show ty)
                           "do not inspect quantity-0 arguments at runtime")
   lowerSpine _ DestTail _ fc _ (Erased _ Impossible) [] _ b0 = emitPremiseCrash fc b0
   lowerSpine mode m cb fc lenv head@(TForce tfc r inner) args ty b0 = case mode of
@@ -875,7 +878,7 @@ mutual
          else case unwrapDelayedArg inner of
            Just body => lowerSpine EvalIO m cb fc lenv body [] ty b0
            Nothing => case inner of
-             Local _ _ idx p => case lookupLocal idx lenv p of
+             Local _ _ ix => bindL (pure (lookupVar fc ix lenv)) $ \case
                VStatic sTm => runBody lenv (weakenClosed lenv sTm)
                VStaticCap capTm capVals =>
                  peelCapLams lenv (weakenClosed lenv capTm) capVals [] $ \extEnv, bodyTm, _ => runBody extEnv bodyTm
@@ -1019,8 +1022,8 @@ mutual
           bindL (lowerSpine EvalIO DestExpr cb bfc lenv act [] aTy b0) $ \(xUid, b1) =>
             let envX = LCons {x = MN (known Kx) 0} (VRuntime xUid aTy) lenv in
             if isPure
-              then lowerSpine EvalVal m cb bfc envX (weaken k) [Local bfc Nothing 0 First] innerTy b1
-              else bindL (deferBindLet cb bfc envX rig (Local bfc Nothing 0 First) (weaken dom) body [] b1) $ \(lv, b2) =>
+              then lowerSpine EvalVal m cb bfc envX (weaken k) [localOf bfc Nothing Var.first] innerTy b1
+              else bindL (deferBindLet cb bfc envX rig (localOf bfc Nothing Var.first) (weaken dom) body [] b1) $ \(lv, b2) =>
                 lowerSpine EvalIO m cb bfc (LCons {x} lv lenv) body [] innerTy b2
 
       dispatchExecDef : FC -> SourceCall world -> List (Term vars) -> Def -> Core (Either FrontErr (CallOut m))
@@ -1126,7 +1129,7 @@ mutual
               Just xTm =>
                 bindL (lowerExprU cb fc lenv xTm aTy b0) $ \(xUid, b1) =>
                   emitFusedBind fc h lenv k (VRuntime xUid aTy) b1 $ \innerEnv, b2 =>
-                    lowerSpine EvalIO DestTail cb fc innerEnv (Local fc Nothing 1 (Later First)) [Local fc Nothing 0 First] h.retTy b2
+                    lowerSpine EvalIO DestTail cb fc innerEnv (localOf fc Nothing (Var.later Var.first)) [localOf fc Nothing Var.first] h.retTy b2
               Nothing =>
                 bindL (ensureClosHandle (RuntimeBinder TUnit Owned) aTy) $ \actH => do
                   bindL (if !(formedAt ClosureInput (AtCall lenv) act)
@@ -1134,9 +1137,9 @@ mutual
                            else bindL (lowerExprU cb fc lenv act (TClosure actH.closId) b0) $ \(u, b1) =>
                                   ok (VRuntime u (TClosure actH.closId), b1)) $ \(actLV, b1) =>
                     emitFusedBind fc h lenv k actLV b1 $ \innerEnv, b2 =>
-                      bindL (lowerSpine EvalIO DestExpr cb fc innerEnv (Local fc Nothing 0 First) [] aTy b2) $ \(xUid, b3) =>
+                      bindL (lowerSpine EvalIO DestExpr cb fc innerEnv (localOf fc Nothing Var.first) [] aTy b2) $ \(xUid, b3) =>
                         let kEnv = LCons {x = MN (known Kx) 2} (VRuntime xUid aTy) innerEnv in
-                        lowerSpine EvalIO DestTail cb fc kEnv (Local fc Nothing 2 (Later (Later First))) [Local fc Nothing 0 First] h.retTy b3
+                        lowerSpine EvalIO DestTail cb fc kEnv (localOf fc Nothing (Var.later (Var.later Var.first))) [localOf fc Nothing Var.first] h.retTy b3
           Nothing => case gdef.definition of
             PMDef _ pmArgs body =>
               tryUnfoldInlineIO cb fc lenv fullN gdef pmArgs body args b0 (ok Nothing)

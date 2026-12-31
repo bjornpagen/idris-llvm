@@ -477,7 +477,7 @@ export total
 crossing : Passage -> List (Term vs) -> Maybe (Term vs, Term vs, Term vs)
 crossing (Transfer bs v src dst) args = do
   (env, []) <- substEnvFor bs (reverse args) | _ => Nothing
-  pure (instantiateAll env src, Core.TT.Subst.Var.index env v, instantiateAll env dst)
+  pure (instantiateAll env src, index env v, instantiateAll env dst)
 crossing UnverifiedTransfer _ = Nothing
 
 public export
@@ -831,6 +831,9 @@ indexDefinition n = do
   Just gd <- lookupCtxtExact n defs.gamma | Nothing => pure Nothing
   pure (toMaybe (unfolds defs indexOpts gd) gd)
 
+-- Every reading of a type passes here, and its answer has its head open: no
+-- reader meets a call that is still to run. A part read later is quoted, which
+-- runs it.
 export
 evaluateIn : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> LookupScope -> Env Term vs -> Term vs -> Core (NF vs)
 evaluateIn red env tm = nfOpts indexOpts ({ gamma->lookupReturns := red } !(get Ctxt)) env tm

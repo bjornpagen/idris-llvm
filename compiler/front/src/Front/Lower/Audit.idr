@@ -161,18 +161,18 @@ candidate args ty = go [] Nothing args ty
   where
     go : (bs : Scope) -> Maybe (Var bs, Term bs) -> Scope -> Term bs -> Maybe (Nat, Passage)
     go bs (Just (v, src)) [] dst = toMaybe (not (sameIndex Transporting src dst))
-      (minus (length bs) (S v.varIdx), Transfer bs v src dst)
+      (minus (length bs) (S (varIdx v)), Transfer bs v src dst)
     go bs held (_ :: ps) (Bind _ x (Pi _ q _ dom) sc) =
       if isErased q then go (x :: bs) (map (\(v,t) => (Var.later v, weaken t)) held) ps sc
       else case held of
-        Nothing => go (x :: bs) (Just (MkVar First, weaken dom)) ps sc
+        Nothing => go (x :: bs) (Just (Var.first, weaken dom)) ps sc
         Just _ => Nothing
     go _ _ _ _ = Nothing
 
 -- Static producer discovery must not look through a checked move.
 export total
 forwardsPayload : Scope -> ClosedTerm -> Term vs -> Bool
-forwardsPayload args ty (Local _ _ i _) = maybe False ((== i) . fst) (candidate args ty)
+forwardsPayload args ty (Local _ _ i) = maybe False ((== ixNat i) . fst) (candidate args ty)
 forwardsPayload _ _ _ = False
 
 -- A direct variable under a sole, exhaustive erased split still denotes
@@ -180,8 +180,8 @@ forwardsPayload _ _ _ = False
 projection : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
              {0 t : Scoped} -> Leaves t -> Passage -> Nat -> Nat -> CaseTree' t vs -> Core (Maybe Passage)
 projection leaf path offset atArg (STerm _ rhs) = do
-  Local _ _ i _ <- leafTerm leaf rhs | _ => pure Nothing
-  pure (toMaybe (i == offset + atArg) path)
+  Local _ _ i <- leafTerm leaf rhs | _ => pure Nothing
+  pure (toMaybe (ixNat i == offset + atArg) path)
 projection leaf path offset atArg (Case i _ ty [ConCase cn tag args sc]) = do
   False <- pure (i == offset + atArg) | True => pure Nothing
   Just p <- projection leaf path (offset + length args) atArg sc | Nothing => pure Nothing

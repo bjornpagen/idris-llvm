@@ -159,8 +159,6 @@ rejectSpec key err = do
   update LSt { instances $= putSpec key (SpecRejected err) }
   failE err
 
-data GrowthFlag : Type where
-
 -- The key contains closed, normalized data. Report the call before
 -- substitution so the recursive change remains visible to the caller.
 describeGrowth : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> {auto s : Ref Syn SyntaxInfo} ->
@@ -177,64 +175,10 @@ describeGrowth nm steps env args slot (prev, oldSize) (next, newSize) = do
       start = "repeated specialization growth in " ++ show nm ++ ", slot " ++ show (Prelude.S slot)
            ++ " grew from " ++ show oldSize ++ " to " ++ show newSize ++ " key nodes"
   let Just (param, arg) = specializationArg slot steps args | _ => pure start
-  term <- reveal 8 True !(get Ctxt) (closeUnderEnv localName env arg)
+  -- Only what every context reduces is opened. The rest is shown as it was written.
+  term <- normaliseOpts (MkEvaluation Unrestricted ReducesOnlyEveryHole RemovesAs) !(get Ctxt) Env.empty (closeUnderEnv localName env arg) >>= toFullNames
   pure (start ++ ". The call passes " ++ show param ++ " as " ++ show term ++ rankChange prev next)
   where
-    expose : {0 ws : Scope} -> {auto hit : Ref GrowthFlag (Bool, Bool)} -> Defs -> Term ws -> Core (Term ws)
-    expose defs t@(App {}) =
-      let (h, xs) = unwindApp t in
-      case h of
-        Ref rfc Func fn => do
-          xs' <- traverse (expose defs) xs
-          case !(lookupCtxtExactI fn defs.gamma) of
-            Just (idx, d) => case d.definition of
-              PMDef info ps _ =>
-                if length xs' >= length ps
-                  then if isSolution info.holeInfo
-                         then do update GrowthFlag (mapFst (const True)); pure (Meta rfc fn idx xs')
-                         else if info.alwaysReduce
-                           then do update GrowthFlag (mapFst (const True)); pure (foldl (App rfc) h xs')
-                           else pure (foldl (App rfc) h xs')
-                  else pure (foldl (App rfc) h xs')
-              _ => pure (foldl (App rfc) h xs')
-            Nothing => pure (foldl (App rfc) h xs')
-        _ => do
-          h' <- expose defs h
-          xs' <- traverse (expose defs) xs
-          pure (foldl (App (getLoc t)) h' xs')
-    expose defs t@(Ref rfc Func fn) =
-      case !(lookupCtxtExactI fn defs.gamma) of
-        Just (idx, d) => case d.definition of
-          PMDef info [] _ =>
-            if isSolution info.holeInfo
-              then do update GrowthFlag (mapFst (const True)); pure (Meta rfc fn idx [])
-              else if info.alwaysReduce
-                then do update GrowthFlag (mapFst (const True)); pure t
-                else pure t
-          _ => pure t
-        Nothing => pure t
-    expose defs (Meta fc n idx xs) = do
-      update GrowthFlag (mapSnd (const True))
-      Meta fc n idx <$> traverse (expose defs) xs
-    expose defs (As fc u a p) = As fc u <$> expose defs a <*> expose defs p
-    expose defs (TDelayed fc r t) = TDelayed fc r <$> expose defs t
-    expose defs (TDelay fc r ty tm) = TDelay fc r <$> expose defs ty <*> expose defs tm
-    expose defs (TForce fc r t) = TForce fc r <$> expose defs t
-    expose defs (Bind fc x b sc) = Bind fc x <$> traverse (expose defs) b <*> expose defs sc
-    expose _ t = pure t
-
-    reveal : Nat -> Bool -> Defs -> ClosedTerm -> Core ClosedTerm
-    reveal Z _ _ t = toFullNames t
-    reveal (S fuel) checkMetas defs t = do
-      flag <- newRef GrowthFlag (False, False)
-      exposed <- expose @{flag} defs t
-      (foundSol, foundMeta) <- get GrowthFlag @{flag}
-      if not foundSol && not (checkMetas && foundMeta)
-        then toFullNames t
-        else do
-          next <- normaliseOpts (MkEvaluation Unrestricted ReducesOnlyEveryHole RemovesAs) defs Env.empty exposed
-          reveal fuel False defs next
-
     rankChange : StaticArg -> StaticArg -> String
     rankChange (SAStatic x) (SAStatic y) = case (shapeRank x, shapeRank y) of
       (Just a, Just b) => ", growing it by " ++ show (minus b a) ++ " each round"
@@ -404,8 +348,8 @@ mutual
                               "foreign C/Scheme declarations are not supported; use pure Idris or supported runtime primitives")
       lowerDef _ _ key _ (ExternDef _) = rejectSpec key (refuse RefForeign fc ("extern declaration " ++ show fullN ++ " is forbidden")
                               "external host declarations are not supported")
-      lowerDef _ _ key _ (Hole {}) = rejectSpec key (refuse RefElaboration fc ("unsolved hole " ++ show fullN)
-                              "fill all program holes before compilation")
+      lowerDef _ _ key _ None = rejectSpec key (refuse RefElaboration fc ("unsolved hole or missing definition " ++ show fullN)
+                              "fill all program holes and define every declared name before compilation")
       lowerDef _ _ key _ _ = rejectSpec key (refuse RefUnsupported fc ("cannot compile non-function definition " ++ show fullN)
                               "ensure called definitions have executable pattern-matching bodies")
 
@@ -438,7 +382,7 @@ mutual
         Front.Lower.Tail.lowerTail (cbs world bds) m.pmFc capEnv (App m.pmFc bodyTm (weakenClosed capEnv arg)) (TargetReturn info.retTy) ba1
       invokeArg m info ba1 capEnv bodyTm (Right (ty, _)) [u] =
         Front.Lower.Tail.lowerTail (cbs world bds) m.pmFc (LCons {x = MN (known Kx) 0} (VRuntime u ty) capEnv)
-          (App m.pmFc (weaken bodyTm) (Local m.pmFc Nothing 0 First)) (TargetReturn info.retTy) ba1
+          (App m.pmFc (weaken bodyTm) (Local m.pmFc Nothing (MkIx 0))) (TargetReturn info.retTy) ba1
       invokeArg m _ _ _ _ _ _ =
         failE (refuse RefType m.pmFc "polymorphic call does not match its specialized signature"
                  "supply one operand for a runtime parameter")

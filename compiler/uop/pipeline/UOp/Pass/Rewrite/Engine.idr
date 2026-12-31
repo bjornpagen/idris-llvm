@@ -1177,13 +1177,14 @@ isDescST tbl (S k) target cur =
   if cur == target then pure True
   else lookupST tbl cur >>= maybe (pure False) (maybe (pure False) (isDescST tbl k target) . (.parent))
 
+-- How far one round moves the counter `p`. Down is only the predecessor, which
+-- stops at zero: a difference of Integers passes it, and no bound holds then.
 stepDeltaTbl : STMap UOpId s UOpNode -> (up : Bool) -> UOpId -> UOpId -> ST s (Maybe Integer)
 stepDeltaTbl nodes up p stepId = if stepId == p then pure (Just 0) else do
   Just nd <- lookupST nodes stepId | Nothing => pure Nothing
   let posK = \kid => map (\case { Just n => case n.instr of { InstConst (CBig k) => if k >= 1 then Just k else Nothing; _ => Nothing }; Nothing => Nothing }) (lookupST nodes kid)
   case (up, matchBigOp nd, nd.src) of
     (False, Just BOPred, [x])     => pure (if x == p then Just 1 else Nothing)
-    (False, Just BOSub, [x, kid]) => if x == p then posK kid else pure Nothing
     (True,  Just BOAdd, [x, kid]) => if x == p then posK kid else if kid == p then posK x else pure Nothing
     _ => pure Nothing
 
@@ -1626,8 +1627,14 @@ demoteFnCoreST fg seedBounds = do
     let rn' = { args := args' } rn
     pure (if isNil topIds then rn' else insertBindings rn' (topIds ++ rn'.stmts))) fg.regions
   let rwFuel = S (length fg.nodes + length fg.nodes)
-  forEachST fg.nodes (\nd => whenST (not (isIntroNode nd)) $
-    whenST !(testBitST c.demNodes nd.nodeId) (rewriteSnNodeST rwFuel c nd))
+  -- Every demand is met before the first node goes out: meeting one can remove
+  -- a node, also one that only a jump reads.
+  forEachST fg.nodes $ \nd => case (nd.instr, nd.src) of
+    (InstJump t, actuals) => whenJustST !(lookupST rgnTbl t) $ \rn =>
+      forEachST (zip rn.args actuals) $ \(a, u) =>
+        whenST !(testBitST c.demArgs a.argId) (ignore (ensureI64 rwFuel c u))
+    _ => whenST (not (isIntroNode nd)) $
+      whenST !(testBitST c.demNodes nd.nodeId) (rewriteSnNodeST rwFuel c nd)
   let rNonBig = resolveSubstST (S (length fg.nodes)) c.substOut
       rBig    = \u => map (fromMaybe u) (lookupST c.reboxOf u)
   outNodesRev <- foldListST (\acc, nd => case !(lookupST c.replaced nd.nodeId) of
@@ -1639,7 +1646,7 @@ demoteFnCoreST fg seedBounds = do
           (remapWithArgsST (\a, u =>
             if a.argTy == TBig
               then if !(testBitST c.demArgs a.argId)
-                     then ensureI64 rwFuel c u >>= rNonBig . fromMaybe u
+                     then lookupST c.i64Of u >>= rNonBig . fromMaybe u
                      else rBig u
               else rNonBig u) rn.args nd.src)
       _ => if isIntroNode nd
@@ -1650,28 +1657,12 @@ demoteFnCoreST fg seedBounds = do
   False <- pure (st == zeroSmallNatStats) | True => pure Nothing
   addedRaw <- toListSTVec c.added
   added <- mapListST (\nd => map (withNodeSrc nd) (remapSrcM rNonBig nd.src)) addedRaw
-  -- Restore any removed node still referenced by a surviving node (defensive safety net).
-  restored <- newSTRef (the (List UOpNode) [])
-  let keepLive : Nat -> List UOpNode -> ST s ()
-      keepLive Z _ = pure ()
-      keepLive (S fuel) frontier = do
-        next <- foldListST (\acc, nd => foldListST (\a2, u =>
-          if !(testBitST c.removed u) then case !(lookupST c.nodes u) of
-            Just orig => do
-              clearBitST c.removed u
-              modifySTRef restored (orig ::)
-              pure (orig :: a2)
-            Nothing => pure a2
-          else pure a2) acc nd.src) [] frontier
-        if isNil next then pure () else keepLive fuel next
-  keepLive (S (length fg.nodes)) (reverse outNodesRev ++ added)
-  resNodes <- readSTRef restored
   outRgns <- mapListST (\rn => do
     withPre <- foldListST (\acc, sid => map (\pre => sid :: reverseOnto acc pre) (map (fromMaybe []) (lookupST c.prepend sid))) [] rn.stmts
     let rn1 = insertBindings rn (reverse withPre)
     kept <- foldListST (\acc, sid => map (\rm => if rm then acc else sid :: acc) (testBitST c.removed sid)) [] rn1.stmts
     pure (retainBindings rn1 (reverse kept))) newRgns
-  let cand = MkFnGraph fg.fnId fg.fnName fg.retTy fg.root (reverse outNodesRev ++ resNodes ++ added) outRgns
+  let cand = MkFnGraph fg.fnId fg.fnName fg.retTy fg.root (reverse outNodesRev ++ added) outRgns
   pure $ case sameSignatureDec cand fg of Yes _ => Just (cand, st); No _ => Nothing
 
 demoteFnST : FnGraph -> ST s (Maybe (FnGraph, SmallNatStats))

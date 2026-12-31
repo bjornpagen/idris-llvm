@@ -289,7 +289,7 @@ mutual
     (Ref _ (TyCon ar) cn, args) =>
       if length args <= ar then inertArgs (inertField depth outerEnv) cn args else pure False
     (As _ _ _ p, [])           => inertField depth outerEnv p
-    (Local _ _ i _, [])        => if i < depth then pure True else lookupInertAt (minus i depth) outerEnv
+    (Local _ _ ix, [])         => let i = ixNat ix in if i < depth then pure True else lookupInertAt (minus i depth) outerEnv
     (Erased _ Placeholder, []) => pure True
     (PrimVal _ _, [])          => pure True
     (TType _ _, [])            => pure True
@@ -475,7 +475,8 @@ mutual
             True <- pure (runtimeField i def.type) | False => pure Executes
             body <- leafTerm leaf rhs
             case unwindApp body of
-              (Local _ _ j _, args) => do
+              (Local _ _ ix, args) => do
+                let j = ixNat ix
                 True <- pure (j < length fields && all localArg args) | False => pure Executes
                 if isNil args && rest == 0 && maybe False (runtimeField j) !(soleConstructor cn (length fields))
                   then pure ReadyData
@@ -511,7 +512,7 @@ mutual
         if length known < arity then Nothing else (++ drop arity known) <$> traverse actual args
         where
           actual : Term xs -> Maybe (Term vs)
-          actual (Local _ _ k _) = if k >= slots then getAt (minus k slots) known else Nothing
+          actual (Local _ _ ix) = let k = ixNat ix in if k >= slots then getAt (minus k slots) known else Nothing
           actual _ = Nothing
 
       pureDataConClosed : Term xs -> Maybe ClosedTerm
@@ -523,8 +524,8 @@ mutual
       pureDataConClosed _ = Nothing
 
       substPure : {0 xs : Scope} -> Nat -> List (Maybe ClosedTerm) -> Term xs -> Term xs
-      substPure d vals tm@(Local _ _ k _) =
-        if k >= d then maybe tm Core.Name.Scoped.embed (join (getAt (minus k d) vals)) else tm
+      substPure d vals tm@(Local _ _ ix) =
+        let k = ixNat ix in if k >= d then maybe tm Core.Name.Scoped.embed (join (getAt (minus k d) vals)) else tm
       substPure d vals (App fc f a) = App fc (substPure d vals f) (substPure d vals a)
       substPure d vals (Bind fc x b sc) = Bind fc x (map (substPure d vals) b) (substPure (S d) vals sc)
       substPure d vals (TDelay fc r t a) = TDelay fc r (substPure d vals t) (substPure d vals a)
@@ -627,9 +628,9 @@ composed tm = do
   Just env <- pure (prependLocalsExact ps (map VStatic args) LNil) | _ => pure Nothing
   walkTree src $ \leaf, tree => case tree of
     STerm _ rhs => do
-      body@(Bind _ _ (Lam {}) (App _ (Local _ _ i _) (App _ (Local _ _ j _) (Local _ _ 0 _)))) <- leafTerm leaf rhs
+      body@(Bind _ _ (Lam {}) (App _ (Local _ _ i) (App _ (Local _ _ j) (Local _ _ (MkIx 0))))) <- leafTerm leaf rhs
         | _ => pure Nothing
-      pure (if i == S (length erased) && j == S i then Just (substStaticEnv env body) else Nothing)
+      pure (if ixNat i == S (length erased) && ixNat j == S (ixNat i) then Just (substStaticEnv env body) else Nothing)
     _ => pure Nothing
 
 forward : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core (Maybe ClosedTerm)
@@ -689,12 +690,12 @@ tryUnfoldStaticApp def [] args env = do
 readyTemplate : {auto c : Ref Ctxt Defs} -> LocalEnv vars -> RigCount -> Term vars -> Core Bool
 readyTemplate env rig arg =
   if isLinear rig then pure False else case unwindApp arg of
-    (Local _ _ i p, xs@(_ :: _)) => do
+    (Local _ _ i, xs@(_ :: _)) => do
       True <- allM (valueField []) xs | False => pure False
-      case lookupLocal i env p of
-        VStatic fn => readyWith fn xs
-        VStaticCap fn [] => readyWith fn xs
-        VStaticCap fn caps => ready fn (length caps + length xs)
+      case lookupLocal i env of
+        Just (VStatic fn) => readyWith fn xs
+        Just (VStaticCap fn []) => readyWith fn xs
+        Just (VStaticCap fn caps) => ready fn (length caps + length xs)
         _ => pure False
     _ => valueField [] arg
   where
@@ -837,7 +838,7 @@ prepareInputs fc env tm@(App {}) = do
                 feed nextTy inject acc nested rest
             _ =>
               let nm = MN (known Kx) 0
-                  next = App fc (weaken acc) (Local fc Nothing 0 First)
+                  next = App fc (weaken acc) (localOf fc Nothing Var.first)
               in bindL (lowerTypeTerm fc dom) $ \t =>
                  bindL (supply {vs=nm :: vs} 0 nextTy (weaken . inject) next rest) $ \body =>
                    ok (Compute nm a t body)
@@ -893,18 +894,18 @@ templateInputs : FC -> LocalEnv vs -> RigCount -> TemplateKind -> Term vs ->
                  LowerM (Maybe (ClosedTerm, List (RtArg, Ty)))
 templateInputs fc env rig k arg =
   case (k, isLinear rig, unwindApp arg) of
-    (TypeOnly, False, (Local _ _ i p, [])) => case lookupLocal i env p of
+    (TypeOnly, False, (Local _ _ i, [])) => bindL (pure (lookupVar fc i env)) $ \case
       VRefined _ TUnit tm => case unwindApp tm of
         (Ref _ (TyCon _) _, _) => inScope fc LNil rig k tm
         _ => original
       _ => original
-    (StrictData, False, (Local _ _ i p, xs@(_ :: _))) =>
-      case lookupLocal i env p of
+    (StrictData, False, (Local _ _ i, xs@(_ :: _))) =>
+      bindL (pure (lookupVar fc i env)) $ \case
         VStaticCap fn caps => peelCapLams LNil fn caps [] $ \inner, body, _ => enter inner body xs
         VStatic fn => enter LNil fn xs
         _ => original
     (StrictData, False, (fn@(Bind _ _ (Lam {}) _), xs@(_ :: _))) => enter env fn xs
-    (TypeOnly, _, (Local _ _ i p, xs@(_ :: _))) => case lookupLocal i env p of
+    (TypeOnly, _, (Local _ _ i, xs@(_ :: _))) => bindL (pure (lookupVar fc i env)) $ \case
       VStatic fn => do
         -- A known type function applied to values is the type it names.
         False <- anyM (map not . valueField []) xs | True => original
@@ -922,11 +923,11 @@ templateInputs fc env rig k arg =
     enter : LocalEnv ns -> Term ns -> List (Term vs) ->
             Core (Either FrontErr (Maybe (ClosedTerm, List (RtArg, Ty))))
     enter inner body [] = inScope fc inner rig k body
-    enter inner (Bind _ _ (Lam _ m _ _) body) (Local _ _ i p :: rest) =
+    enter inner (Bind _ _ (Lam _ m _ _) body) (Local _ _ i :: rest) =
       if isLinear m || isErased m then original else
-        let v = lookupLocal i env p in case v of
-          VRuntime {} => enter (LCons v inner) body rest
-          VRefined {} => enter (LCons v inner) body rest
+        bindL (pure (lookupVar fc i env)) $ \case
+          v@(VRuntime {}) => enter (LCons v inner) body rest
+          v@(VRefined {}) => enter (LCons v inner) body rest
           _ => original
     enter _ _ _ = original
 
@@ -1061,10 +1062,10 @@ export
 selectsField : {auto c : Ref Ctxt Defs} -> {0 t : Scoped} ->
                Leaves t -> Nat -> List (CaseAlt' t vars) -> Core Bool
 selectsField leaf idx [ConCase cn _ fields (STerm _ rhs)] = do
-  (Local _ _ field _, [Local _ _ param _]) <- pure (unwindApp !(leafTerm leaf rhs)) | _ => pure False
-  True <- pure (param == length fields + S idx) | False => pure False
+  (Local _ _ field, [Local _ _ param]) <- pure (unwindApp !(leafTerm leaf rhs)) | _ => pure False
+  True <- pure (ixNat param == length fields + S idx) | False => pure False
   Just ty <- soleConstructor cn (length fields) | Nothing => pure False
-  pure (soleField field (length fields) ty)
+  pure (soleField (ixNat field) (length fields) ty)
   where
     soleField : Nat -> Nat -> Term xs -> Bool
     soleField Z 1 (Bind _ _ (Pi _ m _ (Bind _ _ (Pi _ r _ _) _)) _) = not (isErased m || isErased r)
@@ -1079,8 +1080,8 @@ selectsField _ _ _ = pure False
 immediateSelector : {auto c : Ref Ctxt Defs} -> FC -> Maybe GlobalDef -> Nat ->
                     LocalEnv vs -> RigCount -> Term [nm] -> Term vs -> List (Term vs, Maybe ClosedTerm) ->
                     Core (Maybe (ParamStep, List RtArg))
-immediateSelector fc (Just def) 1 env rig cod tm@(App _ (Local _ _ i p) x) [(y, _)] = do
-  VStaticCap fn captures <- pure (lookupLocal i env p) | _ => pure Nothing
+immediateSelector fc (Just def) 1 env rig cod tm@(App _ (Local _ _ i) x) [(y, _)] = do
+  Just (VStaticCap fn captures) <- pure (lookupLocal i env) | _ => pure Nothing
   True <- pure (not (isLinear rig) && bound x && bound y && applied (length captures) fn &&
                 isJust (shrink cod (Drop Refl)) && not (opaqueProducer [] def.fullname)) | False => pure Nothing
   PMDef _ params source <- pure def.definition | _ => pure Nothing
@@ -1093,9 +1094,9 @@ immediateSelector fc (Just def) 1 env rig cod tm@(App _ (Local _ _ i p) x) [(y, 
   pure (Just (Capture !(toFullNames body) (map snd args), map (RtVal . fst) args))
   where
     bound : Term vs -> Bool
-    bound (Local _ _ j path) = case lookupLocal j env path of
-      VRuntime {} => True
-      VRefined {} => True
+    bound (Local _ _ j) = case lookupLocal j env of
+      Just (VRuntime {}) => True
+      Just (VRefined {}) => True
       _ => False
     bound _ = False
 

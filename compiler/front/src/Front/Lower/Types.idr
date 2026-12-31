@@ -80,12 +80,12 @@ mutual
   ||| binding in `lenv`, skipping erased (quantity-0) call arguments, types, and dead lets.
   public export
   hasRuntimeArg : {auto c : Ref Ctxt Defs} -> LocalEnv vars -> Term vars -> Core Bool
-  hasRuntimeArg lenv (Local _ _ idx p) =
-    pure $ case lookupLocal idx lenv p of
-             VRuntime _ _    => True
-             VRefined _ _ _    => True
-             VStaticCap _ caps => not (isNil caps)
-             _                 => False
+  hasRuntimeArg lenv (Local fc _ ix) = case lookupLocal ix lenv of
+    Just (VRuntime _ _)      => pure True
+    Just (VRefined _ _ _)    => pure True
+    Just (VStaticCap _ caps) => pure (not (isNil caps))
+    Just _                   => pure False
+    Nothing                  => throw (InternalError ("variable " ++ show ix ++ " at " ++ show fc ++ " has no slot"))
   hasRuntimeArg lenv (Bind _ _ (Lam {}) sc) = hasRuntimeArg (LCons VErased lenv) sc
   hasRuntimeArg lenv (Bind _ _ b sc) = case letBinder b of
     Just (_, rig, val, _) => do

@@ -7,6 +7,7 @@ import Core.Case.CaseTree
 import Core.Context
 import Core.Name.Ident
 import Core.Normalise.Run
+import Data.Either
 import Data.List
 import Data.Maybe
 import Data.Nat
@@ -106,7 +107,7 @@ targetArgsFor (CarrierTyCon tn argMap) srcArgs = (tn,) <$> buildList argMap
     buildList (x :: xs) = [| build x :: buildList xs |]
 
 export isLocalIdx : Nat -> Term vs -> Bool
-isLocalIdx want tm = case stripWrap tm of Local _ _ i _ => i == want; _ => False
+isLocalIdx want tm = case stripWrap tm of Local _ _ i => ixNat i == want; _ => False
 
 public export
 data RepReject
@@ -355,30 +356,30 @@ verifyCtorIso : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> (famN : Name) 
                 (fromGd : GlobalDef) -> (fromOp : Nat) -> Core (Either RepReject (List CtorMap))
 verifyCtorIso w famN srcDcons dstDcons toGd toOp fromGd fromOp =
   if length srcDcons /= length dstDcons then pure (Left (RejMissingCarrier famN)) else do
-    dstInfo <- traverse loadCtor dstDcons
-    Right maps <- pairCtors srcDcons (catMaybes dstInfo) | Left e => pure (Left e)
+    Right srcs <- sequence <$> traverse loadCtor srcDcons | Left e => pure (Left e)
+    dsts <- rights <$> traverse loadCtor dstDcons
+    Right maps <- pure (pairCtors dsts srcs) | Left e => pure (Left e)
     Right () <- checkBody toGd toOp maps | Left e => pure (Left e)
     Right () <- checkBody fromGd fromOp (map flipMap maps) | Left e => pure (Left e)
     pure (Right maps)
   where
-    loadCtor : Name -> Core (Maybe (Name, Int, List Bool, List Nat))
+    loadCtor : Name -> Core (Either RepReject (Name, Int, List Bool, List Nat))
     loadCtor n = do
-      Just (gd ** d) <- resolveDeclaration w n | Nothing => pure Nothing
-      let DCon tag ar _ = gd.definition | _ => pure Nothing
-      pure ((\e => (declarationName d, tag, e, livePositions e)) <$> scanCtor (stripPiLets gd.type) ar)
+      Just (gd ** d) <- resolveDeclaration w n | Nothing => pure (Left (RejUntrustedFamily famN))
+      DCon tag ar _ <- pure gd.definition | _ => pure (Left (RejBadCtorTelescope n))
+      Just erased <- pure (scanCtor (stripPiLets gd.type) ar) | Nothing => pure (Left (RejOwnershipMismatch n))
+      pure (Right (!(toFullNames (declarationName d)), tag, erased, livePositions erased))
 
-    pairCtors : List Name -> List (Name, Int, List Bool, List Nat) -> Core (Either RepReject (List CtorMap))
-    pairCtors [] _ = pure (Right [])
-    pairCtors (sc :: scs) dsts = do
-      Just (sgd ** sd) <- resolveDeclaration w sc | Nothing => pure (Left (RejUntrustedFamily famN))
-      DCon st sar _ <- pure sgd.definition | _ => pure (Left (RejBadCtorTelescope sc))
-      Just sE <- pure (scanCtor (stripPiLets sgd.type) sar) | Nothing => pure (Left (RejOwnershipMismatch sc))
-      let sLive = livePositions sE
-          Just (dn, dt, dE, dLive) = find (\(_, _, _, dl) => length dl == length sLive) dsts
-            | Nothing => pure (Left (RejBadCtorTelescope sc))
-      if st /= dt then pure (Left (RejBadCtorTag sc st dt)) else do
-        Right rest <- pairCtors scs (filter (\(n', _, _, _) => not (exactNameEq n' dn)) dsts) | Left e => pure (Left e)
-        pure (Right (MkCtorMap !(toFullNames (declarationName sd)) !(toFullNames dn) (cast st) (cast dt) sE dE (zip sLive dLive) :: rest))
+    -- The carrier's constructors say which tags are required, in their order.
+    pairCtors : (dsts, srcs : List (Name, Int, List Bool, List Nat)) -> Either RepReject (List CtorMap)
+    pairCtors [] [] = Right []
+    pairCtors [] ((sn, _) :: _) = Left (RejBadCtorTelescope sn)
+    pairCtors ((dn, dt, dE, dLive) :: dsts) srcs = do
+      let Just (sn, st, sE, sLive) = find (\(_, _, _, live) => length live == length dLive) srcs
+            | Nothing => Left (RejBadCtorTelescope dn)
+      if st /= dt then Left (RejBadCtorTag sn st dt) else
+        (MkCtorMap sn dn (cast st) (cast dt) sE dE (zip sLive dLive) ::) <$>
+          pairCtors dsts (filter (\(n, _) => not (exactNameEq n sn)) srcs)
 
     fieldOk : Name -> Nat -> Nat -> Nat -> Term vs -> Bool
     fieldOk fnN ar opIdx sIdx rhsArg =
@@ -402,7 +403,7 @@ verifyCtorIso w famN srcDcons dstDcons toGd toOp fromGd fromOp =
           let Just m = find (\x => x.srcTag == cast tag && exactNameEq x.srcCtor fullC) maps | Nothing => pure False
               (h, rArgs) = unwindApp (stripWrap rtm)
               sAr = length m.srcErased; wAr = length m.dstErased
-              argsOk = all (\(sP, dP) => maybe False (fieldOk fnN ar opIdx (minus sAr (S sP))) (getAt dP rArgs)) m.liveFieldMap
+              argsOk = all (\(sP, dP) => maybe False (fieldOk fnN ar opIdx sP) (getAt dP rArgs)) m.liveFieldMap
           pure $ case h of
             Ref _ (DataCon dt dar) dn => cast dt == m.dstTag && dar == wAr && exactNameEq dn m.dstCtor &&
                                          length rArgs == wAr && length cargs == sAr && argsOk

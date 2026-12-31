@@ -22,7 +22,6 @@ import Front
 import Front.Diag
 import Idris.Error
 import Idris.Package.Types
-import Idris.REPL.Opts
 import Idris.Snapshot
 import Idris.Syntax
 import System.Path
@@ -712,7 +711,6 @@ runCheckedSource cfg sourcePath modName declName k =
   coreRun
     (do c <- newRef Ctxt !initDefs
         s <- newRef Syn initSyntax
-        o <- newRef ROpts (defaultOpts ErrorLvl)
         catch
           (do update Ctxt { options->dirs := MkDirs Nothing "build" "depends" Nothing (checkerPrefix cfg) [] [] [] }
               globalRoot <- pkgGlobalDirectory

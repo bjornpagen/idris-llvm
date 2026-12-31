@@ -138,8 +138,10 @@ record BinSpec where
   0 arity : aluArity alu = 2
   guarded : Bool
 
-nonNegBit : VBounds -> VBounds -> Maybe VBounds
-nonNegBit a b = if a.lo >= 0 && b.lo >= 0 then mkBounds 0 (max a.hi b.hi) else Nothing
+-- Of two naturals, `and` keeps bits of each; `or` and `xor` can set the bits
+-- of both (1 | 2 = 3), and never exceed the sum.
+nonNegBit : (top : Integer -> Integer -> Integer) -> VBounds -> VBounds -> Maybe VBounds
+nonNegBit top a b = if a.lo >= 0 && b.lo >= 0 then mkBounds 0 (top a.hi b.hi) else Nothing
 
 public export
 binSpec : BigOp -> Maybe BinSpec
@@ -153,9 +155,9 @@ binSpec BOMul = Just (MkBinSpec (\a, b =>
   in mkBounds (min (min p1 p2) (min p3 p4)) (max (max p1 p2) (max p3 p4))) AluMul Refl False)
 binSpec BODiv = Just (MkBinSpec (\a, b => if a.lo >= 0 && b.lo >= 0 then mkBounds 0 a.hi else Nothing) AluEuclidDiv Refl True)
 binSpec BOMod = Just (MkBinSpec (\a, b => if a.lo >= 0 && b.lo >= 0 then mkBounds 0 (min a.hi (max 0 (b.hi - 1))) else Nothing) AluEuclidMod Refl True)
-binSpec BOAnd = Just (MkBinSpec nonNegBit AluAnd Refl False)
-binSpec BOOr  = Just (MkBinSpec nonNegBit AluOr  Refl False)
-binSpec BOXor = Just (MkBinSpec nonNegBit AluXor Refl False)
+binSpec BOAnd = Just (MkBinSpec (nonNegBit min) AluAnd Refl False)
+binSpec BOOr  = Just (MkBinSpec (nonNegBit (+)) AluOr  Refl False)
+binSpec BOXor = Just (MkBinSpec (nonNegBit (+)) AluXor Refl False)
 binSpec _     = Nothing
 
 -- ---------------------------------------------------------------------------

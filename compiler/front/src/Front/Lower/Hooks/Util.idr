@@ -107,25 +107,13 @@ declaredSpine (S n) env raw = do
 -- The newest locals are exactly the supplied arguments followed by
 -- the missing binders. Build the call once, in decreasing index order.
 total
-0 Slots : Scope -> Nat -> Type
-Slots vs n = (i : Nat) -> LT i n -> (x : Name ** IsVar x i vs)
-
-total
-0 extendSlots : {0 x : Name} -> Slots vs n -> Slots (x :: vs) (S n)
-extendSlots {x} _ Z _ = (x ** First)
-extendSlots before (S i) (LTESucc lt) = case before i lt of
-  (nm ** p) => (nm ** Later p)
-
-total
-applySlots : FC -> (n : Nat) -> (0 slots : Slots vs n) -> Term vs -> Term vs
-applySlots _ Z _ tm = tm
-applySlots fc (S i) slots tm =
-  applySlots fc i (\j, lt => slots j (lteSuccRight lt))
-    (App fc tm (Local fc Nothing i (slots i reflexive).snd))
+applySlots : FC -> (n : Nat) -> Term vs -> Term vs
+applySlots _ Z tm = tm
+applySlots fc (S i) tm = applySlots fc i (App fc tm (Local fc Nothing (MkIx (cast i))))
 
 data EtaSpine : FC -> NameType -> Name -> Nat -> Nat -> Term vs -> Term vs -> Type where
-  AllSupplied : {0 fc : FC} -> {0 fn : Name} -> {0 slots : Slots vs n} -> {0 declared : Term vs} ->
-                EtaSpine fc nt fn n Z declared (applySlots fc n slots (Ref fc nt fn))
+  AllSupplied : {0 fc : FC} -> {0 fn : Name} -> {0 declared : Term vs} ->
+                EtaSpine fc nt fn n Z declared (applySlots fc n (Ref fc nt fn))
   OneMore : {0 fc : FC} -> {0 fn : Name} -> {0 vs : Scope} -> {0 x : Name} -> {0 dom : Term vs} ->
             {0 loc, pfc : FC} -> {0 rig : RigCount} -> {0 info : PiInfo (Term vs)} ->
             {0 cod, body : Term (x :: vs)} ->
@@ -143,15 +131,14 @@ data Abstraction : FC -> NameType -> Name -> Nat -> Nat -> Term vs -> Type where
 -- definition's arity, without entering a function returned by its body.
 total
 abstractRemaining : (fc : FC) -> (nt : NameType) -> (fn : Name) -> (n : Nat) ->
-                    (0 slots : Slots vs n) -> (k : Nat) -> (ty : Term vs) ->
+                    (k : Nat) -> (ty : Term vs) ->
                     Abstraction fc nt fn n k ty
-abstractRemaining fc nt fn n slots Z _ =
-  EtaBody (applySlots fc n slots (Ref fc nt fn)) (AllSupplied {slots})
-abstractRemaining fc nt fn n slots (S k) (Bind _ x (Pi _ rig info dom) cod) =
-  case abstractRemaining fc nt fn (S n) (extendSlots {x} slots) k cod of
+abstractRemaining fc nt fn n Z _ = EtaBody (applySlots fc n (Ref fc nt fn)) AllSupplied
+abstractRemaining fc nt fn n (S k) (Bind _ x (Pi _ rig info dom) cod) =
+  case abstractRemaining fc nt fn (S n) k cod of
     EtaBody body exact => EtaBody (Bind fc x (Lam fc rig info dom) body) (OneMore exact)
     MissingBinder => MissingBinder
-abstractRemaining _ _ _ _ _ (S _) _ = MissingBinder
+abstractRemaining _ _ _ _ (S _) _ = MissingBinder
 
 ||| Evaluate already-supplied arguments of an under-applied function, constructor,
 ||| or primitive hook strictly left-to-right BEFORE eta-expanding the remaining
@@ -165,19 +152,19 @@ lowerPartialApp cb fc nt fullN arity args lenv expTy b0 = do
   Just gd <- lookupCtxtExact fullN defs.gamma
     | Nothing => failE (refuse RefUnsupported fc ("undefined symbol " ++ show fullN ++ " in partial application")
                           "ensure the callee is defined and imported")
-  stepSupplied (begin !(toFullNames gd.type)) args lenv 0 (\_, lt => absurd lt) b0
+  stepSupplied (begin !(toFullNames gd.type)) args lenv 0 b0
   where
     stepSupplied : {0 vs : Scope} -> Past -> List (Term vars) ->
-                   LocalEnv vs -> (n : Nat) -> (0 slots : Slots vs n) -> FnBuilder ->
+                   LocalEnv vs -> (n : Nat) -> FnBuilder ->
                    Core (Either FrontErr (UOpId, FnBuilder))
-    stepSupplied past [] extEnv n slots bCur = do
+    stepSupplied past [] extEnv n bCur = do
       let need = minus arity n
       ty <- declaredSpine need Env.empty (restOf past)
-      EtaBody body _ <- pure (abstractRemaining fc nt fullN n slots need (weakenClosed extEnv ty))
+      EtaBody body _ <- pure (abstractRemaining fc nt fullN n need (weakenClosed extEnv ty))
         | MissingBinder => failE (refuse RefType fc ("partial application exceeds the declared type of " ++ show fullN)
                                "give the remaining parameters a concrete function type")
       lowerExprU cb fc extEnv body expTy bCur
-    stepSupplied past (arg :: rest) extEnv n slots bCur = do
+    stepSupplied past (arg :: rest) extEnv n bCur = do
       Just (_ ** (rig, dom, cod, pass)) <- openPi past
         | _ => failE (refuse RefType fc ("cannot partially apply " ++ show fullN ++ " at non-function type " ++ show !(normaliseHead (restOf past)))
                         "check the callee's declared arity and type")
@@ -185,8 +172,7 @@ lowerPartialApp cb fc nt fullN arity args lenv expTy b0 = do
           pushVal : LocalVal -> ClosedTerm -> FnBuilder -> Core (Either FrontErr (UOpId, FnBuilder))
           pushVal lv tm bNext =
             let nm = MN (known Kx) 0 in
-            pass tm >>= \next => stepSupplied {vs = nm :: vs} next rest (LCons {x = nm} lv extEnv)
-              (S n) (extendSlots {x=nm} slots) bNext
+            pass tm >>= \next => stepSupplied {vs = nm :: vs} next rest (LCons {x = nm} lv extEnv) (S n) bNext
       if isErased rig
         then let sVal = substStaticEnv lenv arg in pushVal (VStatic sVal) sVal bCur
         else bindL (bindStaticArg cb fc lenv rig dom arg bCur) $ \case
@@ -204,9 +190,9 @@ lowerPartialApp cb fc nt fullN arity args lenv expTy b0 = do
                    bindL (lowerExprU cb fc lenv arg domTy bCur) $ \(u, b1) =>
                      let refined : Maybe ClosedTerm
                          refined = if static then toMaybe (not (isStuckFunc index)) index else case arg of
-                           Local _ _ idx p => case lookupLocal idx lenv p of
-                             VRefined _ _ stm => Just stm
-                             _                => Nothing
+                           Local _ _ ix => case lookupLocal ix lenv of
+                             Just (VRefined _ _ stm) => Just stm
+                             _                       => Nothing
                            _ => Nothing
                      in pushVal (maybe (VRuntime u domTy) (VRefined u domTy) refined) (fromMaybe ph refined) b1
 

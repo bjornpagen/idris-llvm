@@ -115,7 +115,7 @@ pushExtraArgs _ env body [] k = k env body
 pushExtraArgs fc env body (v :: rest) k =
   let nm = MN (known Kx) 0 in
   pushExtraArgs {vs = nm :: vs} fc (LCons {x = nm} v env)
-    (App fc (weaken body) (Local fc Nothing 0 First)) rest k
+    (App fc (weaken body) (Local fc Nothing (MkIx 0))) rest k
 
 shellHeadCtor : {auto c : Ref Ctxt Defs} -> Maybe ClosedTerm -> Core (Maybe Name)
 shellHeadCtor Nothing = pure Nothing
@@ -137,7 +137,7 @@ isAbsentVal _       = False
 absentLocals : LocalEnv vs -> List Bool
 absentLocals LNil              = []
 absentLocals (LCons v env)     = isAbsentVal v :: absentLocals env
-absentLocals (LIndex ref env)  = isAbsentVal (lookupLocal ref.varIdx env ref.varPrf) :: absentLocals env
+absentLocals (LIndex ref env)  = maybe True isAbsentVal (lookupLocal ref.varIx env) :: absentLocals env
 absentLocals (LTerm _ v env)   = isAbsentVal v :: absentLocals env
 absentLocals (LWitness _ env)  = absentLocals env
 
@@ -341,6 +341,7 @@ mutual
       mismatch : Core (Either FrontErr RegionEnd)
       mismatch = case val of
         NApp {} => stuck
+        VGlue {} => stuck
         NForce {} => stuck
         NErased {} => stuck
         _ => next
@@ -692,10 +693,10 @@ mutual
   lowerTreeWith _ _ fc _ _ Unmatched _ b0 =
     emitUnmatchedCrash fc b0
   lowerTreeWith _ _ fc _ _ Impossible _ b0 = emitPremiseCrash fc b0
-  lowerTreeWith cb onLeaf fc leaf lenv (Case idx p scrutTyLeaf alts) tgt b0 =
+  lowerTreeWith cb onLeaf fc leaf lenv (Case idx _ scrutTyLeaf alts) tgt b0 =
     let scrutTyAct : Core (Term vars)
         scrutTyAct = do st0 <- leafTerm leaf scrutTyLeaf; pure (replace {p = Term} (appendNilRightNeutral vars) st0)
-    in case lookupLocal idx lenv p of
+    in bindL (pure (lookupVar fc (MkIx (cast idx)) lenv)) $ \case
       VStatic sTm => do
         val <- evaluateIn ReturnsEvery Env.empty sTm
         let unevaluated : String -> Core (Either FrontErr RegionEnd)
@@ -765,9 +766,9 @@ mutual
                           bindL (bindLocalArg cb fc bEnv rig a domTy bx) $ \(lv, b1) =>
                           matchCapTerm seen (LCons lv bEnv) (foldl (\acc, x => App fc acc x) sc (map weaken as)) b1
                         _ => fallback
-                    Local _ _ bIdx bp =>
+                    Local _ _ ix =>
                       if not selector then fallback
-                      else case lookupLocal bIdx bEnv bp of
+                      else bindL (pure (lookupVar fc ix bEnv)) $ \case
                         VStatic sTm =>
                           let (sh, shArgs) = unwindApp sTm in
                           matchCapTerm seen bEnv
@@ -835,7 +836,7 @@ export
 runTree : {0 w : CheckedWorld} -> LowerCallbacks w -> FC -> LocalEnv vs -> CaseTree vs ->
           LowerTarget -> FnBuilder -> LowerM {world = w} BuiltBody
 runTree cb fc env tree tgt b0 =
-  let live : Leaves Term = MkLeaves (\tm => pure (ownScope tm)) (\tm => pure (resultHead tm))
+  let live : Leaves Term = MkLeaves (\tm => pure (ownScope tm))
       leafLower : LeafLower w Term
       leafLower = MkLeafLower (\lfc, lenv, rhs, ltgt, lb0 => cb.lowerTail lfc lenv rhs ltgt lb0)
   in bindL (lowerTreeWith cb leafLower fc live env tree tgt b0) $ \end =>

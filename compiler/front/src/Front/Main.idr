@@ -30,7 +30,6 @@ import Idris.Error
 import Idris.Snapshot
 import Idris.Package
 import Idris.Package.Types
-import Idris.REPL.Opts
 import Idris.SetOptions
 import Idris.Syntax
 import System.Path
@@ -87,20 +86,21 @@ configureInput staleRef cfg = do
     (\err => capture >> throw err)
 
 errorToRefusal : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-                 {auto o : Ref ROpts REPLOpts} -> IORef (List String) -> Error -> Core FrontErr
-errorToRefusal _ (Unsupported fc r) =
-  let (what, hint) = refusalDetails r
-      kind = case r of RefusedPragma _ _ => RefPragma; _ => RefUnsupported
-  in pure (refuse kind fc what hint)
-errorToRefusal staleRef err = do
-  txt <- Idris.Error.errorText err
-  let refused : RefusalKind -> String -> FrontErr
-      refused k = refuse k (fromMaybe EmptyFC (getErrorLoc err)) txt
-  case err of
-    ModuleCycle {}     => pure (refused RefCycle "break the import cycle by moving shared definitions into a separate module")
-    ModuleNotFound _ _ => refused RefElaboration <$> staleHint "ensure all imported modules are available"
-    CantFindPackage _  => refused RefElaboration <$> staleHint "install it, or name its directory with --package-path"
-    _                  => pure (refused RefElaboration "fix the Idris 2 type or elaboration error")
+                 IORef (List String) -> Error -> Core FrontErr
+errorToRefusal staleRef err = case innermost err of
+  Unsupported fc r =>
+    let (what, hint) = refusalDetails r
+        kind = case r of RefusedPragma _ _ => RefPragma; _ => RefUnsupported
+    in pure (refuse kind fc what hint)
+  _ => do
+    txt <- Idris.Error.errorText err
+    let refused : RefusalKind -> String -> FrontErr
+        refused k = refuse k (fromMaybe EmptyFC (getErrorLoc err)) txt
+    case err of
+      ModuleCycle {}     => pure (refused RefCycle "break the import cycle by moving shared definitions into a separate module")
+      ModuleNotFound _ _ => refused RefElaboration <$> staleHint "ensure all imported modules are available"
+      CantFindPackage _  => refused RefElaboration <$> staleHint "install it, or name its directory with --package-path"
+      _                  => pure (refused RefElaboration "fix the Idris 2 type or elaboration error")
   where
     staleHint : String -> Core String
     staleHint fallback = do
@@ -119,11 +119,11 @@ prepare staleRef cfg inputPath = do
 -- Each root has its own checker. A generated binding cannot grant
 -- permission for an extern pragma in the application.
 freshChecker : TimeTracer -> VerbosityLvl ->
-               ({auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} -> {auto o : Ref ROpts REPLOpts} -> Core a) -> Core a
+               ({auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} -> Core a) -> Core a
 freshChecker tracer level run = do
   c <- newRef Ctxt !(initDefs {tracer})
   s <- newRef Syn initSyntax
-  o <- newRef ROpts (defaultOpts level)
+  updateSession { verbosity := level }
   run
 
 compileBinding : TimeTracer -> SourceOptions -> String -> RustPackage -> Core ()
@@ -181,7 +181,6 @@ checkDraft tracer inputs input = freshChecker tracer ErrorLvl $ do
 
 -- The exported operations and their owners belong to the same reloaded world.
 loadContract : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-               {auto o : Ref ROpts REPLOpts} ->
                ModuleIdent -> String -> SourceBuf -> Core (w : CheckedWorld ** (Contract w, List String))
 loadContract origin input bytes = do
   checked <- checkSource Nothing origin input bytes

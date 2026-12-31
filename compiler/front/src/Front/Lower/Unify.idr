@@ -53,7 +53,7 @@ mutual
   -- `d` counts the binders passed. An index below it is not free.
   -- A strict initializer can need a capture even when its result is unused.
   freeVars : FreeVarMode -> Nat -> Term vars -> NatSet -> NatSet
-  freeVars _ d (Local _ _ idx _)      acc = if idx < d then acc else NatSet.insert (minus idx d) acc
+  freeVars _ d (Local _ _ ix)         acc = let i = ixNat ix in if i < d then acc else NatSet.insert (minus i d) acc
   freeVars m d (Meta _ _ _ xs)        acc = freeVarsList m d xs acc
   freeVars m d (Bind _ _ b sc)        acc = freeVarsBinder m d b (freeVars m (S d) sc acc)
   freeVars m d (App _ f a)            acc = freeVars m d f (freeVars m d a acc)
@@ -100,7 +100,7 @@ freeIndicesTerm d tm = NatSet.toList (freeIndicesSet d tm)
 -- occurrence, including those in erased indices, before dropping its scope.
 export
 etaDrop : {0 x : Name} -> {0 vs : Scope} -> Term (x :: vs) -> Maybe (Term vs)
-etaDrop (App _ f (Local _ _ 0 _)) =
+etaDrop (App _ f (Local _ _ (MkIx 0))) =
   if NatSet.elem 0 (freeIndicesSet 0 f) then Nothing else Just (subst (Erased EmptyFC Placeholder) f)
 etaDrop _ = Nothing
 
@@ -147,7 +147,7 @@ Ord KeyNode where
 
 mutual
   structural : Term vars -> List KeyNode -> List KeyNode
-  structural (Local _ _ i _) rest = Bound i :: rest
+  structural (Local _ _ ix) rest = Bound (ixNat ix) :: rest
   structural (Ref _ kind n) rest = GlobalRef n kind :: rest
   structural (Meta _ n i xs) rest = MetaHead n i (length xs) :: arguments xs rest
   structural (Bind _ _ b sc) rest = binding b (structural sc rest)
@@ -207,7 +207,7 @@ indexNeutral nm i = i >= 0 && nm == known Kx
 export
 outerIndexRef : {0 ss : Scope} -> Term ss -> Maybe Nat
 outerIndexRef tm = case stripWrap tm of
-  Local _ _ outIdx _      => Just outIdx
+  Local _ _ ix            => Just (ixNat ix)
   Ref _ Bound (MN nm outI) => toMaybe (indexNeutral nm outI) (cast outI)
   _                       => Nothing
 
@@ -257,7 +257,7 @@ meeting ctorTy valTy = peelPiBinders 0 ctorTy (\d, ret => meet d ret valTy (MkMe
     meet _ _ (Erased _ _) acc = acc
     meet k (As _ _ _ p) val acc = meet k p val acc
     meet k pat (As _ _ _ v) acc = meet k pat v acc
-    meet k (Local _ _ i _) val acc = maybe acc (\bp => { binds $= ((bp, bare val) ::) } acc) (binderPos k i)
+    meet k (Local _ _ ix) val acc = maybe acc (\bp => { binds $= ((bp, bare val) ::) } acc) (binderPos k (ixNat ix))
     meet k (TDelayed _ r a) (TDelayed _ s b) acc = if r == s then meet k a b acc else acc
     meet k (App _ f a) (App _ g b) acc =
       if maybe False (\key => spineKey g == Just key) (spineKey f) then args k f g (meet k a b acc) else acc
@@ -266,7 +266,7 @@ meeting ctorTy valTy = peelPiBinders 0 ctorTy (\d, ret => meet d ret valTy (MkMe
           (Ref _ (DataCon _ _) cn, ts) = unwindApp (bare pat) | _ => acc
           n = length ts
           add = mapMaybe (\(ai, a) => case a of
-            Local _ _ i _ => (\bp => (idx, bp, cn, ai, n)) <$> binderPos k i
+            Local _ _ ix => (\bp => (idx, bp, cn, ai, n)) <$> binderPos k (ixNat ix)
             _ => Nothing) (zip [0 .. n] ts)
       in { splits $= (add ++) } acc
 
@@ -325,7 +325,7 @@ public export
 data CloseMode = CloseNeutral | CloseSubst (IntMap ClosedTerm)
 
 closeNeutral : Nat -> Term vs -> Maybe ClosedTerm
-closeNeutral d (Local _ _ k _) = (\p => Ref EmptyFC Bound (MN (known Kx) (cast p))) <$> binderPos d k
+closeNeutral d (Local _ _ ix) = (\p => Ref EmptyFC Bound (MN (known Kx) (cast p))) <$> binderPos d (ixNat ix)
 closeNeutral _ (Ref fc nt n) = Just (Ref fc nt n)
 closeNeutral d (App fc f a) = [| App (pure fc) (closeNeutral d f) (closeNeutral d a) |]
 closeNeutral d (As fc u a p) = [| As (pure fc) (pure u) (closeNeutral d a) (closeNeutral d p) |]
@@ -393,7 +393,7 @@ unchangedCtorFieldMask unchanged cTy = fieldMask (refineFixed (peelPiBinders 0 c
     cand d ret =
       let (_, ok, bad) = foldl (\(i, g, b), arg =>
             if NatSet.elem i unchanged
-              then (S i, case stripWrap arg of Local _ _ db _ => maybe g (flip NatSet.insert g) (binderPos d db); _ => g, b)
+              then (S i, case stripWrap arg of Local _ _ ix => maybe g (flip NatSet.insert g) (binderPos d (ixNat ix)); _ => g, b)
               else (S i, g, NatSet.union (freeBinders d arg) b)) (0, NatSet.empty, NatSet.empty) (snd (unwindApp (stripWrap ret)))
       in foldl (\s, bp => if NatSet.elem bp bad then s else NatSet.insert bp s) NatSet.empty (NatSet.toList ok)
     refineFixed : {0 vs : Scope} -> NatSet -> NatSet -> Nat -> Term vs -> NatSet
@@ -508,7 +508,7 @@ conflict ExcludeConstructor (TDelayed _ r a) (TDelayed _ s b) = r == s && confli
 conflict Compat             (TDelayed _ _ a) (TDelayed _ _ b) = conflict Compat a b
 conflict d (Bind _ _ (Pi _ _ _ a) b) (Bind _ _ (Pi _ _ _ c) e) = conflict d a c || conflict d b e
 conflict Compat (Bind _ _ (Lam {}) a) (Bind _ _ (Lam {}) b) = conflict Compat a b
-conflict Compat (Local _ _ i _) (Local _ _ j _) = i /= j
+conflict Compat (Local _ _ i) (Local _ _ j) = i /= j
 conflict d (App _ f a) (App _ g b) = case headsOf f g of
   DistinctHeads => True
   OpenHeads     => False

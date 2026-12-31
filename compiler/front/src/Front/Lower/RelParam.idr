@@ -165,8 +165,8 @@ data RoleScope : Scope -> Scope -> Type where
   CaseArgs : List (Term ws) -> Nat -> RoleScope vs ws
 
 roleArg : RoleScope vs ws -> Term vs -> Maybe (Term ws)
-roleArg BinderOnly (Local fc nt Z _) = Just (Local fc nt 0 First)
-roleArg (CaseArgs args depth) (Local _ _ k _) = if k >= depth then getAt (minus k depth) args else Nothing
+roleArg BinderOnly (Local fc nt (MkIx 0)) = Just (Local fc nt (MkIx 0))
+roleArg (CaseArgs args depth) (Local _ _ ix) = let k = ixNat ix in if k >= depth then getAt (minus k depth) args else Nothing
 roleArg _ (Ref fc nt n) = Just (Ref fc nt n)
 roleArg s (App fc f a) = [| App (pure fc) (roleArg s f) (roleArg s a) |]
 roleArg s (TDelayed fc r t) = TDelayed fc r <$> roleArg s t
@@ -203,15 +203,15 @@ extractAt positions hoBinds = extractPositions positions read
     normRef fc nt n = toFullNames n >>= normaliseHead . Ref fc nt
 
     read : Term vars -> Core (Maybe ClosedTerm)
-    read (Local _ _ k _) = pure (lookup k hoBinds)
+    read (Local _ _ ix)  = pure (lookup (ixNat ix) hoBinds)
     read (Ref fc nt n)   = Just <$> normRef fc nt n
     read (Bind lfc lx (Lam bfc rig _ _) body) =
       let mkLam = \b => Bind lfc lx (Lam bfc rig Explicit (Erased EmptyFC Placeholder)) b in
       case body of
-        Local vfc nt 0 _ => pure (Just (mkLam (Local vfc nt 0 First)))
+        Local vfc nt (MkIx 0) => pure (Just (mkLam (Local vfc nt (MkIx 0))))
         _ => if not (NatSet.elem 0 (freeIndicesSet 0 body)) then pure (Just (mkLam (Erased EmptyFC Placeholder)))
              else case body of
-               App _ (Ref fc nt n) (Local _ _ 0 _) => Just <$> normRef fc nt n
+               App _ (Ref fc nt n) (Local _ _ (MkIx 0)) => Just <$> normRef fc nt n
                _ => pure (map mkLam (roleArg BinderOnly body))
     read _ = pure Nothing
 
@@ -224,7 +224,7 @@ export
 mkComposeLam : {0 vs : Scope} -> FC -> Term vs -> Term vs -> Term vs
 mkComposeLam fc f g =
   Bind fc (MN (known Kx) 0) (Lam fc top Explicit (Erased EmptyFC Placeholder))
-    (App fc (weaken f) (App fc (weaken g) (Local fc Nothing 0 First)))
+    (App fc (weaken f) (App fc (weaken g) (Local fc Nothing (MkIx 0))))
 
 public export
 extractHoInstClosed : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
@@ -280,7 +280,7 @@ sameIndex use = go
     mode a b = eqPiInfoBy (\_, _ => False) a b
 
     go (Ref _ s x) (Ref _ t y) = x == y && refRole s == refRole t
-    go (Local _ _ i _) (Local _ _ j _) = i == j
+    go (Local _ _ i) (Local _ _ j) = i == j
     go (TType _ i) (TType _ j) = i == j
     go (Bind _ _ (Pi _ c p s) t) (Bind _ _ (Pi _ d q u) v) = c == d && mode p q && go s u && go t v
     go (Bind _ _ (Lam _ c p s) t) (Bind _ _ (Lam _ d q u) v) = c == d && mode p q && go s u && go t v
@@ -429,7 +429,7 @@ bindersAt demand ctorTy tyArgs = peel 0 ctorTy
 
     meet how d pat0 val0 acc = case (stripWrap pat0, stripWrap val0) of
       (_, Erased _ _) => pure (Just acc)
-      (Local _ _ i _, val) => maybe (pure (Just acc)) (\bp => bindIndex (cast bp) val acc) (binderPos d i)
+      (Local _ _ ix, val) => maybe (pure (Just acc)) (\bp => bindIndex (cast bp) val acc) (binderPos d (ixNat ix))
       (TDelayed _ r a, TDelayed _ s b) => if r == s then meet how d a b acc else unlessConflict (not (compatible r s)) acc
       _ => do
         pat <- case (how, eta (stripWrap pat0)) of
@@ -537,7 +537,7 @@ partialHead tm = do
 
 transportHead : List (Nat, ClosedTerm) -> Term vs -> Maybe ClosedTerm
 transportHead _ (Ref fc (TyCon (S k)) n) = Just (Ref fc (TyCon (S k)) n)
-transportHead hb (Local _ _ k _) = lookup k hb
+transportHead hb (Local _ _ ix) = lookup (ixNat ix) hb
 transportHead _ tm@(App {}) = do
   guard (NatSet.isEmpty (freeIndicesSet 0 tm))
   partialHead tm
@@ -583,12 +583,12 @@ mutual
 
   carriesGo : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> {auto rb : Ref RelBatch Dependencies} ->
               Bool -> List (Nat, ClosedTerm) -> Nat -> Term vs -> Core Bool
-  carriesGo observing _ i (Local _ _ j _) = pure (not observing && i == j)
+  carriesGo observing _ i (Local _ _ ix) = pure (not observing && i == ixNat ix)
   carriesGo observing hb i tm = do
     let (h, args) = getFnArgs tm
     -- Applying t observes t itself. Whether it also observes its argument
     -- depends on the very same t throughout the recursive dependency graph.
-    False <- pure (case h of Local _ _ j _ => i == j; _ => False) | True => pure True
+    False <- pure (case h of Local _ _ ix => i == ixNat ix; _ => False) | True => pure True
     Just head <- pure (transportHead hb h) | _ => pure True
     let (Ref _ (TyCon _) n, captured) = getFnArgs head | _ => pure True
         start = length captured
@@ -834,18 +834,18 @@ mutual
             (args, rec, fields) = rest in
         if isErased rig then (args, rec, (d, Nothing) :: fields) else
         case getFnArgs dom of
-          (Local _ _ k _, []) => case binderPos d k of
+          (Local _ _ ix, []) => case binderPos d (ixNat ix) of
             Just p => (args, rec, (d, Just p) :: fields)
             Nothing => rest
           (Ref _ (TyCon _) n, xs) =>
             if n == tyName
-              then (args, mapMaybe (\(i, x) => case x of Local _ _ k _ => map (i,) (binderPos d k); _ => Nothing)
+              then (args, mapMaybe (\(i, x) => case x of Local _ _ ix => map (i,) (binderPos d (ixNat ix)); _ => Nothing)
                                    (zip [0 .. length xs] xs) ++ rec, fields)
               else rest
           _ => rest
       peelCtorRet d tm =
         let args = getArgs tm in
-        (zipWith (\i, a => (i, case a of Local _ _ k _ => binderPos d k; _ => Nothing,
+        (zipWith (\i, a => (i, case a of Local _ _ ix => binderPos d (ixNat ix); _ => Nothing,
                             mapMaybe (binderPos d) (freeIndicesTerm 0 a), returnHead a)) [0 .. length args] args, [], [])
 
       checkPairsInDom : Nat -> Term vs -> List (Nat, Nat) -> List ((Nat, Nat), FinMode) -> NatSet -> Core NatSet
@@ -881,7 +881,7 @@ mutual
   isRelevantInTypeWith : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                          {auto rb : Ref RelBatch Dependencies} ->
                          FinMode -> List Name -> List (Nat, ClosedTerm) -> Nat -> Term vars -> Core Bool
-  isRelevantInTypeWith _ _ _ idx (Local _ _ k _) = pure (k == idx)
+  isRelevantInTypeWith _ _ _ idx (Local _ _ ix) = pure (ixNat ix == idx)
   isRelevantInTypeWith mode seen hb idx (Bind _ _ b sc) =
     let hb' = map (\(k, v) => (S k, v)) hb
         domMode = case mode of
@@ -915,13 +915,12 @@ mutual
     let (h, args) = getFnArgs tm
         nestedMode = upgradeForTyCon mode
     in case h of
-      -- A solved return type can still be quoted as a metavariable under
-      -- binders. Its environment precedes the explicit application spine.
-      Meta _ _ i env => checkMeta i (env ++ args)
+      -- An unknown may read whatever it captures.
+      Meta _ _ _ env => checkAny mode (env ++ args)
       Ref _ (TyCon _) tn => toFullNames tn >>= \fullN => checkTyConArgs fullN args
-      Local _ _ k _ =>
-        if k == idx then pure True
-        else case lookup k hb of
+      Local _ _ ix =>
+        if ixNat ix == idx then pure True
+        else case lookup (ixNat ix) hb of
           Just instTm => case getFnArgs instTm of
             (Ref _ (TyCon _) tn, preArgs) => do
               fullT <- toFullNames tn
@@ -953,18 +952,6 @@ mutual
           walk i (a :: rest) = do
             False <- (if at i then isRelevantInTypeWith m seen hb idx a else pure False) | True => pure True
             walk (S i) rest
-
-      -- Only the applied solution determines relevance, not its captures.
-      checkMeta : Int -> List (Term vars) -> Core Bool
-      checkMeta i spine = do
-        Just gd <- indexDefinition (Resolved i) | Nothing => checkAny mode spine
-        False <- pure (elem gd.fullname seen) | True => checkAny mode spine
-        PMDef _ [] body <- pure gd.definition | _ => checkAny mode spine
-        walkTree body (\leaf, tree => case tree of
-          STerm _ rhs => do
-            tm <- leafTerm leaf rhs
-            isRelevantInTypeWith mode (gd.fullname :: seen) hb idx (applyCaptured EmptyFC [] tm spine)
-          _ => checkAny mode spine)
 
       checkTyConArgs : Name -> List (Term vars) -> Core Bool
       checkTyConArgs fullN as =
@@ -1152,7 +1139,7 @@ predBody target (Bind _ x (Lam {}) sc) = (\body => (x ** body)) <$> openPredAt t
 predBody target pred =
   let x = MN (known Kx) 0
       eta : Term [x]
-      eta = App EmptyFC (weaken pred) (Local EmptyFC Nothing 0 First)
+      eta = App EmptyFC (weaken pred) (Local EmptyFC Nothing (MkIx 0))
   in (\body => (x ** body)) <$> openPredAt target eta
 
 termsAgreeForTransport : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
@@ -1302,6 +1289,8 @@ mutual
       (Ref _ _ fn, args) => do
         name <- toFullNames fn
         arguments name 0 !(argSlots name) args
+      -- An unknown function may read any type it is given.
+      (Local {}, args) => anyM (\a => anyM id [isRelevantInType i a, readsTypeGo i a]) args
       (h, args) => anyM (readsTypeGo i) (h :: args)
     _ => pure False
     where

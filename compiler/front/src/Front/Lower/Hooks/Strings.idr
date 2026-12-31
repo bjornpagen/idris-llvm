@@ -206,7 +206,7 @@ applyList fc = foldl (App fc)
 
 trailingParamRange : Nat -> List (Term vs) -> Bool
 trailingParamRange _ [] = True
-trailingParamRange i (Local _ _ j _ :: rest) = i == j && trailingParamRange (S i) rest
+trailingParamRange i (Local _ _ ix :: rest) = i == ixNat ix && trailingParamRange (S i) rest
 trailingParamRange _ _ = False
 
 freeAbove : Nat -> Term vs -> Bool
@@ -305,7 +305,7 @@ isStdFoldable isList lenv dict = do
 
 isIdentityFn : {auto c : Ref Ctxt Defs} -> LocalEnv vars -> Term vars -> Core Bool
 isIdentityFn lenv tm = case tm of
-  Bind _ _ (Lam {}) (Local _ _ 0 _) => pure True
+  Bind _ _ (Lam {}) (Local _ _ (MkIx 0)) => pure True
   _ => if !(hasRuntimeArg lenv tm) then pure False
        else unfoldForwardFn 2 (isExactStdName ["Basics", "Prelude"] "id") (substStaticEnv lenv tm)
 
@@ -371,7 +371,7 @@ planFastFold fc fk args lenv = case extractArgs fk args of
           Just (aTm, fTm) =>
             ok (Just (FFRewrite (applyList fc (Ref fc Func bindN) [aTm, elemW, fTm, nilTm, xsTm])))
           Nothing =>
-            let idLam = Bind fc (MN (known Kx) 0) (Lam fc top Explicit mTm) (Local fc Nothing 0 First)
+            let idLam = Bind fc (MN (known Kx) 0) (Lam fc top Explicit mTm) (Local fc Nothing (MkIx 0))
             in ok (Just (FFRewrite (applyList fc (Ref fc Func bindN) [mTm, elemW, idLam, nilTm, xsTm])))
       _ => ok Nothing
   where

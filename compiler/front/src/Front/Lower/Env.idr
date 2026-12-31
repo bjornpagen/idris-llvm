@@ -16,6 +16,7 @@ import Data.List
 import Data.Maybe
 import Data.SnocList
 import Data.SortedMap
+import Front.Diag
 import public Front.Lower.Unify
 import Libraries.Data.List.SizeOf
 import Libraries.Data.NatSet
@@ -109,16 +110,6 @@ data LocalEnv : Scope -> Type where
   LTerm : ClosedTerm -> LocalVal -> LocalEnv vars -> LocalEnv (x :: vars)
   LWitness : List (ClosedTerm, ClosedTerm) -> LocalEnv vars -> LocalEnv vars
 
-public export
-lookupLocal : (idx : Nat) -> LocalEnv vars -> (0 p : IsVar nm idx vars) -> LocalVal
-lookupLocal k     (LWitness _ vs) p       = lookupLocal k vs p
-lookupLocal Z     (LCons v _)     First     = v
-lookupLocal (S k) (LCons _ vs)    (Later p) = lookupLocal k vs p
-lookupLocal Z     (LIndex x vs)   First     = lookupLocal x.varIdx vs x.varPrf
-lookupLocal (S k) (LIndex _ vs)   (Later p) = lookupLocal k vs p
-lookupLocal Z     (LTerm _ v _)   First     = v
-lookupLocal (S k) (LTerm _ _ vs)  (Later p) = lookupLocal k vs p
-
 -- The prefix witnesses the final slot while the walk follows each alias.
 -- A term at that slot still belongs to its original suffix.
 atSlot : Nat -> LocalEnv vs -> Maybe (Var vs, LocalVal, Maybe ClosedTerm)
@@ -127,7 +118,7 @@ atSlot = go [<] where
   go _ _ LNil = Nothing
   go s Z (LCons v _) = Just (mkVarChiply s, v, Nothing)
   go s Z (LTerm t v _) = Just (mkVarChiply s, v, Just t)
-  go s Z (LIndex ref rest) = go (s :< _) ref.varIdx rest
+  go s Z (LIndex ref rest) = go (s :< _) (varIdx ref) rest
   go s (S i) (LCons _ rest) = go (s :< _) i rest
   go s (S i) (LIndex _ rest) = go (s :< _) i rest
   go s (S i) (LTerm _ _ rest) = go (s :< _) i rest
@@ -140,7 +131,7 @@ indexSlot i current rest = case atSlot i rest of
     let val = case current of VErased => stored; _ => current in
     case val of
       VErased => LIndex ref rest
-      _ => if isJust source then LTerm (Ref EmptyFC Bound (MN (known Kx) (cast ref.varIdx))) val rest
+      _ => if isJust source then LTerm (Ref EmptyFC Bound (MN (known Kx) (cast (varIdx ref)))) val rest
                             else LCons val rest
 
 export
@@ -174,6 +165,16 @@ export
 valueAt : Nat -> LocalEnv vars -> Maybe LocalVal
 valueAt i env = (\(_, val, _) => val) <$> atSlot i env
 
+||| The value of a term's variable. An index is not proved to be in its scope,
+||| so a reader refuses one that has no slot, and never takes it as erased.
+export
+lookupLocal : Ix -> LocalEnv vars -> Maybe LocalVal
+lookupLocal = valueAt . ixNat
+
+export
+lookupVar : FC -> Ix -> LocalEnv vars -> Either FrontErr LocalVal
+lookupVar fc ix = maybe (Left (ErrInternal ("variable " ++ show ix ++ " at " ++ show fc) Misfit)) Right . lookupLocal ix
+
 ||| The runtime value of slot `i`, if it has one.
 export
 runtimeAt : Nat -> LocalEnv vars -> Maybe (UOpId, Ty)
@@ -183,7 +184,7 @@ runtimeAt i env = valueAt i env >>= rtValOf
 -- recover its bound would change when (or whether) it runs.
 export
 liveNat : LocalEnv vs -> Term vs -> Maybe UOpId
-liveNat env (Local _ _ i p) = case rtValOf (lookupLocal i env p) of
+liveNat env (Local _ _ ix) = case runtimeAt (ixNat ix) env of
   Just (u, TBig) => Just u
   _ => Nothing
 liveNat _ _ = Nothing
@@ -206,7 +207,7 @@ closeUnderEnv f lenv tm = instantiateAll (mkSubst 0 lenv) tm
     mkSubst : Nat -> LocalEnv vs -> SubstEnv vs tgt
     mkSubst _ LNil         = []
     mkSubst i (LCons v vs) = f i v :: mkSubst (S i) vs
-    mkSubst i (LIndex x vs) = let rest = mkSubst (S i) vs in Core.TT.Subst.Var.index rest x :: rest
+    mkSubst i (LIndex x vs) = let rest = mkSubst (S i) vs in index rest x :: rest
     mkSubst i (LTerm _ v vs) = f i v :: mkSubst (S i) vs
     mkSubst i (LWitness _ vs) = mkSubst i vs
 
@@ -243,7 +244,7 @@ buildRefinedSubst fc i (LCons v vs) =
   in (refinedTermOf v (Ref fc Bound (MN (known Kx) (cast i))) :: rest, eqs)
 buildRefinedSubst fc i (LIndex x vs) =
   let (rest, eqs) = buildRefinedSubst fc (S i) vs
-  in (Core.TT.Subst.Var.index rest x :: rest, eqs)
+  in (index rest x :: rest, eqs)
 buildRefinedSubst fc i (LTerm t v vs) =
   let (rest, eqs) = buildRefinedSubst fc (S i) vs
   in (refinedTermOf v (expandBoundRefs rest t) :: rest, eqs)
@@ -315,7 +316,7 @@ expandIndexFree free = go 0 free
     go i acc (LTerm _ _ rest) = go (S i) acc rest
     go i acc (LWitness _ rest) = go i acc rest
     go i acc (LIndex ref rest) =
-      let acc' = if NatSet.elem i acc then NatSet.insert (S (i + ref.varIdx)) acc else acc
+      let acc' = if NatSet.elem i acc then NatSet.insert (S (i + varIdx ref)) acc else acc
       in go (S i) acc' rest
 
 captureSlots : NatSet -> LocalEnv vars -> List (Nat, UOpId, Ty)
@@ -379,7 +380,7 @@ setLocalVal _ _ LNil = LNil
 setLocalVal Z     v (LCons _ rest) = LCons v rest
 setLocalVal (S k) v (LCons x rest) = LCons x (setLocalVal k v rest)
 setLocalVal Z v (LIndex _ rest) = LCons v rest
-setLocalVal (S k) v (LIndex x rest) = indexSlot x.varIdx VErased (setLocalVal k v rest)
+setLocalVal (S k) v (LIndex x rest) = indexSlot (varIdx x) VErased (setLocalVal k v rest)
 setLocalVal Z v (LTerm t _ rest) = LTerm t v rest
 setLocalVal (S k) v (LTerm t x rest) = LTerm t x (setLocalVal k v rest)
 setLocalVal k v (LWitness eqs rest) = LWitness eqs (setLocalVal k v rest)
@@ -397,7 +398,7 @@ refineLocalEnv refs lenv = if null refs then lenv else go 0 lenv
 
     go : Nat -> LocalEnv vs -> LocalEnv vs
     go _ LNil = LNil
-    go i (LIndex ref rest) = indexSlot ref.varIdx VErased (go (S i) rest)
+    go i (LIndex ref rest) = indexSlot (varIdx ref) VErased (go (S i) rest)
     go i (LTerm t v rest) = LTerm t (refineVal i v) (go (S i) rest)
     go i (LWitness eqs rest) = LWitness eqs (go i rest)
     go i (LCons v rest) = LCons (refineVal i v) (go (S i) rest)
@@ -425,19 +426,26 @@ applyCaptured fc env fn args = apply fc (instantiateAll env fn) args
 public export
 abstractRuntimeLocals : {0 vars : Scope} -> FC -> LocalEnv vars -> Term vars ->
                         (ClosedTerm, List (UOpId, Ty))
-abstractRuntimeLocals fc lenv (Local _ _ idx p) =
-  let idLam = Bind fc (MN (known Kx) 0) (Lam fc top Explicit (Erased fc Placeholder)) (Local fc Nothing 0 First) in
-  case lookupLocal idx lenv p of
-    VStaticCap cTm cCaps => (cTm, cCaps); VStatic sTm => (sTm, []); VErased => (Erased fc Placeholder, [])
-    VRuntime u t => (idLam, [(u, t)]);  VRefined u t _ => (idLam, [(u, t)])
 abstractRuntimeLocals fc lenv tm =
-  let slots = captureSlots (expandIndexFree (liveFreeIndicesSet 0 tm) lenv) lenv
-  in (template (captureScope (length slots)) slots, map snd slots)
+  let idLam = Bind fc (MN (known Kx) 0) (Lam fc top Explicit (Erased fc Placeholder)) (Local fc Nothing (MkIx 0))
+      slots = captureSlots (expandIndexFree (liveFreeIndicesSet 0 tm) lenv) lenv
+  in case whole tm of
+    Just (VStaticCap cTm cCaps) => (cTm, cCaps)
+    Just (VStatic sTm)          => (sTm, [])
+    Just VErased                => (Erased fc Placeholder, [])
+    Just (VRuntime u t)         => (idLam, [(u, t)])
+    Just (VRefined u t _)       => (idLam, [(u, t)])
+    Nothing                     => (template (captureScope (length slots)) slots, map snd slots)
   where
+    -- A variable with no slot stays in the template, where its reader refuses it.
+    whole : Term vars -> Maybe LocalVal
+    whole (Local _ _ ix) = lookupLocal ix lenv
+    whole _ = Nothing
+
     template : (sc : Scope) -> List (Nat, UOpId, Ty) -> ClosedTerm
     template sc slots =
       -- rows prepends. Visit the innermost parameter first to restore source order.
-      let owned : SortedMap Nat (List (Term sc)) = rows (zipWith (\(i, _), var => (i, localOf fc Nothing var)) (List.reverse slots) (Var.allVars sc))
+      let owned : SortedMap Nat (List (Term sc)) = rows (zipWith (\(i, _), var => (i, localOf fc Nothing var)) (List.reverse slots) (allVars sc))
           mentioned = expandIndexFree (freeIndicesSet 0 tm) lenv
           -- A value is brought into the scope only for a slot that `tm` mentions.
           fill : Nat -> LocalVal -> Term sc

@@ -792,7 +792,7 @@ exitOperand wrapper env [target, source, App loc (Ref _ Func prim) code] = do
   let PMDef _ [_,_,_] body = wrapper.callee.definition | _ => pure Nothing
   walkTree body $ \leaf, tree => case tree of
     STerm _ rhs => do
-      let (Ref _ Func p, [Local _ _ 1 _, Local _ _ 0 _, Local _ _ 2 _]) = unwindApp !(leafTerm leaf rhs)
+      let (Ref _ Func p, [Local _ _ (MkIx 1), Local _ _ (MkIx 0), Local _ _ (MkIx 2)]) = unwindApp !(leafTerm leaf rhs)
         | _ => pure Nothing
       Just (Left (_ ** BelieveMe)) <- resolveCall !(get LSt) !(toFullNames p) | _ => pure Nothing
       pure (Just (loc, call, code))
@@ -869,7 +869,7 @@ directBindHead : ClosedTerm -> Maybe (Name, List ClosedTerm)
 directBindHead tm = do
   let (h, xs) = unwindApp tm
   let Bind _ _ (Lam _ r _ _) (Bind _ _ (Lam _ s _ _)
-        (App _ (App _ f (Local _ _ 1 _)) (Local _ _ 0 _))) = openErased h xs | _ => Nothing
+        (App _ (App _ f (Local _ _ (MkIx 1))) (Local _ _ (MkIx 0)))) = openErased h xs | _ => Nothing
   False <- pure (isErased r || isErased s) | _ => Nothing
   head <- shrink f (Drop (Drop Refl))
   let (Ref _ Func fn, preArgs) = unwindApp head | _ => Nothing

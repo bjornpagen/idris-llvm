@@ -174,7 +174,7 @@ data ExpectedArgTy
   = ArgStr
   | ArgB64
   | ArgTyCon Name
-  | ArgTyAppAtVar Name Nat
+  | ArgTyAppAtVar Name Ix
   | ArgAnyErased
 
 data ExpectedBinder = PositionalArg | RecordField String | ErasedImplicit
@@ -216,7 +216,7 @@ matchArgTy (ArgTyCon want) tm = case decodeStripWrap tm of
   _ => False
 matchArgTy (ArgTyAppAtVar want wantIdx) tm = case decodeUnwindApp (decodeStripWrap tm) of
   (Ref _ (TyCon _) nm, [arg]) => case decodeStripWrap arg of
-    Local _ _ idx _ => nm == want && idx == wantIdx
+    Local _ _ idx => nm == want && idx == wantIdx
     _               => False
   _ => False
 
@@ -474,7 +474,7 @@ resolveKernelEnv world path = runDecodeM path $ do
     , arm  sp tyCpuReq "CPUMatrix" [ex tyNat, ex tyNat] $ \case [m, n] => [| CPUMatrix (nat m) (nat n) |]; _ => Nothing ]
   dKO <- sumDec
     [ arm sp tyKO "Rows" [ex tyCpu, ex tyCpuReq] $ \case [c, r] => [| Rows (dCpu c) (dCpuReq r) |]; _ => Nothing
-    , arm sp tyKO "Grid" [ex tyGpu, epExp (ArgTyAppAtVar tyPlan 0), ex tyFp] $ \case
+    , arm sp tyKO "Grid" [ex tyGpu, epExp (ArgTyAppAtVar tyPlan (MkIx 0)), ex tyFp] $ \case
         [pTm, rTm, lTm] => do
           p <- dGpu pTm
           Grid p <$> dPlan p rTm <*> fp lTm

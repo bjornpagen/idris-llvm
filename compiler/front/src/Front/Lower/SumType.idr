@@ -354,7 +354,7 @@ data TokenScope : Scope -> Type where
 
 tokenFits : {auto c : Ref Ctxt Defs} -> TokenScope vs -> Term vs -> Core Bool
 tokenFits (AtCall env) tm = isUnitTokenType (substStaticEnv env tm)
-tokenFits (UnderState p) (Local _ _ i _) = pure (i == S p)
+tokenFits (UnderState p) (Local _ _ i) = pure (ixNat i == S p)
 tokenFits _ tm = isUnitHead tm
 
 public export
@@ -377,8 +377,8 @@ matchParamRetArgs dArity = go 0 []
   where
     go : Nat -> List (Nat, Nat) -> SortedMap Nat () -> List (Term vs) -> Maybe (List (Nat, Nat))
     go _ acc es [] = toMaybe (isNothing (SortedMap.leftMost es)) acc
-    go tyP acc es (Local _ _ dbIdx _ :: rest) = do
-      bp <- binderPos dArity dbIdx
+    go tyP acc es (Local _ _ i :: rest) = do
+      bp <- binderPos dArity (ixNat i)
       () <- SortedMap.lookup bp es
       go (S tyP) ((bp, tyP) :: acc) (SortedMap.delete bp es) rest
     go _ _ _ _ = Nothing
@@ -432,7 +432,7 @@ singleCtorTCon fullN = do
   pure (walk Env.empty 0 SortedMap.empty Nothing Nothing cTy)
 
 classifyUnitDom : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> Nat -> Env Term vs -> Term vs -> Core (Maybe (Maybe Nat))
-classifyUnitDom pos _   (Local _ _ dbIdx _) = pure (map Just (binderPos pos dbIdx))
+classifyUnitDom pos _   (Local _ _ i) = pure (map Just (binderPos pos (ixNat i)))
 classifyUnitDom _   env dom                 = (\u => if u then Just Nothing else Nothing) <$> isUnitTokenTerm env dom
 
 unitCondition : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> Nat -> List (Nat, Nat) ->
@@ -455,11 +455,11 @@ mutual
         (Ref _ (TyCon _) result, args) <- unwindApp <$> normHeadIn (b :: env) pCod0 | _ => pure Nothing
         Just token <- receiptCondition result (length args) | Nothing => pure Nothing
         case (pDom, token) of
-          (Local _ _ idx _, TokParamUnit p _) => do
-            Just bp <- pure (binderPos depth idx) | Nothing => pure Nothing
+          (Local _ _ idx, TokParamUnit p _) => do
+            Just bp <- pure (binderPos depth (ixNat idx)) | Nothing => pure Nothing
             Just tyP <- pure (lookup bp paramBinds) | Nothing => pure Nothing
-            Just (Local _ _ i _) <- pure (getAt p args) | _ => pure Nothing
-            pure (toMaybe (binderPos (S depth) i == Just bp) (TokParamUnit tyP bp))
+            Just (Local _ _ i) <- pure (getAt p args) | _ => pure Nothing
+            pure (toMaybe (binderPos (S depth) (ixNat i) == Just bp) (TokParamUnit tyP bp))
           _ => do
             True <- isUnitHead pDom | False => pure Nothing
             case token of
@@ -590,7 +590,7 @@ extractAliasArgs extra tm = case unwindApp tm of
   _ => Nothing
   where
     classifyArg : Term ws -> Either Nat Bool
-    classifyArg (Local _ _ i _) = Left i
+    classifyArg (Local _ _ i) = Left (ixNat i)
     classifyArg (PrimVal _ (PrT WorldType)) = Right True
     classifyArg (Ref _ (TyCon _) tn) = Right (classifyTyConName tn == Just STUnit)
     classifyArg _ = Right False
@@ -663,10 +663,10 @@ lookupIOUnwrapFnVisited visited rawF = do
           let nArgs = length cargs
           True <- pure (nArgs == spec.wsDConArity && idx < ar) | False => pure Nothing
           case !(leafTerm leaf rhs) of
-            Local _ _ rIdx _ => pure (if rIdx == spec.wsValIdx then Just (Left (idx, Nothing, spec)) else Nothing)
-            App _ (Local _ _ fIdx _) (Local _ _ stVarIdx _) =>
-              let stParam = minus stVarIdx nArgs in
-              pure (if fIdx == spec.wsValIdx && stVarIdx >= nArgs && stParam < ar && stParam /= idx
+            Local _ _ rIdx => pure (if ixNat rIdx == spec.wsValIdx then Just (Left (idx, Nothing, spec)) else Nothing)
+            App _ (Local _ _ fIdx) (Local _ _ stIx) =>
+              let stVarIdx = ixNat stIx; stParam = minus stVarIdx nArgs in
+              pure (if ixNat fIdx == spec.wsValIdx && stVarIdx >= nArgs && stParam < ar && stParam /= idx
                       then Just (Left (idx, Just stParam, spec)) else Nothing)
             _ => pure Nothing
         STerm _ rhs => map Right . extractAliasArgs 0 <$> leafTerm leaf rhs
@@ -738,7 +738,7 @@ lookupIOBindFnVisited visited rawF = do
       case cond of
         TokAlwaysUnit => pure (Just (fnTm, Nothing))
         TokParamUnit _ dconP => case getAt dconP dArgs of
-          Just (Local _ _ pIdx _) => pure (if pIdx < actIdx then Just (fnTm, Just pIdx) else Nothing)
+          Just (Local _ _ ix) => let pIdx = ixNat ix in pure (if pIdx < actIdx then Just (fnTm, Just pIdx) else Nothing)
           Just sArg => (\u => if u then Just (fnTm, Nothing) else Nothing) <$> isUnitTokenTerm Env.empty (closedPatArg sArg)
           Nothing => pure Nothing
 
@@ -755,9 +755,9 @@ lookupIOBindFnVisited visited rawF = do
           (Ref _ Func exec2, e2Args) <- unwindApp <$> leafTerm leaf hRhs | _ => pure Nothing
           Just (e2Ar, e2Act, e2St, _) <- lookupExecArity exec2 | Nothing => pure Nothing
           True <- pure (length e2Args == e2Ar) | False => pure Nothing
-          (Just (App _ (Local _ _ kInH _) (Local _ _ vIdx _)), Just (Local _ _ tIdx _)) <- pure (getAt e2Act e2Args, getAt e2St e2Args) | _ => pure Nothing
-          let hKIdx = minus kInH nArgs
-          pure (if vIdx == ws.wsValIdx && tIdx == tokIdx && kInH >= nArgs && hKIdx < hAr && hKIdx /= scrutIdx
+          (Just (App _ (Local _ _ kIx) (Local _ _ vIdx)), Just (Local _ _ tIdx)) <- pure (getAt e2Act e2Args, getAt e2St e2Args) | _ => pure Nothing
+          let kInH = ixNat kIx; hKIdx = minus kInH nArgs
+          pure (if ixNat vIdx == ws.wsValIdx && ixNat tIdx == tokIdx && kInH >= nArgs && hKIdx < hAr && hKIdx /= scrutIdx
                   then Just (scrutIdx, hKIdx) else Nothing)
         _ => pure Nothing) | Nothing => pure Nothing
       (\okH => if okH then Just (scrutIdx, hKIdx) else Nothing) <$> checkRigs True hAr scrutIdx hKIdx hdef.type
@@ -770,17 +770,17 @@ lookupIOBindFnVisited visited rawF = do
       True <- pure (isLinear stRig) | False => pure Nothing
       (Ref _ Func helperFn, hArgs) <- pure (unwindApp lamBody) | _ => pure Nothing
       Just (scrutIdx, hKIdx) <- inspectReceiptHelper helperFn (length hArgs) | Nothing => pure Nothing
-      (Just scrutTm, Just (Local _ _ kVar _)) <- pure (getAt scrutIdx hArgs, getAt hKIdx hArgs) | _ => pure Nothing
-      True <- pure (kVar == S kIdx) | False => pure Nothing
+      (Just scrutTm, Just (Local _ _ kVar)) <- pure (getAt scrutIdx hArgs, getAt hKIdx hArgs) | _ => pure Nothing
+      True <- pure (ixNat kVar == S kIdx) | False => pure Nothing
       (Ref _ Func exec1, e1Args) <- pure (unwindApp scrutTm) | _ => pure Nothing
       Just (e1Ar, e1Act, e1St, mE1U) <- lookupExecArity exec1 | Nothing => pure Nothing
       True <- pure (length e1Args == e1Ar) | False => pure Nothing
-      (Just (Local _ _ actVar _), Just (Local _ _ stVar _)) <- pure (getAt e1Act e1Args, getAt e1St e1Args) | _ => pure Nothing
-      True <- pure (actVar == S actIdx && stVar == 0) | False => pure Nothing
+      (Just (Local _ _ actVar), Just (Local _ _ stVar)) <- pure (getAt e1Act e1Args, getAt e1St e1Args) | _ => pure Nothing
+      True <- pure (ixNat actVar == S actIdx && ixNat stVar == 0) | False => pure Nothing
       case (mWrapU, mE1U) of
         (Nothing, Nothing) => pure (Just Nothing)
         (Just wP, Just eP) => case getAt eP e1Args of
-          Just (Local _ _ eVar _) => pure (if eVar == S wP then Just (Just wP) else Nothing)
+          Just (Local _ _ eVar) => pure (if ixNat eVar == S wP then Just (Just wP) else Nothing)
           _ => pure Nothing
         _ => pure Nothing
 
@@ -861,8 +861,8 @@ recursiveField family used ty = fst (walk 0 [] ty)
     arrayIndex slot d (Bind _ _ (Pi _ rig _ dom) sc) =
       let rest = arrayIndex slot (S d) sc in
       case getFnArgs dom of
-        (Ref _ (TyCon _) f, Local _ _ k _ :: _) =>
-          (not (isErased rig) && isArrayCoreTyCon f && binderPos d k == Just slot) || rest
+        (Ref _ (TyCon _) f, Local _ _ k :: _) =>
+          (not (isErased rig) && isArrayCoreTyCon f && binderPos d (ixNat k) == Just slot) || rest
         _ => rest
     arrayIndex _ _ _ = False
 
@@ -870,7 +870,7 @@ recursiveField family used ty = fst (walk 0 [] ty)
     carries k t = case snocTail t of
       Just xs => carries k xs
       Nothing => case getFnArgs t of
-        (Local _ _ i _, [])      => k == i
+        (Local _ _ i, [])        => k == ixNat i
         (Ref _ (TyCon _) _, args) => any (carries k) args
         _                        => False
 
@@ -892,7 +892,7 @@ recursiveField family used ty = fst (walk 0 [] ty)
         (Ref _ (TyCon _) f, args) => if f /= family then rest else
           (head' (mapMaybe (growing env d) (zip3 [0 .. length args] slots args)), slots)
         _ => rest
-    walk d _ ret = (Nothing, map (\case Local _ _ k _ => binderPos d k; _ => Nothing) (getArgs ret))
+    walk d _ ret = (Nothing, map (\case Local _ _ k => binderPos d (ixNat k); _ => Nothing) (getArgs ret))
 
 data Expansion = ReserveSum | OpenHead
 
