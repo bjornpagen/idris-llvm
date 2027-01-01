@@ -19,10 +19,10 @@ import UOp.Value
 %default total
 
 public export
-data Val = Scalar ConstVal | Built Nat (List Val)
+data Val = Scalar ConstVal | Built Nat (List Val) | Slots (List ConstVal)
 
 public export
-data Stop = Crashed Loc | Unanswered
+data Stop = Crashed CrashCause Loc | Unanswered | OutOfFuel
 
 known : Maybe a -> Either Stop a
 known = maybe (Left Unanswered) Right
@@ -47,9 +47,14 @@ compute n vs = case (n.instr, vs) of
   (InstCon _ cid _, _) => Right (Built cid vs)
   (InstTag, [Built cid _]) => Right (Scalar (CBits W32 Unsigned (cast cid)))
   (InstField _ _ i, [Built _ fs]) => known (getAt i fs)
-  (InstGuard GuardNonZero _ loc, [Scalar d]) => if nonZero d then Right (Scalar d) else Left (Crashed loc)
+  (InstGuard GuardNonZero cause loc, [Scalar d]) => if nonZero d then Right (Scalar d) else Left (Crashed cause loc)
+  (InstGuard GuardInBounds cause loc, [v@(Scalar (CBits W64 Signed i)), Scalar (CBits W64 Signed len)]) =>
+    if 0 <= i && i < len then Right v else Left (Crashed cause loc)
+  (InstLoad, [Slots xs]) => Right (Scalar (CBits W64 Signed (cast (length xs))))
+  (InstLoad, [Slots xs, Scalar (CBits W64 Signed i)]) =>
+    if i < 0 then Left Unanswered else Scalar <$> known (getAt (cast i) xs)
   _ => known $ do
-    cs <- traverse (\case Scalar c => Just c; Built _ _ => Nothing) vs
+    cs <- traverse (\case Scalar c => Just c; _ => Nothing) vs
     Scalar <$> case (n.instr, cs) of
       (InstConst c, [])  => Just c
       (InstAlu op, _)    => foldAlu op n.ty cs
@@ -63,7 +68,7 @@ Env = SM.SortedMap UOpId Val
 -- An unscheduled value is worked out wherever it is read, so no round of a
 -- loop can meet one of the round before.
 value : Nat -> FnGraph -> Env -> UOpId -> Either Stop Val
-value Z _ _ _ = Left Unanswered
+value Z _ _ _ = Left OutOfFuel
 value (S k) g env u = case SM.lookup u env of
   Just v  => Right v
   Nothing => do
@@ -85,11 +90,11 @@ mutual
     Goto _ _ => Left Unanswered
 
   call : Nat -> List FnGraph -> FnId -> List Val -> Either Stop Val
-  call Z _ _ _ = Left Unanswered
+  call Z _ _ _ = Left OutOfFuel
   call (S k) fns f args = known (find ((== f) . (.fnId)) fns) >>= \g => run k fns g args
 
   region : Nat -> List FnGraph -> FnGraph -> RegionId -> List Val -> Env -> Either Stop Exit
-  region Z _ _ _ _ _ = Left Unanswered
+  region Z _ _ _ _ _ = Left OutOfFuel
   region (S k) fns g here args outer = do
     r <- known (lookupRegion here g.regions)
     env <- foldlM (statement k fns g) (foldl (\e, (a, v) => SM.insert a.argId v e) outer (zip r.args args)) r.stmts
@@ -97,6 +102,7 @@ mutual
     vs <- operands g env t
     case (t.instr, vs) of
       (InstReturn, [v]) => Right (Give v)
+      (InstCrash cause loc, []) => Left (Crashed cause loc)
       (InstTailCall f _, _) => Give <$> call k fns f vs
       (InstJump to, _) => rounds k fns g here env (Goto to vs)
       (InstSwitch arms other, [Scalar c]) => do
@@ -117,5 +123,5 @@ mutual
   rounds _ _ _ _ _ (Give v) = Right (Give v)
   rounds fuel fns g here env (Goto to vs) =
     if (lookupRegion to g.regions >>= (.parent)) /= Just here then Right (Goto to vs) else case fuel of
-      Z => Left Unanswered
+      Z => Left OutOfFuel
       S k => region k fns g to vs env >>= rounds k fns g here env

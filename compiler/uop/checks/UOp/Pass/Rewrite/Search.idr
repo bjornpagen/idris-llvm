@@ -240,23 +240,29 @@ function loop = do
         _ => do n <- fresh; add (allocatedNode n i64 0 [s] (InstExtCall (BuiltinCall SymStrLength)))
                 u <- ext 0 TBig "idris_rt_big_from_int_s" [n]; pure ([n, u], u)
 
-data Seen = Value Integer | Crash Loc | Other
+data Seen = Value Integer | Crash CrashCause Loc | Other | Exhausted
 
 Eq Seen where
   Value a == Value b = a == b
-  Crash a == Crash b = a == b
+  Crash c a == Crash d b = c == d && a == b
   Other == Other = True
+  Exhausted == Exhausted = True
   _ == _ = False
 
 Show Seen where
   show (Value n) = show n
-  show (Crash l) = "crash " ++ show l
+  show (Crash c l) = show c ++ " at " ++ show l
   show Other = "no answer"
+  show Exhausted = "out of fuel"
+
+answered : Seen -> Bool
+answered x = x /= Other && x /= Exhausted
 
 seen : Nat -> FnGraph -> List Val -> Seen
 seen fuel g vs = case run fuel [g] g vs of
   Right (Scalar (CBig n)) => Value n
-  Left (Crashed l) => Crash l
+  Left (Crashed c l) => Crash c l
+  Left OutOfFuel => Exhausted
   _ => Other
 
 -- Zero, words and their edges, and one past them.
@@ -271,7 +277,7 @@ inputs = do
 -- How many functions changed, and how many of their runs ended.
 record Tally where
   constructor MkTally
-  changed, ended : Nat
+  changed, ended, unanswered, exhausted : Nat
 
 search : List Integer -> Tally -> Tested Tally
 search [] t = Right t
@@ -280,16 +286,153 @@ search (seed :: seeds) t =
       out = demoteSmallNats (MkUIRModule (0 ::: []) (boundAt 1) [] [] [fg])
   in if out.stats == zeroSmallNatStats then search seeds t else do
     [fg'] <- pure out.outFns | _ => Left (Broken ("seed " ++ show seed ++ ": not one function"))
-    let runs = [(at, before, seen 600 fg' vs) | (at, vs) <- inputs, before <- [seen 60 fg vs], before /= Other]
+    let baseline = [(at, vs, seen 60 fg vs) | (at, vs) <- inputs]
+        unsupported = length (filter (\(_,_,x) => x == Other) baseline)
+        runs = [(at, before, seen 600 fg' vs) | (at, vs, before) <- baseline, answered before]
     case find (\(_, before, after) => before /= after) runs of
       Just (at, before, after) => Left (Broken ("seed " ++ show seed ++ " at " ++ at ++ ": " ++ show before
                                     ++ " became " ++ show after ++ "\n" ++ printFn fg ++ printFn fg'))
-      Nothing => search seeds ({ changed $= S, ended $= (+ length runs) } t)
+      Nothing => search seeds ({ changed $= S, ended $= (+ length runs)
+                               , unanswered $= (+ unsupported)
+                               , exhausted $= (+ minus (length inputs) (length runs + unsupported)) } t)
+
+-- The two back edges can disagree about the stride and about saturation.
+-- The logical and physical checks fail independently and have distinct blame.
+paired : Bool -> Bool -> (Integer, Integer) -> Bool -> Bool -> Gen FnGraph
+paired swapped reverseExit (stride, alternate) subtract mutable = do
+  i <- fresh; left <- fresh; n <- fresh; buf <- fresh; sum <- fresh; sndBuf <- fresh
+  let args = [MkBlockArg i TBig Owned, MkBlockArg left TBig Owned, MkBlockArg n TBig Owned,
+              MkBlockArg buf (if mutable then TIORef i64 else TIOArray i64) Borrow,
+              MkBlockArg sum TBig Owned, MkBlockArg sndBuf (TIOArray i64) Borrow]
+      nat = \k => do u <- fresh; add (allocatedNode u TBig 0 [] (InstConst (CBig k))); pure u
+      stmt : RegionId -> Ty -> (xs : List UOpId) -> (op : Instruction) -> {auto 0 fits : Fits op xs} -> Gen UOpId
+      stmt r t xs op = do u <- fresh; add (allocatedNode u t r xs op); pure u
+      cmp = InstExtCall (BuiltinCall SymBigCmp)
+  zero <- nat 0; one <- nat 1; delta <- nat stride; step2 <- nat alternate
+  step1 <- ext 0 TBig "idris_rt_nat_from_big" [delta]
+  countdown <- stmt 0 i32 (if reverseExit then [zero,left] else [left,zero]) cmp
+  gate <- fresh
+  add (mkTermNode gate 0 [countdown] (InstSwitch [(if reverseExit then -1 else 1,2)] 1)).node
+  done <- fresh; add (mkTermNode done 1 [sum] InstReturn).node
+  logical <- stmt 2 i32 (if swapped then [n,i] else [i,n]) cmp
+  branch <- fresh
+  add (mkTermNode branch 2 [logical] (InstSwitch [(if swapped then 1 else -1,3)] 4)).node
+  fail <- fresh; add (mkTermNode fail 4 [] (InstCrash CrashPremiseFalse (MkLoc "read" 1 1))).node
+  ix <- stmt 3 i64 [i] (InstCast CastNumNarrow)
+  len <- stmt 3 i64 [buf] InstLoad
+  valid <- stmt 3 i64 [ix,len] (InstGuard GuardInBounds CrashIndexOutOfBounds (MkLoc "read" 2 1))
+  x <- if mutable then pure valid else stmt 3 i64 [buf,valid] InstLoad
+  upper <- stmt 3 i64 [sndBuf] InstLoad
+  at2 <- stmt 3 i64 [ix,upper] (InstGuard GuardInBounds CrashIndexOutOfBounds (MkLoc "read" 3 1))
+  y <- stmt 3 i64 [sndBuf,at2] InstLoad
+  v <- stmt 3 i64 [x,y] (InstAlu AluSub)
+  item <- ext 3 TBig "idris_rt_big_from_int_s" [v]
+  acc <- ext 3 TBig "idris_rt_big_add" [sum,item]
+  last <- stmt 3 i32 [left,one] cmp
+  pick <- fresh; add (mkTermNode pick 3 [last] (InstSwitch [(0,5)] 6)).node
+  let arm = \r, parent, ss, tr => MkRegionNode r (Just parent) RgnSwitchArm [] [] ss tr
+      edge = \r, delta, sub => do
+        next <- ext r TBig "idris_rt_big_add" (if swapped then [delta,i] else [i,delta])
+        rest <- if sub then ext r TBig "idris_rt_big_sub" [left,one] else ext r TBig "idris_rt_big_pred" [left]
+        back <- fresh
+        add (mkTermNode back r [next,rest,n,buf,acc,sndBuf] (InstTailCall 0 Nothing)).node
+        pure (arm r 3 [next,rest] back)
+  a <- edge 5 step1 False
+  b <- edge 6 step2 subtract
+  g <- get
+  pure (MkFnGraph 0 "walk" TBig 0 (reverse g.nodes)
+        [MkRegionNode 0 Nothing RgnFnBody args [] [step1,countdown] gate, arm 1 0 [] done,
+         arm 2 0 [logical] branch,
+         arm 3 2 ([ix,len,valid] ++ (if mutable then [] else [x]) ++ [upper,at2,y,v,item,acc,last]) pick,
+         arm 4 2 [] fail, a,b])
+
+-- Stop at the first loop entry in a second evaluation. A call back to
+-- the original function finishes this probe so a later entry never counts.
+entersLoop : FnGraph -> List Val -> Bool
+entersLoop g vs =
+  let entry = MkLoc "entry" 1 1
+      stop : UOpNode -> Loc -> UOpNode
+      stop n loc = (mkTermNode n.nodeId n.home [] (InstCrash CrashPremiseFalse loc)).node
+      watch : UOpNode -> UOpNode
+      watch n = case n.instr of
+        InstJump r => if maybe False (\rn => rn.kind == RgnLoop) (lookupRegion r g.regions)
+                        then stop n entry else n
+        InstTailCall _ _ => stop n (MkLoc "tail" 1 1)
+        _ => n
+  in seen 100 ({ nodes $= map watch } g) vs == Crash CrashPremiseFalse entry
+
+data Route = WordPath | SlowPath | Unchanged
+
+checkPairs : Tested String
+checkPairs = do
+  let shapes = [paired swap rev d sub False | swap <- [True,False], rev <- [True,False],
+                d <- [(1,1),(1,2),(1,0),(1,-1),(2,2),(3,3),(4611686018427387903,4611686018427387903)],
+                sub <- [False,True]]
+  let guarded = \d,b => do
+        let (_, g) = runState (MkG 0 0 []) (paired False False d False b)
+            out = demoteSmallNats (MkUIRModule (0 ::: []) (boundAt 1) [] [] [g])
+        [h] <- pure out.outFns | _ => Left (Broken "missing variable bound loop")
+        _ <- expect "a countdown produced a word loop" True (any (\r => r.kind == RgnLoop) h.regions)
+        Right (length (filter (\n => n.op == OpGuard) h.nodes))
+  _ <- expect "the allocation extents need checks only in the fallback" 2 !(guarded (1,1) False)
+  _ <- expect "a mutable bound needs a check on both paths" 3 !(guarded (1,1) True)
+  _ <- expect "a common positive stride preserves both bounds" 2 !(guarded (2,2) False)
+  _ <- expect "different strides keep both checks on each path" 4 !(guarded (1,2) False)
+  counts <- traverse compareRuns shapes
+  let evaluated = concat counts
+      hits = filter (answered . snd) evaluated
+      exhausted = minus (length evaluated) (length hits)
+      successful = mapMaybe (\(path,result) => case result of Value _ => Just path; _ => Nothing) hits
+      fast = countFast successful
+      slow = countSlow successful
+      paths = map fst hits
+  _ <- expect "returning examples entered and bypassed the word path" True (fast > 0 && slow > 0)
+  -- Zero stride and a huge countdown can make the same in-bounds
+  -- access indefinitely within the evaluator's finite budget.
+  _ <- expect "only the non-advancing long walks exhaust fuel" 32 exhausted
+  Right ("PASS: paired index and countdown, " ++ show (countFast paths) ++ " loop entries, " ++
+         show (countSlow paths) ++ " fallbacks, " ++ show (length (filter unversioned paths)) ++
+         " unversioned, " ++ show (minus (length hits) (length successful)) ++ " matching traps, " ++
+         show exhausted ++ " out of fuel")
+  where
+    countFast : List Route -> Nat
+    countFast = length . filter (\case WordPath => True; _ => False)
+    countSlow : List Route -> Nat
+    countSlow = length . filter (\case SlowPath => True; _ => False)
+    unversioned : Route -> Bool
+    unversioned Unchanged = True
+    unversioned _ = False
+    samples : List (List Val)
+    samples = do
+      (i,left,n) <- the (List (Integer,Integer,Integer))
+        [(0,0,0),(0,1,1),(0,3,3),(1,2,3),(1,3,2),(2,1,3),(3,1,3),(-1,1,2),
+         (0,2,4611686018427387903),(0,2,4611686018427387904),(0,2,9223372036854775808),
+         (0,2,4),(1,1,4),(0,4611686018427387903,4611686018427387903),
+         (4611686018427387903,1,4611686018427387903),(4611686018427387904,0,0),
+         (9223372036854775807,1,9223372036854775808)]
+      (size, other) <- the (List (Nat, Nat)) [(0,3),(1,1),(3,0),(3,1),(3,3),(4,4)]
+      pure [Scalar (CBig i),Scalar (CBig left),Scalar (CBig n),
+            Slots (take size (map (CBits W64 Signed) [3,7,11,17])), Scalar (CBig 0),
+            Slots (take other (map (CBits W64 Signed) [2,6,9,13]))]
+    compareRuns : Gen FnGraph -> Tested (List (Route,Seen))
+    compareRuns make = do
+      let (_, g) = runState (MkG 0 0 []) make
+          out = demoteSmallNats (MkUIRModule (0 ::: []) (boundAt 1) [] [] [g])
+      [h] <- pure out.outFns | _ => Left (Broken "missing paired loop")
+      let versioned = any (\r => r.kind == RgnLoop) h.regions
+      traverse (\vs => do
+        let want = seen 100 g vs
+        _ <- expect "paired evaluator supports every operation" False (want == Other)
+        _ <- expect "paired loop result and blame" want (seen 600 h vs)
+        let path = if not versioned then Unchanged else if entersLoop h vs then WordPath else SlowPath
+        Right (path,want)) samples
 
 export
 checkSmallNats : Tested (List String)
 checkSmallNats = do
   ranges <- checkRanges
-  t <- search [0 .. 1499] (MkTally 0 0)
+  pairs <- checkPairs
+  t <- search [0 .. 1499] (MkTally 0 0 0 0)
   _ <- expect "the search reached functions with small numbers" False (t.ended == 0)
-  Right [ranges, "PASS: " ++ show t.changed ++ " random functions answer alike with small numbers, " ++ show t.ended ++ " runs"]
+  Right [ranges, pairs, "PASS: " ++ show t.changed ++ " random functions answer alike with small numbers, " ++ show t.ended
+         ++ " runs, " ++ show t.unanswered ++ " unsupported, " ++ show t.exhausted ++ " out of fuel"]

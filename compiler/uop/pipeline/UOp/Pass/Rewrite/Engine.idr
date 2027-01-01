@@ -1152,7 +1152,19 @@ isDescST tbl (S k) target cur =
 
 -- Every back edge preserves the lane or moves in the same direction.
 -- Pred saturates at zero. A subtraction on Integer can cross it.
-data Motion = FixedLane | DownLane | UpLane Integer
+data Motion = FixedLane | DownLane | UpLane Integer Bool
+
+-- A positive literal survives conversion to Nat unchanged. Nonpositive
+-- literals cannot advance the counter, even when the conversion clamps.
+stepConstant : STMap UOpId s UOpNode -> UOpId -> ST s (Maybe Integer)
+stepConstant nodes u = do
+  Just n <- lookupST nodes u | Nothing => pure Nothing
+  Just c <- case (matchBigOp n, n.src) of
+    (Just BONatFromBig, [x]) => lookupST nodes x
+    _ => pure (Just n)
+    | Nothing => pure Nothing
+  let InstConst (CBig k) = c.instr | _ => pure Nothing
+  pure (toMaybe (k > 0) k)
 
 motionST : STMap UOpId s UOpNode -> UOpId -> List EdgeInfo -> ST s (Maybe Motion)
 motionST nodes p = foldListST step (Just FixedLane)
@@ -1162,15 +1174,16 @@ motionST nodes p = foldListST step (Just FixedLane)
     step (Just dir) e = if e.actual == p then pure (Just dir) else do
       Just nd <- lookupST nodes e.actual | Nothing => pure Nothing
       case (matchBigOp nd, nd.src, dir) of
-        (Just BOPred, [x], UpLane _) => pure Nothing
+        (Just BOPred, [x], UpLane _ _) => pure Nothing
         (Just BOPred, [x], _) => pure (if x == p then Just DownLane else Nothing)
         (Just BOAdd, [x,y], DownLane) => pure Nothing
         (Just BOAdd, [x,y], _) => do
           True <- pure (x == p || y == p) | False => pure Nothing
-          Just c <- lookupST nodes (if x == p then y else x) | Nothing => pure Nothing
-          let InstConst (CBig k) = c.instr | _ => pure Nothing
-          let prev = case dir of UpLane n => n; _ => 0
-          pure (if k > 0 then Just (UpLane (max prev k)) else Nothing)
+          Just k <- stepConstant nodes (if x == p then y else x) | Nothing => pure Nothing
+          let next = case dir of
+                UpLane n same => UpLane (max n k) (same && n == k)
+                _ => UpLane k True
+          pure (Just next)
         _ => pure Nothing
 
 -- Decode the inequality witnessed by the selected arm. A true select
@@ -1308,7 +1321,7 @@ rangeStepST c fg = do
               else do
                 case !(motionST c.nodes arg.argId backs) of
                   Nothing => pure ()
-                  Just (UpLane k) => do
+                  Just (UpLane k _) => do
                     Just (limit, strict) <- stepLimitST c.nodes c.rgnTbl depth rn.rgnId arg.argId backs
                       | Nothing => pure ()
                     Just lim <- getFitRangeST c limit
@@ -1480,6 +1493,201 @@ mutual
           emitSnPure c nd.home i64Ty [cond, t64, f64] InstWhere >>= finish
         _ => pure ()
 
+-- The nonempty arm is useful only if every back edge takes the predecessor.
+-- With a nonnegative seed this makes pred an exact subtraction in that arm.
+countdownST : STMap UOpId s UOpNode -> STMap RegionId s RegionNode -> Nat ->
+              RegionNode -> STMap UOpId s (List EdgeInfo) -> ST s (Maybe (UOpId, RegionId))
+countdownST nodes regions depth root incoming = do
+  Just t <- lookupST nodes root.term | Nothing => pure Nothing
+  let (InstSwitch [(k,hit)] miss, [u]) = (t.instr,t.src) | _ => pure Nothing
+  False <- pure (hit == miss) | True => pure Nothing
+  Just test <- lookupST nodes u | Nothing => pure Nothing
+  Just (cmp, body, key) <- case (test.instr, test.src) of
+    (InstAlu AluEq, [v,z]) => do
+      Just zero <- lookupST nodes z | Nothing => pure Nothing
+      True <- pure (zero.instr == InstConst (CBits W32 Signed 0) && (k == 0 || k == 1)) | False => pure Nothing
+      map (map (\cmp => (cmp, if k == 1 then miss else hit, the Integer 0))) (lookupST nodes v)
+    _ => pure (Just (test, if k == 0 then miss else hit, k))
+    | Nothing => pure Nothing
+  let (Just BOCmp,[a,b]) = (matchBigOp cmp,cmp.src) | _ => pure Nothing
+  let zero = \v => map (maybe False (\n => n.instr == InstConst (CBig 0))) (lookupST nodes v)
+  Just q <- ifST !(zero b) (pure (toMaybe (kIsZeroOr key 1) a))
+             (ifST !(zero a) (pure (toMaybe (kIsZeroOr key (-1)) b)) (pure Nothing))
+    | Nothing => pure Nothing
+  Just es <- lookupST incoming q | Nothing => pure Nothing
+  Just DownLane <- motionST nodes q es | _ => pure Nothing
+  ok <- allListST (\e => if e.actual == q then pure False else isDescST regions depth body e.fromRgn) es
+  pure (if ok then Just (q,body) else Nothing)
+  where
+    kIsZeroOr : Integer -> Integer -> Bool
+    kIsZeroOr v sign = v == 0 || v == sign
+
+-- A stored extent is part of the allocation, never a writable slot.
+-- Keep the enclosing sum, its actual constructor and its field together.
+data Backing = DirectBuffer UOpId | StoredBuffer UOpId Nat Nat Nat Ty
+
+record Window where
+  constructor Slice
+  pos, remaining : UOpId
+  stride : Integer
+  limit : Maybe UOpId
+  body : RegionId
+  checks : SM.SortedMap UOpId (UOpId, Backing)
+
+windowST : Integer -> FnGraph -> RegionNode -> STMap UOpId s UOpNode -> STMap RegionId s RegionNode ->
+           STMap UOpId s (List EdgeInfo) -> STSet UOpId s -> ST s (Maybe Window)
+windowST smallMax fg root nodes regions incoming required = do
+  let depth = S (length fg.regions)
+  Just (q,body) <- countdownST nodes regions depth root incoming | Nothing => pure Nothing
+  True <- testBitST required q | False => pure Nothing
+  foldListST (\win,nd => do
+    Just w <- search depth q body win nd | Nothing => pure win
+    pure (Just w)) Nothing fg.nodes
+  where
+    fixed : UOpId -> ST s Bool
+    fixed u = do
+      Just es <- lookupST incoming u | Nothing => pure False
+      pure (all (\e => e.actual == u) es)
+
+    buffer : UOpId -> ST s (Maybe Backing)
+    buffer u = do
+      -- A load from a fixed reference can still read a changing value.
+      False <- fixed u
+        | True => pure (toMaybe (any (\a => a.argId == u && hasStoredExtent a.argTy) root.args) (DirectBuffer u))
+      Just f <- lookupST nodes u | Nothing => pure Nothing
+      let (InstField sid cid i, [obj]) = (f.instr, f.src) | _ => pure Nothing
+      True <- pure (hasStoredExtent f.ty) | False => pure Nothing
+      True <- fixed obj | False => pure Nothing
+      pure (Just (StoredBuffer obj sid cid i f.ty))
+
+    search : Nat -> UOpId -> RegionId -> Maybe Window -> UOpNode -> ST s (Maybe Window)
+    search depth q body win nd = do
+      let (InstGuard GuardInBounds _ _, [x,cap]) = (nd.instr,nd.src) | _ => pure Nothing
+      True <- isDescST regions depth body nd.home | False => pure Nothing
+      Just ix <- lookupST nodes x | Nothing => pure Nothing
+      let (InstCast CastNumNarrow, [p]) = (ix.instr,ix.src) | _ => pure Nothing
+      Just ext <- lookupST nodes cap | Nothing => pure Nothing
+      let (InstLoad,[buf]) = (ext.instr,ext.src) | _ => pure Nothing
+      Just store <- buffer buf | Nothing => pure Nothing
+      let add = SM.insert nd.nodeId (x,store)
+      Nothing <- pure win
+        | Just w => pure (toMaybe (w.pos == p) ({ checks $= add } w))
+      Just es <- lookupST incoming p | Nothing => pure Nothing
+      Just (UpLane step True) <- motionST nodes p es | _ => pure Nothing
+      True <- pure (step <= smallMax && all (\e => e.actual /= p) es) | False => pure Nothing
+      -- Even without a live logical length we can bound this counter
+      -- against the immediate range. Never infer a logical bound from storage.
+      limit <- case !(stepLimitST nodes regions depth root.rgnId p es) of
+        Just (n,True) => pure (toMaybe (!(testBitST required n) && !(fixed n)) n)
+        _ => pure Nothing
+      setBitST required p
+      pure (Just (Slice p q step limit body (add SM.empty)))
+
+-- Build the fast entry after the successful range comparisons. Every
+-- narrowing is dominated by the corresponding two arbitrary precision tests.
+loopEntryST : STRef s (Bound Definitions) -> STRef s (Bound Regions) ->
+              RegionNode -> RegionId -> RegionId -> RegionId -> RegionId ->
+              Integer -> List UOpId -> STSet UOpId s -> Maybe Window ->
+              ST s (Maybe (List UOpNode, List RegionNode, List (UOpId, VBounds)))
+loopEntryST nextN nextR origRoot rNewRoot entry rFast rLoop smallMax guarded required win = do
+  extra <- newSTVec 32
+  let addN : UOpNode -> ST s UOpId
+      addN nd = ignore (pushSTVec extra nd) $> nd.nodeId
+      emitPure : RegionId -> (ty : Ty) -> (xs : List UOpId) -> (ins : Instruction) ->
+                 {auto 0 ok : opRole (instructionOp ins) = RolePure} ->
+                 {auto 0 ar : Fits ins xs} -> {auto 0 res : Concludes ins ty} -> ST s UOpId
+      emitPure h ty xs ins {ok} {ar} {res} = do u <- allotST nextN; addN (mkPureNode u ty h xs ins {ok} {arity = ar} {result = res}).node
+      emitStmt : RegionId -> (ty : Ty) -> (xs : List UOpId) -> (ins : Instruction) ->
+                 {auto 0 ok : opRole (instructionOp ins) = RoleStmt} ->
+                 {auto 0 ar : Fits ins xs} -> {auto 0 res : Concludes ins ty} -> ST s UOpId
+      emitStmt h ty xs ins {ok} {ar} {res} = do u <- allotST nextN; addN (mkStmtNode u ty h xs ins {ok} {arity = ar} {result = res}).node
+  c0      <- emitPure rNewRoot TBig  [] (InstConst (CBig 0))
+  cMax    <- emitPure rNewRoot TBig  [] (InstConst (CBig smallMax))
+  cZero32 <- emitPure rNewRoot i32Ty [] (InstConst (CBits W32 Signed 0))
+  cFalse  <- emitPure rNewRoot TBool [] (InstConst (CBool False))
+  (mCond, rootStmtsRev) <- foldListST (\(mAcc, sts), p => do
+    cLo <- emitStmt rNewRoot i32Ty [p, c0] (InstExtCall (BuiltinCall SymBigCmp))
+    ge0 <- emitPure rNewRoot TBool [cZero32, cLo] (InstAlu AluSLe)
+    upper <- case win of
+      Just w => if p == w.remaining && w.stride > 1
+        then emitPure rNewRoot TBig [] (InstConst (CBig (smallMax `div` w.stride)))
+        else pure cMax
+      Nothing => pure cMax
+    cHi <- emitStmt rNewRoot i32Ty [p, upper] (InstExtCall (BuiltinCall SymBigCmp))
+    leM <- emitPure rNewRoot TBool [cHi, cZero32] (InstAlu AluSLe)
+    okP <- emitPure rNewRoot TBool [ge0, leM, cFalse] InstWhere
+    nxt <- case mAcc of
+      Nothing => pure okP
+      Just a0 => emitPure rNewRoot TBool [a0, okP, cFalse] InstWhere
+    pure (Just nxt, cHi :: cLo :: sts)) (Nothing, the (List UOpId) []) guarded
+  Just condId <- pure mCond | Nothing => pure Nothing
+  pres <- newSTVec 8
+  let header : RegionId -> RegionId -> List UOpId -> UOpId -> ST s ()
+      header r parent ss tr = ignore (pushSTVec pres (MkRegionNode r (Just parent) RgnSwitchArm [] [] ss tr))
+      -- Each miss goes to the same untouched body with the original arguments.
+      test : RegionId -> RegionId -> UOpId -> Integer -> ST s UOpId
+      test r good val key = do
+        bad <- allotST nextR
+        out <- allotST nextN
+        ignore (addN (mkTermNode out bad [] (InstJump origRoot.rgnId)).node)
+        header bad r [] out
+        branch <- allotST nextN
+        addN (mkTermNode branch r [val] (InstSwitch [(key,good)] bad)).node
+  (swId,parentOfFast) <- case win of
+    Nothing => do
+      sw <- allotST nextN
+      ignore (addN (mkTermNode sw rNewRoot [condId] (InstSwitch [(1, entry)] origRoot.rgnId)).node)
+      pure (sw,rNewRoot)
+    Just w => do
+      sw <- test rNewRoot entry condId 1
+      p <- emitPure entry i64Ty [w.pos] (InstCast CastNumNarrow)
+      q <- emitPure entry i64Ty [w.remaining] (InstCast CastNumNarrow)
+      n <- emitPure entry i64Ty [fromMaybe cMax w.limit] (InstCast CastNumNarrow)
+      z <- emitPure entry i64Ty [] (InstConst (CBits W64 Signed 0))
+      nonempty <- emitPure entry TBool [z,q] (InstAlu AluSLt)
+      -- The count is at most M / stride. Both the scaled distance
+      -- and the start are at most M, so the sum fits signed i64.
+      delta <- if w.stride == 1 then pure q else do
+        step <- emitPure entry i64Ty [] (InstConst (CBits W64 Signed w.stride))
+        emitPure entry i64Ty [q,step] (InstAlu AluMul)
+      end <- emitPure entry i64Ty [p,delta] (InstAlu AluAdd)
+      fits <- emitPure entry TBool [end,n] (InstAlu AluSLe)
+      both <- emitPure entry TBool [nonempty,fits,cFalse] InstWhere
+      let stores = map (snd . snd) (SM.toList w.checks)
+      ready <- allotST nextR
+      rest <- mapListST (\_ => allotST nextR) (drop 1 stores)
+      header entry rNewRoot [p,q,n] !(test entry ready both 1)
+      -- Each guard needs its own storage witness. Never touch any backing
+      -- on a zero trip. A miss preserves the original order and blame.
+      (_,parent) <- foldListST (\(cur,up),(store,next) => do
+        (r,par,buf,reads) <- case store of
+          DirectBuffer u => pure (cur,up,u,the (List UOpId) [])
+          StoredBuffer obj sid cid i ty => do
+            arm <- allotST nextR
+            tag <- emitStmt cur (TInt W32 Unsigned) [obj] InstTag
+            header cur up [tag] !(test cur arm tag (cast cid))
+            field <- emitStmt arm ty [obj] (InstField sid cid i) {res = Refl}
+            pure (arm,cur,field,[field])
+        size <- emitStmt r i64Ty [buf] InstLoad
+        enough <- emitPure r TBool [end,size] (InstAlu AluSLe)
+        header r par (reads ++ [size]) !(test r next enough 1)
+        pure (next,r)) (ready,entry) (zip stores (rest ++ [rFast]))
+      pure (sw,parent)
+  headers <- toListSTVec pres
+  (fastArgsRev, fastStmtsRev, seeds) <- foldListST (\(as, sts, sds), a =>
+    if not !(testBitST required a.argId) then pure (a.argId :: as, sts, sds) else do
+      u64  <- emitPure rFast i64Ty [a.argId] (InstCast CastNumNarrow)
+      uBox <- emitPure rFast TBig  [u64]     (InstCast CastNumWiden)
+      pure (uBox :: as, uBox :: u64 :: sts, (uBox, MkVBounds 0 smallMax) :: sds))
+    (the (List UOpId) [], the (List UOpId) [], the (List (UOpId, VBounds)) []) origRoot.args
+  let fastStmts = reverse fastStmtsRev
+  jmpId <- allotST nextN
+  ignore (addN (mkTermNode jmpId rFast (reverse fastArgsRev) (InstJump rLoop)).node)
+  extraNodes <- toListSTVec extra
+  let newRootRgn = MkRegionNode rNewRoot Nothing RgnFnBody origRoot.args (if isJust win then [(0,origRoot.rgnId)] else []) (reverse rootStmtsRev) swId
+      fastRgn    = MkRegionNode rFast (Just parentOfFast) RgnSwitchArm [] [(length fastStmts, rLoop)] fastStmts jmpId
+  pure (Just (extraNodes, newRootRgn :: fastRgn :: headers, seeds))
+
 -- Promote a self-tail-recursive function with a bounded `TBig` recurrence into
 -- an entry-range-guarded fast `RgnLoop` (nonnegative immediate inputs) plus the untouched
 -- original `TBig` slow fallback, preserving the exact function signature.
@@ -1505,13 +1713,14 @@ promoteSelfBigLoopST fg = do
     edges <- lookupNatMapOr incoming p []
     case !(motionST nodes p edges) of
       Just DownLane => setBitST required p
-      Just (UpLane k) => do
+      Just (UpLane k _) => do
         Just (limit, _) <- stepLimitST nodes regions (S (length fg.regions)) origRoot.rgnId p edges
           | Nothing => pure ()
         Just limits <- lookupST incoming limit | Nothing => pure ()
         whenST (k <= smallMax && all (\e => e.actual == limit) limits)
                (setBitST required p >> setBitST required limit)
       _ => pure ()
+  win <- windowST smallMax fg origRoot nodes regions incoming required
   guarded <- filterListST (testBitST required) (map (.argId) origRoot.args)
   False <- pure (isNil guarded) | True => pure Nothing
   nextN <- newSTRef nCap
@@ -1519,7 +1728,8 @@ promoteSelfBigLoopST fg = do
   idMap <- newSTTable nCap
   rMap  <- newSTTable rCap
   rNewRoot <- allotST nextR
-  rFast    <- allotST nextR
+  entry    <- allotST nextR
+  rFast    <- ifST (isJust win) (allotST nextR) (pure entry)
   rLoop    <- allotST nextR
   insertST rMap origRoot.rgnId rLoop
   forEachST fg.regions (\rn => whenST (rn.rgnId /= origRoot.rgnId) (allotST nextR >>= insertST rMap rn.rgnId))
@@ -1529,9 +1739,26 @@ promoteSelfBigLoopST fg = do
       mapU u = map (fromMaybe u) (lookupST idMap u)
       mapR : RegionId -> ST s RegionId
       mapR r = map (fromMaybe r) (lookupST rMap r)
+  -- Each advance preserves p + stride*q. Here q is positive, so even
+  -- a saturating predecessor is exact. There is no such premise on
+  -- the terminating arm, where p can equal the bound.
+  shortcuts <- case win of
+    Nothing => pure []
+    Just w => foldListST (\acc,nd => do
+      let (Just BOCmp,[x,y]) = (matchBigOp nd,nd.src) | _ => pure acc
+      True <- pure ((x == w.pos && Just y == w.limit) || (Just x == w.limit && y == w.pos)) | False => pure acc
+      True <- isDescST regions (S (length fg.regions)) w.body nd.home | False => pure acc
+      let val : Integer = if x == w.pos then -1 else 1
+      pure ((nd.nodeId, val) :: acc)) (the (List (UOpId, Integer)) []) fg.nodes
+  let known = SM.fromList shortcuts
+      checks = maybe SM.empty (.checks) win
+      omit = isJust . flip SM.lookup checks
+  forEachST (SM.toList checks) $ \(u,(x,_)) => mapU x >>= insertST idMap u
   clonedNodes <- mapListST (\nd => do
     nid <- mapU nd.nodeId
     nh  <- mapR nd.home
+    Nothing <- pure (SM.lookup nd.nodeId known)
+      | Just k => pure (mkPureNode nid i32Ty nh [] (InstConst (CBits W32 Signed k))).node
     if nd.instr == InstTailCall fg.fnId Nothing && length nd.src == arity
       then do
         ss <- mapListST mapU nd.src
@@ -1539,8 +1766,9 @@ promoteSelfBigLoopST fg = do
       else do
         ss <- remapSrcM mapU nd.src
         nd1 <- traverseNodeRegions mapR (relabelNode nid nh nd ss)
-        pure nd1) fg.nodes
+        pure nd1) (filter (not . omit . (.nodeId)) fg.nodes)
   clonedRgns <- mapListST (\rn => do
+    let rn = retainBindings rn (filter (\u => not (omit u || isJust (SM.lookup u known))) rn.stmts)
     rid  <- mapR rn.rgnId
     par  <- if rn.rgnId == origRoot.rgnId then pure (Just rFast) else maybe (pure Nothing) (map Just . mapR) rn.parent
     let knd = if rn.rgnId == origRoot.rgnId then RgnLoop else rn.kind
@@ -1549,50 +1777,15 @@ promoteSelfBigLoopST fg = do
     ss   <- mapListST mapU rn.stmts
     trm  <- mapU rn.term
     pure (MkRegionNode rid par knd as ds ss trm)) fg.regions
-  extra <- newSTVec 32
-  let addN : UOpNode -> ST s UOpId
-      addN nd = ignore (pushSTVec extra nd) $> nd.nodeId
-      emitPure : RegionId -> (ty : Ty) -> (xs : List UOpId) -> (ins : Instruction) ->
-                 {auto 0 ok : opRole (instructionOp ins) = RolePure} ->
-                 {auto 0 ar : Fits ins xs} -> {auto 0 res : Concludes ins ty} -> ST s UOpId
-      emitPure h ty xs ins {ok} {ar} {res} = do u <- allotST nextN; addN (mkPureNode u ty h xs ins {ok} {arity = ar} {result = res}).node
-      emitStmt : RegionId -> (ty : Ty) -> (xs : List UOpId) -> (ins : Instruction) ->
-                 {auto 0 ok : opRole (instructionOp ins) = RoleStmt} ->
-                 {auto 0 ar : Fits ins xs} -> {auto 0 res : Concludes ins ty} -> ST s UOpId
-      emitStmt h ty xs ins {ok} {ar} {res} = do u <- allotST nextN; addN (mkStmtNode u ty h xs ins {ok} {arity = ar} {result = res}).node
-  c0      <- emitPure rNewRoot TBig  [] (InstConst (CBig 0))
-  cMax    <- emitPure rNewRoot TBig  [] (InstConst (CBig smallMax))
-  cZero32 <- emitPure rNewRoot i32Ty [] (InstConst (CBits W32 Signed 0))
-  cFalse  <- emitPure rNewRoot TBool [] (InstConst (CBool False))
-  (mCond, rootStmtsRev) <- foldListST (\(mAcc, sts), p => do
-    cLo <- emitStmt rNewRoot i32Ty [p, c0] (InstExtCall (BuiltinCall SymBigCmp))
-    ge0 <- emitPure rNewRoot TBool [cZero32, cLo] (InstAlu AluSLe)
-    cHi <- emitStmt rNewRoot i32Ty [p, cMax] (InstExtCall (BuiltinCall SymBigCmp))
-    leM <- emitPure rNewRoot TBool [cHi, cZero32] (InstAlu AluSLe)
-    okP <- emitPure rNewRoot TBool [ge0, leM, cFalse] InstWhere
-    nxt <- case mAcc of
-      Nothing => pure okP
-      Just a0 => emitPure rNewRoot TBool [a0, okP, cFalse] InstWhere
-    pure (Just nxt, cHi :: cLo :: sts)) (Nothing, the (List UOpId) []) guarded
-  Just condId <- pure mCond | Nothing => pure Nothing
-  swId <- allotST nextN
-  ignore (addN (mkTermNode swId rNewRoot [condId] (InstSwitch [(1, rFast)] origRoot.rgnId)).node)
-  (fastArgsRev, fastStmtsRev, seeds) <- foldListST (\(as, sts, sds), a =>
-    if not !(testBitST required a.argId) then pure (a.argId :: as, sts, sds) else do
-      u64  <- emitPure rFast i64Ty [a.argId] (InstCast CastNumNarrow)
-      uBox <- emitPure rFast TBig  [u64]     (InstCast CastNumWiden)
-      pure (uBox :: as, uBox :: u64 :: sts, (uBox, MkVBounds 0 smallMax) :: sds))
-    (the (List UOpId) [], the (List UOpId) [], the (List (UOpId, VBounds)) []) origRoot.args
-  let fastStmts = reverse fastStmtsRev
-  jmpId <- allotST nextN
-  ignore (addN (mkTermNode jmpId rFast (reverse fastArgsRev) (InstJump rLoop)).node)
-  extraNodes <- toListSTVec extra
-  let slowRgn = { parent := Just rNewRoot, kind := RgnSwitchArm, args := [] } origRoot
+  Just (extraNodes,entries,seeds) <- loopEntryST nextN nextR origRoot rNewRoot entry rFast rLoop smallMax guarded required win
+    | Nothing => pure Nothing
+  starts <- case win of
+    Nothing => pure seeds
+    Just w => do u <- mapU w.pos; pure ((u,MkVBounds 0 smallMax) :: seeds)
+  let slowRgn = { parent := Just rNewRoot, kind := if isJust win then RgnJoin else RgnSwitchArm, args := [] } origRoot
       origRest = filter (\r => r.rgnId /= origRoot.rgnId) fg.regions
-      newRootRgn = MkRegionNode rNewRoot Nothing RgnFnBody origRoot.args [] (reverse rootStmtsRev) swId
-      fastRgn    = MkRegionNode rFast (Just rNewRoot) RgnSwitchArm [] [(length fastStmts, rLoop)] fastStmts jmpId
-      fg' = MkFnGraph fg.fnId fg.fnName fg.retTy rNewRoot (fg.nodes ++ clonedNodes ++ extraNodes) (newRootRgn :: fastRgn :: slowRgn :: origRest ++ clonedRgns)
-  pure (Just (fg', seeds))
+      fg' = MkFnGraph fg.fnId fg.fnName fg.retTy rNewRoot (fg.nodes ++ clonedNodes ++ extraNodes) (entries ++ slowRgn :: origRest ++ clonedRgns)
+  pure (Just (fg', starts))
 
 demoteFnCoreST : FnGraph -> List (UOpId, VBounds) -> ST s (Maybe (FnGraph, SmallNatStats))
 demoteFnCoreST fg seedBounds = do
