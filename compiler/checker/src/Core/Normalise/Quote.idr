@@ -35,9 +35,13 @@ parameters {0 free : Scope} (defs : Defs) (env : Env Term free) (baseLvl : Int)
       pure (localAt bdepth fc r (outerLvl baseLvl o ix))
     quoteArg scope bdepth a = quoteNF scope bdepth !(evalClosureGlued scope defs a)
 
-    quoteStack : {0 bound : Scope} -> LookupScope ->
-                 (bdepth : Int) -> Stack free -> NbE (List (FC, Term (bound ++ free)))
-    quoteStack scope bdepth = traverse (\(fc, a) => (fc,) <$> quoteArg scope bdepth a)
+    -- The arguments are already in application order. Each one extends
+    -- the term at its own source location as soon as it is read back.
+    quoteApplied : {0 bound : Scope} -> LookupScope -> (bdepth : Int) ->
+                   Term (bound ++ free) -> Stack free -> NbE (Term (bound ++ free))
+    quoteApplied _ _ f [] = pure f
+    quoteApplied scope bdepth f ((fc, a) :: args) =
+      quoteApplied scope bdepth (App fc f !(quoteArg scope bdepth a)) args
 
     quoteHead : {0 bound : Scope} -> LookupScope ->
                 (bdepth : Int) -> FC -> NHead free -> NbE (Term (bound ++ free))
@@ -86,16 +90,16 @@ parameters {0 free : Scope} (defs : Defs) (env : Env Term free) (baseLvl : Int)
       (\b' => Bind fc n b' sc') <$> quoteBinder scope bdepth b
     quoteNF scope bdepth (NApp fc f args) = do
       f' <- quoteHead scope bdepth fc f
-      applyStackWithFC f' <$> quoteStack scope bdepth args
+      quoteApplied scope bdepth f' args
     -- Glue reads back as what the scope shows of its run: the call as it was
     -- made where the scope withholds its definition.
     quoteNF scope bdepth vg@(VGlue {}) = quoteNF scope bdepth !(forceWHNF defs scope vg)
     -- Closed naturals held as counts read back as `natTerm` (`literalIn`).
     quoteNF scope bdepth (NDCon fc n t ar args) = case literalIn args of
       Just (m, i) => pure (natTerm fc m i)
-      Nothing => applyStackWithFC (Ref fc (DataCon t ar) n) <$> quoteStack scope bdepth args
+      Nothing => quoteApplied scope bdepth (Ref fc (DataCon t ar) n) args
     quoteNF scope bdepth (NTCon fc n ar args) =
-      applyStackWithFC (Ref fc (TyCon ar) n) <$> quoteStack scope bdepth args
+      quoteApplied scope bdepth (Ref fc (TyCon ar) n) args
     quoteNF scope bdepth (NAs fc side n pat) =
       As fc side <$> quoteNF scope bdepth n <*> quoteNF scope bdepth pat
     quoteNF scope bdepth (NDelayed fc r arg) =
@@ -104,7 +108,8 @@ parameters {0 free : Scope} (defs : Defs) (env : Env Term free) (baseLvl : Int)
       tm' <- quoteArg scope bdepth (toHolesOnly tm)
       (\ty' => TDelay fc r ty' tm') <$> quoteArg scope bdepth (toHolesOnly ty)
     quoteNF scope bdepth (NForce fc r tm args) = do
-      args' <- quoteStack scope bdepth args
+      -- A force reads its arguments before its head.
+      args' <- traverse (\(loc, a) => (loc,) <$> quoteArg scope bdepth a) args
       (`applyStackWithFC` args') <$> case tm of
         NDelay _ _ _ a => quoteArg scope bdepth a
         _ => TForce fc r <$> quoteNF scope bdepth tm

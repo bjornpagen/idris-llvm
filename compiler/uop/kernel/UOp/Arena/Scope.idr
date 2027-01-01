@@ -186,6 +186,7 @@ precedes i (AtDeclaration pos _) = i < pos
 record RegionScope where
   constructor InRegion
   here : RegionId
+  terminator : UOpId
   inherited : List (RegionId, Point)
   destination : RegionId
   returns : Ty
@@ -206,10 +207,10 @@ entryPoint slots (Just (IndexBody _ _ u)) = case atId u slots of
   Nothing => Left (ErrTypeMismatch u TCRUnscheduledBodyOwner)
 entryPoint _ _ = Right AtExit
 
-checkAllReachesRoot : RgnMap -> Nat -> RegionId -> Ty ->
+checkAllReachesRoot : RgnMap -> Nat -> RegionNode -> Ty ->
                       NodeMap -> Bodies -> Positions -> List RegionNode -> Either VerifyError Scopes
 checkAllReachesRoot rgnMap rgnCount root retTy nodes yields slots =
-  goAll (SM.insert root (InRegion root [] root retTy) SM.empty)
+  goAll (SM.insert root.rgnId (InRegion root.rgnId root.term [] root.rgnId retTy) SM.empty)
   where
     extend : Scopes -> RegionScope -> List RegionNode -> Either VerifyError Scopes
     extend verified _ [] = Right verified
@@ -220,8 +221,8 @@ checkAllReachesRoot rgnMap rgnCount root retTy nodes yields slots =
       scope <- if isValueSubRgnKind rn.kind
                  then case sig >>= bodyResult nodes of
                    Nothing  => Left (ErrTypeMismatch rn.term (TCRUnownedRegion rn.kind rn.rgnId))
-                   Just ret => Right (InRegion rn.rgnId path rn.rgnId ret)
-                 else Right (InRegion rn.rgnId path parent.destination parent.returns)
+                   Just ret => Right (InRegion rn.rgnId rn.term path rn.rgnId ret)
+                 else Right (InRegion rn.rgnId rn.term path parent.destination parent.returns)
       extend (SM.insert rn.rgnId scope verified) scope rs
 
     walk : Nat -> Scopes -> SS.SortedSet RegionId -> List RegionNode -> RegionId ->
@@ -262,19 +263,15 @@ indexSchedule : ClosureTable -> (g : FnGraph) -> Either VerifyError (BodyPlan g)
 indexSchedule families fg = do
   rgnMap <- buildById (length fg.regions) ErrDuplicateRegionId (map (\r => (r.rgnId, r)) fg.regions)
   -- Root region must exist with parent = Nothing and kind = RgnFnBody
-  case atId fg.root rgnMap of
-    Nothing => Left (ErrMissingRegion fg.root)
-    Just rootRn =>
-      if rootRn.parent == Nothing && rootRn.kind == RgnFnBody
-        then Right ()
-        else Left (ErrBadRootRegion fg.root)
+  Just root <- pure (atId fg.root rgnMap) | Nothing => Left (ErrMissingRegion fg.root)
+  unless (root.parent == Nothing && root.kind == RgnFnBody) (Left (ErrBadRootRegion fg.root))
   nodeMap <- buildNodeMap fg
   labels <- foldlM declarations SM.empty fg.regions
   yields <- foldlM (valueBody families) labels fg.nodes
   -- Statement IDs live in the same space as unscheduled results and arguments.
   slots <- buildById (indexExtent nodeMap) ErrDuplicateEffectfulStmt
                      (numberRows (.stmts) id fg.regions)
-  scopes <- checkAllReachesRoot rgnMap (indexExtent rgnMap) fg.root fg.retTy nodeMap yields slots fg.regions
+  scopes <- checkAllReachesRoot rgnMap (indexExtent rgnMap) root fg.retTy nodeMap yields slots fg.regions
   Right (Planned (Scheduled nodeMap rgnMap slots) scopes yields)
 
 -- A guard establishes its own result. A literal establishes precisely
@@ -608,7 +605,7 @@ checkNodeInputs scope site base nodeMap ndId ndHome (s :: rest) =
 export
 checkNodeHeader : Declarations -> BodyPlan g -> UOpNode ->
                   Either VerifyError (Ty, List Ty)
-checkNodeHeader ix (Planned (Scheduled nodeMap rgnMap slots) scopes _) nd =
+checkNodeHeader ix (Planned (Scheduled nodeMap _ slots) scopes _) nd =
   case declaredTy ix nd.ty of
     Left err => Left err
     Right () =>
@@ -621,17 +618,12 @@ checkNodeHeader ix (Planned (Scheduled nodeMap rgnMap slots) scopes _) nd =
         else case SM.lookup nd.home scopes of
           Nothing => Left (ErrMissingRegion nd.home)
           Just scope =>
-            case atId nd.home rgnMap of
-              Nothing => Left (ErrMissingRegion nd.home)
-              Just rn =>
-                if isTerm && nd.nodeId /= rn.term
-                  then Left (ErrFloatingStmt nd.op nd.nodeId)
-                  else
-                    let site = if nd.nodeId == rn.term then AtExit
-                               else maybe AtExit AtBinding position
-                    in case checkNodeInputs scope site (nd.op == OpArrayIndex || nd.op == OpArrayView) nodeMap nd.nodeId nd.home nd.src of
-                      Left err => Left err
-                      Right tys => Right (scope.returns, tys)
+            let exit = nd.nodeId == scope.terminator
+                site = if exit then AtExit else maybe AtExit AtBinding position
+            in if isTerm && not exit
+                 then Left (ErrFloatingStmt nd.op nd.nodeId)
+                 else map (scope.returns,) (checkNodeInputs scope site (nd.op == OpArrayIndex || nd.op == OpArrayView)
+                                             nodeMap nd.nodeId nd.home nd.src)
 
 addParentEdge : SM.SortedMap RegionId (List RegionNode) -> RegionNode ->
                 SM.SortedMap RegionId (List RegionNode)

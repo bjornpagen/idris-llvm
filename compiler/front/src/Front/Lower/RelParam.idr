@@ -1323,7 +1323,7 @@ mutual
              (/= Just False) <$> settleExistential True fullN (replicate (length args) unknown)
     mayArg <- if own || isNil args then pure own else do
       plain <- noted (!(family fullN)).plainPrefix (\k => { plainPrefix := Just k }) fullN (plainParamsCount 0 def.type)
-      if length args <= plain then pure False else givesType def.type args
+      if length args <= plain then pure False else givesType [] !(normaliseHead def.type) args
     let True = mayArg | False => pure (Just False)
     normArgs <- traverse normaliseHead args
     let key = map termKey normArgs
@@ -1346,11 +1346,11 @@ mutual
 
   -- Whether an argument may be a type that hides one, read off the arguments
   -- as they stand: a value of a data type is none, however large.
-  givesType : Lowers (ClosedTerm -> List ClosedTerm -> Core Bool)
-  givesType _ [] = pure False
-  givesType ty (arg :: args) = do
-    Bind _ _ (Pi _ _ _ dom) sc <- normaliseHead ty | _ => pure True
-    may <- case getFn !(normaliseHead dom) of
+  givesType : Lowers (SubstEnv vs [] -> Term vs -> List ClosedTerm -> Core Bool)
+  givesType _ _ [] = pure False
+  givesType env ty (arg :: args) = do
+    Arrow sub _ dom sc <- piHead env ty | NonPi => pure True
+    may <- case getFn !(normaliseHead (instantiateAll sub dom)) of
       Ref _ (TyCon _) _ => pure False
       PrimVal _ _ => pure False
       TType {} => case getFnArgs arg of
@@ -1358,4 +1358,4 @@ mutual
         (PrimVal _ _, _) => pure False
         _ => pure True
       _ => pure True
-    if may then pure True else givesType (subst arg sc) args
+    if may then pure True else givesType (arg :: sub) sc args

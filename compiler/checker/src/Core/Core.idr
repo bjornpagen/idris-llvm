@@ -723,16 +723,34 @@ namespace Binder
   traverse f (PLet fc c val ty) = pure $ PLet fc c !(f val) !(f ty)
   traverse f (PVTy fc c ty) = pure $ PVTy fc c !(f ty)
 
--- A metavariable's arguments and a binder's terms are walked by functions of
--- their own rather than by `traverse`, in its order and stopping at the
--- first failure as it does, so that each recursive call is on a part of the
--- term it was given and the traversal is total by its structure.
-export
-total
-mapTermM : ({0 vars : _} -> Term vars -> Core (Term vars)) ->
-           ({0 vars : _} -> Term vars -> Core (Term vars))
-mapTermM f = goTerm where
+-- Only references and universes carry definition names. The checker
+-- edits them, holes after their arguments, or dot markers. An arbitrary
+-- visitor still runs after every node on the same left-to-right walk.
+public export
+data TermEdit = RenameRefs (Name -> Core Name)
+              | RenameMetas (FC -> Name -> MetaId -> Core (Name, MetaId))
+              | StripDots
 
+0 TermMap : Type
+TermMap = {0 vars : _} -> Term vars -> Core (Term vars)
+
+interface TermVisitor a where
+  edits : a -> Maybe TermEdit
+  leaf : a -> Term vars -> Core (Term vars)
+  post : a -> Core (Term vars) -> Core (Term vars)
+
+TermVisitor TermEdit where
+  edits = Just
+  leaf _ t = pure t
+  post _ m = m
+
+TermVisitor TermMap where
+  edits _ = Nothing
+  leaf f t = f t
+  post f m = f =<< m
+
+walk : TermVisitor a => a -> Term vars -> Core (Term vars)
+walk edit = goTerm where
     goTerm : {0 vars : _} -> Term vars -> Core (Term vars)
     goTerms : {0 vars : _} -> List (Term vars) -> Core (List (Term vars))
     goPiInfo : {0 vars : _} -> PiInfo (Term vars) -> Core (PiInfo (Term vars))
@@ -753,29 +771,42 @@ mapTermM f = goTerm where
     goBinder (PLet fc c val ty) = pure $ PLet fc c !(goTerm val) !(goTerm ty)
     goBinder (PVTy fc c ty) = pure $ PVTy fc c !(goTerm ty)
 
-    goTerm tm@(Local {}) = f tm
-    goTerm tm@(Ref {}) = f tm
-    goTerm (Meta fc n i args) = f =<< Meta fc n i <$> goTerms args
-    goTerm (Bind fc x bd sc) = f =<< Bind fc x <$> goBinder bd <*> goTerm sc
-    goTerm (App fc fn arg) = f =<< App fc <$> goTerm fn <*> goTerm arg
-    goTerm (As fc u as pat) = f =<< As fc u <$> goTerm as <*> goTerm pat
-    goTerm (TDelayed fc la d) = f =<< TDelayed fc la <$> goTerm d
-    goTerm (TDelay fc la ty arg) = f =<< TDelay fc la <$> goTerm ty <*> goTerm arg
-    goTerm (TForce fc la t) = f =<< TForce fc la <$> goTerm t
-    goTerm tm@(PrimVal {}) = f tm
-    goTerm (Erased fc (Dotted t)) = f =<< Erased fc . Dotted <$> goTerm t
-    goTerm tm@(Erased {}) = f tm
-    goTerm tm@(TType {}) = f tm
+    goTerm tm@(Local {}) = leaf edit tm
+    goTerm tm@(Ref fc x n) = case edits edit of
+      Just (RenameRefs f) => Ref fc x <$> f n
+      _ => leaf edit tm
+    goTerm (Meta fc n i args) = do
+      xs <- goTerms args
+      let Just (RenameMetas f) = edits edit | _ => leaf edit (Meta fc n i xs)
+      (m, j) <- f fc n i
+      pure (Meta fc m j xs)
+    goTerm (Bind fc x bd sc) = post edit (Bind fc x <$> goBinder bd <*> goTerm sc)
+    goTerm (App fc fn arg) = post edit (App fc <$> goTerm fn <*> goTerm arg)
+    goTerm (As fc u as pat) = post edit (As fc u <$> goTerm as <*> goTerm pat)
+    goTerm (TDelayed fc la d) = post edit (TDelayed fc la <$> goTerm d)
+    goTerm (TDelay fc la ty arg) = post edit (TDelay fc la <$> goTerm ty <*> goTerm arg)
+    goTerm (TForce fc la t) = post edit (TForce fc la <$> goTerm t)
+    goTerm tm@(PrimVal {}) = leaf edit tm
+    goTerm (Erased fc (Dotted t)) = case edits edit of
+      Just StripDots => goTerm t
+      _ => post edit (Erased fc . Dotted <$> goTerm t)
+    goTerm tm@(Erased {}) = leaf edit tm
+    goTerm tm@(TType fc u) = case edits edit of
+      Just (RenameRefs f) => TType fc <$> f u
+      _ => leaf edit tm
 
--- A dot tells the pattern matcher not to look. A type or a body reads the
--- term itself, so none is kept where a pattern becomes a type.
-export
-total
+export total
+mapTermM : ({0 vars : _} -> Term vars -> Core (Term vars)) ->
+           ({0 vars : _} -> Term vars -> Core (Term vars))
+mapTermM f = walk {a = TermMap} f
+
+export total
+editTerm : TermEdit -> Term vars -> Core (Term vars)
+editTerm = walk
+
+export total
 undotted : Term vars -> Core (Term vars)
-undotted = mapTermM plain where
-    plain : {0 vs : _} -> Term vs -> Core (Term vs)
-    plain (Erased _ (Dotted t)) = pure t
-    plain t = pure t
+undotted = editTerm StripDots
 
 export
 anyM : (a -> Core Bool) -> List a -> Core Bool

@@ -602,13 +602,10 @@ readSBinderWith withFC child = do
   if t < 0 || t > 5 then corrupt "Binder" else do
     fc <- if withFC then fromBuf else pure EmptyFC
     c <- fromBuf
-    sb <- case t of
-            0 => [| BPiLike  (pure KLam)  (pure c) (getPi child) child |]
-            1 => [| BLetLike (pure KLet)  (pure c) child child |]
-            2 => [| BPiLike  (pure KPi)   (pure c) (getPi child) child |]
-            3 => [| BPiLike  (pure KPVar) (pure c) (getPi child) child |]
-            4 => [| BLetLike (pure KPLet) (pure c) child child |]
-            _ => BPVTy c <$> child
+    sb <- if t == 5 then BPVTy c <$> child
+          else if t == 1 || t == 4
+            then BLetLike (if t == 1 then KLet else KPLet) c <$> child <*> child
+            else BPiLike (case t of 0 => KLam; 2 => KPi; _ => KPVar) c <$> getPi child <*> child
     pure (fc, sb)
 
 ||| A node of the arena at id `own`, its children before it: a reference
@@ -631,22 +628,22 @@ writeNode gam own (SErased Impossible) = tag 11
 writeNode gam own (SErased (Dotted t)) = do tag 12; writeChild own t
 writeNode gam own (SType u) = do tag 13; writeFull gam u
 
-readNode : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadMode -> Core Linked -> Core (NodeOf Linked)
-readNode r child
+readNode : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadMode -> Nat -> Core Linked -> Core (Maybe Linked)
+readNode r slots child
     = case !getTag of
-           0 => do l <- readIsLet; idx <- getNatural; pure (SLocal l (MkIx (cast idx)))
-           1 => [| SRef fromBuf (refName r) |]
-           3 => [| SBind fromBuf (snd <$> readSBinderWith False child) child |]
-           4 => [| SApp child child |]
-           5 => [| SAs fromBuf child child |]
-           6 => [| SDelayed fromBuf child |]
-           7 => [| SDelay fromBuf child child |]
-           8 => [| SForce fromBuf child |]
-           9 => SPrim <$> fromBuf
-           10 => pure (SErased Placeholder)
-           11 => pure (SErased Impossible)
-           12 => (\t => SErased (Dotted t)) <$> child
-           13 => SType <$> refName r
+           0 => do l <- readIsLet; idx <- getNatural; pure (link slots (SLocal l (MkIx (cast idx))))
+           1 => (\nt,n => link slots (SRef nt n)) <$> fromBuf <*> (refName r)
+           3 => (\n,b,sc => link slots (SBind n (snd b) sc)) <$> fromBuf <*> (readSBinderWith False child) <*> child
+           4 => (\f,x => link slots (SApp f x)) <$> child <*> child
+           5 => (\u,a,p => link slots (SAs u a p)) <$> fromBuf <*> child <*> child
+           6 => (\l,x => link slots (SDelayed l x)) <$> fromBuf <*> child
+           7 => (\d,t,x => link slots (SDelay d t x)) <$> fromBuf <*> child <*> child
+           8 => (\l,x => link slots (SForce l x)) <$> fromBuf <*> child
+           9 => (link slots . SPrim) <$> fromBuf
+           10 => pure (link slots (SErased Placeholder))
+           11 => pure (link slots (SErased Impossible))
+           12 => (\t => link slots (SErased (Dotted t))) <$> child
+           13 => (link slots . SType) <$> refName r
            _ => corrupt "Node"
 
 writeNodes : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> Nat -> List (NodeOf Nat) -> Core ()
@@ -717,7 +714,7 @@ readNodes : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadMode -> IOArr
             (locCount, left : Nat) -> (own : Int) -> Core ()
 readNodes r made locCount Z own = pure ()
 readNodes r made locCount (S left) own
-    = do let Just node = link locCount !(readNode r (readChild made own))
+    = do let Just node = !(readNode r locCount (readChild made own))
            | Nothing => corrupt "Arena"
          _ <- coreLift (writeArray made own node)
          readNodes r made locCount left (own + 1)

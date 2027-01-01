@@ -68,8 +68,7 @@ byIdFromPairsWithSize n rows = unrestricted (LArray.withArray [<n] Nothing (fill
     fill [] high arr = case LArray.freeze arr of
       MkBang slots => MkBang (Indexed n slots high)
     fill ((k, v) :: rest) high arr = case checkIndex n (slot k) of
-      Just i => case LArray.exchange arr [<i] (Just v) of
-        _ # next => fill rest high next
+      Just i => fill rest high (LArray.write1 arr i (Just v))
       Nothing => fill rest (SM.insert k v high) arr
 
 export
@@ -89,7 +88,7 @@ buildById n dupErr rows = unrestricted (LArray.withArray [<n] Nothing (fill rows
     fill [] high arr = case LArray.freeze arr of
       MkBang slots => MkBang (Right (Indexed n slots high))
     fill ((k, v) :: rest) high arr = case checkIndex n (slot k) of
-      Just i => case LArray.exchange arr [<i] (Just v) of
+      Just i => case LArray.exchange1 arr i (Just v) of
         Just _  # next => case LArray.freeze next of MkBang _ => MkBang (Left (dupErr k))
         Nothing # next => fill rest high next
       Nothing => case SM.lookup k high of

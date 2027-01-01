@@ -533,12 +533,7 @@ HasNames Name where
 OnNames = Name -> Core Name
 
 onNamesTerm : OnNames -> Term vars -> Core (Term vars)
-onNamesTerm f = mapTermM named
-  where
-    named : {0 vs : _} -> Term vs -> Core (Term vs)
-    named (Ref fc x n) = Ref fc x <$> f n
-    named (TType fc u) = TType fc <$> f u
-    named tm = pure tm
+onNamesTerm f = editTerm (RenameRefs f)
 
 -- A case tree's names: those of the terms it holds, and each alternative's
 -- constructor.

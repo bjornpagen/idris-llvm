@@ -234,57 +234,82 @@ hashNode n = cast (prim__and_Bits64 (fmixNode64 (hashNodeRaw n)) 0x0FFFFFFFFFFFF
 ------------------------------------------------------------------------------
 
 mutual
-  ||| A stored term without its locations: a node that holds its children,
-  ||| each shared by its every occurrence, with the slots of its unfolding and
-  ||| a number of variables that is enough for a scope it is read in.
-  export
-  data Linked : Type where
-    MkLinked : (node : NodeOf Linked) -> (slots, bound : Nat) ->
-               (0 counted : slots = S (onto (parts node) 0)) -> Linked
+  -- An admitted child keeps just its node. Its counted slots remain available
+  -- to prove decoding fits, even after the loader's running counts are gone.
+  data Child : Type where
+    Keep : (node : NodeOf Child) -> (0 slots : Nat) ->
+           (0 counted : slots = S (onto (parts node) 0)) -> Child
 
-  -- What a node holds beside its own location, in the preorder `freeze` lays
-  -- the slots: the slots each part takes, and the variables it needs. A
-  -- binder has a location beside its node's, and its scope one variable more.
-  parts : NodeOf Linked -> List (Nat, Nat)
-  parts (SLocal _ ix) = [(0, S (ixNat ix))]
-  parts (SBind _ b sc) = (1, 0) :: binderParts b [part 1 sc]
-  parts (SApp f x) = [part 0 f, part 0 x]
-  parts (SAs _ a p) = [part 0 a, part 0 p]
-  parts (SDelayed _ t) = [part 0 t]
-  parts (SDelay _ ty t) = [part 0 ty, part 0 t]
-  parts (SForce _ t) = [part 0 t]
-  parts (SErased (Dotted t)) = [part 0 t]
+  0 slotsOf : Child -> Nat
+  slotsOf (Keep _ s _) = s
+
+  0 parts : NodeOf Child -> List Nat
+  parts (SBind _ b sc) = 1 :: binderParts b [slotsOf sc]
+  parts (SApp f x) = [slotsOf f, slotsOf x]
+  parts (SAs _ a p) = [slotsOf a, slotsOf p]
+  parts (SDelayed _ t) = [slotsOf t]
+  parts (SDelay _ ty t) = [slotsOf ty, slotsOf t]
+  parts (SForce _ t) = [slotsOf t]
+  parts (SErased (Dotted t)) = [slotsOf t]
   parts _ = []
 
-  binderParts : SBinderOf Linked -> List (Nat, Nat) -> List (Nat, Nat)
-  binderParts (BPiLike _ _ p ty) ps = piParts p (part 0 ty :: ps)
-  binderParts (BLetLike _ _ v ty) ps = part 0 v :: part 0 ty :: ps
-  binderParts (BPVTy _ ty) ps = part 0 ty :: ps
+  0 binderParts : SBinderOf Child -> List Nat -> List Nat
+  binderParts (BPiLike _ _ p ty) ps = piParts p (slotsOf ty :: ps)
+  binderParts (BLetLike _ _ v ty) ps = slotsOf v :: slotsOf ty :: ps
+  binderParts (BPVTy _ ty) ps = slotsOf ty :: ps
 
-  piParts : PiInfo Linked -> List (Nat, Nat) -> List (Nat, Nat)
-  piParts (DefImplicit d) ps = part 0 d :: ps
+  0 piParts : PiInfo Child -> List Nat -> List Nat
+  piParts (DefImplicit d) ps = slotsOf d :: ps
   piParts _ ps = ps
 
-  part : (deeper : Nat) -> Linked -> (Nat, Nat)
-  part deeper c = (slotsOf c, minus (boundOf c) deeper)
-
-  slotsOf, boundOf : Linked -> Nat
-  slotsOf (MkLinked _ slots _ _) = slots
-  boundOf (MkLinked _ _ bound _) = bound
-
-  -- The slots of the parts, and `after` more.
-  onto : List (Nat, Nat) -> (after : Nat) -> Nat
+  0 onto : List Nat -> (after : Nat) -> Nat
   onto [] after = after
-  onto ((slots, _) :: ps) after = slots + onto ps after
+  onto (slots :: ps) after = slots + onto ps after
 
-||| A node linked to its children. Nothing when it has more slots than its
-||| definition, which only a damaged file's has: a child held twice counts
-||| twice, so without the limit the count could double at each node.
+export
+record Linked where
+  constructor MkLinked
+  node : NodeOf Child
+  slots : Nat
+  bound : Nat
+  0 counted : slots = S (onto (parts node) 0)
+
+child : Linked -> Child
+child c = Keep c.node c.slots c.counted
+
+packNode : NodeOf Linked -> Linked
+packNode (SLocal l ix) = MkLinked (SLocal l ix) 1 (S (ixNat ix)) Refl
+packNode (SRef t n) = MkLinked (SRef t n) 1 0 Refl
+packNode (SPrim k) = MkLinked (SPrim k) 1 0 Refl
+packNode (SType n) = MkLinked (SType n) 1 0 Refl
+packNode (SErased Placeholder) = MkLinked (SErased Placeholder) 1 0 Refl
+packNode (SErased Impossible) = MkLinked (SErased Impossible) 1 0 Refl
+packNode (SApp f x) = MkLinked (SApp (child f) (child x)) (S (f.slots + (x.slots + 0))) (max f.bound x.bound) Refl
+packNode (SAs u f x) = MkLinked (SAs u (child f) (child x)) (S (f.slots + (x.slots + 0))) (max f.bound x.bound) Refl
+packNode (SDelay d f x) = MkLinked (SDelay d (child f) (child x)) (S (f.slots + (x.slots + 0))) (max f.bound x.bound) Refl
+packNode (SDelayed r x) = MkLinked (SDelayed r (child x)) (S (x.slots + 0)) x.bound Refl
+packNode (SForce r x) = MkLinked (SForce r (child x)) (S (x.slots + 0)) x.bound Refl
+packNode (SErased (Dotted x)) = MkLinked (SErased (Dotted (child x))) (S (x.slots + 0)) x.bound Refl
+packNode (SBind x b sc) = bindNode b
+  where
+    bindNode : SBinderOf Linked -> Linked
+    bindNode (BPiLike k c (DefImplicit d) ty) =
+      MkLinked (SBind x (BPiLike k c (DefImplicit (child d)) (child ty)) (child sc)) (S (S (d.slots + (ty.slots + (sc.slots + 0))))) (max d.bound (max ty.bound (minus sc.bound 1))) Refl
+    bindNode (BLetLike k c v ty) =
+      MkLinked (SBind x (BLetLike k c (child v) (child ty)) (child sc)) (S (S (v.slots + (ty.slots + (sc.slots + 0))))) (max v.bound (max ty.bound (minus sc.bound 1))) Refl
+    bindNode (BPVTy c ty) =
+      MkLinked (SBind x (BPVTy c (child ty)) (child sc)) (S (S (ty.slots + (sc.slots + 0)))) (max ty.bound (minus sc.bound 1)) Refl
+    bindNode (BPiLike k c Implicit ty) =
+      MkLinked (SBind x (BPiLike k c Implicit (child ty)) (child sc)) (S (S (ty.slots + (sc.slots + 0)))) (max ty.bound (minus sc.bound 1)) Refl
+    bindNode (BPiLike k c Explicit ty) =
+      MkLinked (SBind x (BPiLike k c Explicit (child ty)) (child sc)) (S (S (ty.slots + (sc.slots + 0)))) (max ty.bound (minus sc.bound 1)) Refl
+    bindNode (BPiLike k c AutoImplicit ty) =
+      MkLinked (SBind x (BPiLike k c AutoImplicit (child ty)) (child sc)) (S (S (ty.slots + (sc.slots + 0)))) (max ty.bound (minus sc.bound 1)) Refl
+
+||| A repeated child consumes its slots on each occurrence.
 export
 link : (locCount : Nat) -> NodeOf Linked -> Maybe Linked
-link locCount nd
-    = let l = MkLinked nd (S (onto (parts nd) 0)) (foldl max 0 (map snd (parts nd))) Refl in
-          if slotsOf l <= locCount then Just l else Nothing
+link locCount nd = let l = packNode nd in if l.slots <= locCount then Just l else Nothing
 
 ------------------------------------------------------------------------------
 -- The arena
@@ -314,7 +339,7 @@ next {left} a (MkAt slot fits)
 ||| that the scope bounds the node's locals.
 export
 data Root : Scoped where
-  MkRoot : (places : Places) -> (node : Linked) -> At places (slotsOf node) -> Root vars
+  MkRoot : (places : Places) -> (node : Child) -> At places (slotsOf node) -> Root vars
 
 ------------------------------------------------------------------------------
 -- Freezing
@@ -478,9 +503,9 @@ frozenArena (MkFreeze run)
 
 export
 rootIn : Places -> Linked -> SizeOf vars -> (slot : Nat) -> Maybe (Root vars)
-rootIn places node s slot = case choose (slot + slotsOf node < S (locCount places)) of
-  Left fits => if boundOf node <= s.sizeNat
-                  then Just (MkRoot places node (MkAt slot (fromLteSucc (ltOpReflectsLT _ _ fits))))
+rootIn places node s slot = case choose (slot + node.slots < S (locCount places)) of
+  Left fits => if node.bound <= s.sizeNat
+                  then Just (MkRoot places (child node) (MkAt slot (fromLteSucc (ltOpReflectsLT _ _ fits))))
                   else Nothing
   Right _ => Nothing
 
@@ -488,27 +513,27 @@ rootIn places node s slot = case choose (slot + slotsOf node < S (locCount place
 -- Decoding
 ------------------------------------------------------------------------------
 
-0 ontoMore : (ps : List (Nat, Nat)) -> onto ps 0 + r = onto ps r
+0 ontoMore : (ps : List Nat) -> onto ps 0 + r = onto ps r
 ontoMore [] = Refl
-ontoMore ((n, _) :: ps) = trans (sym (plusAssociative n (onto ps 0) r)) (cong (n +) (ontoMore ps))
+ontoMore (n :: ps) = trans (sym (plusAssociative n (onto ps 0) r)) (cong (n +) (ontoMore ps))
 
 -- Decoding a stored term is a recursion over its nodes, the slots in
 -- preorder: each decode takes its own slots off the front, and gives, with its
 -- term, the place after them, where the next one starts.
 mutual
-  decodeNode : (a : Places) -> (0 vars : Scope) -> (c : Linked) -> At a (slotsOf c + r) -> (Term vars, At a r)
-  decodeNode a vars (MkLinked nd _ _ counted) at
+  decodeNode : (a : Places) -> (0 vars : Scope) -> (c : Child) -> At a (slotsOf c + r) -> (Term vars, At a r)
+  decodeNode a vars (Keep nd _ counted) at
       = let (fc, at) = next a (replace {p = At a} (trans (cong (+ r) counted) (cong S (ontoMore (parts nd)))) at) in
             decodeAt a vars fc nd at
 
-  decodePi : (a : Places) -> (0 vars : Scope) -> (p : PiInfo Linked) ->
+  decodePi : (a : Places) -> (0 vars : Scope) -> (p : PiInfo Child) ->
              At a (onto (piParts p ps) r) -> (PiInfo (Term vars), At a (onto ps r))
   decodePi a vars Implicit at = (Implicit, at)
   decodePi a vars Explicit at = (Explicit, at)
   decodePi a vars AutoImplicit at = (AutoImplicit, at)
   decodePi a vars (DefImplicit d) at = let (t, at) = decodeNode a vars d at in (DefImplicit t, at)
 
-  decodeBinder : (a : Places) -> (0 vars : Scope) -> (bnd : SBinderOf Linked) ->
+  decodeBinder : (a : Places) -> (0 vars : Scope) -> (bnd : SBinderOf Child) ->
                  At a (onto (binderParts bnd ps) r) -> (SBinderOf (Term vars), At a (onto ps r))
   decodeBinder a vars (BPiLike k c p ty) at
       = let (p, at) = decodePi a vars p at
@@ -518,7 +543,7 @@ mutual
             (ty, at) = decodeNode a vars ty at in (BLetLike k c v ty, at)
   decodeBinder a vars (BPVTy c ty) at = let (ty, at) = decodeNode a vars ty at in (BPVTy c ty, at)
 
-  decodeAt : (a : Places) -> (0 vars : Scope) -> FC -> (nd : NodeOf Linked) ->
+  decodeAt : (a : Places) -> (0 vars : Scope) -> FC -> (nd : NodeOf Child) ->
              At a (onto (parts nd) r) -> (Term vars, At a r)
   decodeAt a vars fc (SLocal l ix) at = (Local fc l ix, at)
   decodeAt a vars fc (SRef nt n) at = (Ref fc nt n, at)

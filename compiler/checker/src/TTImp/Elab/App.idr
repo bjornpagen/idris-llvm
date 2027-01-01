@@ -554,24 +554,23 @@ data OwnHoles : Type where
 -- another pattern has. A pattern variable is solved by nothing, so it stands.
 ownHoles : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
            {auto own : Ref OwnHoles (List (MetaId, Name, MetaId))} -> Term vars -> Core (Term vars)
-ownHoles = mapTermM ownHole
+ownHoles = editTerm (RenameMetas ownHole)
   where
     isPV : Name -> Bool
     isPV (PV {}) = True
     isPV _ = False
 
-    ownHole : {0 vs : _} -> Term vs -> Core (Term vs)
-    ownHole hole@(Meta fc _ i args) = do
+    ownHole : FC -> Name -> MetaId -> Core (Name, MetaId)
+    ownHole fc n i = do
       Nothing <- lookup i <$> get OwnHoles
-        | Just (nm, idx) => pure (Meta fc nm idx args)
+        | Just (nm, idx) => pure (nm, idx)
       defs <- get Ctxt
-      Just entry <- elaborationHole defs i | Nothing => pure hole
-      let False = isPV entry.name | True => pure hole
+      Just entry <- elaborationHole defs i | Nothing => pure (n, i)
+      let False = isPV entry.name | True => pure (n, i)
       nm <- genMVName (dropNS entry.name)
       (idx, _) <- newMeta fc entry.rig Env.empty nm entry.type entry.kind
       update OwnHoles ((i, entry.name, idx) ::)
-      pure (Meta fc nm idx args)
-    ownHole tm = pure tm
+      pure (nm, idx)
 
 -- The literal's holes that its conversion left open stand for the clause's.
 joinHoles : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> FC -> List (MetaId, Name, MetaId) -> Core ()
