@@ -32,28 +32,27 @@ data CheckedBody : (0 ph : Phase) -> (0 ds : Declarations) -> Type where
     (placement   : Schedule graph) ->
     (subtrees    : ById RegionId SubtreeSpan) ->
     (calls       : List CallDemand) ->
-    (argOrdinals : ById UOpId Nat) ->
     CheckedBody ph ds
 
 export
 checkedGraph : CheckedBody ph ds -> FnGraph
-checkedGraph (MkCheckedBody g _ _ _ _) = g
+checkedGraph (MkCheckedBody g _ _ _) = g
 
 export
 checkedCalls : CheckedBody ph ds -> List CallDemand
-checkedCalls (MkCheckedBody _ _ _ cs _) = cs
+checkedCalls (MkCheckedBody _ _ _ cs) = cs
 
 export
 bodyDef : CheckedBody ph ds -> UOpId -> Maybe Definition
-bodyDef (MkCheckedBody _ placement _ _ _) = scheduleDef placement
+bodyDef (MkCheckedBody _ placement _ _) = scheduleDef placement
 
 export
 bodyNode : CheckedBody ph ds -> UOpId -> Maybe UOpNode
-bodyNode (MkCheckedBody _ placement _ _ _) = scheduleNode placement
+bodyNode (MkCheckedBody _ placement _ _) = scheduleNode placement
 
 export
 bodyRegion : CheckedBody ph ds -> RegionId -> Maybe RegionNode
-bodyRegion (MkCheckedBody _ placement _ _ _) = scheduleRegion placement
+bodyRegion (MkCheckedBody _ placement _ _) = scheduleRegion placement
 
 export
 bodyNodeCount, bodyRegionCount : CheckedBody ph ds -> Nat
@@ -61,63 +60,57 @@ bodyNodeCount cb = length (checkedGraph cb).nodes
 bodyRegionCount cb = length (checkedGraph cb).regions
 
 export
-bodyNodes : CheckedBody ph ds -> List UOpNode
-bodyNodes cb = (checkedGraph cb).nodes
-
-export
 bodyIsSubtree : CheckedBody ph ds -> (anc, child : RegionId) -> Bool
-bodyIsSubtree (MkCheckedBody _ _ subs _ _) anc child = case (atId anc subs, atId child subs) of
+bodyIsSubtree (MkCheckedBody _ _ subs _) anc child = case (atId anc subs, atId child subs) of
   (Just a, Just c) => isSubtreeOf a c
   _                => False
 
 export
 bodyHasPosition : CheckedBody ph ds -> UOpId -> Bool
-bodyHasPosition (MkCheckedBody _ placement _ _ _) = schedulePosition placement
+bodyHasPosition (MkCheckedBody _ placement _ _) = schedulePosition placement
 
 export
-bodyArgOrdinal : CheckedBody ph ds -> UOpId -> Maybe Nat
-bodyArgOrdinal (MkCheckedBody _ _ _ _ ords) u = atId u ords
+bodyArgOrdinals : CheckedBody PhPostArrays ds -> ById UOpId Nat
+bodyArgOrdinals (MkCheckedBody g schedule _ _) = argumentOrdinals g schedule
 
 rephaseBody : CheckedBody ph0 ds -> CheckedBody ph1 ds
-rephaseBody (MkCheckedBody g placement sub cd ao) =
-  MkCheckedBody g placement sub cd ao
+rephaseBody (MkCheckedBody g placement sub cd) =
+  MkCheckedBody g placement sub cd
 
 0 rephaseGraph : (cb : CheckedBody ph0 ds) -> checkedGraph (rephaseBody {ph1} cb) = checkedGraph cb
-rephaseGraph (MkCheckedBody _ _ _ _ _) = Refl
+rephaseGraph (MkCheckedBody _ _ _ _) = Refl
 
 0 rephaseSubset : {0 ph0, ph1 : Phase} -> {0 ix : Declarations} -> {0 fg : FnGraph} ->
                   Subset (CheckedBody ph0 ix) (\cb => checkedGraph cb = fg) ->
                   Subset (CheckedBody ph1 ix) (\cb => checkedGraph cb = fg)
 rephaseSubset (Element cb eq) = Element (rephaseBody cb) (trans (rephaseGraph {ph1} cb) eq)
 
-checkNodeAt : {0 g : FnGraph} -> Phase -> Declarations -> Schedule g -> UOpNode -> Either VerifyError (Maybe CallDemand)
+checkNodeAt : {0 g : FnGraph} -> Phase -> Declarations -> BodyPlan g -> UOpNode -> Either VerifyError (Maybe CallDemand)
 checkNodeAt ph ix placement nd =
   case checkNodeHeader ix placement nd of
     Left err => Left err
     Right (rets, tys) => case checkNodePhase ph nd of
       Left err => Left err
-      Right () => nodeDemand ix placement rets nd tys
+      Right () => nodeDemand ix (bodySchedule placement) rets nd tys
 
 thenEither : {0 e, a, b : Type} -> Either e a -> (a -> Either e b) -> Either e b
 thenEither (Left err) _ = Left err
 thenEither (Right x)  k = k x
 
-checkBodyNodes : {0 g : FnGraph} -> Phase -> Declarations -> Schedule g -> List CallDemand -> List UOpNode ->
+checkBodyNodes : {0 g : FnGraph} -> Phase -> Declarations -> BodyPlan g -> List CallDemand -> List UOpNode ->
                  Either VerifyError (List CallDemand)
 checkBodyNodes _ _ _ acc [] = Right acc
 checkBodyNodes ph ix placement acc (n :: ns) =
   thenEither (checkNodeAt ph ix placement n)
              (\mcd => checkBodyNodes ph ix placement (maybe acc (:: acc) mcd) ns)
 
-finishBody : (ph : Phase) -> Bool -> (ix : Declarations) -> (fg : FnGraph) -> Schedule fg ->
-             Bodies -> List CallDemand ->
+finishBody : (ph : Phase) -> Bool -> (ix : Declarations) -> (fg : FnGraph) -> BodyPlan fg -> List CallDemand ->
              Either VerifyError (Subset (CheckedBody ph ix) (\cb => checkedGraph cb = fg))
-finishBody ph isPre ix fg placement yields calls =
-  case checkRegionTree isPre ix fg placement yields of
+finishBody ph isPre ix fg placement calls =
+  case checkRegionTree isPre ix fg placement of
     Left err => Left err
     Right spans =>
-      Right (Element (MkCheckedBody fg placement (byIdFromPairs spans)
-                                    (reverse calls) (argumentOrdinals fg)) Refl)
+      Right (Element (MkCheckedBody fg (bodySchedule placement) (byIdFromPairs spans) (reverse calls)) Refl)
 
 ||| Complete independent structural + type verifier for flat arena graphs.
 ||| Produces the sealed dense immutable `CheckedBody` paired with the erased
@@ -129,25 +122,25 @@ checkBody ph ix fg =
     Left err => Left err
     Right () => case indexSchedule (closureTable ix) fg of
       Left err => Left err
-      Right (placement, yields) =>
-        case checkRecipeGraph placement fg.nodes of
+      Right placement =>
+        case checkRecipeGraph (bodySchedule placement) fg.nodes of
           Left err => Left err
           Right () =>
             thenEither (checkBodyNodes ph ix placement [] fg.nodes)
-                       (finishBody ph (ph == PhPreDefunc) ix fg placement yields)
+                       (finishBody ph (ph == PhPreDefunc) ix fg placement)
 
 0 finishBodyUpgradePre : {0 ph0, ph1 : Phase} -> (isPre : Bool) ->
                          (ix : Declarations) -> (fg : FnGraph) ->
-                         (placement : Schedule fg) -> (ys : Bodies) -> (calls : List CallDemand) ->
+                         (placement : BodyPlan fg) -> (calls : List CallDemand) ->
                          {0 sub : Subset (CheckedBody ph0 ix) (\cb => checkedGraph cb = fg)} ->
-                         finishBody ph0 isPre ix fg placement ys calls = Right sub ->
-                         finishBody ph1 isPre ix fg placement ys calls = Right (rephaseSubset {ph1} sub)
-finishBodyUpgradePre isPre ix fg placement ys calls eq with (checkRegionTree isPre ix fg placement ys)
+                         finishBody ph0 isPre ix fg placement calls = Right sub ->
+                         finishBody ph1 isPre ix fg placement calls = Right (rephaseSubset {ph1} sub)
+finishBodyUpgradePre isPre ix fg placement calls eq with (checkRegionTree isPre ix fg placement)
   _ | Left _ = case eq of {}
   _ | Right spans = cong (map (rephaseSubset {ph1})) eq
 
 0 rephaseCalls : (cb : CheckedBody ph0 ds) -> checkedCalls (rephaseBody {ph1} cb) = checkedCalls cb
-rephaseCalls (MkCheckedBody _ _ _ _ _) = Refl
+rephaseCalls (MkCheckedBody _ _ _ _) = Refl
 
 export
 0 checkBodyOk : (ph : Phase) -> (ds : Declarations) -> CheckedBody ph ds -> Type
@@ -335,7 +328,7 @@ firstResultTail {pred} {x} eq with (pred x)
 0 checkNodeAtMono : {0 g : FnGraph} -> {0 ph0, ph1 : Phase} -> {0 okNode : UOpNode -> Bool} ->
                     (0 phaseMono : (nd : UOpNode) -> okNode nd = True ->
                                    checkNodePhase ph0 nd = Right () -> checkNodePhase ph1 nd = Right ()) ->
-                    (ix : Declarations) -> (placement : Schedule g) -> (nd : UOpNode) ->
+                    (ix : Declarations) -> (placement : BodyPlan g) -> (nd : UOpNode) ->
                     {0 mcd : Maybe CallDemand} ->
                     okNode nd = True ->
                     checkNodeAt ph0 ix placement nd = Right mcd ->
@@ -355,7 +348,7 @@ thenEitherRight _ Refl _ hk = hk
 0 checkBodyNodesMono : {0 g : FnGraph} -> {0 ph0, ph1 : Phase} -> {0 okNode : UOpNode -> Bool} ->
                        (0 phaseMono : (nd : UOpNode) -> okNode nd = True ->
                                       checkNodePhase ph0 nd = Right () -> checkNodePhase ph1 nd = Right ()) ->
-                       (ix : Declarations) -> (placement : Schedule g) -> (acc : List CallDemand) -> (ns : List UOpNode) ->
+                       (ix : Declarations) -> (placement : BodyPlan g) -> (acc : List CallDemand) -> (ns : List UOpNode) ->
                        {0 cs : List CallDemand} ->
                        allNodesOk okNode ns = True ->
                        checkBodyNodes ph0 ix placement acc ns = Right cs ->
@@ -386,7 +379,7 @@ checkBodyMono {ph0} {ph1} {okNode} phaseMono preEq ix fg {sub} ok eq with (decla
   _ | Left _ = case eq of {}
   _ | Right () with (indexSchedule (closureTable ix) fg)
     _ | Left _ = case eq of {}
-    _ | Right (placement, yields) with (checkRecipeGraph placement fg.nodes)
+    _ | Right placement with (checkRecipeGraph (bodySchedule placement) fg.nodes)
       _ | Left _ = case eq of {}
       _ | Right () with (checkBodyNodes ph0 ix placement [] fg.nodes) proof hNodes
         _ | Left _ = case eq of {}
@@ -394,9 +387,9 @@ checkBodyMono {ph0} {ph1} {okNode} phaseMono preEq ix fg {sub} ok eq with (decla
           thenEitherRight {e = VerifyError} {a = List CallDemand} {b = Subset (CheckedBody ph1 ix) (\cb => checkedGraph cb = fg)}
             (checkBodyNodes ph1 ix placement [] fg.nodes)
             (checkBodyNodesMono {ph0} {ph1} {okNode} {cs = calls} phaseMono ix placement [] fg.nodes ok hNodes)
-            (\cs => finishBody ph1 (ph1 == PhPreDefunc) ix fg placement yields cs)
-            (replace {p = \isP => finishBody ph1 isP ix fg placement yields calls = Right (rephaseSubset {ph1} sub)}
-               preEq (finishBodyUpgradePre {ph0} {ph1} (ph0 == PhPreDefunc) ix fg placement yields calls {sub} eq))
+            (\cs => finishBody ph1 (ph1 == PhPreDefunc) ix fg placement cs)
+            (replace {p = \isP => finishBody ph1 isP ix fg placement calls = Right (rephaseSubset {ph1} sub)}
+               preEq (finishBodyUpgradePre {ph0} {ph1} (ph0 == PhPreDefunc) ix fg placement calls {sub} eq))
 
 0 checkBodyMonoOk : {0 ph0, ph1 : Phase} -> {0 okNode : UOpNode -> Bool} ->
                     (0 phaseMono : (nd : UOpNode) -> okNode nd = True ->
@@ -406,7 +399,7 @@ checkBodyMono {ph0} {ph1} {okNode} phaseMono preEq ix fg {sub} ok eq with (decla
                     allNodesOk okNode (checkedGraph cb).nodes = True ->
                     checkBodyOk ph0 ds cb ->
                     checkBodyOk ph1 ds (rephaseBody {ph1} cb)
-checkBodyMonoOk {ph0} {ph1} {okNode} phaseMono preEq cb@(MkCheckedBody _ _ _ _ _) ok hOk =
+checkBodyMonoOk {ph0} {ph1} {okNode} phaseMono preEq cb@(MkCheckedBody _ _ _ _) ok hOk =
   checkBodyMono {ph0} {ph1} {okNode} phaseMono preEq ds (checkedGraph cb) ok hOk
 
 0 checkDefinitionMono : {0 ph0, ph1 : Phase} -> {0 okNode : UOpNode -> Bool} ->

@@ -25,9 +25,9 @@ import UOp.Types
 
 -- Restart at zero for each owner. Consing reverses each row, but the
 -- ordinal is always the source position, including repeated operands.
-numberRows : (row -> List a) -> (row -> a -> Nat -> b) -> List row -> List b
-numberRows items make = foldr (\r, acc =>
-  fst (foldl (\(xs, i), x => (make r x i :: xs, S i)) (acc, Z) (items r))) []
+numberRows : (RegionNode -> List a) -> (a -> UOpId) -> List RegionNode -> List (UOpId, Nat)
+numberRows items key = foldr (\r, acc =>
+  fst (foldl (\(xs, i), x => ((key x, i) :: xs, S i)) (acc, Z) (items r))) []
 
 NodeMap : Type
 NodeMap = ById UOpId Definition
@@ -50,7 +50,6 @@ data BodySignature
   | UpdateBody UOpId
   | CapturedBody UOpId (List (Ty, OwnershipMode)) Ty
 
-export
 Bodies : Type
 Bodies = SM.SortedMap RegionId BodySignature
 
@@ -115,9 +114,6 @@ buildNodeMap fg =
         foldl (\(n, acc), a => (S n, (a.argId, Argument r.rgnId a) :: acc)) st r.args) (cnt0, revRes) fg.regions
   in buildById cnt ErrDuplicateNodeId (reverse revAll)
 
-buildRgnMap : List RegionNode -> Either VerifyError RgnMap
-buildRgnMap rs = buildById (length rs) ErrDuplicateRegionId (map (\rn => (rn.rgnId, rn)) rs)
-
 -- Each row carries its outstanding predecessors and scheduled successors.
 -- Keep parallel edges on both sides so a shared suffix is visited just once.
 TransferRows : Type
@@ -173,11 +169,6 @@ acyclicTransfers fg = isJust $ do
 -- and supplies the lexical limits of statement-owned bodies.
 Positions : Type
 Positions = ById UOpId Nat
-
-positions : List RegionNode -> Either VerifyError Positions
-positions rs =
-  let rows = numberRows (.stmts) (\_, u, i => (u, i)) rs
-  in buildById (length rows) ErrDuplicateEffectfulStmt rows
 
 -- A value body resets the jump environment and return contract. Its
 -- branches, joins and loops all inherit the same result destination.
@@ -252,16 +243,24 @@ checkAllReachesRoot rgnMap rgnCount root retTy nodes yields slots =
       next <- walk (S rgnCount) verified SS.empty [] rn.rgnId
       goAll next rest
 
--- These tables belong to one exact body. They witness placement and
--- visibility only. Instruction types and ownership are checked separately.
+-- A checked body retains its indexes. Lexical environments and child
+-- contracts belong only to the verification of this graph.
 export
 data Schedule : (0 g : FnGraph) -> Type where
-  Scheduled : NodeMap -> RgnMap -> Positions -> Scopes -> Schedule g
+  Scheduled : NodeMap -> RgnMap -> Positions -> Schedule g
 
 export
-indexSchedule : ClosureTable -> (g : FnGraph) -> Either VerifyError (Schedule g, Bodies)
+data BodyPlan : (0 g : FnGraph) -> Type where
+  Planned : Schedule g -> Scopes -> Bodies -> BodyPlan g
+
+export
+bodySchedule : BodyPlan g -> Schedule g
+bodySchedule (Planned placement _ _) = placement
+
+export
+indexSchedule : ClosureTable -> (g : FnGraph) -> Either VerifyError (BodyPlan g)
 indexSchedule families fg = do
-  rgnMap  <- buildRgnMap fg.regions
+  rgnMap <- buildById (length fg.regions) ErrDuplicateRegionId (map (\r => (r.rgnId, r)) fg.regions)
   -- Root region must exist with parent = Nothing and kind = RgnFnBody
   case atId fg.root rgnMap of
     Nothing => Left (ErrMissingRegion fg.root)
@@ -272,10 +271,11 @@ indexSchedule families fg = do
   nodeMap <- buildNodeMap fg
   labels <- foldlM declarations SM.empty fg.regions
   yields <- foldlM (valueBody families) labels fg.nodes
-  let rgnCount = length fg.regions
-  slots <- positions fg.regions
-  scopes <- checkAllReachesRoot rgnMap rgnCount fg.root fg.retTy nodeMap yields slots fg.regions
-  Right (Scheduled nodeMap rgnMap slots scopes, yields)
+  -- Statement IDs live in the same space as unscheduled results and arguments.
+  slots <- buildById (indexExtent nodeMap) ErrDuplicateEffectfulStmt
+                     (numberRows (.stmts) id fg.regions)
+  scopes <- checkAllReachesRoot rgnMap (indexExtent rgnMap) fg.root fg.retTy nodeMap yields slots fg.regions
+  Right (Planned (Scheduled nodeMap rgnMap slots) scopes yields)
 
 -- A guard establishes its own result. A literal establishes precisely
 -- those unary checks justified by its represented value.
@@ -409,7 +409,7 @@ applySwitchFacts (Just sc) child facts =
 -- walk handles disconnected components and stops at established bindings.
 export
 checkRecipeGraph : Schedule g -> List UOpNode -> Either VerifyError ()
-checkRecipeGraph (Scheduled nodes _ slots _) inventory = ignore (foldlM root SS.empty inventory)
+checkRecipeGraph (Scheduled nodes _ slots) inventory = ignore (foldlM root SS.empty inventory)
   where
     known : SS.SortedSet UOpId -> UOpId -> Bool
     known seen u = SS.contains u seen || isJust (atId u slots) || isNothing (nodeAt u nodes)
@@ -604,9 +604,9 @@ checkNodeInputs scope site base nodeMap ndId ndHome (s :: rest) =
           Just _ => map (defTy sn ::) (checkNodeInputs scope site False nodeMap ndId ndHome rest)
 
 export
-checkNodeHeader : Declarations -> Schedule g -> UOpNode ->
+checkNodeHeader : Declarations -> BodyPlan g -> UOpNode ->
                   Either VerifyError (Ty, List Ty)
-checkNodeHeader ix (Scheduled nodeMap rgnMap slots scopes) nd =
+checkNodeHeader ix (Planned (Scheduled nodeMap rgnMap slots) scopes _) nd =
   case declaredTy ix nd.ty of
     Left err => Left err
     Right () =>
@@ -710,36 +710,33 @@ walkBodyTree isPre ix rootId allNodes (S k) nodeMap rgnMap scopes bodies slots c
                          (S enter, acc) childWork
   Right (exit, (rn.rgnId, MkSubtreeSpan enter exit) :: acc1)
 
--- Only lexical placement survives in the checked body. The ownership
--- and return contracts of child regions are needed only during the walk.
 export
-checkRegionTree : Bool -> Declarations -> (fg : FnGraph) -> Schedule fg -> Bodies ->
+checkRegionTree : Bool -> Declarations -> (fg : FnGraph) -> BodyPlan fg ->
                   Either VerifyError (List (RegionId, SubtreeSpan))
-checkRegionTree isPre ix fg (Scheduled nodes regions slots scopes) yields =
+checkRegionTree isPre ix fg (Planned (Scheduled nodes regions slots) scopes yields) =
   let children = foldl addParentEdge SM.empty fg.regions
   in case atId fg.root regions of
        Nothing => Left (ErrMissingRegion fg.root)
-       Just root => map snd (walkBodyTree isPre ix fg.root fg.nodes (S (length fg.regions))
+       Just root => map snd (walkBodyTree isPre ix fg.root fg.nodes (S (indexExtent regions))
                                nodes regions scopes yields slots children root emptyGuardFacts 0 [])
 
 export
 scheduleDef : Schedule g -> UOpId -> Maybe Definition
-scheduleDef (Scheduled nodes _ _ _) u = atId u nodes
+scheduleDef (Scheduled nodes _ _) u = atId u nodes
 
 export
 scheduleNode : Schedule g -> UOpId -> Maybe UOpNode
-scheduleNode (Scheduled nodes _ _ _) u = nodeAt u nodes
+scheduleNode (Scheduled nodes _ _) u = nodeAt u nodes
 
 export
 scheduleRegion : Schedule g -> RegionId -> Maybe RegionNode
-scheduleRegion (Scheduled _ regions _ _) r = atId r regions
+scheduleRegion (Scheduled _ regions _) r = atId r regions
 
 export
 schedulePosition : Schedule g -> UOpId -> Bool
-schedulePosition (Scheduled _ _ slots _) u = isJust (atId u slots)
+schedulePosition (Scheduled _ _ slots) u = isJust (atId u slots)
 
 export
-argumentOrdinals : FnGraph -> ById UOpId Nat
-argumentOrdinals fg =
-  let rows = numberRows (.args) (\_, a, i => (a.argId, i)) fg.regions
-  in byIdFromPairsWithSize (length fg.nodes + length rows) rows
+argumentOrdinals : (fg : FnGraph) -> Schedule fg -> ById UOpId Nat
+argumentOrdinals fg (Scheduled nodes _ _) =
+  byIdFromPairsWithSize (indexExtent nodes) (numberRows (.args) (.argId) fg.regions)

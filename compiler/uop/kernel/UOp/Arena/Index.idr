@@ -24,6 +24,10 @@ data ById : Type -> Type -> Type where
   Indexed : (count : Nat) -> Vector count (Maybe a) -> SM.SortedMap k a -> ById k a
 
 export
+indexExtent : ById k a -> Nat
+indexExtent (Indexed n _ _) = n
+
+export
 atId : Key k => k -> ById k a -> Maybe a
 atId k (Indexed n slots high) = case checkIndex n (slot k) of
   Just i => index1 slots i

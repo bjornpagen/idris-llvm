@@ -107,10 +107,47 @@ public:
         snmalloc::LogRange<2>, snmalloc::GlobalRange>;
     using Stats = snmalloc::Pipe<GlobalR, snmalloc::CommitRange<Pal>, snmalloc::StatsRange,
                                  LimitRange>;
-    static constexpr size_t pageSizeBits = snmalloc::bits::next_pow2_bits_const(Pal::page_size);
-    using LargeObjectRange = snmalloc::Pipe<
-        Stats, snmalloc::StaticConditionalRange<snmalloc::LargeBuddyRange<
-                   LocalCacheSizeBits, LocalCacheSizeBits, Pagemap, pageSizeBits>>>;
+    // The shard lends unused pages back while it waits for external work.
+    // Own the buddy directly so a drain removes only genuinely free ranges.
+    struct LargeObjectRange : Stats {
+      static_assert(Stats::Aligned);
+      enum : bool { ConcurrencySafe = false };
+      static constexpr size_t batch = size_t{1} << LocalCacheSizeBits;
+      using Arena = snmalloc::capptr::Arena<void>;
+      snmalloc::Buddy<snmalloc::BuddyChunkRep<Pagemap>, snmalloc::MIN_CHUNK_BITS, LocalCacheSizeBits> spare;
+      size_t requested = 0;
+
+      static Arena arena(uintptr_t address) { return Arena::unsafe_from(reinterpret_cast<void *>(address)); }
+
+      Arena alloc_range(size_t n) {
+        SNMALLOC_ASSERT(n >= snmalloc::MIN_CHUNK_SIZE && snmalloc::bits::is_pow2(n));
+        if (n >= batch) return Stats::alloc_range(n);
+        if (auto addr = spare.remove_block(n)) return arena(addr);
+        // Match the allocator's geometric warmup, leaving the aligned suffix
+        // as one buddy at each level between the request and the refill.
+        auto bytes = snmalloc::bits::next_pow2(snmalloc::bits::max(n, requested));
+        auto block = Stats::alloc_range(bytes);
+        if (block != nullptr) {
+          requested = snmalloc::bits::min(batch, requested + bytes);
+          for (size_t part = n; part < bytes; part <<= 1)
+            dealloc_range(snmalloc::pointer_offset(block, part), part);
+        }
+        return block;
+      }
+
+      void dealloc_range(Arena block, size_t n) {
+        SNMALLOC_ASSERT(n >= snmalloc::MIN_CHUNK_SIZE && snmalloc::bits::is_pow2(n));
+        if (n >= batch) return Stats::dealloc_range(block, n);
+        if (auto full = spare.add_block(block.unsafe_uintptr(), n))
+          Stats::dealloc_range(arena(full), batch);
+      }
+
+      void release_spare() {
+        for (size_t n = batch >> 1; n >= snmalloc::MIN_CHUNK_SIZE; n >>= 1)
+          while (auto addr = spare.remove_block(n)) Stats::dealloc_range(arena(addr), n);
+        requested = 0;
+      }
+    };
     using ObjectRange = snmalloc::Pipe<LargeObjectRange, snmalloc::SmallBuddyRange>;
     using GlobalMetaRange = snmalloc::Pipe<ObjectRange, snmalloc::GlobalRange>;
     ObjectRange objectRange;
@@ -171,6 +208,10 @@ extern "C" void idris_sn_commit_stats(size_t *committed, size_t *peak) {
 }
 
 extern "C" Allocator *idris_sn_acquire() { return Pool::acquire(); }
+extern "C" void idris_sn_trim(Allocator *local) {
+  local->flush();
+  local->get_backend_local_state().get_object_range()->release_spare();
+}
 extern "C" void idris_sn_return(Allocator *local) {
   local->flush();
   Pool::release(local);

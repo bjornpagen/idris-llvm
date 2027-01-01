@@ -178,25 +178,25 @@ Show KernelError where
   show (CpuAccumulator t) = "CPU register tiles require F32 accumulation, got " ++ show t
   show (ConstructionMismatch msg) = "kernel construction mismatch: " ++ msg
 
-||| Monomorphic wrapper around A4's sealed `CheckedBody` carried from `ArrayProgram.checked`.
+||| Only a checked kernel needs to look up block arguments by slot.
 export
 data KernelChecked : Type where
-  MkKernelChecked : {0 ds : Declarations} -> CheckedBody PhPostArrays ds -> KernelChecked
+  MkKernelChecked : {0 ds : Declarations} -> CheckedBody PhPostArrays ds -> ById UOpId Nat -> KernelChecked
 
 export kcGraph : KernelChecked -> FnGraph
-kcGraph (MkKernelChecked cb) = checkedGraph cb
+kcGraph (MkKernelChecked cb _) = checkedGraph cb
 export kcNode : KernelChecked -> UOpId -> Maybe UOpNode
-kcNode (MkKernelChecked cb) = bodyNode cb
+kcNode (MkKernelChecked cb _) = bodyNode cb
 export kcRegion : KernelChecked -> RegionId -> Maybe RegionNode
-kcRegion (MkKernelChecked cb) = bodyRegion cb
+kcRegion (MkKernelChecked cb _) = bodyRegion cb
 export kcDef : KernelChecked -> UOpId -> Maybe Definition
-kcDef (MkKernelChecked cb) = bodyDef cb
+kcDef (MkKernelChecked cb _) = bodyDef cb
 export kcIsSubtree : KernelChecked -> (anc, child : RegionId) -> Bool
-kcIsSubtree (MkKernelChecked cb) = bodyIsSubtree cb
+kcIsSubtree (MkKernelChecked cb _) = bodyIsSubtree cb
 export kcHasPosition : KernelChecked -> UOpId -> Bool
-kcHasPosition (MkKernelChecked cb) = bodyHasPosition cb
+kcHasPosition (MkKernelChecked cb _) = bodyHasPosition cb
 export kcArg : KernelChecked -> UOpId -> Maybe (RegionId, Nat, BlockArg)
-kcArg (MkKernelChecked cb) u = case (bodyDef cb u, bodyArgOrdinal cb u) of
+kcArg (MkKernelChecked cb slots) u = case (bodyDef cb u, atId u slots) of
   (Just (Argument r a), Just slot) => Just (r, slot, a)
   _                                => Nothing
 
@@ -415,7 +415,7 @@ isFnGpuAdmissible fg =
                      && (case n.instr of InstAlloc a => isGpuAllocKind a; _ => True)) fg.nodes
 
 classifyProduct : KernelChecked -> Either StorageFault KernelForm
-classifyProduct kc@(MkKernelChecked cb) = case parseSeededContraction cb of
+classifyProduct kc@(MkKernelChecked cb _) = case parseSeededContraction cb of
   Left err => Right (OtherForm err)
   Right (vc, seed) => do
     let bounds = directBounds kc vc
@@ -530,14 +530,15 @@ verifySource : (order : KernelOrder) -> (input : KernelSource) -> (src : SourceG
 verifySource order input src bound with (prepareArrays OptNotesOff (kernelHardware order) UOp.ExtSym.noImports (subjectOf src)) proof scheduled
   _ | Left err = Left (GraphPlan err)
   _ | Right plan with (linkedBodies (arrayLink plan)) proof cbs
-    _ | [cb] with (inspect (MkKernelChecked cb) input) proof matched
-      _ | Left err = Left err
-      _ | Right (form, axes) = case decideBool (portModes (fromMaybe [] (checkedGraph cb).rootArgs) form) of
-        IsFalse _ => Left BadPorts
-        IsTrue owned => Right (Element (Checked order (MkKernelChecked cb) form
-          (Planned src input bound plan scheduled
-            (trans (sym (linkedBodiesGraphs (arrayLink plan))) (cong (map checkedGraph) cbs))
-            axes matched) owned) ((Refl, Refl, Refl), Refl))
+    _ | [cb] with (bodyArgOrdinals cb)
+      _ | slots with (inspect (MkKernelChecked cb slots) input) proof matched
+        _ | Left err = Left err
+        _ | Right (form, axes) = case decideBool (portModes (fromMaybe [] (checkedGraph cb).rootArgs) form) of
+          IsFalse _ => Left BadPorts
+          IsTrue owned => Right (Element (Checked order (MkKernelChecked cb slots) form
+            (Planned src input bound plan scheduled
+              (trans (sym (linkedBodiesGraphs (arrayLink plan))) (cong (map checkedGraph) cbs))
+              axes matched) owned) ((Refl, Refl, Refl), Refl))
     _ | _ = Left NotClosed
 
 ||| Authorized kernel source verified via `UOp.Emit.Delivery.authorizeOutput`.

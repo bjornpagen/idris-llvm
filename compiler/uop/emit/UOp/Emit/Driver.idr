@@ -1017,30 +1017,28 @@ taggedEntitlements =
   ++ "<key>com.apple.security.hardened-process.checked-allocations.enable-pure-data</key><true/>"
   ++ "</dict></plist>"
 
-covering
-withScratch : Maybe FileName -> (String -> Build ()) -> Build ()
-withScratch output build = do
+%default covering
+
+createScratch : Maybe FileName -> Build String
+createScratch output = do
   Just cwd <- currentDir | Nothing => throwE (NoPlace StartDirectory)
   let args = case output of
         Nothing => []
         Just file => let parent = maybe cwd (.text) (parentDir file.text)
                      in [(if isPrefixOf "/" parent then parent else cwd ++ "/" ++ parent) ++ "/.idris-llvm.XXXXXXXX"]
-  dir <- trim <$> runStep "compiler working directory" (["mktemp", "-d", "--"] ++ args)
-  result <- tryError (build dir)
-  removeDirTree dir
-  liftEither result
-  where
-    removeDirTree : String -> Build ()
-    removeDirTree sub = do
-      Right names <- listDir sub | Left _ => pure ()
-      traverse_ (\f => when (f /= "." && f /= "..") $ do
-        let p = sub ++ "/" ++ f
-        case !(liftIO (removeFile p)) of
-          Right () => pure ()
-          Left _ => removeDirTree p) names
-      removeDir sub
+  trim <$> runStep "compiler working directory" (["mktemp", "-d", "--"] ++ args)
 
-%default covering
+-- Cleanup needs only the directory. A local helper under a build callback
+-- kept the callback's entire input graph alive until after the link.
+removeDirTree : String -> Build ()
+removeDirTree sub = do
+  Right names <- listDir sub | Left _ => pure ()
+  traverse_ (\f => when (f /= "." && f /= "..") $ do
+    let p = sub ++ "/" ++ f
+    case !(liftIO (removeFile p)) of
+      Right () => pure ()
+      Left _ => removeDirTree p) names
+  removeDir sub
 
 export
 runBuild : Build a -> IO a
@@ -1299,19 +1297,9 @@ runModule (Admitted env imports providers) _ (Evidence world (Element src agreem
   let cli = env.cli
       opts = optNotesConfigOf cli.optNotes
   dest <- liftEither (destination (hwBackend env.profile.hw) src.product env.cli.emit env.budget)
-  inline <- stage (prepareFunctions opts cli.tracy env.profile.hw imports (subjectOf src))
-  arrays <- stage (inline ())
-  (scheduled, clones) <- stage (arrays ())
-  suspend <- stage (finishProgram (subjectOf src) scheduled (\events, _, result =>
+  (scheduled, clones) <- stage (prepareFunctions opts cli.tracy env.profile.hw imports (subjectOf src))
+  (planned, owners) <- stage (finishProgram (subjectOf src) scheduled (\events, _, result =>
     (result, if cli.tracy then frameNames events (emissionModule result) else [])))
-  promote <- stage (suspend ())
-  layout <- stage (promote ())
-  allocate <- stage (layout ())
-  reuse <- stage (allocate ())
-  loops <- stage (reuse ())
-  frames <- stage (loops ())
-  (planned, owners) <- stage (frames ())
-  let mod = emissionModule planned
   when cli.showStats $ ignore (fPutStrLn stderr (show (pipelineStats planned)))
   when cli.dumpLayout $ ignore (fPutStr stderr (dumpLayoutTable (emissionLayouts planned)))
   let optNotesSpecs : List PublishSpec
@@ -1324,7 +1312,7 @@ runModule (Admitted env imports providers) _ (Evidence world (Element src agreem
     _ => pure ()
   case dest of
     InspectGraph _ _ => do
-      let txt = printModuleAscii mod
+      let txt = printModuleAscii (emissionModule planned)
       if cli.outputPath == "" || cli.outputPath == "-"
         then publishAfter (onFile WriteStdout (fPutStr stdout txt) >> liftIO (fflush stdout)) optNotesSpecs
         else publishBatch (optNotesSpecs ++ [stageText "output path" ".idris-out" (WriteOutput cli.outputPath) cli.outputPath txt])
@@ -1333,12 +1321,16 @@ runModule (Admitted env imports providers) _ (Evidence world (Element src agreem
       image <- liftEither (sealImage imports src env.profile planned Refl permit (rewrite exact in physical))
       work <- liftEither (distribute src (llvmOptions src env.profile imports planned) image)
       reactor <- reactorFrames env.tools env.imports
-      withScratch (outputFile env) $ \dir => do
+      dir <- createScratch (outputFile env)
+      let name = src.intent.programName
+          traceData = if cli.tracy
+            then traceTable src.traceSites (clones ++ maybe owners (:: owners) (entryName src.product src.input.mod))
+            else ""
+      result <- tryError $ do
         Because written <- (stageLlvm (llvmOptions src env.profile imports planned) image work dir).snd
-        let traceData = if cli.tracy
-              then traceTable src.traceSites (clones ++ maybe owners (:: owners) (entryName src.product src.input.mod))
-              else ""
-        deliver work (Staging env providers exact action src.intent.programName traceData dir written reactor) optNotesSpecs
+        deliver work (Staging env providers exact action name traceData dir written reactor) optNotesSpecs
+      removeDirTree dir
+      liftEither result
   where
     stage : Either PipelineError a -> Build a
     stage = liftEither . mapFst MiddleEnd

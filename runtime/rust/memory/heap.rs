@@ -13,6 +13,7 @@ unsafe extern "C" {
     fn idris_sn_acquire() -> *mut c_void;
     fn idris_sn_return(local: *mut c_void);
     pub(super) fn idris_sn_drain();
+    fn idris_sn_trim(local: *mut c_void);
     pub(super) fn idris_sn_try_alloc(local: *mut c_void, size: usize) -> *mut u8;
     pub(super) fn idris_sn_dealloc(local: *mut c_void, block: *mut u8);
     #[cfg(not(idris_rt_checked))]
@@ -138,6 +139,14 @@ pub(crate) unsafe extern "C" fn detach() {
         if platform::local::unbind().is_err() { libc::abort(); }
         idris_sn_dealloc(allocator, ctx.cast());
         idris_sn_return(allocator);
+    }
+}
+
+pub(crate) unsafe fn trim() {
+    unsafe {
+        #[cfg(not(idris_rt_checked))]
+        super::native::cache::drain_all();
+        idris_sn_trim((*current()).allocator);
     }
 }
 

@@ -156,6 +156,8 @@ fn run(request: &str) -> Result<String, String> {
         return Err(format!("{} (requested {}, available {}, physical {}, bound {}, error {})",
             grant.reason(), grant.requested, grant.available, grant.physical, grant.bound, grant.error));
     }
+    // During the batch, the children can use pages stranded in this shard.
+    unsafe { memory::trim(); }
     supervise(&jobs, grant.admitted as usize, timeout)
 }
 
