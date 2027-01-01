@@ -36,11 +36,114 @@
      if( !symname ) symname = "[unknown]";
      if( !symloc ) symloc = "[unknown]";
  
-@@ -2166,6 +2176,6 @@
+@@ -2166,6 +2176,7 @@
          cb.name = name;
      }
  
 -    cb.file = CopyString( "[unknown]" );
+-    cb.symLen = 0;
 +    cb.file = CopyString( file ? file : "[unknown]" );
-     cb.symLen = 0;
++    const auto bytes = idris_trace_code_size( (uint64_t)symaddr );
++    cb.symLen = ptr - (uint64_t)symaddr < bytes ? bytes : 0;
      cb.symAddr = (uint64_t)symaddr;
+--- a/public/client/TracyProfiler.cpp
++++ b/public/client/TracyProfiler.cpp
+@@ -4080,7 +4080,10 @@
+         break;
+ #ifndef TRACY_NO_CODE_TRANSFER
+     case ServerQuerySymbolCode:
+-        HandleSymbolCodeQuery( ptr, payload.extra );
++        if( payload.extra && payload.extra == idris_trace_code_size( ptr ) )
++            HandleSymbolCodeQuery( ptr, payload.extra );
++        else
++            AckSymbolCodeNotAvailable();
+         break;
+ #endif
+     case ServerQuerySourceCode:
+@@ -4568,7 +4571,7 @@
+ void Profiler::HandleSourceCodeQuery( char* data, char* image, uint32_t id )
+ {
+     bool ok = false;
+-#ifndef TRACY_NO_CODE_TRANSFER
++#if !defined TRACY_NO_CODE_TRANSFER && !defined TRACY_NO_SOURCE_TRANSFER
+     FILE* f = fopen( data, "rb" );
+     if( f )
+     {
+--- a/server/TracyWorker.cpp
++++ b/server/TracyWorker.cpp
+@@ -3937,72 +3937,3 @@
+-    if( m_data.cpuArch == CpuArchUnknown ) return;
+-    csh handle;
+-    cs_err rval = CS_ERR_ARCH;
+-    switch( m_data.cpuArch )
+-    {
+-    case CpuArchX86:
+-        rval = cs_open( CS_ARCH_X86, CS_MODE_32, &handle );
+-        break;
+-    case CpuArchX64:
+-        rval = cs_open( CS_ARCH_X86, CS_MODE_64, &handle );
+-        break;
+-    case CpuArchArm32:
+-        rval = cs_open( CS_ARCH_ARM, CS_MODE_ARM, &handle );
+-        break;
+-    case CpuArchArm64:
+-        rval = cs_open( CS_ARCH_AARCH64, CS_MODE_ARM, &handle );
+-        break;
+-    default:
+-        assert( false );
+-        break;
+-    }
+-    if( rval != CS_ERR_OK ) return;
+-    cs_option( handle, CS_OPT_DETAIL, CS_OPT_ON );
+-    cs_insn* insn;
+-    size_t cnt = cs_disasm( handle, (const uint8_t*)code, sz, ptr, 0, &insn );
+-    if( cnt > 0 )
+-    {
+-        for( size_t i=0; i<cnt; i++ )
+-        {
+-            const auto& op = insn[i];
+-            const auto addr = op.address;
+-            QueryCallstackFrame( addr );
+-
+-            uint64_t callAddr = 0;
+-            const auto& detail = *op.detail;
+-            for( auto j=0; j<detail.groups_count; j++ )
+-            {
+-                if( detail.groups[j] == CS_GRP_JUMP || detail.groups[j] == CS_GRP_CALL )
+-                {
+-                    switch( GetCpuArch() )
+-                    {
+-                    case CpuArchX86:
+-                    case CpuArchX64:
+-                        if( detail.x86.op_count == 1 && detail.x86.operands[0].type == X86_OP_IMM )
+-                        {
+-                            callAddr = (uint64_t)detail.x86.operands[0].imm;
+-                        }
+-                        break;
+-                    case CpuArchArm32:
+-                        if( detail.arm.op_count == 1 && detail.arm.operands[0].type == ARM_OP_IMM )
+-                        {
+-                            callAddr = (uint64_t)detail.arm.operands[0].imm;
+-                        }
+-                        break;
+-                    case CpuArchArm64:
+-                        if( detail.aarch64.op_count == 1 && detail.aarch64.operands[0].type == AARCH64_OP_IMM )
+-                        {
+-                            callAddr = (uint64_t)detail.aarch64.operands[0].imm;
+-                        }
+-                        break;
+-                    default:
+-                        assert( false );
+-                        break;
+-                    }
+-                    if( callAddr != 0 ) break;
+-                }
+-            }
+-            if( callAddr != 0 ) QueryCallstackFrame( callAddr );
+-        }
+-        cs_free( insn, cnt );
+-    }
+-    cs_close( &handle );
++    // The Mach-O client resolves declarations, not individual instructions.
++    // Keep one precise entry per observed symbol and the actual stack PCs.
++    QueryCallstackFrame( ptr );

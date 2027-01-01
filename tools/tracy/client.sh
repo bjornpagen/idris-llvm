@@ -49,8 +49,8 @@ EOF
 "$llvm_bin/clang++" --target="$triple" -std=c++20 -O2 -fno-omit-frame-pointer \
   -fno-optimize-sibling-calls -fvisibility=hidden -nostdinc++ -isystem "$llvm_prefix/include/c++/v1" \
   -DTRACY_ENABLE -DTRACY_DELAYED_INIT -DTRACY_MANUAL_LIFETIME \
-  -DTRACY_ONLY_LOCALHOST -DTRACY_NO_BROADCAST -DTRACY_NO_CODE_TRANSFER \
-  -DTRACY_NO_FRAME_IMAGE -DTRACY_NO_CRASH_HANDLER -Isrc/public -include stack.h \
+  -DTRACY_ONLY_LOCALHOST -DTRACY_NO_BROADCAST -DTRACY_NO_SOURCE_TRANSFER \
+  -DTRACY_NO_FRAME_IMAGE -DTRACY_NO_CRASH_HANDLER -Isrc/public -include stack.h -include "$root/tools/tracy/Code.h" \
   -c src/public/TracyClient.cpp -o TracyClient.o
 "$llvm_bin/llvm-ar" rcsD libtracyclient.a TracyClient.o
 

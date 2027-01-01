@@ -4,7 +4,7 @@
 set -eu
 [ "$#" -eq 2 ] || { echo "usage: $0 RUNTIME NEW_DIRECTORY" >&2; exit 2; }
 root=$(CDPATH= cd "$(dirname "$0")/../.." && pwd -P)
-out=${IDRIS_LLVM_TRACY_DIR:-"$root/build/tracy"}
+out=${IDRIS_LLVM_TRACY_DIR:-"$root/build/tracy-0.15.1"}
 . "$root/tools/toolchain.sh"
 triple=$(stamp_field "$llvm_prefix" triple)
 "$llvm_bin/clang++" --target="$triple" -std=c++20 -O2 -fno-omit-frame-pointer \

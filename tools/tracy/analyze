@@ -4,7 +4,7 @@
 set -eu
 [ "$#" -gt 0 ] || { echo "usage: $0 CAPTURE.tracy [...]" >&2; exit 1; }
 here=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
-out=${IDRIS_LLVM_TRACY_DIR:-$here/../../build/tracy}
+out=${IDRIS_LLVM_TRACY_DIR:-$here/../../build/tracy-0.15.1}
 py=$out/mcp/.venv/bin/python
 [ -x "$py" ] || { echo "run tools/tracy/bindings.sh $out first" >&2; exit 1; }
 exec "$py" -IB - "$here/mcp" "$out" "$@" <<'PY'
@@ -63,6 +63,8 @@ def covered(events):
     return ns
 
 print(f"{ctx.get_capture_program()}  {total} zones, {sum(counts.values())} closed")
+code = ctx.code_inventory()
+print(f"Machine code  {code['with_code']} of {code['symbols']} symbols, {code['bytes']} bytes")
 print(f"Lock events  {ctx.get_lock_count()}    Tracked mutexes  {len(ctx.get_locks())}")
 print(f"{len(files)} cached files, {sum(files.values())} bytes")
 messages = ctx.get_messages()

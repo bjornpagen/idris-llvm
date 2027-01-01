@@ -6,7 +6,7 @@ set -eu
 root=$(CDPATH= cd "$(dirname "$0")/../.." && pwd -P)
 . "$root/tools/toolchain.sh"
 dest=$(CDPATH= cd "$1" && pwd -P)
-out=${IDRIS_LLVM_TRACY_DIR:-"$root/build/tracy"}
+out=${IDRIS_LLVM_TRACY_DIR:-"$root/build/tracy-0.15.1"}
 RUSTC=$(project_rustc)
 host=$("$RUSTC" -vV | sed -n 's/^host: //p')
 cpu=$(sed -n 's/.*"cpu":"\([^"]*\)".*/\1/p' "$dest/rust-target")

@@ -6,7 +6,7 @@ set -eu
 [ "$#" = 2 ] || { echo "usage: $0 COMPILER TRACE_RUNTIME" >&2; exit 2; }
 root=$(CDPATH= cd "$(dirname "$0")/../.." && pwd -P)
 . "$root/tools/toolchain.sh"
-out=$(CDPATH= cd "${IDRIS_LLVM_TRACY_DIR:-$root/build/tracy}" && pwd -P)
+out=$(CDPATH= cd "${IDRIS_LLVM_TRACY_DIR:-$root/build/tracy-0.15.1}" && pwd -P)
 export IDRIS_LLVM_TRACY_DIR="$out"
 rt=$(CDPATH= cd "$2" && pwd -P)
 work=$(mktemp -d "$out/probe.XXXXXXXX")
@@ -141,9 +141,24 @@ row = locations[name]
 assert Path(row["file"]) == source.resolve() and row["line"] == 4 and "[4:1]" in name
 assert all(r["file"] == row["file"] and r["line"] == row["line"]
            for r in w.get_zone_records(name, zones[name]))
-assert any(frame["file"] == row["file"] and frame["line"] == row["line"] and
-           frame["name"].split(" + ")[0] == row["function"]
-           for trace in w.get_zone_callstacks(name, w.get_zone_count()) for frame in trace)
+bases = {frame["addr"] for stack in w.get_zone_callstacks(name, zones[name]) for frame in stack
+         if frame["file"] == row["file"] and frame["line"] == row["line"]
+         and frame["name"].split(" + ")[0] == row["function"]}
+inventory = w.code_inventory()
+assert 0 < inventory["with_code"] <= inventory["symbols"]
+symbol = next(s for s in w.find_symbols(row["function"]) if s["addr"] in bases and s["code_size"])
+addr = symbol["addr"]
+assert len(w.get_symbol_code(addr)) == symbol["code_size"] == symbol["size"]
+asm = w.disassemble_symbol(addr)
+assert [pc for pc, op, _ in asm if op] == list(range(addr, addr + symbol["size"], 4))
+assert w.disassemble_symbol(addr, max_instructions=2) == asm[:2]
+assert w.get_symbol_code(0) is None
+try:
+    w.disassemble_symbol(0)
+except ValueError as e:
+    assert "No recorded machine code" in str(e)
+else:
+    raise AssertionError("decoded bytes absent from capture")
 PY
 }
 check_source release

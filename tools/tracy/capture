@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 
-out = Path(os.getenv("IDRIS_LLVM_TRACY_DIR", Path(__file__).resolve().parents[2] / "build/tracy"))
+out = Path(os.getenv("IDRIS_LLVM_TRACY_DIR", Path(__file__).resolve().parents[2] / "build/tracy-0.15.1"))
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--overview", action="store_true",
                     help="compiler function families, complete counters, 1/4096 address sample in Memory")

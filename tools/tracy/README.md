@@ -20,14 +20,15 @@ interpreter under the output directory if needed.
 
 ```sh
 export TRACY_SOURCE="$HOME/Documents/tracy"
-tools/tracy/client.sh build/tracy
-tools/tracy/bindings.sh build/tracy
+export IDRIS_LLVM_TRACY_DIR="$PWD/build/tracy-0.15.1"
+tools/tracy/client.sh "$IDRIS_LLVM_TRACY_DIR"
+tools/tracy/bindings.sh "$IDRIS_LLVM_TRACY_DIR"
 (
   root=$(pwd -P)
   . "$root/tools/toolchain.sh"
   use_native_compiler
-  tools/tracy/runtime.sh "$IDRIS_LLVM_RUNTIME_DIR" "$root/build/tracy/runtime"
-  tools/tracy/test.sh "$idris_llvm" "$root/build/tracy/runtime"
+  tools/tracy/runtime.sh "$IDRIS_LLVM_RUNTIME_DIR" "$IDRIS_LLVM_TRACY_DIR/runtime"
+  tools/tracy/test.sh "$idris_llvm" "$IDRIS_LLVM_TRACY_DIR/runtime"
 )
 ```
 
@@ -36,11 +37,12 @@ then builds instrumented variants there. To compile the root README example
 and save the native recording, run
 
 ```sh
-tools/compile.sh --tracy --runtime-dir="$PWD/build/tracy/runtime" \
+out=${IDRIS_LLVM_TRACY_DIR:-$PWD/build/tracy-0.15.1}
+tools/compile.sh --tracy --runtime-dir="$out/runtime" \
   --tool-processes=1 Main.idr dot-profile
-tools/tracy/capture build/tracy/captures/dot.tracy build/exec/dot-profile
-build/tracy/tracy-check build/tracy/captures/dot.tracy
-tools/tracy/analyze build/tracy/captures/dot.tracy
+tools/tracy/capture "$out/captures/dot.tracy" build/exec/dot-profile
+"$out/tracy-check" "$out/captures/dot.tracy"
+tools/tracy/analyze "$out/captures/dot.tracy"
 ```
 
 Use the matching Tracy 0.15.1 profiler. It can read existing 0.14.2 captures.
@@ -70,18 +72,19 @@ are outside the recording. Allow time and disk space for two native builds.
   root=$(pwd -P)
   . "$root/tools/toolchain.sh"
   use_native_compiler
-  work=$(mktemp -d "$root/build/tracy/profile.XXXXXXXX")
-  export IDRIS_LLVM_RUNTIME_DIR="$root/build/tracy/runtime"
+  out=${IDRIS_LLVM_TRACY_DIR:-$root/build/tracy-0.15.1}
+  work=$(mktemp -d "$out/profile.XXXXXXXX")
+  export IDRIS_LLVM_RUNTIME_DIR="$out/runtime"
   export IDRIS2_PREFIX="$checkout_prefix"
   cd "$release/src/$compiler"
   set -- --no-lto-cache --source-dir "$PWD" --prefix "$IDRIS2_PREFIX" \
     --cgu=16 $compiler_packages "$PWD/$compiler_main"
   "$idris_llvm" --tool-processes="$ncpu" --tracy "$@" -o "$work/idris-llvm"
   export IDRIS_LLVM_NCPU=1 OMP_NUM_THREADS=1
-  capture="$root/build/tracy/captures/self-host-native.tracy"
+  capture="$out/captures/self-host-${work##*.}.tracy"
   "$root/tools/tracy/capture" --overview "$capture" "$work/idris-llvm" \
     --tool-processes=1 "$@" -o "$work/compiler"
-  "$root/build/tracy/tracy-check" "$capture"
+  "$out/tracy-check" "$capture"
   "$root/tools/tracy/analyze" "$capture"
 )
 ```
@@ -127,7 +130,48 @@ The recorder can cache readable local source files older than the executable, in
 files mentioned in stacks. **Captures can contain source code and paths.**
 Tracy compares timestamps in whole seconds. A source file saved in the
 same second as its executable can have coordinates but no embedded copy.
-Review them before sharing. The client disables remote code transfer.
+The local recorder can also embed machine code. Review captures before
+sharing. The client rejects remote source-file requests.
+
+## ARM64 assembly
+
+In Tracy 0.15.1, check **Info → Trace statistics → Symbol code fragments**.
+With event stacks and no sampling, use **Statistics → Symbols → Show all**.
+Filter by the function name, click a row with a nonzero code size, then
+select **View symbol → Assembly**. Choose **Both** for the declaration and
+assembly together when source is available. Select **Address** to distinguish
+specializations. A suffix like `+ 44` in a name is an observed byte offset.
+The symbol address still points to the beginning of the code.
+
+The [client](Code.h) uses Mach-O function starts in the main executable's
+text section. The interval up to the next start can include padding.
+Only an exact start and its complete interval up to 128 KiB are eligible.
+Shared libraries, missing boundaries, oversized functions and unobserved
+symbols may have no bytes. Keep stacks enabled. The loopback collector
+requests code for observed stack symbols. The [recorder patch](../../upstream/182-tracy-sources/tracy.patch)
+queries one declaration per symbol instead of walking every instruction
+and following calls into unrelated code. Unseen branch targets may lack
+names. The first encounter still costs a transfer and adds capture data.
+Source coordinates identify declarations. Instruction costs require samples.
+
+Run this through MCP `eval` after loading a trusted local capture. For
+an individual frame use its `addr` to choose the matching record.
+
+```python
+print(ctx.code_inventory())
+for symbol in ctx.find_symbols("Front.Main.main"):
+    addr = symbol["addr"]
+    print(hex(addr), symbol["name"], symbol["code_size"])
+    if symbol["code_size"]:
+        print(ctx.get_symbol_code(addr)[:8].hex())
+        for pc, op, args in ctx.disassemble_symbol(addr, max_instructions=8):
+            print(f"{pc:#x}  {op:7} {args}")
+```
+
+The bindings decode saved bytes only. A missing fragment returns `None`
+from `get_symbol_code` and raises `ValueError` on disassembly. A zero
+instruction limit requests the entire symbol. Old recordings with no
+machine code require an exact matching executable for offline inspection.
 
 `tracy-check` counts zones with an Idris file and line, and allocation and
 free events with at least one such frame. Each event counts once even for

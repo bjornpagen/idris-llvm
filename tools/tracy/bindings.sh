@@ -24,8 +24,9 @@ uv pip install --no-config --python "$py" mcp==2.4.1 pybind11==3.1.0
 vendor() { sed -n "s/^CPM_PACKAGE_${1}_SOURCE_DIR:INTERNAL=//p" "$build/CMakeCache.txt"; }
 zstd=$(vendor zstd)
 sort=$(vendor PPQSort)
-[ -s "$zstd/lib/zstd.h" ] && [ -s "$sort/include/ppqsort.h" ] ||
-  fail "cannot find the capture build's zstd and PPQSort headers"
+capstone=$(vendor capstone)
+[ -s "$zstd/lib/zstd.h" ] && [ -s "$sort/include/ppqsort.h" ] && [ -s "$capstone/include/capstone/capstone.h" ] ||
+  fail "cannot find the capture build's zstd, PPQSort and Capstone headers"
 stage=$(mktemp -d "$mcp/bindings.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 bindings=$out/src/python/bindings
@@ -35,7 +36,7 @@ patch -s -F 0 -o "$stage/ServerModule.cpp" "$bindings/ServerModule.cpp" \
   -O2 -std=c++20 -fvisibility=hidden -nostdinc++ -isystem "$llvm_prefix/include/c++/v1" \
   -I"$("$py" -I -c 'import sysconfig; print(sysconfig.get_path("include"))')" \
   -I"$("$py" -I -c 'import pybind11; print(pybind11.get_include())')" \
-  -I"$bindings" -I"$zstd/lib" -I"$sort/include" -include atomic \
+  -I"$bindings" -I"$zstd/lib" -I"$sort/include" -I"$capstone/include" -include atomic \
   -bundle -Wl,-undefined,dynamic_lookup -fuse-ld=mold -nostdlib++ \
   "$stage/ServerModule.cpp" "$build/libTracyServer.a" \
   "$build/_deps/capstone-build/libcapstone.a" "$build/_deps/zstd-build/lib/libzstd.a" \

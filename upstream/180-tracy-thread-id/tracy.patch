@@ -1,6 +1,13 @@
 --- a/python/bindings/ServerModule.cpp
 +++ b/python/bindings/ServerModule.cpp
-@@ -39,6 +39,116 @@
+@@ -1,4 +1,6 @@
+ #include <pybind11/pybind11.h>
++#include <capstone/capstone.h>
++#include <string_view>
+ #include <pybind11/stl.h>
+ #include <algorithm>
+ #include <limits>
+@@ -39,6 +41,158 @@
          auto lock = w.ObtainLockForMainThread();
          return f( w, args... );
      };
@@ -116,8 +123,50 @@
 +    return result;
  }
  
++static py::list FindSymbols( const Worker& w, const std::string& needle )
++{
++    std::vector<uint64_t> matches;
++    for( const auto& [addr, sym] : w.GetSymbolMap() )
++        if( std::string_view( w.GetString( sym.name ) ).find( needle ) != std::string_view::npos )
++            matches.push_back( addr );
++    std::sort( matches.begin(), matches.end() );
++    py::list rows;
++    for( const auto addr : matches )
++    {
++        const auto& sym = *w.GetSymbolData( addr );
++        uint32_t len = 0;
++        w.GetSymbolCode( addr, len );
++        rows.append( py::dict( "addr"_a=addr, "name"_a=w.GetString( sym.name ), "size"_a=sym.size.Val(),
++            "code_size"_a=len, "file"_a=w.GetString( sym.file ), "line"_a=sym.line, "image"_a=w.GetString( sym.imageName ) ) );
++    }
++    return rows;
++}
++
++// Addresses belong to the recorded process. Decode only bytes stored by Tracy.
++static py::list Disassemble( const Worker& w, uint64_t addr, size_t limit )
++{
++    uint32_t size = 0;
++    auto bytes = (const uint8_t*)w.GetSymbolCode( addr, size );
++    if( !bytes || !size ) throw py::value_error( "No recorded machine code for this symbol" );
++    if( w.GetCpuArch() != CpuArchArm64 ) throw py::value_error( "Expected an ARM64 capture" );
++    struct Handle { csh h{}; ~Handle() { if( h ) cs_close( &h ); } } decoder;
++    if( cs_open( CS_ARCH_AARCH64, CS_MODE_LITTLE_ENDIAN, &decoder.h ) != CS_ERR_OK )
++        throw py::value_error( "ARM64 decoder unavailable" );
++    struct Insn { cs_insn* p; ~Insn() { if( p ) cs_free( p, 1 ); } } insn{ cs_malloc( decoder.h ) };
++    if( !insn.p ) throw std::bad_alloc();
++    py::list rows;
++    size_t left = size;
++    while( left && ( !limit || rows.size() < limit ) )
++    {
++        if( !cs_disasm_iter( decoder.h, &bytes, &left, &addr, insn.p ) )
++            throw py::value_error( "Cannot decode instruction at " + std::to_string( addr ) );
++        rows.append( py::make_tuple( insn.p->address, insn.p->mnemonic, insn.p->op_str ) );
++    }
++    return rows;
++}
++
  PYBIND11_MODULE( TracyServerBindings, m )
-@@ -361,61 +471,19 @@
+@@ -361,61 +515,19 @@
  
          // --- Per-occurrence zone data (for temporal correlation / distribution) ---
          .def( "get_zone_durations", locked( +[]( const Worker& w, const std::string& name, size_t maxSamples ) {
@@ -183,7 +232,7 @@
          return result;
      } ), "name"_a, "max_samples"_a = 10000 )
          .def( "get_gpu_zone_durations", locked( +[]( const Worker& w, const std::string& name, size_t maxSamples ) {
-@@ -450,26 +518,7 @@
+@@ -450,26 +562,7 @@
      } ), "name"_a, "max_samples"_a = 100000 )
  
          // --- Callstack resolution ---
@@ -211,7 +260,7 @@
  
          // --- Context switches per thread ---
          .def( "get_thread_context_switches", locked( +[]( const Worker& w, uint64_t tid, size_t maxSamples ) {
-@@ -505,26 +554,25 @@
+@@ -505,26 +598,25 @@
      } ) )
  
          // --- Zone occurrences with thread attribution ---
@@ -257,7 +306,7 @@
  
          // --- Child zone stats: aggregate direct children of all occurrences of a parent zone ---
          .def( "get_child_zone_stats", locked( +[]( const Worker& w, const std::string& name, size_t maxParents ) {
-@@ -630,40 +678,24 @@
+@@ -630,40 +722,36 @@
          // --- Per-zone callstack samples (call paths leading into a zone) ---
          .def( "get_zone_callstacks", locked( +[]( const Worker& w, const std::string& name, size_t maxSamples ) {
          py::list result;
@@ -300,6 +349,18 @@
 +        return result;
 +    } ), "name"_a, "max_samples"_a = 1000 )
 +
++        .def( "code_inventory", locked( +[]( const Worker& w ) {
++        return py::dict( "symbols"_a=w.GetSymbolsCount(), "with_code"_a=w.GetSymbolCodeCount(),
++                         "bytes"_a=w.GetSymbolCodeSize() );
++    } ) )
++        .def( "find_symbols", locked( FindSymbols ), "needle"_a )
++        .def( "get_symbol_code", locked( +[]( const Worker& w, uint64_t addr ) -> py::object {
++        uint32_t size = 0;
++        if( auto data = w.GetSymbolCode( addr, size ) ) return py::bytes( data, size );
++        return py::none();
++    } ), "addr"_a )
++        .def( "disassemble_symbol", locked( Disassemble ), "addr"_a, "max_instructions"_a=0 )
++
 +        // Preserve the relationship between a specific interval, source, machine symbol and stack.
 +        .def( "get_zone_records", locked( +[]( const Worker& w, const std::string& name, size_t maxSamples ) {
 +        py::list result;
@@ -316,7 +377,7 @@
          return result;
      } ), "name"_a, "max_samples"_a = 1000 )
  
-@@ -767,8 +799,10 @@
+@@ -767,8 +855,10 @@
                  d["size"] = ev.Size();
                  d["time_alloc"] = ev.TimeAlloc();
                  d["time_free"] = ev.TimeFree();
