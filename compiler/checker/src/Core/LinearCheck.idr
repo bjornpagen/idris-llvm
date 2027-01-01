@@ -502,9 +502,9 @@ forceStuck _ _ fc _ _ envΓ ty _ _ = do
 
 -- Whether a lambda is given the type its Pi says: left out, or as the Pi
 -- writes it. Whoever made the Pi has checked it.
-domainOfPi : (dom, expected : Term vars) -> Bool
+domainOfPi : Term xs -> Term ys -> Bool
 domainOfPi (Erased _ Placeholder) _ = True
-domainOfPi dom expected = dom == expected
+domainOfPi dom expected = eqTerm dom expected
 
 mutual
   elimSpine : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
@@ -894,20 +894,20 @@ fastCheckQTT metaMult rhs expectedTy =
     admitted : Bool -> FastQttOutcome
     admitted ok = if ok then FastAdmitted else NeedsFullQTT
 
-    body : {vs : Scope} -> CompatibleVars ts vs -> Env Term vs -> Term vs -> Term ts -> Core FastQttOutcome
-    body same envΓ (Bind _ x (Lam lfc q info dom) sc) (Bind _ _ (Pi _ pq _ pdom) psc) =
-      if q /= pq
-         then pure (QttRejected (LinearMisuse lfc x pq q))
-         else let expected = compatTerm same pdom in
-              if isLinear q || not (domainOfPi dom expected) then pure NeedsFullQTT
-              else body (Ext same) (extend x (Lam lfc q info expected) envΓ) sc psc
-    body same envΓ tm@(Local fc _ ix) ty =
-      let v = MkVar ix
-          available = multiplicityAt v envΓ in
+    -- The written-type check reads binder types and quantities only. Keep
+    -- the Pi telescope intact and rename just the body into it. Blame a
+    -- use by its name in the lambda, even when the Pi names differ.
+    body : {vs, ts : Scope} -> CompatibleVars vs ts -> Env Term ts -> Term vs -> Term ts -> Core FastQttOutcome
+    body same envΓ (Bind _ x (Lam lfc q _ dom) sc) (Bind _ y b@(Pi _ pq _ pdom) psc) =
+      if q /= pq then pure (QttRejected (LinearMisuse lfc x pq q))
+      else if isLinear q || not (domainOfPi dom pdom) then pure NeedsFullQTT
+      else body (Ext same) (extend y b envΓ) sc psc
+    body {vs} same envΓ tm@(Local fc _ ix) ty =
+      let available = multiplicityAt (MkVar ix) envΓ in
       if available < rig
-         then pure (QttRejected (LinearMisuse fc (scopeNameAt v) available rig))
-         else admitted <$> hasWrittenType rig envΓ tm (compatTerm same ty)
-    body same envΓ tm ty = admitted <$> hasWrittenType rig envΓ tm (compatTerm same ty)
+         then pure (QttRejected (LinearMisuse fc (scopeNameAt {vars = vs} (MkVar ix)) available rig))
+         else admitted <$> hasWrittenType rig envΓ (compatTerm same tm) ty
+    body same envΓ tm ty = admitted <$> hasWrittenType rig envΓ (compatTerm same tm) ty
 
 -- Linearity check an elaborated term.
 export
