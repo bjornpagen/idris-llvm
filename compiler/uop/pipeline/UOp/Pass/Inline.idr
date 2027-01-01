@@ -163,6 +163,11 @@ sweepCaller sess countVisit i = do
             pure (if seen then Left DeclInlineHistorySeen else Right (Arm turn r pl))
           _ => pure whole
         Right choice <- pure picked | Left why => decline why
+        -- One call site in a recursive body can execute many times.
+        -- Keep substantial closed sums available to the checked CAF pass.
+        False <- (case (choice, n.src, n.ty) of
+                    (Body True, [], TSum _) => if info.size > copyLimit then containsST sess.recursive i else pure False
+                    _ => pure False) | True => decline DeclInlineTooLarge
         let retiring = case (choice, retained) of (Body True, False) => True; _ => False
             usedNodes = case choice of Body _ => cal.nodes; Arm _ _ pl => pl.armNodes
         ifST !(keepsDrops scope usedNodes root n) (do
