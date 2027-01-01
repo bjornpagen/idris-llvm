@@ -493,11 +493,6 @@ crossing (Transfer bs v src dst) args = do
 crossing UnverifiedTransfer _ = Nothing
 
 public export
-data RepCacheEntry : (0 w : CheckedWorld) -> Type where
-  NoRepCert  : RepCacheEntry w
-  HasRepCert : (h : DeclHandle w ** CertifiedRep w h) -> RepCacheEntry w
-
-public export
 record LowerState (0 world : CheckedWorld) where
   constructor MkLowerState
   checkedWorld : CheckedWorld
@@ -536,7 +531,7 @@ record LowerState (0 world : CheckedWorld) where
   constructors : NameMap (Maybe ConstructorDecl)
   passages : NameMap (Maybe Passage)
   carrierShapes : NameMap (Maybe (Maybe Name, Maybe Name, Nat))
-  repCache : SortedMap (DeclHandle world) (RepCacheEntry world)
+  repCache : NameMap (Maybe (h : DeclHandle world ** CertifiedRep world h))
   castShapes : (Nat, SortedMap (Ty, List KeyNode) (Nat, ClosedTerm))
 
 export
@@ -549,7 +544,7 @@ initialLowerState world buf mods imports providers installSupport =
     NameMap.empty NameMap.empty NameMap.empty NameMap.empty empty emptyClosureLedger
     empty empty empty [] SSet.empty
     imports providers NameMap.empty NameMap.empty NameMap.empty
-    NameMap.empty NameMap.empty NameMap.empty NameMap.empty NameMap.empty SortedMap.empty (0, empty)
+    NameMap.empty NameMap.empty NameMap.empty NameMap.empty NameMap.empty NameMap.empty (0, empty)
 
 ||| Pure O(1) incremental worklist helpers for polymorphic dispatch sites.
 total

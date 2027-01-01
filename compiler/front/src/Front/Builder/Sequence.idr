@@ -11,6 +11,7 @@ import Data.Either
 import Data.List
 import Data.Maybe
 import Data.Nat
+import Data.SortedMap
 import Front.Diag
 import Front.Lower.Env
 import Front.Prims.Types
@@ -85,12 +86,6 @@ crossingArity l ToCarrier   = l.toArity
 crossingArity l FromCarrier = l.fromArity
 
 export
-lookupCtorMap : RepLayout -> Name -> Maybe CtorMap
-lookupCtorMap l src = case l.kind of
-  Retraction _ => Nothing
-  CtorIso maps => find (\m => m.srcCtor == src) maps
-
-export
 targetArgsFor : CarrierTarget -> List ClosedTerm -> Maybe (Name, List ClosedTerm)
 targetArgsFor (CarrierPrim _) _ = Nothing
 targetArgsFor (CarrierTyCon tn argMap) srcArgs = (tn,) <$> buildList argMap
@@ -150,13 +145,18 @@ exactNameEq _ _                                      = False
 public export data ClosureGrade = GradeSig | GradeBody
 data SlotAudit = SlotTrusted | SlotRejected
 
+-- Index only the possible source, destination and declaration. A bucket
+-- match alone proves nothing about a representation or its producer.
+Candidates : CheckedWorld -> Type
+Candidates w = NameMap (List (Name, ClosedTerm, DeclHandle w))
+
 export
 data ProofClosureLedger : (0 w : CheckedWorld) -> Type where
-  MkClosureLedger : IntMap SlotAudit -> ProofClosureLedger w
+  MkClosureLedger : IntMap SlotAudit -> SortedMap ModuleIdent (Candidates w) -> ProofClosureLedger w
 
 export
 emptyClosureLedger : ProofClosureLedger w
-emptyClosureLedger = MkClosureLedger IntMap.empty
+emptyClosureLedger = MkClosureLedger IntMap.empty SortedMap.empty
 
 public export
 data ClosureStep : (0 w : CheckedWorld) -> (0 seeds : List (DeclHandle w)) -> Type where
@@ -240,17 +240,17 @@ resolveProofTermRoots w tm = case keys <$> mentionsTerm GradeBody tm (Just NameM
 
 export startProofClosure : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> ProofClosureLedger w ->
                            (roots : List (DeclHandle w)) -> Core (ClosureStep w roots)
-startProofClosure w ledger@(MkClosureLedger settled) roots = walk (worldSlotCount w) roots settled
+startProofClosure w ledger@(MkClosureLedger settled owners) roots = walk (worldSlotCount w) roots settled
   where
     walk : Nat -> List (DeclHandle w) -> IntMap SlotAudit -> Core (ClosureStep w roots)
-    walk _ [] trial = pure (ClosureTrusted (MkClosureLedger trial))
+    walk _ [] trial = pure (ClosureTrusted (MkClosureLedger trial owners))
     walk rem (h :: hs) trial = case IntMap.lookup (getSlot h) trial of
       Just SlotTrusted => walk rem hs trial
       prior => do
         (gd ** decl ** _) <- resolveHandle w h
         fullN <- toFullNames (declarationName decl)
         Nothing <- pure prior | Just _ => pure (ClosureRejected ledger fullN)
-        let rej : ProofClosureLedger w = MkClosureLedger (IntMap.insert (getSlot h) SlotRejected settled)
+        let rej : ProofClosureLedger w = MkClosureLedger (IntMap.insert (getSlot h) SlotRejected settled) owners
         case rem of
           Z => pure (ClosureRejected ledger fullN)
           S r => do
@@ -315,14 +315,6 @@ scanCtor _ Z = Just []
 scanCtor (Bind _ _ (Pi _ r _ _) sc) (S k) = if isLinear r then Nothing else (isErased r ::) <$> scanCtor sc k
 scanCtor _ (S k) = Just (replicate (S k) False)
 
-livePositions : List Bool -> List Nat
-livePositions = go 0
-  where
-    go : Nat -> List Bool -> List Nat
-    go _ [] = []
-    go i (False :: xs) = i :: go (S i) xs
-    go i (True :: xs) = go (S i) xs
-
 flipMap : CtorMap -> CtorMap
 flipMap m = MkCtorMap m.dstCtor m.srcCtor m.dstTag m.srcTag m.dstErased m.srcErased (map (\(a, b) => (b, a)) m.liveFieldMap)
 
@@ -343,7 +335,7 @@ verifyCtorIso w famN srcDcons dstDcons toGd toOp fromGd fromOp =
       Just (gd ** d) <- resolveDeclaration w n | Nothing => pure (Left (RejUntrustedFamily famN))
       DCon tag ar _ <- pure gd.definition | _ => pure (Left (RejBadCtorTelescope n))
       Just erased <- pure (scanCtor (stripPiLets gd.type) ar) | Nothing => pure (Left (RejOwnershipMismatch n))
-      pure (Right (!(toFullNames (declarationName d)), tag, erased, livePositions erased))
+      pure (Right (!(toFullNames (declarationName d)), tag, erased, findIndices not erased))
 
     -- The carrier's constructors say which tags are required, in their order.
     pairCtors : (dsts, srcs : List (Name, Int, List Bool, List Nat)) -> Either RepReject (List CtorMap)
@@ -391,8 +383,15 @@ record RepWitnessCand (0 w : CheckedWorld) where
   rwTarget             : CarrierTarget
   rwProofRoots         : Maybe (List (DeclHandle w))
 
-findWitnesses : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> Name -> Nat -> ModuleIdent -> Core (List (RepWitnessCand w))
-findWitnesses w famN famAr ownerMod = moduleDeclarations w ownerMod >>= foldlC checkDecl []
+findWitnesses : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> ProofClosureLedger w -> Name -> Nat -> ModuleIdent ->
+                Core (ProofClosureLedger w, List (RepWitnessCand w))
+findWitnesses w ledger@(MkClosureLedger settled owners) famN famAr owner = do
+  (next, index) <- case SortedMap.lookup owner owners of
+    Just index => pure (ledger, index)
+    Nothing => do
+      index <- moduleDeclarations w owner >>= foldlC classify NameMap.empty
+      pure (MkClosureLedger settled (SortedMap.insert owner index owners), index)
+  (next,) <$> foldlC checkDecl [] (reverse (fromMaybe [] (NameMap.lookup famN index)))
   where
     peelRec : ClosedTerm -> Maybe (ClosedTerm, ClosedTerm)
     peelRec = go 0 []
@@ -409,17 +408,23 @@ findWitnesses w famN famAr ownerMod = moduleDeclarations w ownerMod >>= foldlC c
             _ => Nothing
         go _ _ _ = Nothing
 
-    checkDecl : List (RepWitnessCand w) -> (gd : GlobalDef ** Declaration w gd) -> Core (List (RepWitnessCand w))
-    checkDecl acc (gd ** decl) = do
-      let (PMDef _ _ body) = gd.definition | _ => pure acc
+    classify : Candidates w -> (gd : GlobalDef ** Declaration w gd) -> Core (Candidates w)
+    classify acc (gd ** decl) = do
+      let PMDef {} = gd.definition | _ => pure acc
       let (Just recN) = returnHead (stripPiLets gd.type) | _ => pure acc
       Just (rgd ** _) <- resolveDeclaration w recN | Nothing => pure acc
       let TCon _ _ _ _ _ (Just [rc]) _ = rgd.definition | _ => pure acc
       Just (cgd ** _) <- resolveDeclaration w rc | Nothing => pure acc
       let Just (srcDom, dstRet) = peelRec (stripPiLets cgd.type) | Nothing => pure acc
       let (Ref _ (TyCon _) srcH, _) = unwindApp (stripWrap srcDom) | _ => pure acc
+      pure (NameMap.insertWith (++) srcH [(srcH, dstRet, declarationHandle decl)] acc)
+
+    checkDecl : List (RepWitnessCand w) -> (Name, ClosedTerm, DeclHandle w) -> Core (List (RepWitnessCand w))
+    checkDecl acc (srcH, dstRet, h) = do
       True <- pure (exactNameEq srcH famN) | False => pure acc
       let (Just target) = classifyTarget famAr dstRet | Nothing => pure acc
+      (gd ** decl ** _) <- resolveHandle w h
+      let PMDef _ _ body = gd.definition | _ => pure acc
       walkTree body $ \leaf, tree => case tree of
         STerm _ rhs => case unwindApp (stripWrap !(leafTerm leaf rhs >>= toFullNames)) of
           (Ref _ (DataCon 0 _) _, args) => case reverse args of
@@ -440,7 +445,8 @@ startSealRep w ledger tgd tdecl = do
   TCon famAr _ _ fl [] (Just srcDcons) _ <- pure tgd.definition | _ => pure (RepNotApplicable ledger)
   if fl.external then pure (RepNotApplicable ledger) else do
     famN <- toFullNames (declarationName tdecl)
-    case sortBy (\a, b => contentOrder a.rwName b.rwName) !(findWitnesses w famN famAr (producerModule tdecl)) of
+    (ledger, candidates) <- findWitnesses w ledger famN famAr (producerModule tdecl)
+    case sortBy (\a, b => contentOrder a.rwName b.rwName) candidates of
       [] => pure (RepNotApplicable ledger)
       (a :: b :: _) => pure (RepRejected ledger (RejAmbiguousRealization a.rwName b.rwName))
       [rw] => do

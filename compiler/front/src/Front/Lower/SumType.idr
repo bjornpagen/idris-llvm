@@ -61,31 +61,28 @@ isProofTermTrusted tm = do
     ClosureTrusted ledger'    => True <$ update LSt { closureLedger := ledger' }
     ClosureRejected ledger' _ => False <$ update LSt { closureLedger := ledger' }
 
-||| Discover and cache a `CertifiedRep` by name via `resolveDeclW`.
+-- The checked world maps each full name to a single slot. Keep the sealed
+-- answer under that same name so a hit need not resolve the slot again.
 discoverRepCert : {0 world : CheckedWorld} -> Lowers {world} (Name -> Core (Either RepReject (Maybe (h : DeclHandle world ** CertifiedRep world h))))
 discoverRepCert raw = do
   f <- toFullNames raw
-  Just (tgd ** tdecl) <- resolveDeclW f | Nothing => pure (Right Nothing)
-  let h = declarationHandle tdecl
   st0 <- get LSt
-  case SortedMap.lookup h st0.repCache of
-    Just NoRepCert => pure (Right Nothing)
-    Just (HasRepCert entry) => pure (Right (Just entry))
+  Nothing <- pure (NameMap.lookup f st0.repCache) | Just answer => pure (Right answer)
+  Just (tgd ** tdecl) <- resolveDeclW f | Nothing => pure (Right Nothing)
+  fam <- family f
+  case fam.kind of
+    Just _ => Right Nothing <$ update LSt { repCache $= NameMap.insert f Nothing }
     Nothing => do
-      fam <- family f
-      case fam.kind of
-        Just _ => Right Nothing <$ update LSt { repCache $= SortedMap.insert h NoRepCert }
-        Nothing => do
-          let startFn = withWorldEq st0 {p = \w => ProofClosureLedger w -> (gd : GlobalDef) -> (d : Declaration w gd) -> Core (RepSealStep w (declarationHandle d))}
-                                    (startSealRep st0.checkedWorld)
-          case !(startFn st0.closureLedger tgd tdecl) of
-            RepNotApplicable ledger' =>
-              Right Nothing <$ update LSt { closureLedger := ledger', repCache $= SortedMap.insert h NoRepCert }
-            RepSealed ledger' cert =>
-              let entry = (declarationHandle tdecl ** cert) in
-              Right (Just entry) <$ update LSt { closureLedger := ledger', repCache $= SortedMap.insert h (HasRepCert entry) }
-            RepRejected ledger' err =>
-              Left err <$ update LSt { closureLedger := ledger' }
+      let startFn = withWorldEq st0 {p = \w => ProofClosureLedger w -> (gd : GlobalDef) -> (d : Declaration w gd) -> Core (RepSealStep w (declarationHandle d))}
+                                (startSealRep st0.checkedWorld)
+      case !(startFn st0.closureLedger tgd tdecl) of
+        RepNotApplicable ledger' =>
+          Right Nothing <$ update LSt { closureLedger := ledger', repCache $= NameMap.insert f Nothing }
+        RepSealed ledger' cert =>
+          let entry = (declarationHandle tdecl ** cert) in
+          Right (Just entry) <$ update LSt { closureLedger := ledger', repCache $= NameMap.insert f (Just entry) }
+        RepRejected ledger' err =>
+          Left err <$ update LSt { closureLedger := ledger' }
 
 -- Redirect only `CtorIso` families to their verified carrier `TyCon` and
 -- projected arguments. `Retraction` families keep their nominal sum layout
@@ -147,7 +144,7 @@ lookupRepCtor src = do
   let spec = certifiedLayout rep
   pure $ case spec.kind of
     Retraction _ => Right Nothing
-    CtorIso _ => case (spec.target, lookupCtorMap spec fullD) of
+    CtorIso maps => case (spec.target, find (\m => m.srcCtor == fullD) maps) of
       (CarrierTyCon targetTy _, Just m) =>
         Right (Just (Project rep targetTy m.dstCtor m.dstTag m.srcErased m.dstErased m.liveFieldMap))
       (CarrierPrim _, _) => Right Nothing
