@@ -85,11 +85,11 @@ seqR p q = ap (mapLP (\_, y => y) p) q
 -- else the one that accepts nothing.
 altRun : LP r n a -> LP r n a -> (1 _ : St r n) -> LRes r n a
 altRun p q (AtEnd pos input) =
-  (if p.nullable then p.runLP else q.runLP) (AtEnd pos input)
+  (if p.nullable then p else q).runLP (AtEnd pos input)
 altRun p q (At c pos input) =
   if p.firstSet c then p.runLP (At c pos input)
   else if q.firstSet c then q.runLP (At c pos input)
-  else (if p.nullable then p.runLP else q.runLP) (At c pos input)
+  else (if p.nullable then p else q).runLP (At c pos input)
 
 alt : LP r n a -> LP r n a -> LP r n a
 alt p q = MkLP (\c => p.firstSet c || q.firstSet c) (p.nullable || q.nullable) (altRun p q)
@@ -283,8 +283,7 @@ readAll = go !(alloc 1048576) 1048576 0
       Right got <- readBufferData stdin buf len (cap - len)
         | Left _ => pure (buf, len)
       let len' = len + got
-      if got == 0 || len' < cap then pure (buf, len')
-      else do
+      if got == 0 || len' < cap then pure (buf, len') else do
         let cap' = cap * 2
         bigger <- alloc cap'
         copyData buf 0 len' bigger 0

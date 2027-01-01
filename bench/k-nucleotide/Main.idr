@@ -29,8 +29,7 @@ readAll = go !(alloc 1048576) 1048576 0
       Right got <- readBufferData stdin buf len (cap - len)
         | Left _ => pure (buf, len)
       let len' = len + got
-      if got == 0 || len' < cap then pure (buf, len')
-      else do
+      if got == 0 || len' < cap then pure (buf, len') else do
         let cap' = cap * 2
         bigger <- alloc cap'
         copyData buf 0 len' bigger 0
@@ -65,8 +64,8 @@ codesOf input len from = do
       else do
         b <- getBits8 input i
         if b == 62 then pure used
-        else if b == 10 then go out (i + 1) used
-        else setBits8 out used (codeOf b) *> go out (i + 1) (used + 1)
+          else if b == 10 then go out (i + 1) used
+          else setBits8 out used (codeOf b) *> go out (i + 1) (used + 1)
 
 pow4 : Int -> Int
 pow4 k = if k <= 0 then 1 else 4 * pow4 (k - 1)
@@ -81,7 +80,7 @@ insertRehash dst mask key1 cnt i = do
   let off = i `shiftL` 4
   k <- getInt dst off
   if k == 0 then setInt dst off key1 *> setInt dst (off + 8) cnt
-  else insertRehash dst mask key1 cnt ((i + 1) .&. mask)
+    else insertRehash dst mask key1 cnt ((i + 1) .&. mask)
 
 rehashLoop : Buffer -> Int -> Buffer -> Int -> Int -> IO ()
 rehashLoop src oldCap dst newMask i =
@@ -109,11 +108,11 @@ bump tbl mask frag1 i = do
     c <- getInt tbl (off + 8)
     setInt tbl (off + 8) (c + 1)
     pure 0
-  else if k == 0 then do
-    setInt tbl off frag1
-    setInt tbl (off + 8) 1
-    pure 1
-  else bump tbl mask frag1 ((i + 1) .&. mask)
+    else if k == 0 then do
+      setInt tbl off frag1
+      setInt tbl (off + 8) 1
+      pure 1
+    else bump tbl mask frag1 ((i + 1) .&. mask)
 
 rollInit : Buffer -> Int -> Int -> Int -> IO Int
 rollInit codes k i key =
@@ -131,7 +130,7 @@ rollLoop codes len tbl cap mask used keyMask key i =
     if used' * 2 >= cap then do
       (tbl', cap') <- growTable tbl cap
       rollLoop codes len tbl' cap' (cap' - 1) used' keyMask key' (i + 1)
-    else rollLoop codes len tbl cap mask used' keyMask key' (i + 1)
+      else rollLoop codes len tbl cap mask used' keyMask key' (i + 1)
 
 tally : Buffer -> Int -> Int -> IO (Buffer, Int)
 tally codes len k = do
@@ -151,8 +150,8 @@ found tbl mask frag = go (slotOf frag mask)
       let off = i `shiftL` 4
       k <- getInt tbl off
       if k == 0 then pure 0
-      else if k == frag1 then getInt tbl (off + 8)
-      else go ((i + 1) .&. mask)
+        else if k == frag1 then getInt tbl (off + 8)
+        else go ((i + 1) .&. mask)
 
 letter : Int -> Char
 letter 0 = 'A'

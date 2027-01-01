@@ -163,8 +163,7 @@ runAnchored trans acc buf len state pos best =
     b <- getBits8 buf pos
     nxt16 <- getInt16 trans (((state `shiftL` 8) + cast b) `shiftL` 1)
     let nxt : Int = cast nxt16
-    if nxt < 0 then pure best
-    else do
+    if nxt < 0 then pure best else do
       isAcc <- getBits8 acc nxt
       runAnchored trans acc buf len nxt (pos + 1) (if isAcc /= 0 then pos + 1 else best)
 
@@ -173,8 +172,7 @@ matchAt d buf len i = do
   b <- getBits8 buf i
   s1_16 <- getInt16 d.trans (cast b `shiftL` 1)
   let s1 : Int = cast s1_16
-  if s1 < 0 then pure (-1)
-  else do
+  if s1 < 0 then pure (-1) else do
     a1 <- getBits8 d.accept s1
     runAnchored d.trans d.accept buf len s1 (i + 1) (if a1 /= 0 then i + 1 else -1)
 
@@ -234,7 +232,7 @@ replaceAll pat repStr buf len = do
           when (repLen > 0) (copyData repBuf 0 repLen out' (outPos + before))
           let nextI = if endPos > i then endPos else i + 1
           go d repBuf repLen out' cap' (outPos + before + repLen) nextI nextI
-        else go d repBuf repLen out cap outPos copyFrom (i + 1)
+          else go d repBuf repLen out cap outPos copyFrom (i + 1)
 
 readAll : IO (Buffer, Int)
 readAll = go !(alloc 1048576) 1048576 0
@@ -244,8 +242,7 @@ readAll = go !(alloc 1048576) 1048576 0
       Right got <- readBufferData stdin buf len (cap - len)
         | Left _ => pure (buf, len)
       let len' = len + got
-      if got == 0 || len' < cap then pure (buf, len')
-      else do
+      if got == 0 || len' < cap then pure (buf, len') else do
         let cap' = cap * 2
         bigger <- growBuf buf len' cap'
         go bigger cap' len'

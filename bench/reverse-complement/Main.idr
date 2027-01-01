@@ -62,8 +62,7 @@ readAll = go !(alloc 1048576) 1048576 0
       Right n <- readBufferData stdin buf len (cap - len)
         | Left _ => pure (buf, len)
       let len' = len + n
-      if n == 0 || len' < cap then pure (buf, len')
-      else do
+      if n == 0 || len' < cap then pure (buf, len') else do
         let cap' = cap * 2
         bigger <- alloc cap'
         copyData buf 0 len' bigger 0
