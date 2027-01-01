@@ -526,6 +526,7 @@ record LowerState (0 world : CheckedWorld) where
   wrapperTyMap     : NameMap (Maybe WrapperSpec)
   ioUnwrapFnMap    : NameMap (Maybe IOUnwrapKind)
   ioBindFnMap      : NameMap (Maybe IOBindSpec)
+  ioMaps           : NameMap Bool
   inlineAcyclicMap : NameMap Bool
   inlineActions : NameMap ActionFacts
   constructors : NameMap (Maybe ConstructorDecl)
@@ -543,7 +544,7 @@ initialLowerState world buf mods imports providers installSupport =
     empty empty installSupport NameMap.empty (SSet.fromList mods) (MkFnScope Nothing True False Nothing Nothing Nothing [] 0 [])
     NameMap.empty NameMap.empty NameMap.empty NameMap.empty empty emptyClosureLedger
     empty empty empty [] SSet.empty
-    imports providers NameMap.empty NameMap.empty NameMap.empty
+    imports providers NameMap.empty NameMap.empty NameMap.empty NameMap.empty
     NameMap.empty NameMap.empty NameMap.empty NameMap.empty NameMap.empty NameMap.empty (0, empty)
 
 ||| Pure O(1) incremental worklist helpers for polymorphic dispatch sites.

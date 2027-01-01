@@ -649,8 +649,6 @@ lookupTwoCtorSum isEither fc fullN preArgs lenv = do
       _ => ok Nothing
     _ => ok Nothing
 
-data EvalMode = EvalVal | EvalIO
-
 mutual
   prepLazyBranch : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> Term vars ->
                    LowerTarget -> FnBuilder -> LowerM {world} (LazyBranch vars, FnBuilder)
@@ -924,8 +922,8 @@ mutual
           (CtrlFromPrim,   [_, fnTm])              => lowerSpine EvalIO  m cb callFc lenv fnTm [] innerTy b0
           (CtrlToPrim,     [_, fnTm])              => lowerSpine EvalIO  m cb callFc lenv fnTm [] innerTy b0
           (CtrlIOPure,     [_, xTm])               => lowerSpine EvalVal m cb callFc lenv xTm  [] innerTy b0
-          (CtrlIOBind,     [t0, t1, act, k])       => bindThen False callFc (bindActArgTy call.callee [t0, t1] lenv) act k
-          (CtrlIOMap,      [t0, t1, fTm, actTm])   => bindThen True  callFc (bindActArgTy call.callee [t0, t1, fTm] lenv) actTm fTm
+          (CtrlIOBind,     [t0, t1, act, k])       => bindThen callFc (bindActArgTy call.callee [t0, t1] lenv) act k
+          (CtrlIOMap,      [t0, t1, fTm, actTm])   => mapThen callFc call.callee t0 t1 fTm actTm
           (CtrlIfThenElse, [_, condTm, tTm, fTm])  => execIf callFc condTm tTm fTm
           (CtrlEither,     [t0, t1, t2, f, g, e])  => lowerTwoCtor m True  cb callFc fullN [t0, t1, t2, f, g] f g e lenv (TargetIOReturn innerTy) b0 fallback
           (CtrlMaybe,      [t0, t1, n, j, mTm])    => lowerTwoCtor m False cb callFc fullN [t0, t1, n, j] n j mTm lenv (TargetIOReturn innerTy) b0 fallback
@@ -989,18 +987,27 @@ mutual
               lowerSpine EvalIO m cb loc scope next [] innerTy b1
           _ => ordinary
 
-      bindThen : Bool -> FC -> Core (Maybe ClosedTerm) -> Term vars -> Term vars ->
+      -- The mapper is a strict argument, evaluated once before the action.
+      mapThen : FC -> GlobalDef -> Term vars -> Term vars -> Term vars -> Term vars ->
+                Core (Either FrontErr (CallOut m))
+      mapThen loc def t0 t1 k act = do
+        Just a <- bindActArgTy def [t0, t1, k] lenv | Nothing => fallback
+        bindL (lowerTypeTerm loc a) $ \ty =>
+          bindL (ensureClosHandle (RuntimeBinder ty Owned) innerTy) $ \h =>
+          bindL (lowerExprU cb loc lenv k (TClosure h.closId) b0) $ \(f, b1) =>
+          bindL (lowerSpine EvalIO DestExpr cb loc lenv act [] ty b1) $ \(x, b2) =>
+            map (liftCallOut m) <$> emitApplyHandleM loc h f [x] b2
+
+      bindThen : FC -> Core (Maybe ClosedTerm) -> Term vars -> Term vars ->
                  Core (Either FrontErr (CallOut m))
-      bindThen isPure bfc resultTy act k = do
+      bindThen bfc resultTy act k = do
         Fuse {x} rig dom body <- pure (formationOrder k) | FormFirst => fallback
         Just aClosed <- resultTy | Nothing => fallback
         bindL (lowerTypeTerm bfc aClosed) $ \aTy =>
           bindL (lowerSpine EvalIO DestExpr cb bfc lenv act [] aTy b0) $ \(xUid, b1) =>
             let envX = LCons {x = MN (known Kx) 0} (VRuntime xUid aTy) lenv in
-            if isPure
-              then lowerSpine EvalVal m cb bfc envX (weaken k) [localOf bfc Nothing Var.first] innerTy b1
-              else bindL (deferBindLet cb bfc envX rig (localOf bfc Nothing Var.first) (weaken dom) body [] b1) $ \(lv, b2) =>
-                lowerSpine EvalIO m cb bfc (LCons {x} lv lenv) body [] innerTy b2
+            bindL (deferBindLet cb bfc envX rig (localOf bfc Nothing Var.first) (weaken dom) body [] b1) $ \(lv, b2) =>
+              lowerSpine EvalIO m cb bfc (LCons {x} lv lenv) body [] innerTy b2
 
       dispatchExecDef : FC -> SourceCall world -> List (Term vars) -> Def -> Core (Either FrontErr (CallOut m))
       dispatchExecDef callFc call dArgs (ExternDef _) =
@@ -1013,9 +1020,14 @@ mutual
         case !(peelIOUnwrapFn (AtCall lenv) fullN dArgs) of
           Just actTm => lowerSpine EvalIO m cb callFc lenv actTm [] innerTy b0
           Nothing => case !(matchExecBind fullN gdef lenv dArgs) of
-            Just (aClosed, act, k) => bindThen False callFc (pure (Just aClosed)) act k
-            Nothing =>
-              let ar = length pmArgs in
+            Just (aClosed, act, k) => bindThen callFc (pure (Just aClosed)) act k
+            Nothing => do
+              let mapped : Core (Maybe (Term vars, Term vars, Term vars, Term vars))
+                  mapped = case dArgs of
+                    [a, b, mapper, act] => pure (toMaybe !(mapsAction fullN) (a, b, mapper, act))
+                    _ => pure Nothing
+              Nothing <- mapped | Just (a, b, mapper, act) => mapThen callFc gdef a b mapper act
+              let ar = length pmArgs
               if length dArgs == ar then
                 let callNormal = bindL (partitionCallArgs {target=Just gdef} callFc ar gdef dArgs lenv) $ \(params, rtTerms) =>
                                    if !(isUnitStateAction params.result)
@@ -1031,16 +1043,22 @@ mutual
                         pure (toMaybe canUnfold mFirstOk))
                      (\finalEnv, rhsTm, b1 => withInlineCallSite callFc gdef $
                         lowerSpine EvalIO m cb callFc finalEnv rhsTm [] innerTy b1)
-              else if S (length dArgs) == ar then
+               else if S (length dArgs) == ar then
                 lowerSpine EvalVal m cb callFc lenv head (dArgs ++ [PrimVal callFc WorldVal]) innerTy b0
-              else if length dArgs > ar then
+               else if length dArgs > ar then
                 let (callArgs, extraArgs) = splitAt ar dArgs in
                 bindL (partitionCallArgs callFc ar gdef callArgs lenv) $ \(params, rtTerms) =>
-                  case !(unfoldStaticBind callFc gdef rtTerms callArgs extraArgs lenv) of
+                  case !(unfoldStaticBind EvalIO callFc gdef rtTerms callArgs extraArgs lenv) of
                     Just nextTm => withInlineCallSite callFc gdef $
                       lowerSpine EvalIO m cb callFc lenv nextTm [] innerTy b0
-                    Nothing => execViaPartitioned callFc call callArgs extraArgs params rtTerms
-              else fallback
+                    Nothing => do
+                      let ordinary = execViaPartitioned callFc call callArgs extraArgs params rtTerms
+                      let [act] = extraArgs | _ => ordinary
+                      Just f <- staticActionPrefix gdef params | _ => ordinary
+                      True <- isAcyclicInlineVisited [] fullN | False => ordinary
+                      withInlineCallSite callFc gdef $
+                        lowerSpine EvalIO m cb callFc lenv (weakenClosed lenv f) [act] innerTy b0
+               else fallback
       dispatchExecDef _ _ _ _ = fallback
   lowerHead EvalVal m cb fc lenv head args ty b0 =
     map (liftCallOut m) <$> lowerNonLet cb fc lenv head args ty b0

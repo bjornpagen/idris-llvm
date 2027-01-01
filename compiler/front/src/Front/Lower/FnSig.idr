@@ -614,7 +614,7 @@ canApplyBefore def args (_ :: more) = isValue <$> formation [] def args (length 
 -- checked source must be exactly the forward application of the last two
 -- parameters, with the others erased. Keep the original lambda and never
 -- inspect a user callback's body.
-composed : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core (Maybe ClosedTerm)
+composed : {auto c : Ref Ctxt Defs} -> Term vs -> Core (Maybe (Term vs))
 composed tm = do
   let (Ref _ Func name, args) = unwindApp tm | _ => pure Nothing
   full <- toFullNames name
@@ -623,13 +623,30 @@ composed tm = do
   let False :: False :: erased = reverse flags | _ => pure Nothing
   True <- pure (all id erased) | _ => pure Nothing
   let PMDef _ ps src = decl.definition | _ => pure Nothing
-  Just env <- pure (prependLocalsExact ps (map VStatic args) LNil) | _ => pure Nothing
+  Just (env, []) <- pure (substEnvFor (ps ++ []) args) | _ => pure Nothing
   walkTree src $ \leaf, tree => case tree of
     STerm _ rhs => do
       body@(Bind _ _ (Lam {}) (App _ (Local _ _ i) (App _ (Local _ _ j) (Local _ _ (MkIx 0))))) <- leafTerm leaf rhs
         | _ => pure Nothing
-      pure (if ixNat i == S (length erased) && ixNat j == S (ixNat i) then Just (substStaticEnv env body) else Nothing)
+      pure (if ixNat i == S (length erased) && ixNat j == S (ixNat i) then Just (instantiateAll env body) else Nothing)
     _ => pure Nothing
+
+-- A method's displayed name is not an identity. Only a checked forwarding
+-- body, with exactly its two unrestricted runtime operands, witnesses map.
+export
+mapsAction : Lowers (Name -> Core Bool)
+mapsAction n = cachedNameMap (.ioMaps) (\f, s => { ioMaps $= f } s) n $ do
+  Just (gd ** _) <- resolveDeclW n | _ => pure False
+  let PMDef _ [_, _, _, _] tree = gd.definition | _ => pure False
+  True <- checkRigs False 4 2 3 gd.type | _ => pure False
+  walkTree tree $ \leaf, body => do
+    let STerm _ rhs = body | _ => pure False
+    (Ref _ Func b, [_, _, Local _ _ (MkIx 3), cont]) <- unwindApp <$> leafTerm leaf rhs | _ => pure False
+    Just (FnControl CtrlIOBind) <- (>>= knownCall) <$> fileCall !(toFullNames b) | _ => pure False
+    Just (Bind _ _ (Lam {}) (App _ (App _ (Ref _ Func p) _)
+          (App _ (Local _ _ (MkIx 3)) (Local _ _ (MkIx 0))))) <- composed cont | _ => pure False
+    Just (FnControl CtrlIOPure) <- (>>= knownCall) <$> fileCall !(toFullNames p) | _ => pure False
+    pure True
 
 forward : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core (Maybe ClosedTerm)
 forward tm = do
@@ -681,6 +698,32 @@ tryUnfoldStaticApp def [] args env = do
         | Nothing => pure Nothing
       pure (Just (substStaticEnv inner !(leafTerm leaf rhs)))
     _ => pure Nothing)
+
+-- In the single-leaf case a static dictionary can be hidden behind a
+-- formal. Check the actual closed projection without evaluating the body.
+export
+staticActionPrefix : Lowers (GlobalDef -> Params -> Core (Maybe ClosedTerm))
+staticActionPrefix def ps = do
+  let PMDef _ ns tree = def.definition | _ => pure Nothing
+  False <- pure (opaqueProducer [] def.fullname || not (elem Inline def.flags)) | _ => pure Nothing
+  False <- isCertifiedCrossingHead def.fullname | _ => pure Nothing
+  Just values <- pure (traverse (static . snd) ps.steps) | _ => pure Nothing
+  Just (sub, []) <- pure (substEnvFor (ns ++ []) values) | _ => pure Nothing
+  walkTree tree $ \leaf, body => do
+    let STerm _ rhs = body | _ => pure Nothing
+    v <- instantiateAll sub <$> leafTerm leaf rhs
+    let (Ref _ Func n, _ :: _) = unwindApp v | _ => pure Nothing
+    Just (selector ** _) <- resolveDeclW !(toFullNames n) | _ => pure Nothing
+    let PMDef _ _ cases = selector.definition | _ => pure Nothing
+    walkTree cases $ \_, pat => case pat of
+      Case _ _ _ [ConCase _ _ _ (STerm _ _)] => pure (toMaybe !(valueField [def.fullname] v) v)
+      _ => pure Nothing
+  where
+    static : ParamStep -> Maybe ClosedTerm
+    static Erase = Just (Erased EmptyFC Placeholder)
+    static (Const t) = Just t
+    static (Inert t) = Just t
+    static _ = Nothing
 
 -- The representation of Type carries no bits. Its non-erased producer
 -- must satisfy the same formation rule as any other strict input.

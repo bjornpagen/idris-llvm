@@ -907,20 +907,25 @@ lowerUnitAction m cb fc call args env expTy b = do
       Just inner <- extractUnitReceiptVal (restOf past) | Nothing => ok Nothing
       map Just <$> lowerExecWithUnit m cb fc env st (weakenClosed env inner) act more expTy b
 
+public export
+data EvalMode = EvalVal | EvalIO
+
 export
-unfoldStaticBind : Lowers (FC -> GlobalDef -> List RtArg -> List (Term vars) -> List (Term vars) -> LocalEnv vars ->
+unfoldStaticBind : Lowers (EvalMode -> FC -> GlobalDef -> List RtArg -> List (Term vars) -> List (Term vars) -> LocalEnv vars ->
                    Core (Maybe (Term vars)))
-unfoldStaticBind fc gdef rtTerms callArgs extraArgs lenv = do
+unfoldStaticBind use fc gdef rtTerms callArgs extraArgs lenv = do
   False <- isCertifiedCrossingHead gdef.fullname | True => pure Nothing
   Just unfolded <- tryUnfoldStaticApp gdef rtTerms callArgs lenv | Nothing => pure Nothing
   let ordTm = foldl (App fc) (weakenClosed lenv unfolded) extraArgs
   case (extraArgs, directBindHead unfolded) of
     ([act, k], Just (n, preArgs)) => do
       bindN <- toFullNames n
-      isBind <- case classifyKnownFn bindN of
+      direct <- case classifyKnownFn bindN of
                   Just (FnControl CtrlIOBind) => pure True
-                  _ => isJust <$> lookupIOBindFn bindN
-      pure (Just (if isBind then foldl (App fc) (Ref fc Func bindN) (map (weakenClosed lenv) preArgs ++ [act, k]) else ordTm))
+                  _ => if isJust !(lookupIOBindFn bindN) then pure True else case use of
+                    EvalVal => pure False
+                    EvalIO => mapsAction bindN
+      pure (Just (if direct then foldl (App fc) (Ref fc Func bindN) (map (weakenClosed lenv) preArgs ++ [act, k]) else ordTm))
     _ => pure (Just ordTm)
 
 export
@@ -1126,7 +1131,7 @@ lowerResolvedFuncApp m cb callFc refFc call args lenv expTy b0 = do
                     ordinary =
                       bindL (partitionCallArgs {target=toMaybe (isNil extra) call.callee} fc ar call.callee actuals lenv) $ \(ps, rt) =>
                       let callOut = lowerMonoCall m cb fc call actuals extra ps rt lenv expTy b0 in
-                      if isNil extra then callOut else case !(unfoldStaticBind fc call.callee rt actuals extra lenv) of
+                      if isNil extra then callOut else case !(unfoldStaticBind EvalVal fc call.callee rt actuals extra lenv) of
                         Just next => withInlineCallSite fc call.callee (lowerMode m cb fc lenv next expTy b0)
                         Nothing   => callOut
                 bindL (lowerUnitAction m cb fc call curArgs lenv expTy b0) $ \case

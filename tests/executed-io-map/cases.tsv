@@ -1,0 +1,13 @@
+stdin	stdout	stderr	ending	name
+0\n		prog: fatal: Main.idr:23:16: no clause matched in Prelude.Num.case block in div\n	crashed no_clause_matched	formation
+1\n	1\n2\n23\n3\n			stored
+2\n	2\n102\n3\n			live
+3\n	3\n4\n			unused
+4\n	4\n5\n6\n			recursion
+5\n	8\n5\n			custom
+6\n	6\n	prog: fatal: Main.idr:52:26: no clause matched in Prelude.Num.case block in div\n	crashed no_clause_matched	successor
+7\n	7\n	prog: fatal: Main.idr:27:19: no clause matched in Prelude.Num.case block in div\n	crashed no_clause_matched	application
+8\n	True\nJust 8\n8\n			bounds
+9\n	9\n			skip
+A\n		prog: fatal: Main.idr:23:16: no clause matched in Prelude.Num.case block in div\n	crashed no_clause_matched	formationOnce
+B\n	18\n118\n19\n			applyOnce
