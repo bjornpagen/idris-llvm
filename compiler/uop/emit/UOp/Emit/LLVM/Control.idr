@@ -25,6 +25,7 @@ import UOp.Emit.LLVM.MemoStr
 import UOp.Emit.LLVM.Loops
 import UOp.ExtSym
 import UOp.Op
+import UOp.Switch
 import UOp.Pass.Layout
 import UOp.Pass.STTables
 import UOp.TargetProofs
@@ -202,6 +203,31 @@ knownTokenCell fc nd = case (nd.instr, nd.src) of
     let InstReset (TakeFields s c) = n.instr | _ => pure Nothing
     pure (mkKnownTag fc.emit.mod.layouts s c)
   _ => pure Nothing
+
+-- An inline value owns its payload directly. A proven constructor with
+-- one credited slot transfers that credit to its field at the owner's
+-- release. A projection alone says nothing about the active tag.
+movesInline : FnCtx s -> RegionId -> UOpId -> UOpId -> ST s Bool
+movesInline fc r v dropId = do
+  Just release <- lookupST fc.nodeMap dropId | Nothing => pure False
+  let (InstDrop DropFull, [x]) = (release.instr, release.src) | _ => pure False
+  Just field <- lookupST fc.nodeMap v | Nothing => pure False
+  let (InstField sid cid i, [owner]) = (field.instr, field.src) | _ => pure False
+  let layouts = fc.emit.mod.layouts
+  let Just si = findSum sid layouts | Nothing => pure False
+  let False = x /= owner || sumHasHeapCell si.repr | True => pure False
+  let Just cl = findCtor cid si | Nothing => pure False
+  let [slot] = filter (requiresCredit layouts . (.ty)) (ctorFields cl) | _ => pure False
+  let True = slot.logicalIdx == i | False => pure False
+  case si.ctors of
+    [_] => pure True
+    [_, _] => do
+      Just rn <- lookupST fc.rgnMap r | Nothing => pure False
+      let Just pr = rn.parent | Nothing => pure False
+      Just ([arm], defR) <- switchOnTagST (lookupST fc.nodeMap) (const (pure Nothing)) (lookupST fc.rgnMap) pr x
+        | _ => pure False
+      pure (armCtor 2 r [arm] defR == Just cid)
+    _ => pure False
 
 firstSrcWithTy : FnCtx s -> UOpNode -> List LlvmVal -> ST s (Maybe (LlvmVal, Ty))
 firstSrcWithTy fc nd srcs =
@@ -496,7 +522,15 @@ mutual
                 physical fc nd (Just first) reply
                 emitPlainStmts remRgns fc rest retMode
               [] => rejectPhysical fc.emit.mod
-      else emitKnown remRgns fc nd retMode >> emitPlainStmts remRgns fc ss retMode
+      else case ss of
+        [] => emitKnown remRgns fc nd retMode
+        d :: rest => do
+          transfer <- case (nd.instr, nd.src) of
+            (InstDup, [v]) => movesInline fc nd.home v d
+            _ => pure False
+          if transfer
+            then bindVal fc s unitVal >> bindVal fc d unitVal >> emitPlainStmts remRgns fc rest retMode
+            else emitKnown remRgns fc nd retMode >> emitPlainStmts remRgns fc ss retMode
 
   emitSpine : List RegionNode -> FnCtx s -> RegionNode ->
               RegionExit s -> ST s ()
@@ -601,7 +635,7 @@ emitFunctionBody fc0 = do
       whenJustST r.parent (\p => consNatMap sc.bfsChildMap p r.rgnId))
   lowerRegionTreeWith fg.regions fc0 fg.root RMFnReturn
 
-definition : FnCtx s -> ST s (List String)
+definition : FnCtx s -> ST s String
 definition fc = do
   let mod = fc.emit.mod
       sig = fc.fnSig
@@ -613,15 +647,15 @@ definition fc = do
   let hdr = "\n" ++ define (formatFnHeader mod.opts.target.hw sig.linkage sig.cc sig.ret
                                            sig.globalRef (fst (numberAbiParams (map (.abi) sig.params)))) dbgHdr
   emitFunctionBody fc
-  pure (hdr :: !(finishBlocks fc.emit dbgLoc))
+  pure (fastConcat (hdr :: !(finishBlocks fc.emit dbgLoc)))
 
 export
 data FunctionSection : (0 mod : ModCtx s) -> Type where
-  Compiled : {0 mod : ModCtx s} -> STVec s (List String) -> FunctionSection mod
+  Compiled : {0 mod : ModCtx s} -> STVec s String -> FunctionSection mod
 
 export
 drainFunctions : {0 mod : ModCtx s} -> FunctionSection mod -> List String -> ST s (List String)
-drainFunctions (Compiled bodies) = drainBackST bodies (\_, chunks, acc => pure (chunks ++ acc))
+drainFunctions (Compiled bodies) = drainBackST bodies (\_, text, acc => pure (text :: acc))
 
 export
 emitAssignedFunctions : (mod : ModCtx s) -> ST s (FunctionSection mod)

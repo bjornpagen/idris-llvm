@@ -331,11 +331,14 @@ isUnitTokenTerm env raw = normHeadIn env raw >>= isUnitHead
 public export
 data TokenScope : Scope -> Type where
   AtCall : LocalEnv vs -> TokenScope vs
+  InFormals : {0 ws : Scope} -> LocalEnv ws -> List (Term ws) -> TokenScope vs
   InBody : TokenScope vs
   UnderState : Nat -> TokenScope (x :: vs)
 
 tokenFits : {auto c : Ref Ctxt Defs} -> TokenScope vs -> Term vs -> Core Bool
 tokenFits (AtCall env) tm = isUnitTokenType (substStaticEnv env tm)
+tokenFits (InFormals env args) (Local _ _ i) =
+  maybe (pure False) (isUnitTokenType . substStaticEnv env) (getAt (ixNat i) args)
 tokenFits (UnderState p) (Local _ _ i) = pure (ixNat i == S p)
 tokenFits _ tm = isUnitHead tm
 

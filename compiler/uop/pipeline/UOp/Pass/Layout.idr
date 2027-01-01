@@ -54,6 +54,24 @@ mkKnownTag layouts sid cid = do
       Just (MkKnownTag sid cid si cl hs hc (rewrite na in Refl) cb)
     _ => Nothing
 
+||| A switch tests exactly this value via its tag. The frame verifier
+||| may also identify a tag that crossed an activation boundary.
+export
+switchOnTagST : (UOpId -> ST s (Maybe UOpNode)) ->
+                (UOpId -> ST s (Maybe UOpId)) ->
+                (RegionId -> ST s (Maybe RegionNode)) ->
+                RegionId -> UOpId -> ST s (Maybe (List (Integer, RegionId), RegionId))
+switchOnTagST nodeAt tagSubject regionAt pr val = do
+  Just parent <- regionAt pr | Nothing => pure Nothing
+  Just cand <- nodeAt parent.term | Nothing => pure Nothing
+  let (_, [sc], InstSwitch arms defR) = viewNode cand | _ => pure Nothing
+  Just x <- (case !(nodeAt sc) of
+    Just tagNd => pure $ case viewNode tagNd of
+      (_, [x], InstTag) => Just x
+      _ => Nothing
+    Nothing => tagSubject sc) | Nothing => pure Nothing
+  pure (if x == val then Just (arms, defR) else Nothing)
+
 public export
 knownCtorIdWithTagST : Nat -> Maybe Nat ->
                        (UOpId -> ST s (Maybe UOpNode)) ->
@@ -68,28 +86,15 @@ knownCtorIdWithTagST numCtors singleCtor nodeAt tagSubject regionAt maxSteps sta
       Just only => pure (Just only)
       Nothing => ascend SS.empty maxSteps start
   where
-    tagOfSc : UOpId -> ST s (Maybe UOpId)
-    tagOfSc sc = case !(nodeAt sc) of
-      Just tagNd => pure $ case viewNode tagNd of
-        (_, [x], InstTag) => Just x
-        _ => Nothing
-      Nothing => tagSubject sc
-
-    atParent : RegionId -> RegionId -> ST s (Maybe Nat)
-    atParent pr cur = do
-      Just parent <- regionAt pr | Nothing => pure Nothing
-      Just cand <- nodeAt parent.term | Nothing => pure Nothing
-      let (_, [sc], InstSwitch arms defR) = viewNode cand | _ => pure Nothing
-      Just x <- tagOfSc sc | Nothing => pure Nothing
-      ifST (x == val) (pure (armCtor numCtors cur arms defR)) (pure Nothing)
-
     ascend : SS.SortedSet RegionId -> Nat -> RegionId -> ST s (Maybe Nat)
     ascend _ Z _ = pure Nothing
     ascend seen (S k) cur =
       if SS.contains cur seen then pure Nothing else do
         Just rn <- regionAt cur | Nothing => pure Nothing
         let Just pr = rn.parent | Nothing => pure Nothing
-        Nothing <- atParent pr cur | Just cid => pure (Just cid)
+        Just (arms, defR) <- switchOnTagST nodeAt tagSubject regionAt pr val
+          | Nothing => ascend (SS.insert cur seen) k pr
+        Nothing <- pure (armCtor numCtors cur arms defR) | Just cid => pure (Just cid)
         ascend (SS.insert cur seen) k pr
 
 public export

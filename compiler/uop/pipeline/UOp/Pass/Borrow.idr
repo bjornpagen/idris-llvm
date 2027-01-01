@@ -423,7 +423,7 @@ collectAlwaysAliasedST : FnFacts (Nat, Nat, Nat) -> Nat -> List FnGraph -> ST s 
 collectAlwaysAliasedST slots totalSlots fs = do
   shared <- newSTBitSet totalSlots
   alone <- newSTBitSet totalSlots
-  counts <- newSTIdTable (foldl (foldDefinitions (\end,u,_ => widen end u)) emptyBound fs) (the Nat 0)
+  counts <- newSTIdTable (foldl spanDefinitions emptyBound fs) (the Nat 0)
   forEachST fs $ \f => forEachST f.nodes $ \n => do
     Just site <- pure (directCall n) | Nothing => pure ()
     False <- pure (site.callee == f.fnId) | True => pure ()

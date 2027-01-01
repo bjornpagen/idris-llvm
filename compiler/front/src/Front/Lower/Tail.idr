@@ -330,6 +330,17 @@ mutual
       arm a = if !(formedAt ActionPayload scope a) then pure True else (.inertFormation) <$> actionFacts scope a
   actionFacts _ _ = pure strictAction
 
+-- A polymorphic bind's state argument is unknown in the declaration.
+-- Check the actual token before treating the action as the first operand.
+executionFacts : Lowers (LocalEnv vars -> List (Term vars) -> Name -> InlineBody vs -> Core ActionFacts)
+executionFacts env args name ib@(IBTerm rhs) = do
+  let (Ref _ Func fn, supplied) = unwindApp rhs | _ => inlineFacts name ib
+  Just (_, Local _ _ i, _) <- matchBindSpec (InFormals env args) fn supplied
+    | _ => inlineFacts name ib
+  [Straight] <- inlineMentions (ixNat i) ib | _ => inlineFacts name ib
+  pure (Observed (Just (ixNat i)) True)
+executionFacts _ _ name ib = inlineFacts name ib
+
 bindInlineArgs : {0 world : CheckedWorld} -> {0 pmArgs : Scope} -> LowerCallbacks world -> FC -> LocalEnv vars -> Past -> InlineBody pmArgs ->
                  Maybe Nat -> Nat -> List (Term vars) -> FnBuilder ->
                  LowerM {world} (List LocalVal, FnBuilder)
@@ -1014,7 +1025,7 @@ mutual
                      (\ib => do
                         Just retT <- map restOf <$> typePast False gdef.type dArgs lenv | Nothing => pure Nothing
                         True <- isUnitStateAction retT | False => pure Nothing
-                        facts <- inlineFacts fullN ib
+                        facts <- executionFacts lenv dArgs fullN ib
                         mFirstOk <- firstOperand (AtCall lenv) (<=) gdef facts dArgs
                         canUnfold <- if isJust mFirstOk || facts.inertFormation then pure True else isExecBranchBody ib
                         pure (toMaybe canUnfold mFirstOk))

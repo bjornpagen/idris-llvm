@@ -148,7 +148,7 @@ pub(crate) fn poll(fd: i32) -> Result<i64, i32> {
 #[inline(always)]
 pub(crate) unsafe fn write_all(fd: i32, mut p: *const u8, mut n: usize) -> Result<(), i32> {
     while n > 0 {
-        let step = sys::retry(|| unsafe { libc::write(fd, p.cast(), n) })? as usize;
+        let step = sys::retry(|| unsafe { libc::write(fd, p.cast(), n.min(i32::MAX as usize)) })? as usize;
         p = unsafe { p.add(step) };
         n -= step;
     }

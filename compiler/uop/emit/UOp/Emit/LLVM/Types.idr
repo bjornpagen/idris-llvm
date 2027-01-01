@@ -646,7 +646,7 @@ record STPhi (0 s : Type) where
   constructor MkSTPhi
   reg      : String
   ty       : LlvmTy
-  incoming : STVec s (Nat, LlvmVal, String)
+  incoming : STRef s (List (Nat, LlvmVal, String))
 
 public export
 record STBlock (0 s : Type) where
@@ -654,8 +654,8 @@ record STBlock (0 s : Type) where
   bbId     : Nat
   label    : String
   labelRef : String
-  phis     : STVec s (STPhi s)
-  insts    : STVec s String
+  phis     : STRef s (List (STPhi s))
+  insts    : STRef s (List String)
   termRef  : STRef s (Maybe BlockTerm)
 
 public export
@@ -670,7 +670,7 @@ record STFnBuf (0 s : Type) where
   nextRegRef   : STRef s Nat
   curBlockRef  : STRef s (STBlock s)
   blocks       : STVec s (STBlock s)
-  entryAllocas : STVec s String
+  entryAllocas : STRef s (List String)
 
 public export
 forEachVecST : STVec s a -> (a -> ST s ()) -> ST s ()
@@ -679,11 +679,8 @@ forEachVecST v f = do
   forRangeST 0 n (\i => do mx <- readSTVec v i; whenJustST mx f)
 
 newSTBlock : Nat -> String -> ST s (STBlock s)
-newSTBlock bid lbl = do
-  ps <- newSTVec 4
-  is <- newSTVec 8
-  tr <- newSTRef (the (Maybe BlockTerm) Nothing)
-  pure (MkSTBlock bid lbl ("%" ++ lbl) ps is tr)
+newSTBlock bid lbl =
+  MkSTBlock bid lbl ("%" ++ lbl) <$> newSTRef [] <*> newSTRef [] <*> newSTRef Nothing
 
 newSTFnBuf : ST s (STFnBuf s)
 newSTFnBuf = do
@@ -692,7 +689,7 @@ newSTFnBuf = do
   cb <- newSTRef bb0
   bs <- newSTVec 8
   ignore (pushSTVec bs bb0)
-  as <- newSTVec 4
+  as <- newSTRef []
   pure (MkSTFnBuf nr cb bs as)
 
 -- A second operand occurrence retires the candidate, even in the same user.
@@ -764,36 +761,37 @@ renderFnBufST fb errors loc = do
         reject err = modifySTRef errors (<|> Just err)
     -- Visit successors in branch order on the LIFO worklist. Keeping each
     -- arm together avoids long gaps in the live ranges of its captures.
-    order <- newSTVec {a = STBlock s} size
+    order <- newSTRef (the (List (STBlock s)) [])
     Right reachedView <- visitOnceCheckedST size [0] (\bid => do
       Just bb <- readSTVec fb.blocks bid | Nothing => pure []
-      ignore (pushSTVec order bb)
+      modifySTRef order (bb ::)
       Just tm <- readSTRef bb.termRef | Nothing => pure []
       foldListST (\todo, dest => do
         consNatMap incoming dest bid
         pure (dest :: todo)) [] tm.succs) | Left bad => reject (ErrUnterminatedBlock ("missing successor #" ++ show bad)) >> pure ["\n", "}\n"]
     let reached = memberVisited reachedView
-        suffix = maybe "" (\lid => ", !dbg !" ++ show lid) loc
-        line : String -> List String -> List String
-        line text below = "  " :: text :: suffix :: "\n" :: below
-        lines : STVec s String -> List String -> ST s (List String)
-        lines texts = drainBackST texts (\_, text, below => pure (line text below))
-    blocks <- drainBackST order (\_, bb, below => do
+        ending = maybe "\n" (\lid => ", !dbg !" ++ show lid ++ "\n") loc
+        separator = ending ++ "  "
+        drain : STRef s (List a) -> ST s (List a)
+        drain ref = do rev <- readSTRef ref; writeSTRef ref []; pure rev
+        lines : STRef s (List String) -> List String -> ST s (List String)
+        lines texts below = foldl (\rest, text => text :: separator :: rest) below <$> drain texts
+    blocks <- foldListST (\below, bb => do
       let bid = bb.bbId
       Just term <- readSTRef bb.termRef | Nothing => do reject (ErrUnterminatedBlock bb.label); pure below
-      insts <- lines bb.insts (line term.line below)
+      insts <- lines bb.insts (term.line :: ending :: below)
       start <- ifST (bid == 0) (lines fb.entryAllocas insts) (pure insts)
-      phis <- drainBackST bb.phis (\_, pn, rest => do
-        edges <- drainBackST pn.incoming (\_, edge, more => do
+      phis <- foldListST (\rest, pn => do
+        edges <- foldListST (\more, edge => do
           known <- reached (fst edge)
-          pure (if known then edge :: more else more)) []
+          pure (if known then edge :: more else more)) [] !(drain pn.incoming)
         preds <- lookupST incoming bid
         let ordered = sortBy (\a, b => compare (fst a) (fst b)) edges
         let True = maybe False (\ps => matchesPhi pn.ty (sort ps) ordered) preds
           | False => do reject (ErrInvalidPhi bb.label pn.reg); pure rest
         let from = fastJoinBy ", " (map (\(_, v, lbl) => "[ " ++ v.repr ++ ", " ++ lbl ++ " ]") edges)
-        pure ("  " :: pn.reg :: " = phi " :: showLlvmTy pn.ty :: " " :: from :: "\n" :: rest)) start
-      pure (bb.label :: ":\n" :: phis)) ["}\n"]
+        pure (pn.reg :: " = phi " :: showLlvmTy pn.ty :: " " :: from :: "\n  " :: rest)) start !(drain bb.phis)
+      pure (bb.label :: ":\n  " :: phis)) ["}\n"] !(drain order)
     pure ("\n" :: blocks)
 
 -- 5. Module, Function-Builder, and Per-Function Lowering Contexts (`ModCtx`, `EmitCtx`, `FnCtx`)
@@ -833,7 +831,7 @@ record Buffers (0 s : Type) where
   definedSeenRef      : STRef s (StrMap ())
   externSeenRef       : STRef s (StrMap (Bool, ExternDecl))
   externDecls, globals : STVec s String
-  helperFns           : STVec s (List String)
+  helperFns           : STVec s String
   strPoolRef, textPoolRef : STRef s (StrMap String)
   atomPool            : SumTable s (STNatMap s String)
   sumReleaseKnown, sumReleaseChildDone : STBitSet s
@@ -923,7 +921,7 @@ drainDeclarations : ModCtx s -> List String -> ST s (List String)
 drainDeclarations mod rest = do
   let buf = buffers mod
       line = \_, txt, acc => txt :: "\n" :: acc
-  helpers <- drainBackST buf.helperFns (\_, chunks, acc => pure (chunks ++ ("\n" :: acc))) rest
+  helpers <- drainBackST buf.helperFns (\k, text => pure . line k text) rest
   drainPrefixed buf.externDecls line helpers >>= drainPrefixed buf.globals line
 
 export
@@ -1316,7 +1314,7 @@ withHelperFnBuf : (mod : ModCtx s) -> (FnLinkage -> String) -> Maybe Nat ->
 withHelperFnBuf mod@(MkModCtx _ _ _ _ _ link _) mkHeader loc body = do
   Element ctx same <- beginBlocks mod
   body ctx same
-  ignore (pushSTVec (buffers mod).helperFns ("\n" :: mkHeader link :: !(finishBlocks ctx loc)))
+  ignore (pushSTVec (buffers mod).helperFns (fastConcat ("\n" :: mkHeader link :: !(finishBlocks ctx loc))))
 
 -- The shard supplies only FnId views; both body and ABI come from the sealed module index.
 export
@@ -1376,7 +1374,7 @@ public export
 emitLine : EmitCtx s -> String -> ST s ()
 emitLine ctx line = do
   bb <- readSTRef ctx.fb.curBlockRef
-  ignore (pushSTVec bb.insts line)
+  modifySTRef bb.insts (line ::)
 
 public export
 emitTermWithSuccs : EmitCtx s -> String -> List (STBlock s) -> ST s ()
@@ -1395,15 +1393,15 @@ emitEntryAlloca : EmitCtx s -> String -> LlvmTy -> Nat -> ST s LlvmVal
 emitEntryAlloca ctx tag ty align = do
   reg <- freshReg ctx tag
   let al = if align > 1 then ", align " ++ show align else ""
-  ignore (pushSTVec ctx.fb.entryAllocas (reg ++ " = alloca " ++ showLlvmTy ty ++ al))
+  modifySTRef ctx.fb.entryAllocas ((reg ++ " = alloca " ++ showLlvmTy ty ++ al) ::)
   pure (mkReg lPtr reg)
 
 public export
 createPhiIn : EmitCtx s -> STBlock s -> LlvmTy -> String -> ST s (STPhi s, LlvmVal)
 createPhiIn ctx bb ty tag = do
   reg <- freshReg ctx tag
-  phi <- MkSTPhi reg ty <$> newSTVec 4
-  ignore (pushSTVec bb.phis phi)
+  phi <- MkSTPhi reg ty <$> newSTRef []
+  modifySTRef bb.phis (phi ::)
   pure (phi, mkReg ty reg)
 
 public export
@@ -1414,7 +1412,7 @@ createPhi ctx ty tag = do
 
 public export
 addPhiIncoming : STPhi s -> LlvmVal -> STBlock s -> ST s ()
-addPhiIncoming phi val pred = ignore (pushSTVec phi.incoming (pred.bbId, val, pred.labelRef))
+addPhiIncoming phi val pred = modifySTRef phi.incoming ((pred.bbId, val, pred.labelRef) ::)
 
 -- Structured loops use the enclosing region emitter.
 

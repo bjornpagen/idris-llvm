@@ -454,11 +454,10 @@ emitIfElseValue ctx c tag tFn eFn = emitBranchVal ctx c tag tFn (Right eFn)
 export
 rtFnAttrs : MemEffect -> Bool -> Bool -> String -> String
 rtFnAttrs eff noRet cold extra =
-  let access = showMemEff eff
-  in fmtAttrs [ (True, "nounwind")
-              , (eff /= MemWrite && not noRet, "willreturn nofree nosync")
-              , (access /= "", access), (noRet, "noreturn"), (cold, "cold")
-              , (extra /= "", extra) ]
+  let spaced = \s => if s == "" then "" else " " ++ s
+  in "nounwind" ++ (if eff /= MemWrite && not noRet then " willreturn nofree nosync" else "")
+     ++ spaced (showMemEff eff) ++ (if noRet then " noreturn" else "")
+     ++ (if cold then " cold" else "") ++ spaced extra
 
 -- Only runtime declarations acquire the platform's extension attributes.
 -- Small integers (`i1`, `i8`, `i16`) retain `zeroext` on declarations AND calls;
@@ -468,7 +467,7 @@ declRtFull : (mod : ModCtx s) -> String -> LlvmTy -> String -> List (LlvmTy, Str
              MemEffect -> Bool -> Bool -> String -> ST s (RuntimeFn mod)
 declRtFull mod name rt ra ps eff noRet cold extra = do
   let extFor : LlvmTy -> AbiExt
-      extFor (LInt bw) = if elem bw [1, 8, 16] then ExtZExt else ExtNone
+      extFor (LInt bw) = if bw == 1 || bw == 8 || bw == 16 then ExtZExt else ExtNone
       extFor _         = ExtNone
       flags  = rtFnAttrs eff noRet cold extra
       fn     = MkExternDecl name (MkAbiSlot rt (extFor rt) ra) (map (\(t, a) => MkAbiSlot t (extFor t) a) ps) flags True CCC
@@ -526,7 +525,7 @@ declRtSym mod sym =
       slow2  = \nm => declRt mod nm lI64 [lI64, lI64] MemWrite False True False
       putFn  = \nm, t => rt nm lI64 [lPtr, lI64, t]
       freeFn = \nm, nn, szs =>
-        declRtFull mod nm lVoid "" ((lPtr, fmtAttrs [(nn, "nonnull"), (True, "align 8"), (not chk, "allocptr")]) :: szs)
+        declRtFull mod nm lVoid "" ((lPtr, (if nn then "nonnull " else "") ++ "align 8" ++ (if chk then "" else " allocptr")) :: szs)
           MemWrite False False (if chk then "" else "allockind(\"free\") \"alloc-family\"=\"idris_rt_cell\"")
       strLen = \nm => declRtFull mod nm lI64 "range(i64 0, 9223372036854775808)"
         [(lPtr, "nonnull readonly align 8 dereferenceable(24) captures(none)")] MemArgMemRead False False ""

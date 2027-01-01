@@ -275,8 +275,13 @@ foldDefinitions step z g =
         (foldl (\n, u => step n u.nodeId u.ty) z g.nodes) g.regions
 
 public export
+spanDefinitions : Bound Definitions -> FnGraph -> Bound Definitions
+spanDefinitions start g =
+  foldl (\end, r => spanning argId end r.args) (spanning nodeId start g.nodes) g.regions
+
+public export
 definitionCapacity : FnGraph -> Bound Definitions
-definitionCapacity = foldDefinitions (\end, u, _ => widen end u) emptyBound
+definitionCapacity g = spanDefinitions emptyBound g
 
 ||| A pure polymorphic linear identity (`the`, `replace`, `assert_total`,
 ||| `assert_smaller`, `rewrite__impl`) has no body statements or nested
