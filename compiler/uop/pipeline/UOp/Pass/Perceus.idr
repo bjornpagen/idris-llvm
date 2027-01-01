@@ -895,10 +895,16 @@ allocateRowsWithNotes imports cfg protect layouts d = do
 public export
 record Repaid (0 fs : List FnGraph) where
   constructor Recounted
+  horizon : Bound Functions
   bodies : List FnGraph
   delta : DeltaRow fs bodies
   stats : MemoryStats
   notes : List OptNote
+
+public export
+renewedGraph : Demands -> Repaid fs -> UIRModule
+renewedGraph d change =
+  let m = demandProgram d in MkUIRModule m.roots change.horizon m.sums m.closures change.bodies
 
 -- Keep the original inferred modes on surviving parameters. Only the
 -- certified owner enters the reader as a loan. The receiver consumes the
@@ -921,17 +927,23 @@ modesFor loan split before prepared after = do
   let next = if split then take (minus (length modes) 1) modes ++ [Owned] ++ drop (minus (length modes) 1) modes
                         else modes
       move = maybe next (\i => setNth i Borrow next) loan
-  () <- guard (length move == length t.args)
-  let fresh = zipWith (\m,a => MkBlockArg a.argId a.argTy m) move t.args
+  -- A carried read result is a trailing unmanaged scalar. Preserve the
+  -- exact modes of the template even when allocating a private copy.
+  rest <- case drop (length move) t.args of
+    [] => Just []
+    [a] => guard (isUnboxedScalar a.argTy && not (isManagedTy a.argTy)) $> [Owned]
+    _ => Nothing
+  () <- guard (length move + length rest == length t.args)
+  let fresh = zipWith (\m,a => MkBlockArg a.argId a.argTy m) (move ++ rest) t.args
       change : RegionNode -> RegionNode
       change = \b => if b.rgnId == after.root then {args := fresh} b else b
   pure ({regions $= map change} after)
 
-redeem : SM.SortedMap FnId FnGraph -> SS.SortedSet FnId ->
+redeem : List FnGraph -> SM.SortedMap FnId FnGraph -> SS.SortedSet FnId ->
          (fs : List FnGraph) -> (gs : List FnGraph ** DeltaRow fs gs)
-redeem changed retire [] = ([] ** DeltaNil)
-redeem changed retire (f :: fs) =
-  let (gs ** delta) = redeem changed retire fs in
+redeem more changed retire [] = (more ** DeltaAdd)
+redeem more changed retire (f :: fs) =
+  let (gs ** delta) = redeem more changed retire fs in
   if SS.contains f.fnId retire then (gs ** DeltaDrop delta) else
     case SM.lookup f.fnId changed of
       Nothing => (f :: gs ** DeltaKeep delta)
@@ -950,18 +962,20 @@ renew cfg layouts d a prior = do
       retire = image.removed
       dirty = SS.fromList (SM.keys image.bodies)
       stale = \k => SS.contains k dirty || SS.contains k retire
+      templates = SS.fromList (map fst image.extra)
+      touched : FnGraph -> Bool
+      touched = \f => stale f.fnId || SS.contains f.fnId templates
       byFn : List FnGraph -> SM.SortedMap FnId FnGraph
-      byFn = \fs => SM.fromList (map (\f => (f.fnId,f)) (filter (stale . (.fnId)) fs))
+      byFn = \fs => SM.fromList (map (\f => (f.fnId,f)) (filter touched fs))
       original = byFn (demandProgram d).fns
       prepared = byFn (calleeBodies a.prepared)
-      replaceFn : FnId -> Maybe FnGraph
-      replaceFn k = do
+      prepare : FnId -> FnGraph -> Maybe FnGraph
+      prepare k next = do
         before <- SM.lookup k original
         fg <- SM.lookup k prepared
-        next <- SM.lookup k image.bodies
         modesFor (SM.lookup k worker) (SS.contains k receiver) before fg next
-      removed : FnId -> Maybe Nat
-      removed k = do
+      inferred : FnId -> Maybe Nat
+      inferred k = do
         before <- SM.lookup k original
         fg <- SM.lookup k prepared
         modes <- priorModes before fg
@@ -969,10 +983,13 @@ renew cfg layouts d a prior = do
         let loans = length (filter (== Borrow) modes)
         pure (minus loans (length (filter ((== Borrow) . (.argMode)) r.args)))
   () <- guard (not (null edges) && SM.keys original == SM.keys prepared)
-  gone <- traverse removed (SS.toList retire)
-  changed <- traverse replaceFn (SS.toList dirty)
-  let calls = patchModes (demandProgram d) a.prepared changed
-      loans = minus (a.stats.borrowParams + length (SM.keys worker)) (sum gone)
+  gone <- traverse inferred (SS.toList retire)
+  gained <- traverse (inferred . fst) image.extra
+  changed <- traverse (uncurry prepare) (SM.toList image.bodies)
+  fresh <- traverse (uncurry prepare) image.extra
+  let cap = spanning (.fnId) (demandProgram d).nextFn fresh
+      calls = patchModes ({nextFn := cap} (demandProgram d)) a.prepared (changed ++ fresh)
+      loans = minus (a.stats.borrowParams + length (SM.keys worker) + sum gained) (sum gone)
       (new,stats,notes) = allocatePrepared cfg layouts calls loans
       edited = SM.fromList (map (\(_,f) => (f.fnId,f)) new)
       old = filter (stale . (.fnId)) a.outFns
@@ -994,9 +1011,10 @@ renew cfg layouts d a prior = do
               () <- guard (optNotesMatches cfg f.fnName)
               pure (MkOptNote PassBorrow f.fnName (SubjParam i) (OptApplied AppBorrowInferred))
         in filter keep a.notes ++ mapMaybe loan (SM.toList worker)
-  () <- guard (length old == length (SM.keys prepared))
-  let (fs ** delta) = redeem edited retire a.outFns
-  pure (Recounted fs delta allStats (log ++ notes))
+  () <- guard (length (filter touched a.outFns) == length (SM.keys prepared))
+  extra <- traverse (\f => SM.lookup f.fnId edited) fresh
+  let (fs ** delta) = redeem extra edited retire a.outFns
+  pure (Recounted cap fs delta allStats (log ++ notes))
 
 -- Forward branch-scoped exclusivity check for `Unique` parameters, calls, and resets.
 
@@ -1752,11 +1770,11 @@ checkUniquenessPromises layouts m lp = settle layouts m lp []
 export
 recheckPromises : (layouts : LayoutTable) -> (m : UIRModule) ->
   (prior : LinkedProof PhPostMemory imports m) -> Promises layouts m prior ->
-  (fs : List FnGraph) -> DeltaRow m.fns fs ->
-  (lp : LinkedProof PhPostMemory imports (MkUIRModule m.roots m.nextFn m.sums m.closures fs)) ->
-  Either UnsupportedDiag (Promises layouts (MkUIRModule m.roots m.nextFn m.sums m.closures fs) lp)
-recheckPromises layouts m prior (Settled old) fs delta lp =
-  settle layouts (MkUIRModule m.roots m.nextFn m.sums m.closures fs) lp (align m.fns fs delta old)
+  (cap : Bound Functions) -> (fs : List FnGraph) -> DeltaRow m.fns fs ->
+  (lp : LinkedProof PhPostMemory imports (MkUIRModule m.roots cap m.sums m.closures fs)) ->
+  Either UnsupportedDiag (Promises layouts (MkUIRModule m.roots cap m.sums m.closures fs) lp)
+recheckPromises layouts m prior (Settled old) cap fs delta lp =
+  settle layouts (MkUIRModule m.roots cap m.sums m.closures fs) lp (align m.fns fs delta old)
   where
     sameArgs : UOpNode -> Bool
     sameArgs n = case directCall n of

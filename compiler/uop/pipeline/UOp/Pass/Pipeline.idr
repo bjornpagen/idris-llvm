@@ -314,11 +314,11 @@ closeFor hw imports src m ok prior with (closeSuspensions hw m ok) proof exact
 data MemoryBuilt : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : PassInput hw imports) ->
                    (0 layouts : LayoutTable) -> (0 selected : Demands) -> Type where
   BuiltMemory : {0 src : PassInput hw imports} -> {0 layouts : LayoutTable} -> {0 selected : Demands} ->
-                (fsOwned : List FnGraph) -> (ms : MemoryStats) -> (borrowNotes : List OptNote) ->
-                (checked : LinkedProof PhPostMemory imports (ownedGraph selected fsOwned)) ->
-                (0 mem : Revision src (Just layouts) (Just layouts) PhPostArrays PhPostMemory (demandProgram selected) (ownedGraph selected fsOwned)) ->
-                (0 unique : Promises layouts (ownedGraph selected fsOwned) checked) ->
-                (charged : Charged layouts (ownedGraph selected fsOwned).roots (linkedSignatures checked) (ownedGraph selected fsOwned).fns) ->
+                (owned : UIRModule) -> (ms : MemoryStats) -> (borrowNotes : List OptNote) ->
+                (checked : LinkedProof PhPostMemory imports owned) ->
+                (0 mem : Revision src (Just layouts) (Just layouts) PhPostArrays PhPostMemory (demandProgram selected) owned) ->
+                (0 unique : Promises layouts owned checked) ->
+                (charged : Charged layouts owned.roots (linkedSignatures checked) owned.fns) ->
                 MemoryBuilt src layouts selected
 
 paidChoice : (r : Maybe a) -> Maybe (Subset a (\x => r = Just x))
@@ -375,7 +375,7 @@ finishProgram {hw} {imports} src (Scheduled raw evidence path cfg ds counts as0 
   Element plan planExact <- recorded ErrLayoutPlan (buildLayoutPlan layouts)
   let 0 placed = crossLayout cfg layouts layoutNotes ok layoutExact
       0 preMem = compose (compose revPost (compose promoted routed)) placed
-  BuiltMemory fsOwned ms borrowNotes checked mem unique charged <-
+  BuiltMemory owned ms borrowNotes checked mem unique charged <-
     takeInput (\d => Either PipelineError (MemoryBuilt src layouts d)) (enterStage {licence = RoutedBy returns} (AtMemory cfg (isDirectTransfer returns) layouts plan planExact) selected preMem ok) $ \spec, d, _, lk => do
       let Data.Singleton.Val (tCfg, _, tLay) = settings spec
       Element alloc allocated <-
@@ -384,25 +384,26 @@ finishProgram {hw} {imports} src (Scheduled raw evidence path cfg ds counts as0 
       unique <- mapFst ErrRefusal (checkUniquenessPromises tLay (ownedGraph d alloc.outFns) checked)
       charged <- mapFst (ErrPerceusStage "memory(PostMemory)") (verifyModulePerceus tLay (ownedGraph d alloc.outFns) checked)
       let 0 initial = admitAllocated lk allocated checked unique charged
-          keep = BuiltMemory alloc.outFns alloc.stats alloc.notes checked initial unique charged
+          keep = BuiltMemory (ownedGraph d alloc.outFns) alloc.stats alloc.notes checked initial unique charged
       Just (Element edit applied) <- pure (paidChoice (renew tCfg tLay d alloc (isDirectTransfer returns)))
         | Nothing => Right keep
-      valid <- mapFst (ErrVerifyStage "owner transfer") (checkSameSpaceDelta (UpgradeRefl PhPostMemory) imports (ownedGraph d alloc.outFns) checked edit.bodies edit.delta)
-      Right paid <- pure (recheckPromises tLay (ownedGraph d alloc.outFns) checked unique edit.bodies edit.delta valid)
+      valid <- mapFst (ErrVerifyStage "owner transfer") (checkModuleDelta (UpgradeRefl PhPostMemory) imports
+                     (ownedGraph d alloc.outFns) checked (demandProgram d).roots edit.horizon edit.bodies edit.delta)
+      Right paid <- pure (recheckPromises tLay (ownedGraph d alloc.outFns) checked unique edit.horizon edit.bodies edit.delta valid)
         | Left _ => Right keep
-      credits <- mapFst (ErrPerceusStage "owner transfer") (verifyMemoryEdit tLay (ownedGraph d alloc.outFns) checked charged edit.bodies edit.delta valid)
+      credits <- mapFst (ErrPerceusStage "owner transfer") (verifyMemoryEdit tLay (ownedGraph d alloc.outFns) checked charged edit.horizon edit.bodies edit.delta valid)
       let 0 step = admitRenewal allocated applied valid paid credits
-      Right (BuiltMemory edit.bodies edit.stats edit.notes valid (compose initial step) paid credits)
+      Right (BuiltMemory (renewedGraph d edit) edit.stats edit.notes valid (compose initial step) paid credits)
   let atReuse = ErrVerifyStage "dropspec+expandreuse(PostMemory)"
-  Element edited applied <- recorded atReuse (runDropSpecAndExpandReuse layouts (ownedGraph selected fsOwned) checked charged)
-  verified <- mapFst atReuse (checkSameSpaceDelta (UpgradeRefl PhPostMemory) imports (ownedGraph selected fsOwned) checked edited.bodies edited.delta)
-  Element () balanced <- recorded (uncurry ErrSpecialized) (checkSpecializations layouts (ownedGraph selected fsOwned) checked charged edited verified).fst
+  Element edited applied <- recorded atReuse (runDropSpecAndExpandReuse layouts owned checked charged)
+  verified <- mapFst atReuse (checkSameSpaceDelta (UpgradeRefl PhPostMemory) imports owned checked edited.bodies edited.delta)
+  Element () balanced <- recorded (uncurry ErrSpecialized) (checkSpecializations layouts owned checked charged edited verified).fst
   let 0 reuse = admitReusedCells checked charged applied verified balanced
       totals = stats cells.promotedCount ms
       log = notes ++ layoutNotes ++ borrowNotes
   BuiltTail finalMod valid credits loops countedExactly ts tNotes <-
-    the (Either PipelineError (TailBuilt src layouts (reuseMod (ownedGraph selected fsOwned) edited))) $
-    takeInput (\m => Either PipelineError (TailBuilt src layouts m)) (enterStage {licence = ReuseEnd (compose preMem mem) reuse} (AtTail cfg layouts plan planExact) (reuseMod (ownedGraph selected fsOwned) edited) (compose (compose preMem mem) reuse) verified) $ \spec, preTailMod, _, lk => do
+    the (Either PipelineError (TailBuilt src layouts (reuseMod owned edited))) $
+    takeInput (\m => Either PipelineError (TailBuilt src layouts m)) (enterStage {licence = ReuseEnd (compose preMem mem) reuse} (AtTail cfg layouts plan planExact) (reuseMod owned edited) (compose (compose preMem mem) reuse) verified) $ \spec, preTailMod, _, lk => do
       let Data.Singleton.Val (tCfg, tLay) = settings spec
       Element (tailOut, ts, tNotes) lowered <-
         recorded (ErrVerifyStage "tail workers") (runTailPassWithNotes tCfg tLay preTailMod)
@@ -418,7 +419,7 @@ finishProgram {hw} {imports} src (Scheduled raw evidence path cfg ds counts as0 
                  (verifySpecializations tLay (MkUIRModule preTailMod.roots tailOut.nextFn preTailMod.sums preTailMod.closures countedFns) valid)
       Right (BuiltTail (MkUIRModule preTailMod.roots tailOut.nextFn preTailMod.sums preTailMod.closures countedFns) valid credits (admitLoopWorkers lk lowered tailLinked folded valid) countedExactly ts tNotes)
   let 0 memory : MemoryPath src layouts (demandProgram selected) finalMod valid credits =
-        Accounted (MkVerifiedModule (ownedGraph selected fsOwned) checked) mem unique charged edited reuse verified balanced loops countedExactly
+        Accounted (MkVerifiedModule owned checked) mem unique charged edited reuse verified balanced loops countedExactly
   (frames ** (fs, loans)) <- mapFst ErrFrames (runFrameCyclePlanningWithStats finalMod layouts credits)
   finalRaw <- mapFst (ErrVerifyStage "tail+frames(PostFrames)")
                      (checkModuleDelta UpgradeFrames imports finalMod valid

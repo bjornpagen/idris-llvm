@@ -646,10 +646,10 @@ export
 verifyMemoryEdit : (table : LayoutTable) -> (m : UIRModule) ->
   (prior : LinkedProof PhPostMemory imports m) ->
   (0 paid : Charged table m.roots (linkedSignatures prior) m.fns) ->
-  (fs : List FnGraph) -> DeltaRow m.fns fs ->
-  (valid : LinkedProof PhPostMemory imports (MkUIRModule m.roots m.nextFn m.sums m.closures fs)) ->
+  (cap : Bound Functions) -> (fs : List FnGraph) -> DeltaRow m.fns fs ->
+  (valid : LinkedProof PhPostMemory imports (MkUIRModule m.roots cap m.sums m.closures fs)) ->
   Either OwnershipError (Charged table m.roots (linkedSignatures valid) fs)
-verifyMemoryEdit table m prior paid fs delta valid =
+verifyMemoryEdit table m prior paid cap fs delta valid =
   Accepted <$ visit m.fns fs delta
   where
     changed : UOpNode -> Bool

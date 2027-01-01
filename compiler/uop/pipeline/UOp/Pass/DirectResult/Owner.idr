@@ -143,6 +143,7 @@ Readers = SM.SortedMap FnId Reader
 
 record Context where
   constructor Scope
+  original : UIRModule
   rows : ConstructorRows
   fn : FnId -> Maybe FnGraph
   privateFn : FnId -> Bool
@@ -332,7 +333,7 @@ context d excluded =
   let fs = factsFrom Nothing d.demandProgram.nextFn (map (\f => (f.fnId,Just f)) d.demandProgram.fns)
       eligible : FnId -> Bool
       eligible fn = not (excluded fn) && canStripParams d fn
-  in Scope (constructorRows d.demandProgram.sums) (factAt fs) eligible
+  in Scope d.demandProgram (constructorRows d.demandProgram.sums) (factAt fs) eligible
            (\fn => eligible fn && externalCalls d fn == 1)
 
 -- Build bottom-up. A self call cannot have a summary before this point.
@@ -376,15 +377,365 @@ complete d seen outside =
        kept <- filterListST (map not . memberVisited blocked . fst) (SM.toList seen)
        pure (SM.fromList kept))
 
+-- The scalar and unchanged owner at a verified consumer boundary.
+record Observation where
+  constructor Observed
+  callee : FnId
+  ty : Ty
+  arguments : List UOpId
+  receiver : FnId
+  actuals : List UOpId
+  value : UOpId
+  origin : UOpId -> Maybe UOpNode
+
+-- A parameter denotes the initial caller's binding, never an unqualified
+-- number from a second function. Equal literal indices need no binder.
+data Origin = Here UOpId | Literal ConstVal
+
+Eq Origin where
+  Here x == Here y = x == y
+  Literal x == Literal y = x == y
+  _ == _ = False
+
+Bindings : Type
+Bindings = SM.SortedMap UOpId Origin
+
+record Lookup where
+  constructor Inquiry
+  reader : FnId
+  args : List Origin
+  ty : Ty
+
+record Prefix where
+  constructor Walk
+  query : Lookup
+  bindings : Bindings
+  result : UOpId
+
+key : (UOpId -> Maybe UOpNode) -> (UOpId -> Maybe Origin) -> UOpId -> Maybe Origin
+key node ref x = case node x of
+  Just n => case n.instr of
+    InstConst c => Just (Literal c)
+    _ => ref x
+  Nothing => ref x
+
+attach : FnGraph -> List UOpId -> (UOpId -> Maybe Origin) -> Maybe Bindings
+attach f xs ref = do
+  r <- fastRootRegion f
+  guard (length xs == length r.params)
+  pure (SM.fromList (mapMaybe (\(u,v) => (u,) <$> ref v) (zip r.params xs)))
+
+begin : FnGraph -> Observation -> Maybe Prefix
+begin f e = do
+  let read = key e.origin (Just . Here)
+  args <- traverse read e.arguments
+  refs <- attach f e.actuals read
+  i <- findStmtIdx e.value e.actuals
+  root <- fastRootRegion f
+  u <- getAt i root.params
+  pure (Walk (Inquiry e.callee args e.ty) refs u)
+
+-- Versions are delimited by effects, not by a comparison of addresses.
+-- In particular, no stores, growth, reference operations or opaque calls.
+clean : (FnId -> Bool) -> UOpNode -> Bool
+clean certified n = case n.instr of
+  InstCall fn _ => certified fn
+  InstExtCall (BuiltinCall s) =>
+    let e = builtinExtSym s in canEliminate e.effects && not e.allocates && elem e.mem [MemNone, MemRead]
+  InstCon _ _ StaticCell => True
+  _ => elem n.op [OpConst,OpAlu,OpCast,OpWhere,OpField,OpTag,OpGuard,
+                  OpJump,OpReturn,OpSwitch,OpCrash]
+
+record Path where
+  constructor At
+  body : FnGraph
+  node : UOpId -> Maybe UOpNode
+  incoming : Prefix
+
+noWrite : (FnId -> Bool) -> Path -> UOpNode -> Bool
+noWrite read path site = fromMaybe False $ do
+  let f = path.body
+      ok = clean read
+      closed : UOpId -> Bool
+      closed u = maybe False ok (path.node u)
+  r <- lookupRegion site.home f.regions
+  root <- fastRootRegion f
+  guard (all (\g => elem g.kind [RgnFnBody,RgnSwitchArm,RgnJoin]) f.regions)
+  let before = all closed (takeWhile (/= site.nodeId) r.stmts)
+  if r.rgnId == f.root then pure before
+    else if r.kind == RgnSwitchArm && r.parent == Just f.root
+     then pure (all closed root.stmts && before)
+     else pure (all (\n => n.nodeId == site.nodeId || ok n) f.nodes)
+
+-- A comparison on a later path may identify the returning arm of an
+-- earlier checked reader. Compare the complete scalar expression; a tag
+-- alone cannot identify a data value or its address.
+Test : Type
+Test = (Instruction, Instruction, List Origin, Origin)
+
+testOf : (UOpId -> Maybe UOpNode) -> (UOpId -> Maybe Origin) -> UOpId -> Maybe Test
+testOf node ref u = do
+  c <- node u
+  (InstAlu _,[e,v]) <- pure (c.instr,c.src) | _ => Nothing
+  guard (c.ty == TBool)
+  n <- node e
+  InstExtCall (BuiltinCall _) <- pure n.instr | _ => Nothing
+  guard (clean (const False) n)
+  xs <- traverse ref n.src
+  k <- ref v
+  pure (c.instr,n.instr,xs,k)
+
+-- The success arm of a short-circuit conjunction still implies the
+-- first operand, even when the other operand has no useful summary.
+required : Path -> UOpNode -> Maybe Test
+required path site = do
+  r <- lookupRegion site.home path.body.regions
+  guard (r.kind == RgnSwitchArm)
+  parent <- r.parent >>= flip lookupRegion path.body.regions
+  t <- path.node parent.term
+  (InstSwitch arms d,[u]) <- pure (t.instr,t.src) | _ => Nothing
+  guard (dispatch 1 arms d == r.rgnId && dispatch 0 arms d /= r.rgnId)
+  check <- path.node u
+  guard (check.ty == TBool)
+  let test = testOf path.node (key path.node (flip SM.lookup path.incoming.bindings))
+  case (check.instr, check.src) of
+    (InstWhere,[a,_,b]) => if a == b then test a else Nothing
+    _ => test u
+
+data Known = Value Origin | Constructor Nat
+
+exact : Known -> Maybe Origin
+exact (Value a) = Just a
+exact _ = Nothing
+
+discriminator : Known -> Maybe Nat
+discriminator (Constructor c) = Just c
+discriminator (Value (Literal (CAtom _ c))) = Just c
+discriminator _ = Nothing
+
+-- Region values descend only through the edge actually selected. The
+-- exiting call returned, so a direct crash cannot be that edge.
+continueAt : Test -> FnGraph -> List Known -> Maybe (FnId, List Known)
+continueAt test f actuals = do
+  root <- fastRootRegion f
+  let ns = SM.fromList (map (\n => (n.nodeId,n)) f.nodes)
+      rs = SM.fromList (map (\r => (r.rgnId,r)) f.regions)
+      node = flip SM.lookup ns
+      crash : RegionId -> Bool
+      crash r = maybe False ((== OpCrash) . (.op)) (SM.lookup r rs >>= node . (.term))
+  runST (\s => do
+    refs <- newSTRef {s} (SM.fromList (zip root.params actuals))
+    out <- newSTRef Nothing
+    Right _ <- visitOnceCheckedST (regionCapacity f) [f.root] (\rid => do
+      Just r <- pure (SM.lookup rid rs) | Nothing => pure []
+      Just t <- pure (node r.term) | Nothing => pure []
+      env <- readSTRef refs
+      let known : UOpId -> Maybe Known
+          known u = case node u of
+            Just n => case n.instr of
+              InstConst v => Just (Value (Literal v))
+              InstCon _ c _ => Just (Constructor c)
+              _ => Nothing
+            Nothing => SM.lookup u env
+          ref = (>>= exact) . known
+          select : UOpId -> Maybe Integer
+          select u = case node u of
+            Just n => case (n.instr,n.src) of
+              (InstTag,[v]) => do
+                let arm = do
+                      w <- node v
+                      (InstWhere,[c,x,_]) <- pure (w.instr,w.src) | _ => Nothing
+                      guard (testOf node ref c == Just test)
+                      known x
+                cast <$> ((known v <|> arm) >>= discriminator)
+              _ => Nothing
+            Nothing => do
+              Literal c <- ref u | _ => Nothing
+              switchKey c
+      case (t.instr,t.src) of
+        (InstTailCall k _,xs) => writeSTRef out (map (k,) (traverse known xs)) $> []
+        (InstJump next,xs) => do
+          Just g <- pure (SM.lookup next rs) | Nothing => pure []
+          Just vs <- pure (traverse known xs) | Nothing => pure []
+          writeSTRef refs (SM.mergeLeft (SM.fromList (zip g.params vs)) env) $> [next]
+        (InstSwitch arms d,[u]) => case select u of
+          Just k => pure [dispatch k arms d]
+          Nothing => case filter (not . crash) (d :: map snd arms) of
+            [r] => pure [r]
+            _ => pure []
+        _ => pure [])
+      | Left _ => pure Nothing
+    readSTRef out)
+
+findRead : (FnId -> Bool) -> Path -> Maybe UOpNode
+findRead read path = do
+  let p = path.incoming
+      ref = key path.node (flip SM.lookup p.bindings)
+      matches : UOpNode -> Bool
+      matches n = case n.instr of
+        InstCall k _ => k == p.query.reader && n.ty == p.query.ty &&
+                        traverse ref n.src == Just p.query.args
+        _ => False
+  site <- find matches path.body.nodes
+  guard (noWrite read path site)
+  pure site
+
+-- One continuation of the read-only prefix. An additional direct call is
+-- a boundary. Its own prefix can still be eligible.
+nextCall : (FnId -> Bool) -> Path -> Maybe (UOpNode,FnId)
+nextCall read path = do
+  let others = mapMaybe (\n => case n.instr of
+                          InstCall k _ => if read k then Nothing else Just (n,k)
+                          _ => Nothing) path.body.nodes
+      tails = mapMaybe (\n => case n.instr of
+                         InstTailCall k _ => Just (n,k)
+                         _ => Nothing) path.body.nodes
+  [(n,k)] <- pure (if null others then tails else others) | _ => Nothing
+  guard (not (read k) && noWrite read path n)
+  pure (n,k)
+
+replaceRead : FnGraph -> UOpId -> UOpId -> FnGraph
+replaceRead f site value =
+  let bind : UOpNode -> UOpNode
+      bind n = withNodeSrc n (remapSrc (\u => if u == site then value else u) n.src)
+      keep : RegionNode -> RegionNode
+      keep r = retainBindings r (filter (/= site) r.stmts)
+  in normalizeDenseIds ({nodes $= map bind . filter ((/= site) . (.nodeId)), regions $= map keep} f)
+
+record Change where
+  constructor Versions
+  bodies : Bodies
+  next : Bound Functions
+  labels : SS.SortedSet String
+  added : List (FnId,FnGraph)
+
+record Work where
+  constructor Follow
+  original : FnId
+  current : FnGraph
+  facts : Prefix
+  changes : Change
+
+save : FnGraph -> Work -> Change
+save f w = if w.original == f.fnId
+  then {bodies $= SM.insert f.fnId f} w.changes
+  else {added $= ((w.original,f) ::)} w.changes
+
+-- A function entered elsewhere keeps its original definition. Only the
+-- version reached on this path receives the extra scalar, and so do the
+-- private continuations below it that would otherwise have two callers.
+specialize : FnGraph -> Work -> (FnGraph, Change)
+specialize g w =
+  let (k,end) = allot w.changes.next
+      label = freshLabel w.changes.labels (g.fnName ++ "__observed")
+  in ({fnId := k, fnName := label} g,
+      {next := end, labels $= SS.insert label} w.changes)
+
+extend : (FnId -> Bool) -> Work -> Path -> UOpNode -> FnGraph -> Maybe Work
+extend once w path edge g = do
+  let p = path.incoming
+  root <- fastRootRegion g
+  refs <- attach g edge.src (key path.node (flip SM.lookup p.bindings))
+  let existing = findStmtIdx p.result edge.src >>= flip getAt root.params
+      single = w.original == w.current.fnId && once g.fnId &&
+               not (any (\n => map (.callee) (directCall n) == Just g.fnId) g.nodes)
+      (dest, edits) = if single then (g,w.changes) else specialize g w
+      (carry,body,args) = case existing of
+        Just u => (u,dest,edge.src)
+        Nothing =>
+          let a = fst (allot (definitionCapacity g))
+              withArg : RegionNode -> RegionNode
+              withArg r = if r.rgnId /= g.root then r else {args $= (++ [MkBlockArg a p.query.ty Owned])} r
+          in (a,{regions $= map withArg} dest,edge.src ++ [p.result])
+      change : UOpNode -> UOpNode
+      change n = if n.nodeId == edge.nodeId then retargetCall n body.fnId args else n
+      redirect : FnGraph
+      redirect = {nodes $= map change} w.current
+  pure (Follow g.fnId body (Walk p.query refs carry) (save redirect ({changes := edits} w)))
+
+-- Follow the observed path and the reader it implies on a single
+-- frontier. Shared wrappers can be refined only by their first caller.
+data Task = Seek Work | Narrow Test (List Known) Work Path UOpNode FnGraph
+
+-- Each original body can be claimed once. Its private copy may participate
+-- in a cycle, but at most one copy of that original can be committed.
+reuseObservations : UIRModule -> (FnId -> Bool) -> (FnId -> Bool) ->
+                    (FnId -> Bool) -> (FnId -> Maybe FnGraph) ->
+                    SM.SortedMap FnId FnGraph -> (FnId -> Bool) -> List Observation -> (SM.SortedMap FnId FnGraph, List (FnId,FnGraph))
+reuseObservations m eligible once read findFn bodies loops [] = (bodies,[])
+reuseObservations m eligible once read findFn bodies loops starts = runST (\s => do
+  let seeds = SM.fromList (map (\e => (e.receiver,e)) starts)
+      first = Versions bodies m.nextFn (SS.fromList (map (.fnName) m.fns)) []
+      lookupFn : FnId -> Maybe FnGraph
+      lookupFn k = do
+        guard (eligible k)
+        f <- SM.lookup k bodies <|> findFn k
+        guard (not (isGpuKernelFn f))
+        pure f
+  active <- newSTBitSet {s} m.nextFn
+  pending <- newSTRef {s} (the (Maybe (FnId,Task)) Nothing)
+  committed <- newSTRef first
+  let send : FnId -> Task -> ST s (List FnId, List FnId)
+      send k task = do
+        False <- testBitST active k | True => pure ([],[])
+        setBitST active k
+        writeSTRef pending (Just (k,task))
+        pure ([],[k])
+      start : FnId -> ST s (List FnId, List FnId)
+      start k = do
+        Just seed <- pure (SM.lookup k seeds) | Nothing => pure ([],[])
+        Just f <- pure (lookupFn k) | Nothing => pure ([],[])
+        Just p <- pure (begin f seed) | Nothing => pure ([],[])
+        send k (Seek (Follow k f p !(readSTRef committed)))
+      follow : Work -> Path -> UOpNode -> FnGraph -> ST s (List FnId,List FnId)
+      follow w path edge g = do
+        Just work <- pure (extend once w path edge g) | Nothing => pure ([],[])
+        send g.fnId (Seek work)
+      walk : FnId -> ST s (List FnId,List FnId)
+      walk k = do
+        Just (id,task) <- readSTRef pending | Nothing => pure ([],[])
+        True <- pure (id == k) | False => pure ([],[])
+        Seek w <- pure task
+          | Narrow test vs w path edge g => do
+              Just f <- pure (lookupFn k) | Nothing => follow w path edge g
+              Just (next,args) <- pure (continueAt test f vs) | Nothing => follow w path edge g
+              True <- pure (read next) | False => follow w path edge g
+              let resume = case traverse exact args of
+                    Nothing => path
+                    Just xs => {incoming->query := Inquiry next xs path.incoming.query.ty} path
+              False <- testBitST active next | True => follow w resume edge g
+              send next (Narrow test args w resume edge g)
+        -- Use pre-extension arguments when interpreting this definition.
+        let nodes = SM.fromList (map (\n => (n.nodeId,n)) w.current.nodes)
+            path = At w.current (flip SM.lookup nodes) w.facts
+        Nothing <- pure (findRead read path)
+          | Just n => do
+              let g = replaceRead w.current n.nodeId w.facts.result
+              writeSTRef committed (save g w)
+              pure ([],[])
+        Just (edge,t) <- pure (nextCall read path) | Nothing => pure ([],[])
+        False <- testBitST active t | True => pure ([],[])
+        Just g <- pure (lookupFn t) | Nothing => pure ([],[])
+        Just test <- pure (required path edge) | Nothing => follow w path edge g
+        let q = path.incoming.query
+        False <- testBitST active q.reader | True => follow w path edge g
+        send q.reader (Narrow test (map Value q.args) w path edge g)
+  let (hot,cold) = partition loops (SM.keys seeds)
+  Right _ <- visitTwoOnceCheckedST m.nextFn m.nextFn (reverse (hot ++ cold)) [] start walk
+    | Left _ => pure (bodies,[])
+  out <- readSTRef committed
+  pure (out.bodies,reverse out.added))
+
 public export
 record Image where
   constructor Rewired
   bodies : SM.SortedMap FnId FnGraph
   removed : SS.SortedSet FnId
   receipts : List OwnerTransfer
+  extra : List (FnId,FnGraph)
 
-install : Context -> Readers -> List OwnerTransfer -> Maybe Image
-install env active outside = do
+install : Context -> SS.SortedSet FnId -> Readers -> List OwnerTransfer -> Maybe Image
+install env loops active outside = do
   let incoming : OwnerTransfer -> Maybe (FnId,ReadPort)
       incoming e = case e.use of
         Unpack c => Just (c.callee,e.port)
@@ -399,33 +750,49 @@ install env active outside = do
         (k,) <$> maybe (Just g) (flip receive g) (SM.lookup k targets)
   changed <- traverse receivers (SS.toList edited)
   let rows = SM.values active
-  pure (Rewired (SM.fromList (changed ++ map (\a => (a.body.fnId,a.body)) rows))
-          (SS.fromList (concatMap (.retire) rows)) (outside ++ concatMap (.uses) rows))
+  let observe : (FnId, List OwnerTransfer) -> List Observation
+      observe (fn, edges) = case env.fn fn of
+        Nothing => []
+        Just caller =>
+          let refs = (index caller).node
+              one : OwnerTransfer -> Maybe Observation
+              one e = do
+                Unpack use <- pure e.use | _ => Nothing
+                site <- refs e.site
+                link <- refs use.site
+                pure (Observed e.worker e.port.scalar site.src use.callee (link.src ++ [e.source]) e.site refs)
+          in mapMaybe one edges
+      bodies = SM.fromList (changed ++ map (\a => (a.body.fnId,a.body)) rows)
+  let (planned, appended) = reuseObservations env.original env.privateFn env.once (isJust . flip SM.lookup active)
+                         env.fn bodies (flip SS.contains loops) (concatMap observe (SM.toList calls))
+  pure (Rewired planned (SS.fromList (concatMap (.retire) rows)) (outside ++ concatMap (.uses) rows) appended)
 
 -- Ignore uncalled islands, including mutually connected dead ports. A
 -- missing incoming edge will block the entire family in complete.
-consider : Demands -> Context -> (FnId -> Bool) -> (FnId -> Bool) -> (Readers, List OwnerTransfer)
+consider : Demands -> Context -> (FnId -> Bool) -> (FnId -> Bool) -> (Readers, List OwnerTransfer, SS.SortedSet FnId)
 consider d env prior asks = runST (\s => do
   let m = d.demandProgram
   edges <- callEdgesST {s} m
   Right live <- visitOnceCheckedST m.nextFn (forget m.roots) (calleesST edges)
-    | Left _ => pure (SM.empty, [])
-  let step : Readers -> List FnId -> ST s Readers
-      step seen [k] = ifST (asks k && !(memberVisited live k)) (pure (analyse env seen [k])) (pure seen)
-      step seen _ = pure seen
-  seen <- foldListST step SM.empty !(callComponentsST edges)
-  ifST (null seen) (pure (seen, [])) $ do
+    | Left _ => pure (SM.empty, [], SS.empty)
+  let step : (Readers, SS.SortedSet FnId) -> List FnId -> ST s (Readers, SS.SortedSet FnId)
+      step (seen,cycles) [k] = do
+        let offer = asks k && !(memberVisited live k)
+        pure (if offer then analyse env seen [k] else seen, cycles)
+      step (seen,cycles) group = pure (seen,foldl (flip SS.insert) cycles group)
+  (seen,cycles) <- foldListST step (SM.empty,SS.empty) !(callComponentsST edges)
+  ifST (null seen) (pure (seen, [],cycles)) $ do
     callers <- filterListST (\f => if prior f.fnId then pure False else memberVisited live f.fnId) m.fns
-    pure (seen, concatMap (consumers env seen) callers))
+    pure (seen, concatMap (consumers env seen) callers,cycles))
 
 forwardOwners : Demands -> (FnId -> Bool) -> Maybe Image
 forwardOwners d prior =
   let env = context d prior in
   case consider d env prior (const True) of
-    (seen,outside) =>
+    (seen,outside,loops) =>
       let active = complete d seen outside in
       if null active then Nothing else
-        install env active (filter (\e => isJust (SM.lookup e.worker active)) outside)
+        install env loops active (filter (\e => isJust (SM.lookup e.worker active)) outside)
 
 samePort : ReadPort -> ReadPort -> Bool
 samePort p q = p.result == q.result && p.parent == q.parent && p.scalar == q.scalar &&
@@ -456,7 +823,8 @@ matches wanted actual =
         Just g => f == g && map callLoc f.nodes == map callLoc g.nodes
   in SS.toList wanted.removed == SS.toList actual.removed &&
      length (SM.keys wanted.bodies) == length (SM.keys actual.bodies) &&
-     all same (SM.toList wanted.bodies)
+     all same (SM.toList wanted.bodies) && wanted.extra == actual.extra &&
+     map (map callLoc . (.nodes) . snd) wanted.extra == map (map callLoc . (.nodes) . snd) actual.extra
 
 -- The replacement table is the complete image. Its domain is part of
 -- the contract, including the absence of unrecorded substitutions.
@@ -469,7 +837,7 @@ checkOwnerTransfers d prior supplied =
       tally = foldl (\ns,e => SM.insertWith (+) e.worker 1 ns) SM.empty claims
   in all (\k => SM.lookup k tally == Just (externalCalls d k)) (SS.toList workers) &&
      case consider d env prior (flip SS.contains workers) of
-       (checked,outside) => case install env checked outside of
+       (checked,outside,loops) => case install env loops checked outside of
          Nothing => False
          Just image => length claims == length image.receipts &&
                        all id (zipWith sameEdge claims image.receipts) &&
