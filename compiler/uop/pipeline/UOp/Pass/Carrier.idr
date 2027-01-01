@@ -39,9 +39,8 @@ visitCalls scope f act = forEachST f.regions (\r => scan (r.term :: reverse r.st
     scan [] = pure ()
     scan (u :: rest) = whenJustST !(lookupST scope.nodes u) (\n => whenST (isCallNode n) (act n rest)) >> scan rest
 
--- Propagate rejected fields upward to containers, and propagate Unique ABI
--- boundaries both upward and downward so nested FreshCell fields inside a
--- Unique constructor cannot be promoted to StaticCell.
+-- A unique projection can require ownership of its enclosing cell and
+-- every sibling. A scalar enum has no ownership to transfer between them.
 export closedSumsST : (SumMeta -> Maybe (List Nat)) -> TypeEnv -> List FnGraph -> ST s (Nat -> ST s Bool)
 closedSumsST dependencies env fns = do
   let cap = length env.sums
@@ -50,34 +49,37 @@ closedSumsST dependencies env fns = do
   inner <- newSTNatMap cap
   blockedSeeds <- newSTVec 16
   uniqueSeeds <- newSTVec 16
+  atoms <- newSTBitSet cap
   let forbid : Nat -> ST s ()
       forbid i = ignore (pushSTVec blockedSeeds i)
       forbidUnique : Nat -> ST s ()
-      forbidUnique i = ignore (pushSTVec uniqueSeeds i)
+      forbidUnique i = clearBitST atoms i >> ignore (pushSTVec uniqueSeeds i)
       register : Nat -> SumMeta -> ST s Nat
       register i sm = do
-        case dependencies sm of
+        whenST (all isNil sm.ctors && length sm.ctors <= scalarEnumLimit) (setBitST atoms i)
+        deps <- case dependencies sm of
+          Just xs => pure xs
+          Nothing => do
+            forbid i
+            -- An ineligible container can still transfer ownership.
+            pure (fromMaybe [] (inspectSum (Undeclared Nothing) (\sid, xs => Just (sid :: xs)) sm []))
+        forEachST deps $ \sid => case lookupKey sid keys of
           Nothing => forbid i
-          Just deps => forEachST deps $ \sid => case lookupKey sid keys of
-            Nothing => forbid i
-            Just j => consNatMap outer j i >> consNatMap inner i j
+          Just j => consNatMap outer j i >> consNatMap inner i j
         pure (S i)
   _ <- foldListST register 0 env.sums
-  forEachST fns $ \f => forPromisedSumsST f (\sid => whenJustST (lookupKey sid keys) forbidUnique)
+  -- Even an identity requires an owner at its call boundary.
+  forEachST fns $ \f => forEachST f.regions $ \r =>
+    forEachST r.args (\a => whenJustST (uniqueSumId a) (\sid => whenJustST (lookupKey sid keys) forbidUnique))
   bSeeds <- toListSTVec blockedSeeds
   uSeeds <- toListSTVec uniqueSeeds
-  resB <- visitOnceCheckedST cap bSeeds (\i => lookupNatMapOr outer i [])
-  resU <- visitOnceCheckedST cap uSeeds (\i => do
-    os <- lookupNatMapOr outer i []
-    is <- lookupNatMapOr inner i []
-    pure (os ++ is))
-  pure $ case (resB, resU) of
-    (Right deniedB, Right deniedU) => \sid =>
-      maybe (pure False) (\i => do
-        b <- memberVisited deniedB i
-        u <- memberVisited deniedU i
-        pure (not b && not u)) (lookupKey sid keys)
-    _ => \_ => pure False
+  Right (denied, _) <- visitTwoOnceCheckedST cap cap bSeeds uSeeds
+    (\i => pure (!(lookupNatMapOr outer i []), []))
+    (\i => do
+      False <- testBitST atoms i | True => pure ([], [])
+      pure ([i], !(lookupNatMapOr outer i []) ++ !(lookupNatMapOr inner i [])))
+    | Left _ => pure (\_ => pure False)
+  pure (\sid => maybe (pure False) (map not . memberVisited denied) (lookupKey sid keys))
 
 record Uses where
   constructor Seen

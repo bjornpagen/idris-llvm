@@ -113,11 +113,17 @@ public export
 data KeyNode = Form String | Bound Nat | GlobalRef Name NameType | MetaHead Name MetaId Nat | Literal Constant | Level Name
 
 export
-refRole : NameType -> Either Bool (Maybe Int, Nat)
-refRole Bound = Left False
-refRole Func = Left True
-refRole (TyCon a) = Right (Nothing, a)
-refRole (DataCon tag a) = Right (Just tag, a)
+refOrder : NameType -> NameType -> Ordering
+refOrder Bound Bound = EQ
+refOrder Bound _ = LT
+refOrder _ Bound = GT
+refOrder Func Func = EQ
+refOrder Func _ = LT
+refOrder _ Func = GT
+refOrder (TyCon a) (TyCon b) = compare a b
+refOrder (TyCon _) _ = LT
+refOrder _ (TyCon _) = GT
+refOrder (DataCon x a) (DataCon y b) = case compare x y of EQ => compare a b; ord => ord
 
 keyTag : KeyNode -> Nat
 keyTag (Form _)       = 0
@@ -130,7 +136,7 @@ keyTag (Level _)      = 5
 keyOrder : KeyNode -> KeyNode -> Ordering
 keyOrder (Form x) (Form y) = compare x y
 keyOrder (Bound x) (Bound y) = compare x y
-keyOrder (GlobalRef x a) (GlobalRef y b) = case compare x y of EQ => compare (refRole a) (refRole b); ord => ord
+keyOrder (GlobalRef x a) (GlobalRef y b) = case compare x y of EQ => refOrder a b; ord => ord
 keyOrder (MetaHead x i n) (MetaHead y j m) = compare (x, i, n) (y, j, m)
 keyOrder (Literal x) (Literal y) = compare x y
 keyOrder (Level x) (Level y) = compare x y

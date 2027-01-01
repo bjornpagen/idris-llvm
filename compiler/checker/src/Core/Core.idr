@@ -749,6 +749,13 @@ TermVisitor TermMap where
   leaf f t = f t
   post f m = f =<< m
 
+-- Run both child edits even when the first fails. Only the constructor
+-- joins the results, so neither half needs a partially mapped action.
+%inline
+joinChildren : (a -> b -> c) -> Core a -> Core b -> Core c
+joinChildren f x y = MkCore (seqCore (runCore x) (\a =>
+  seqCore (runCore y) (\b, w => MkIORes (f <$> a <*> b) w)))
+
 walk : TermVisitor a => a -> Term vars -> Core (Term vars)
 walk edit = goTerm where
     goTerm : {0 vars : _} -> Term vars -> Core (Term vars)
@@ -780,11 +787,11 @@ walk edit = goTerm where
       let Just (RenameMetas f) = edits edit | _ => leaf edit (Meta fc n i xs)
       (m, j) <- f fc n i
       pure (Meta fc m j xs)
-    goTerm (Bind fc x bd sc) = post edit (Bind fc x <$> goBinder bd <*> goTerm sc)
-    goTerm (App fc fn arg) = post edit (App fc <$> goTerm fn <*> goTerm arg)
-    goTerm (As fc u as pat) = post edit (As fc u <$> goTerm as <*> goTerm pat)
+    goTerm (Bind fc x bd sc) = post edit (joinChildren (Bind fc x) (goBinder bd) (goTerm sc))
+    goTerm (App fc fn arg) = post edit (joinChildren (App fc) (goTerm fn) (goTerm arg))
+    goTerm (As fc u as pat) = post edit (joinChildren (As fc u) (goTerm as) (goTerm pat))
     goTerm (TDelayed fc la d) = post edit (TDelayed fc la <$> goTerm d)
-    goTerm (TDelay fc la ty arg) = post edit (TDelay fc la <$> goTerm ty <*> goTerm arg)
+    goTerm (TDelay fc la ty arg) = post edit (joinChildren (TDelay fc la) (goTerm ty) (goTerm arg))
     goTerm (TForce fc la t) = post edit (TForce fc la <$> goTerm t)
     goTerm tm@(PrimVal {}) = leaf edit tm
     goTerm (Erased fc (Dotted t)) = case edits edit of

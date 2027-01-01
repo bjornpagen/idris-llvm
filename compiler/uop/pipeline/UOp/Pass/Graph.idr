@@ -259,15 +259,11 @@ resolveChainST cap substs vis survives start = go cap.size [] start where
       Nothing => finishRoot path u
       Just v => ifST (v == u) (finishRoot path u) (go k (u :: path) v)
 
-export resolveSubstCapST : Bound Definitions -> STMap UOpId s UOpId -> STSet UOpId s ->
-                         (UOpId -> ST s Bool) -> UOpId -> ST s (Maybe UOpId)
-resolveSubstCapST cap substs vis survives start = map (either (const Nothing) Just) (resolveChainST cap substs vis survives start)
-
 export resolveRemapCapST : Bound Definitions -> STMap UOpId s UOpId -> STSet UOpId s ->
                          (UOpId -> ST s Bool) -> (xs : List UOpId) -> ST s (Either UOpId (Remap xs))
 resolveRemapCapST _ _ _ _ [] = pure (Right (sameSrc []))
 resolveRemapCapST cap subst vis alive (x :: xs) = do
-  Just rx <- resolveSubstCapST cap subst vis alive x | Nothing => pure (Left x)
+  Right rx <- resolveChainST cap subst vis alive x | Left _ => pure (Left x)
   Right (Remapped rxs same) <- resolveRemapCapST cap subst vis alive xs | Left bad => pure (Left bad)
   pure (Right (Remapped (rx :: rxs) (cong S same)))
 

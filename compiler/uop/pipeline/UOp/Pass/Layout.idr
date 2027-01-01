@@ -635,7 +635,7 @@ selectBestRepr mode forceTagged wasmWire z rm lm rcm cs =
         []   => [MkLayoutCand Zero 0 False (0, 0, 0, 1, 0)]
         [fs] => if ctorAllZero z fs then [MkLayoutCand Zero 0 False (0, 0, 0, 1, 0)] else []
         _    => []
-      enumC = case (cs, payloadCtors == 0, decLTE 2 atomCtors, decLTE atomCtors 4095) of
+      enumC = case (cs, payloadCtors == 0, decLTE 2 atomCtors, decLTE atomCtors scalarEnumLimit) of
         (_ :: _ :: _, True, EYes p2, EYes pMax) =>
           [scalarCand (enumWidth atomCtors) (SDEnum atomCtors {nonTrivial = p2} {fitsGuardPage = pMax}) 0]
         _ => []

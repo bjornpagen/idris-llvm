@@ -294,7 +294,7 @@ buildPullTable fg0 ps = do
     forEachST [p.access.nodeId, p.producer.nodeId, p.body.term] (\x => modifySTRef rnRef (SM.insert x.ordinal ())))
   remNodes <- readSTRef rnRef; roots <- newSTRef (the (SM.SortedMap Nat UOpId) SM.empty)
   let resolve = \u => do
-        Just t <- resolveSubstCapST nCap subst vis (\x => pure (isNothing (SM.lookup x.ordinal remNodes))) u | Nothing => pure False
+        Right t <- resolveChainST nCap subst vis (\x => pure (isNothing (SM.lookup x.ordinal remNodes))) u | Left _ => pure False
         modifySTRef roots (SM.insert u.ordinal t); pure True
       badFirst : (a -> ST s Bool) -> List a -> ST s (Maybe a)
       badFirst _ [] = pure Nothing
@@ -347,7 +347,7 @@ checkClosedPromoSums mod allowed =
       sumOk = checkMapBool (\sid, () => case SM.lookup sid sumMap of
                 Nothing => False
                 Just (s, cs) => s == sid && maybe False (all (isAllowedSum allowed)) (promotionDependencies (MkSumMeta sid cs False))) allowed
-      noUniq = all (\fg => isUniqueIdentityFn fg ||
+      noUniq = all (\fg =>
                 all (\r => all (\a => a.argMode /= Unique || case a.argTy of TSum sid => not (isAllowedSum allowed sid); _ => True) r.args) fg.regions) mod.fns
   in if sumOk && noUniq then Just (Element () MkClosedPromoSums) else Nothing
 

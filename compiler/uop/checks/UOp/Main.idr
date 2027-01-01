@@ -10,6 +10,7 @@ import Data.List1
 import Data.Maybe
 import Data.Nat
 import Data.String
+import Linear.ST
 import System
 import System.File
 import UOp.Arena
@@ -30,6 +31,7 @@ import UOp.Pass.Pipeline.Steps
 import UOp.Pass.Rewrite.Search
 import UOp.Props
 import UOp.Run
+import UOp.RustAbi
 import UOp.Target
 import UOp.TargetProofs
 import UOp.Types
@@ -162,6 +164,44 @@ runHardwareChecks = do
   r72o <- assertEq "target bytes and tombstones" (map (cast {to = Bits8}) (the (List Nat) ([0..14] ++ [16, 21, 22, 26, 27, 28])))
            (map concreteTargetCode (mapMaybe concreteTargetFromCode bytes))
   Right [r72i, r72j, r72k, r72l, r72m, r72n, r72o]
+
+-- On three vertices every reachable type has a path of at most two edges.
+checkPromotion : Tested (List String)
+checkPromotion = do
+  traverse_ trial [(a, b, c, blocked) | a <- sets, b <- sets, c <- sets, blocked <- sets]
+  traverse_ boundary [1, 2, 4095, 4096]
+  Right ["PASS: only scalar fields separate ownership of enclosing sums"]
+  where
+    ids : List Nat
+    ids = [0,1,2]
+
+    sets : List (List Nat)
+    sets = [[], [0], [1], [2], [0,1], [0,2], [1,2], ids]
+
+    allowed : List SumMeta -> List Bool
+    allowed defs = runST (\s => do
+      let fn = MkFnGraph 0 "relay" (TSum 0) 0
+            [(mkTermNode 1 0 [0] InstReturn).node]
+            [MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 (TSum 0) Unique] [] [] 1]
+      eligible <- closedSumsST {s} promotionDependencies (MkTypeEnv defs) [fn]
+      traverse eligible ids)
+
+    boundary : Nat -> Tested ()
+    boundary n =
+      let box = \i => MkSumMeta i [[TSum 1]] False
+          tag = MkSumMeta 1 (replicate n []) False
+       in expect ("shared enum " ++ show n) [False, n <= 4095, n <= 4095] (allowed [box 0, tag, box 2])
+
+    trial : (List Nat, List Nat, List Nat, List Nat) -> Tested ()
+    trial rows@(a,b,c,blocked) =
+      let fields : Nat -> List Nat
+          fields = \i => if i == 0 then a else if i == 1 then b else c
+          payload = \i => i == 0 || elem i blocked || not (null (fields i))
+          linked = \i, j => payload i && payload j && (elem j (fields i) || elem i (fields j))
+          live = \i => i == 0 || elem i blocked || linked 0 i || any (\j => linked 0 j && linked j i) ids
+          reach = \i => i :: fields i ++ concatMap fields (fields i)
+          decl = \i => MkSumMeta i [[], map TSum (fields i) ++ (if elem i blocked then [TBuffer] else [])] False
+       in expect ("promotion " ++ show rows) (map (not . any live . reach) ids) (allowed (map decl ids))
 
 checkLinkage : Tested (List String)
 checkLinkage = do
@@ -398,6 +438,7 @@ main = do
     , Delay checkPrimitives
     , Delay checkWire
     , Delay runHardwareChecks
+    , Delay checkPromotion
     , Delay checkLinkage
     , Delay checkPredecessor
     , Delay checkInlineIncremental

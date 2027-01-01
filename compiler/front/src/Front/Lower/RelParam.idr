@@ -302,7 +302,7 @@ sameIndex use = go
     mode (DefImplicit a) (DefImplicit b) = go a b
     mode a b = eqPiInfoBy (\_, _ => False) a b
 
-    go (Ref _ s x) (Ref _ t y) = x == y && refRole s == refRole t
+    go (Ref _ s x) (Ref _ t y) = x == y && refOrder s t == EQ
     go (Local _ _ i) (Local _ _ j) = i == j
     go (TType _ i) (TType _ j) = i == j
     go (Bind _ _ (Pi _ c p s) t) (Bind _ _ (Pi _ d q u) v) = c == d && mode p q && go s u && go t v
@@ -1334,7 +1334,7 @@ mutual
     own <- noted fam.mayHide (\b => { mayHide := Just b }) fullN $
              (/= Just False) <$> settleExistential True fullN (replicate (length args) unknown)
     mayArg <- if own || isNil args then pure own else do
-      plain <- noted (!(family fullN)).plainPrefix (\k => { plainPrefix := Just k }) fullN (plainParamsCount 0 def.type)
+      plain <- noted (!(family fullN)).plainPrefix (\k => { plainPrefix := Just k }) fullN (plainInputs def)
       if length args <= plain then pure False else givesType [] !(normaliseHead def.type) args
     let True = mayArg | False => pure (Just False)
     normArgs <- traverse normaliseHead args
@@ -1355,6 +1355,26 @@ mutual
           step : Nat -> Term [x] -> Core Nat
           step k sc = if NatSet.elem 0 (freeIndicesSet 0 sc) then pure (S k)
                       else plainParamsCount (S k) (subst (Erased EmptyFC Placeholder) sc)
+
+      -- An argument can reach storage only through a live field. A closed
+      -- family of erased telescopes has no such route, even via a Type.
+      plainInputs : GlobalDef -> Core Nat
+      plainInputs def = do
+        let TCon ar _ _ flags _ (Just cs) _ = def.definition | _ => plainParamsCount 0 def.type
+        let False = flags.external | True => plainParamsCount 0 def.type
+        if !(allM (erasedCtor ar) cs) then pure ar else plainParamsCount 0 def.type
+        where
+          emptyFields : Nat -> Nat -> Term vs -> Bool
+          emptyFields ar (S k) (Bind _ _ (Pi _ r _ _) body) = isErased r && emptyFields ar k body
+          emptyFields ar Z ret = case getFnArgs ret of
+            (Ref _ (TyCon k) n, xs) => fullN == n && k == ar && length xs == ar
+            _ => False
+          emptyFields _ _ _ = False
+
+          erasedCtor : Nat -> Name -> Core Bool
+          erasedCtor ar n = do
+            Just decl <- constructorDecl n | Nothing => pure False
+            pure (emptyFields ar decl.ctorArity decl.telescope)
 
   -- Whether an argument may be a type that hides one, read off the arguments
   -- as they stand: a value of a data type is none, however large.

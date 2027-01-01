@@ -346,6 +346,10 @@ bigNullSentinel : Integer
 bigNullSentinel = 1
 
 public export
+scalarEnumLimit : Nat
+scalarEnumLimit = 4095
+
+public export
 enumWidth : Nat -> Width
 enumWidth n = if n <= 256 then W8 else W16
 
@@ -353,7 +357,7 @@ public export
 data ScalarDesc : Type where
   SDEnum      : (nicheCount : Nat) ->
                 {auto 0 nonTrivial : LTE 2 nicheCount} ->
-                {auto 0 fitsGuardPage : LTE nicheCount 4095} -> ScalarDesc
+                {auto 0 fitsGuardPage : LTE nicheCount scalarEnumLimit} -> ScalarDesc
   SDNiche     : (atomCtor, payloadCtor, payloadIdx : Nat) -> (payloadTy : Ty) ->
                 (payloadHi : Integer) -> ScalarDesc
   SDEither    : (ty0 : Ty) -> (idx0 : Nat) -> (hi0 : Integer) ->

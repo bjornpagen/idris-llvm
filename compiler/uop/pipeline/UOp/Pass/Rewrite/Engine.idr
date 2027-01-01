@@ -215,20 +215,21 @@ record RwST (0 s : Type) where
   pureDone     : STMap UOpId s Bool
   foldedRef, csedRef, guardsRef, switchesRef : STRef s Nat
 
-aliasVisForST : RwST s -> ST s (Bound Definitions, STSet UOpId s)
-aliasVisForST st = do
-  n <- readSTRef st.nextId
+aliasVisForST : RwST s -> Bound Definitions -> ST s (STSet UOpId s)
+aliasVisForST st n = do
   (cap, vis) <- readSTRef st.aliasVis
-  ifST (n.limit <= cap.limit) (pure (n, vis)) $ do
+  if n.limit <= cap.limit then pure vis else do
     let nextCap = boundAt (max n.size (cap.size + cap.size))
     vis' <- newSTBitSet nextCap
     writeSTRef st.aliasVis (nextCap, vis')
-    pure (n, vis')
+    pure vis'
 
 resolveSt : RwST s -> UOpId -> ST s (Either RewriteError UOpId)
 resolveSt st u = do
-  (n, vis) <- aliasVisForST st
-  map (maybe (Left (ErrPureDepCycle u)) Right) (resolveSubstCapST n st.aliases vis (const (pure True)) u)
+  n <- readSTRef st.nextId
+  vis <- aliasVisForST st n
+  Right v <- resolveChainST n st.aliases vis (const (pure True)) u | Left _ => pure (Left (ErrPureDepCycle u))
+  pure (Right v)
 
 resolveOkST : RwST s -> UOpId -> ST s (Maybe UOpId)
 resolveOkST st u = map (either (const Nothing) Just) (resolveSt st u)
@@ -989,7 +990,8 @@ walkBodyST rules rows fg = do
   Right () <- rewriteRegionST (S (S (length fg.regions))) fg.root [] gz st | Left err => pure (Left err)
   let stats = MkRewriteStats !(readSTRef fRef) !(readSTRef cRef) !(readSTRef gRef) !(readSTRef sRef) 0
       sC = stats.switchesFolded
-  (finalCap, remapVis) <- aliasVisForST st
+  finalCap <- readSTRef st.nextId
+  remapVis <- aliasVisForST st finalCap
   let remapped : UOpNode -> ST s (Either RewriteError UOpNode)
       remapped nd = do
         let retire = case rules of { Projections => True; _ => floatingRecipe nd }
