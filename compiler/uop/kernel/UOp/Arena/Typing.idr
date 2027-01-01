@@ -214,7 +214,7 @@ checkInstructionBody ix env returns nd tys = do
     InstArrayUpdate uR => do
       checkChild env nd.home RgnUpdateBody uR
       case tys of
-        [TLArray 1 t, TInt W64 Signed] => unless (slotElementOk MoveSlot t) (err TCRInvalidArrayUpdate)
+        [buf, TInt W64 Signed] => unless (isJust (arrayUpdateElement buf)) (err TCRInvalidArrayUpdate)
         _ => err TCRInvalidArrayUpdate
     InstShuffle _ => case tys of
       [valT, TInt W32 _] => unless (nd.ty == valT && isPrimScalarTy valT) bad

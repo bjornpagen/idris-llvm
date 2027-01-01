@@ -363,7 +363,7 @@ ensureResultST sccId next labels layouts results ty = do
 canRunNativeFast : FnGraph -> Bool
 canRunNativeFast fg = isJust (fastRootRegion fg)
   && not (anyList (\nd => nd.instr == InstHole HoleRoot || nd.op == OpFrameOp) fg.nodes)
-  && not (anyList (isValueSubRgnKind . (.kind)) fg.regions)
+  && countdownScope fg
 
 buildEntryWrapperST : (table : LayoutTable) -> STRef s (SS.SortedSet String) -> SccMember table ->
                       ST s (Either FrameError (FnGraph, UOpId, List UOpId))

@@ -19,6 +19,7 @@ import UOp.Module
 import UOp.Op
 import UOp.Pass.Destination
 import UOp.Pass.Graph
+import UOp.Pass.Rewrite.Rules
 import UOp.Pass.Layout
 import UOp.Pass.STTables
 import UOp.Pass.Tail.Loop
@@ -396,9 +397,9 @@ charge l before n = do
       produce = if requiresCredit l.creditLayouts n.ty && not (isImmortalVal n) then grant u else id
   case (n.instr, n.src) of
     (InstHole HoleTake, [_]) => Right (produce stable)
-    _ => do
-      _ <- readValues l.values read n.src
-      case n.instr of
+    _ => case readValues l.values read n.src of
+      Left err => Left err
+      Right () => case n.instr of
         InstConst _ => Right (produce stable)
         InstArrayBuild _ _ => Right (produce stable)
         InstAlloc _ => Right (produce stable)
@@ -773,7 +774,9 @@ isFieldConsumeOp ins               = case (instrProps ins).memory of IMemPure =>
 isCellBarrier : UOpId -> UOpNode -> Bool
 isCellBarrier xId nd =
   not (null (childRegionsOfNode nd))
-  || elem nd.op [OpCall, OpExtCall, OpGuard, OpStore, OpExchange, OpArrayUpdate, OpSync, OpCrash, OpMemoForce]
+  || (case nd.instr of
+        InstExtCall (RustCall key) => not (isPureSealedRuntime key)
+        _ => elem nd.op [OpCall, OpExtCall, OpGuard, OpStore, OpExchange, OpArrayUpdate, OpSync, OpCrash, OpMemoForce])
   || (elem xId nd.src && (nd.op == OpDup || isFieldConsumeOp nd.instr))
 
 fieldIdxOfCellST : ReuseTx s ph ds -> UOpId -> KnownTag -> UOpId -> ST s (Maybe (Nat, Ty))
@@ -781,16 +784,19 @@ fieldIdxOfCellST st xId kt uid = map (>>= \nd => case (nd.instr, nd.src) of
   (InstField sid cid fi, [c]) => if c == xId && sid == kt.sumId && cid == kt.ctorId then Just (fi, nd.ty) else Nothing
   _ => Nothing) (txNodeST st.tx uid)
 
--- A call can split this region into two functions. Only reads in the
--- same uninterrupted suffix can witness a reset or supply a removed dup.
-unpackReadsST : LayoutTable -> ReuseTx s ph ds -> UOpId -> KnownTag -> List UOpId ->
+-- Only a same-slot projection returned directly to the owner can be
+-- recovered across a call. Other transfers require a local witness.
+unpackReadsST : LayoutTable -> ReuseTx s ph ds -> UOpId -> KnownTag -> List UOpId -> List UOpId ->
                 ST s (STNatMap s UOpId, List FieldTransfer)
-unpackReadsST layouts st xId kt preRev = do
+unpackReadsST layouts st xId kt preRev forwarded = do
   let size = S (foldl (\m, sl => max m sl.logicalIdx) 0 (ctorFields kt.ctor))
   blocked <- newSTBitSet size
   reads <- newSTNatMap size
   candidates <- walk reads blocked preRev []
-  transfers <- filterListST (\t => map (== Just t.projectionId) (lookupST reads t.fieldIdx)) candidates
+  transfers <- filterListST (\t => do
+    local <- lookupST reads t.fieldIdx
+    pure (local == Just t.projectionId || (getAt t.fieldIdx forwarded == Just t.projectionId &&
+          count (== t.projectionId) forwarded == 1))) candidates
   pure (reads, transfers)
   where
     walk : STNatMap s UOpId -> STBitSet s -> List UOpId -> List FieldTransfer -> ST s (List FieldTransfer)
@@ -1050,7 +1056,13 @@ findCellST stage layouts st crossCloned nCap rCap rn = go [] rn.stmts
       known <- inferKnownTagWithST layouts (txNodeST st.tx) (map (map defTy) . txDefST st.tx) (txRegionST st.tx) rCap.size rn.rgnId x
       Just kt <- (case (known, stage) of (Nothing, SpecializeDrops) => candidate x preRev; _ => pure known)
         | Nothing => go (sid :: preRev) rest
-      (reads, absorbed) <- unpackReadsST layouts st x kt preRev
+      forwarded <- case (stage, rest) of
+        (ExpandResets, next :: _) => do
+          Just n <- txNodeST st.tx next | Nothing => pure []
+          let (InstReuse s c (TryReuse mask), t :: fs) = (n.instr, n.src) | _ => pure []
+          pure (if t == sid && s == kt.sumId && c == kt.ctorId && mask /= 0 then fs else [])
+        _ => pure []
+      (reads, absorbed) <- unpackReadsST layouts st x kt preRev forwarded
       Just p <- plan (maybe MatchBeforeTake (const InScope) known) sid x kt (reverse preRev) rest absorbed | Nothing => go (sid :: preRev) rest
       pure (Just (p, reads))
 
@@ -1111,10 +1123,21 @@ applyCellST layouts st rn reads (PlanSameRegion resetId reuseId xId kt pre (Clon
   let curR = rn.rgnId
   mDirectTerm <- if not (null tail.rest && null tail.remaining && null tail.children) then pure Nothing else
     map (\m => m >>= \tn => if tn.instr == InstReturn && tn.src == [reuseId] then Just tail.final else Nothing) (txNodeST st.tx tail.final)
-  (hotR, coldR, preAnc, uniqNd, tokHot, hotPfx, coldPfx, swId) <- setupUniqueSplitST Nothing layouts reads curR xId kt pre absGrps st
-  nMapH <- cloneFlatSliceST hotR nodes [(resetId, tokHot)] st; hFields <- remapIdsST nMapH rFields; hMids <- remapIdsST nMapH midIds
+  -- A frame split turns earlier projections into independent arguments.
+  -- Recover them here from the owner so both arms see the exact loan.
+  refreshed <- mapListST (\t => do
+    local <- lookupST reads t.fieldIdx
+    False <- pure (local == Just t.projectionId) | True => pure t
+    Just n <- txNodeST st.tx t.projectionId | Nothing => pure t
+    v <- freshStmtNodeST st n.ty curR [xId] (InstField kt.sumId kt.ctorId t.fieldIdx) {result = Refl}
+    pure ({projectionId := v} t)) absGrps
+  let moved = mapMaybe (\(a,b) => if a.projectionId == b.projectionId then Nothing else Just (a.projectionId, b.projectionId)) (zip absGrps refreshed)
+      fields = if null moved then rFields else map (\u => fromMaybe u (lookup u moved)) rFields
+      before = if null moved then pre else pre ++ map snd moved
+  (hotR, coldR, preAnc, uniqNd, tokHot, hotPfx, coldPfx, swId) <- setupUniqueSplitST Nothing layouts reads curR xId kt before refreshed st
+  nMapH <- cloneFlatSliceST hotR nodes [(resetId, tokHot)] st; hFields <- remapIdsST nMapH fields; hMids <- remapIdsST nMapH midIds
   resHot <- freshStmtNodeST st (TSum rSid) hotR (tokHot :: hFields) (InstReuse rSid rCid (heldReuse kt rSid rCid uMask))
-  nMapC <- cloneFlatSliceST coldR nodes [] st; cFields <- remapIdsST nMapC rFields; cMids <- remapIdsST nMapC midIds
+  nMapC <- cloneFlatSliceST coldR nodes [] st; cFields <- remapIdsST nMapC fields; cMids <- remapIdsST nMapC midIds
   resCold <- freshStmtNodeST st (TSum rSid) coldR cFields (InstCon rSid rCid FreshCell)
   let retired = resetId :: reuseId :: (map dupId absGrps ++ old)
       emit = \exit => do

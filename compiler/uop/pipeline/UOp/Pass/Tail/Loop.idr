@@ -388,6 +388,19 @@ public export
 nonTailGroups : UIRModule -> List (FnId, FnId)
 nonTailGroups m = concatMap (\scc => case scc of k :: _ => map (, k) scc; [] => []) (suspendingGroups m)
 
+-- The depth budget belongs to the function. An isolated update can
+-- share its frame only if no call inside it needs that budget. Check
+-- descendant arms as well as the update's own statement spine.
+export
+countdownScope : FnGraph -> Bool
+countdownScope fg =
+  if not (anyList (isValueSubRgnKind . (.kind)) fg.regions) then True
+  else allList (\r => not (isValueSubRgnKind r.kind) || r.kind == RgnUpdateBody) fg.regions &&
+       runST (\s => do
+         outer <- leavesFnST {s} fg
+         allListST (\n => if isCallNode n || n.op == OpApply || n.op == OpMemoForce
+                            then outer n.home else pure True) fg.nodes)
+
 -- Bounded native-stack countdown cycle verifier (sole issuer for FrameCycles & Emit.Stack)
 
 ||| Why a recursive SCC failed the bounded native-stack countdown law.
@@ -426,7 +439,7 @@ verifyBoundedCycleST _ isRetainEdge fns callersOf part inside = do
       reject  = \r => writeSTRef errRef (Just r)
   forEachST part (\i => guardOk $ do
     Just fg <- lookupST fns i | Nothing => reject (CycleMissingFn i)
-    ifST (anyList (isValueSubRgnKind . (.kind)) fg.regions) (reject (CycleHasValueSubRegion i)) $ do
+    ifST (not (countdownScope fg)) (reject (CycleHasValueSubRegion i)) $ do
       Just root <- pure (fastRootRegion fg) | Nothing => reject (CycleMissingCountdownParam i)
       Just (MkBlockArg bId (TInt W32 Unsigned) _) <- pure (last' root.args)
         | _ => reject (CycleMissingCountdownParam i)

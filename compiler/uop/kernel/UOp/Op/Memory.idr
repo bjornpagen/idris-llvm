@@ -197,6 +197,14 @@ arrayBuildOutput (TLArray 1 t) = guard (slotElementOk MoveSlot t) $> (1, t)
 arrayBuildOutput (TIOArray t)  = guard (slotElementOk MoveSlot t) $> (1, t)
 arrayBuildOutput _             = Nothing
 
+-- Only the old element enters an isolated update. Linear slots may
+-- contain move-only values. Shared slots also support ordinary reads.
+public export
+arrayUpdateElement : Ty -> Maybe Ty
+arrayUpdateElement (TLArray 1 t) = guard (slotElementOk MoveSlot t) $> t
+arrayUpdateElement (TIOArray t)  = guard (slotElementOk RetainSlot t) $> t
+arrayUpdateElement _             = Nothing
+
 -- Derive the exact telescope from the result. The typed constructor can
 -- use it directly, without reducing the runtime equality decision on Ty.
 public export

@@ -60,8 +60,7 @@ bodyResult _ (IndexBody _ t _) = Just t
 bodyResult _ (CapturedBody _ _ t) = Just t
 bodyResult nodes (UpdateBody buf) = do
   b <- atId buf nodes
-  TLArray 1 t <- pure (defTy b) | _ => Nothing
-  Just t
+  arrayUpdateElement (defTy b)
 
 bindBody : UOpId -> RegionId -> BodySignature -> Bodies -> Either VerifyError Bodies
 bindBody u body sig seen = case SM.lookup body seen of

@@ -4,6 +4,7 @@
 ||| dependency-scoped incremental invalidation and single final delta admission.
 module UOp.Pass.Inline
 
+import Data.Either
 import Data.List
 import Data.Maybe
 import Data.Nat
@@ -54,7 +55,7 @@ cleanupAfterInlineST sess conMap fg = do
   let MkCompactedMap c carried = compactInlineMap conMap folded.graph
   pure (Right (c, carried, mCnt, j1))
 
-data Expansion = Body Bool | Arm Nat RegionId (PeelPlan UOpId)
+data Expansion = Body Bool | Arm (Maybe InlineKey) RegionId (PeelPlan UOpId)
 
 -- An argument that the body leaves out is dropped where the caller made it,
 -- once ownership is laid out. Only a linear one must be used here.
@@ -145,26 +146,25 @@ sweepCaller sess countVisit i = do
         True <- originalSite scope u | False => pure []
         count <- lookupNatMapOr sess.callCount ci 0
         retained <- isRetainedSessST sess ci; cyclic <- containsST sess.recursive ci
-        let whole = admitWholeBody info tail retained count cyclic
-        peeled <- case (info.uniqueUse, info.switchInput, key) of
-          (ConsumesUnique, _, _) => pure Nothing
+        let whole = map Body (admitWholeBody info tail retained count cyclic)
+        picked <- case (info.uniqueUse, info.switchInput, key) of
+          (ConsumesUnique, _, _) => pure whole
           (_, TagOf _ p, Just arg) => do
-            Just (sid, cid, fs) <- indexedConstructor scope n.home arg | Nothing => pure Nothing
-            Just sw <- pure (find (\nd => nd.nodeId == root.term) cal.nodes) | Nothing => pure Nothing
-            InstSwitch arms fall <- pure sw.instr | _ => pure Nothing
+            Just (sid, cid, fs) <- indexedConstructor scope n.home arg | Nothing => pure whole
+            turn <- ifST cyclic (map (\k => Just (callerKey, k, cid)) (specKeyOf sess cal)) (pure Nothing)
+            prior <- readSTRef sess.spentInlines
+            let seen = maybe False (\k => isJust (SM.lookup k prior)) turn
+            -- A spent arm can only affect the fallback or the reason for a decline.
+            False <- pure (seen && isLeft whole && not (optNotesMatches sess.optNotes.cfg f.fnName)) | True => pure whole
+            Just sw <- pure (find (\nd => nd.nodeId == root.term) cal.nodes) | Nothing => pure whole
+            InstSwitch arms fall <- pure sw.instr | _ => pure whole
             let r = dispatch (cast cid) arms fall
-            map (map (Arm cid r)) (canPeelArmST cal r p sid cid fs (n.op == OpCall))
-          _ => pure Nothing
-        Just choice <- pure (peeled <|> either (const Nothing) (Just . Body) whole)
-          | Nothing => decline (either id (const DeclInlineSpliceFailed) whole)
+            Just pl <- canPeelArmST cal r p sid cid fs (n.op == OpCall) | Nothing => pure whole
+            pure (if seen then Left DeclInlineHistorySeen else Right (Arm turn r pl))
+          _ => pure whole
+        Right choice <- pure picked | Left why => decline why
         let retiring = case (choice, retained) of (Body True, False) => True; _ => False
             usedNodes = case choice of Body _ => cal.nodes; Arm _ _ pl => pl.armNodes
-        -- Known constructors could unroll a cycle for ever: each arm of one is
-        -- opened once in a caller.
-        calKey <- specKeyOf sess cal
-        let turn = case choice of { Arm c _ _ => if cyclic then Just (callerKey, calKey, c) else Nothing; _ => Nothing }
-        prior <- readSTRef sess.spentInlines
-        False <- pure (maybe False (\k => isJust (SM.lookup k prior)) turn) | True => decline DeclInlineHistorySeen
         ifST !(keepsDrops scope usedNodes root n) (do
           mEdit <- case choice of Body _ => spliceAt scope cal n cal.root Nothing; Arm _ entry pl => spliceAt scope cal n entry (Just pl)
           Just edit <- pure mEdit | Nothing => decline DeclInlineSpliceFailed
@@ -178,7 +178,7 @@ sweepCaller sess countVisit i = do
           whenST retiring (retireBodyST sess ci (Just i))
           note (OptApplied (case choice of Arm _ _ _ => AppInlinePeel; Body _ => if tail then AppInlineTail else AppInlineCall))
           modifySTRef sess.statsRef (\a => case choice of Arm _ _ _ => { armsPeeled $= S } a; Body _ => if tail then { tailCallsInlined $= S } a else { callsInlined $= S } a)
-          whenJustST turn (\k => modifySTRef sess.spentInlines (SM.insert k ()))
+          whenJustST (case choice of Arm turn _ _ => turn; Body _ => Nothing) (\k => modifySTRef sess.spentInlines (SM.insert k ()))
           modifySTRef sess.novelRound S; publish scope edit
           pure (broughtIn edit)) (decline DeclInlineRetained)
       -- Going on into what a splice brings in moves a chain of sole callees
@@ -211,6 +211,16 @@ ensureDenseST fn f origCons =
          Left (Right u) => pure (Left (ErrMissingRef u))
          Right (p, moved) => pure (Right (p, SM.fromList (zip moved (map snd entries)), True))
 
+-- Project a mutable handle or a flat record whose only owners are handles.
+handleResult : ConstructorRows -> Ty -> Bool
+handleResult rows t =
+  let handle = \case TIORef _ => True; x => hasStoredExtent x
+      flat = \xs => anyList handle xs && allList (\x => handle x || not (isManagedTy x)) xs
+  in case t of
+    TSum k => maybe False (\cs => slotCount cs == 1 && maybe False flat (slotAt 0 cs)) (SM.lookup k rows)
+    TProd xs => flat xs
+    _ => handle t
+
 prepareOneST : InlineSession s -> Bool -> FnId -> ST s (Either RewriteError ())
 prepareOneST sess countVisit fn = do
   Just f <- lookupST sess.bodies fn | Nothing => pure (Right ())
@@ -219,8 +229,13 @@ prepareOneST sess countVisit fn = do
   Right (f1, cons1, packed) <- ensureDenseST fn f origCons | Left err => pure (Left err)
   Right folded <- foldLocalST sess.rows f1 | Left err => pure (Left err)
   Right (g, j) <- cleanLocalST (SimplifyJoins sess.rows) folded.graph | Left err => pure (Left err)
-  if not (packed || folded.changed || j > 0) then pure (Right ()) else do
-    let MkCompactedMap out carried = if folded.changed || j > 0 then compactInlineMap cons1 g else MkCompactedMap f1 cons1
+  -- Remove unused sibling reads before pricing the accessor for inlining.
+  let compact = folded.changed || j > 0 || case g.regions of
+        [MkRegionNode _ _ _ [a] _ (_ :: _ :: _) _] =>
+          allList (\n => n.op == OpReturn || n.op == OpField && n.src == [a.argId]) g.nodes && handleResult sess.rows g.retTy
+        _ => False
+  if not (packed || compact) then pure (Right ()) else do
+    let MkCompactedMap out carried = if compact then compactInlineMap cons1 g else MkCompactedMap f1 cons1
     whenST (j > 0) (modifySTRef sess.statsRef (\a => { joinsSimplified $= (+ j) } a))
     commitBodyST sess False True fn out carried
     pure (Right ())

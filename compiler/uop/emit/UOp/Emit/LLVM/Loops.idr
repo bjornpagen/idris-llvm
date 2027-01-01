@@ -157,7 +157,8 @@ emitArrayUpdate lowerRgn fc nd updRgn srcs = do
       invalid = recordError ctx.mod (ErrTypeMismatch nd.nodeId TCRInvalidArrayUpdate)
   Just rn <- lookupST fc.rgnMap updRgn | Nothing => recordError ctx.mod (ErrMissingRegion updRgn)
   let ([p0], [s0, _], [bufVal, idxVal]) = (rn.params, nd.src, srcs) | _ => invalid
-  Just bufTy@(TLArray 1 elemTy) <- lookupValueTy fc s0 | _ => invalid
+  Just bufTy <- lookupValueTy fc s0 | _ => invalid
+  let Just elemTy = arrayUpdateElement bufTy | Nothing => invalid
   let lays   = ctx.mod.layouts
       slot   = slotLayout lays elemTy
       al     = slotAlign slot

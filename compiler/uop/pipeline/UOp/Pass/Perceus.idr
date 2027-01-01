@@ -24,6 +24,7 @@ import UOp.Module
 import UOp.Op
 import UOp.Types
 import UOp.Pass.Carrier
+import UOp.Pass.Graph
 import UOp.Pass.ExpandReuse
 import UOp.Pass.Inline
 import UOp.Pass.Layout
@@ -740,6 +741,130 @@ alignMemoryDelta orig tagged = go orig tagged (\ks, d => (ks ** d))
         then go fs gs (\ks, d => finish (f :: ks) (DeltaKeep d))
         else go fs gs (\ks, d => finish (g :: ks) (DeltaReplace d))
 
+-- The old element is the sole argument to a closed, single-use computation.
+-- Both guards remain on the outer spine. Nothing can see the slot while
+-- its ownership is held by the update body.
+record SlotBody where
+  constructor ClosedSlot
+  load : UOpNode
+  write : UOpId
+  array, index, result : UOpId
+  body : List UOpNode
+
+slotBodyST : LayoutTable -> CallScope s -> STSet UOpId s -> UOpNode -> List UOpId -> ST s (Maybe SlotBody)
+slotBodyST layouts scope inside load rest = do
+  let (InstLoad, TSum sid, [a,i]) = (load.instr, load.ty, load.src) | _ => pure Nothing
+  collect a i sid [] rest
+  where
+    sameIndex : UOpId -> ST s UOpId
+    sameIndex u = do
+      Just n <- lookupST scope.nodes u | Nothing => pure u
+      pure $ case (n.instr, n.src) of
+        (InstGuard GuardInBounds _ _, [v,_]) => v
+        _ => u
+
+    -- Count inner edges, including the store's one use of the result.
+    -- Equality with the total use count excludes every escaping value.
+    closed : List UOpNode -> ST s Bool
+    closed body = do
+      let defs = load.nodeId :: map (.nodeId) body
+          edge : Maybe Nat -> UOpId -> ST s (Maybe Nat)
+          edge Nothing _ = pure Nothing
+          edge (Just n) u = do
+            False <- testBitST inside u | True => pure (Just (S n))
+            Just x <- lookupST scope.nodes u | Nothing => pure Nothing
+            pure (if x.op == OpConst then Just n else Nothing)
+      forEachST defs (setBitST inside)
+      uses <- foldListST (\n,u => map (\k => n + fromMaybe 0 k) (readIdTable scope.uses u)) (the Nat 0) defs
+      local <- foldListST edge (Just 1) (concatMap (.src) body)
+      forEachST defs (clearBitST inside)
+      pure (local == Just uses)
+
+    finish : UOpId -> UOpId -> UOpId -> List UOpNode -> List UOpId -> ST s (Maybe SlotBody)
+    finish _ _ _ _ [] = pure Nothing
+    finish a i result body (u :: us) = do
+      Just n <- lookupST scope.nodes u | Nothing => pure Nothing
+      case (n.instr, n.src) of
+        (InstLoad, [b]) => if a == b then finish a i result body us else pure Nothing
+        (InstGuard GuardInBounds _ _, [v,len]) => do
+          Just size <- lookupST scope.nodes len | Nothing => pure Nothing
+          True <- pure (size.instr == InstLoad && size.src == [a]) | False => pure Nothing
+          True <- pure (v == !(sameIndex i)) | False => pure Nothing
+          finish a i result body us
+        (InstStore, [b,j,x]) => do
+          True <- pure (a == b && result == x) | False => pure Nothing
+          True <- pure (!(sameIndex i) == !(sameIndex j)) | False => pure Nothing
+          True <- closed body | False => pure Nothing
+          pure (Just (ClosedSlot load u a j result (reverse body)))
+        _ => pure Nothing
+
+    collect : UOpId -> UOpId -> Nat -> List UOpNode -> List UOpId -> ST s (Maybe SlotBody)
+    collect _ _ _ _ [] = pure Nothing
+    collect a i sid acc (u :: us) = do
+      Just n <- lookupST scope.nodes u | Nothing => pure Nothing
+      case (n.instr, n.src) of
+        (InstField sId _ _, [x]) =>
+          if x == load.nodeId && sId == sid then collect a i sid (n :: acc) us else pure Nothing
+        (InstExtCall (RustCall key), _) =>
+          if isPureSealedRuntime key then collect a i sid (n :: acc) us else pure Nothing
+        (InstCon sId cid FreshCell, _) => do
+          let Just si = findSum sid layouts | Nothing => pure Nothing
+          let [_] = si.ctors | _ => pure Nothing
+          if sId == sid && isJust (cellBytes si cid) then finish a i u (n :: acc) us else pure Nothing
+        _ => pure Nothing
+
+slotBodiesST : LayoutTable -> FnGraph -> ST s FnGraph
+slotBodiesST layouts fg = do
+  let True = any (\n => n.op == OpStore) fg.nodes && any (\n => n.op == OpLoad && isSum n.ty) fg.nodes
+    | False => pure fg
+  scope <- indexScope fg
+  inside <- newSTBitSet (definitionCapacity fg)
+  removed <- newSTBitSet (definitionCapacity fg)
+  pulled <- newSTBitSet (definitionCapacity fg)
+  extras <- newSTVec 4
+  bodies <- newSTVec 2
+  next <- newSTRef (definitionCapacity fg)
+  regions <- newSTRef (regionCapacity fg)
+  let move : SlotBody -> ST s ()
+      move plan = do
+        r <- allotST regions
+        ret <- allotST next
+        let home = plan.load.home
+            arg = MkBlockArg plan.load.nodeId plan.load.ty Owned
+            importValue : UOpId -> ST s UOpId
+            importValue u = do
+              Just n <- lookupST scope.nodes u | Nothing => pure u
+              let True = n.op == OpConst | False => pure u
+              fresh <- allotST next
+              ignore (pushSTVec extras (relabelNode fresh r n (sameSrc n.src)))
+              pure fresh
+        setBitST removed plan.load.nodeId
+        setBitST pulled plan.load.nodeId
+        forEachST plan.body (\n => do
+          setBitST pulled n.nodeId
+          xs <- remapSrcM importValue n.src
+          insertST scope.nodes n.nodeId (relabelNode n.nodeId r n xs))
+        insertST scope.nodes plan.write (mkStmtNode plan.write TUnit home [plan.array,plan.index] (InstArrayUpdate r)).node
+        ignore (pushSTVec extras (mkTermNode ret r [plan.result] InstReturn).node)
+        ignore (pushSTVec bodies (MkRegionNode r (Just home) RgnUpdateBody [arg] [] (map (.nodeId) plan.body) ret))
+      visit : List UOpId -> ST s ()
+      visit [] = pure ()
+      visit (u :: us) = do
+        whenJustST !(lookupST scope.nodes u) (\n => whenST (n.op == OpLoad) $ whenJustST !(slotBodyST layouts scope inside n us) move)
+        visit us
+  forEachST fg.regions (visit . (.stmts))
+  roots <- toListSTVec bodies
+  let False = isNil roots | True => pure fg
+  ns <- filterListST (map not . testBitST removed . (.nodeId)) fg.nodes
+  ns' <- mapListST (\n => lookupNatMapOr scope.nodes n.nodeId n) ns
+  rs <- mapListST (\rn => map (retainBindings rn) (filterListST (map not . testBitST pulled) rn.stmts)) fg.regions
+  more <- toListSTVec extras
+  pure ({nodes := ns' ++ more, regions := rs ++ roots} fg)
+  where
+    isSum : Ty -> Bool
+    isSum (TSum _) = True
+    isSum _ = False
+
 -- There is one allocation. Each rewrite that removed an original call
 -- must transport its uniqueness obligation, even if the callee is dead.
 export
@@ -751,7 +876,8 @@ allocateRowsWithNotes imports cfg protect layouts d = do
     runST $ \s => do
       counters <- MkMemCounters <$> newSTRef {s} 0 <*> newSTRef 0 <*> newSTRef 0 <*> newSTRef 0
       log <- newOptNoteLog cfg
-      bodies <- mapListST (\fg => do
+      bodies <- mapListST (\input => do
+        fg <- slotBodiesST layouts input
         False <- pure (isNil fg.nodes || isNil fg.regions) | True => pure (False, fg)
         idx <- buildFnIndexST layouts fg
         False <- pure (not idx.hasTracked) | True => pure (False, fg)
