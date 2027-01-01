@@ -4,7 +4,7 @@ module Core.LinearCheck
 
 import Core.Case.CaseBuilder
 import Core.Case.CaseTree
-import Core.Context.Log
+import Core.Context
 import Core.Env
 import Core.Meta.Frontier
 import Core.Meta.Store
@@ -515,7 +515,6 @@ mutual
   elimSpine m InferType _ _ _ gty [] = pure ([], gty, [], [])
   elimSpine m need rig envΓ _ gty ((afc, arg) :: rest) = do
     defs <- get Ctxt
-    chargeWork defs.gamma.sessionTrace { spineTraversals $= S }
     case undotted !(getNF gty) of
       NBind _ _ (Pi _ q _ dom) sc => do
         (arg', aUses, aObs) <- checkSub m (rig |*| q) envΓ arg (GlueClosure envΓ dom)
@@ -820,7 +819,6 @@ mutual
     where
       rebuilt : GlobalDef -> PMDefInfo -> List Clause -> Core Def
       rebuilt def info cs = do
-        countWork { allocations $= S }
         (args ** (tree, _)) <- definitionTree def.location (multiplicity def) def.fullname def.type cs
         pure (PMDef info args (LiveBody tree cs))
 

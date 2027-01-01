@@ -11,7 +11,7 @@ use crate::{
     strings::{self, Str},
 };
 use alloc::{format, string::String, vec, vec::Vec};
-use core::{fmt::Write, ptr, slice, str};
+use core::{ptr, slice, str};
 use report::Admission;
 
 struct Step<'a> { output: &'a str, errors: &'a str, args: Vec<&'a str> }
@@ -70,25 +70,24 @@ fn launch(queue: &Queue, args: &[&str], input: &str, output: &File, errors: &Fil
         .map_err(|e| (if e == libc::ENOENT { 127 } else { 126 }, os_err(args[0], e)))
 }
 
-fn command_with_stats(mut fields: Fields<'_>, with_stats: bool) -> Result<String, String> {
+fn command(mut fields: Fields<'_>) -> Result<String, String> {
     let (label, input, args) = (fields.text()?, fields.text()?, fields.args()?);
     if !fields.0.is_empty() { return Err("trailing bytes after command".into()); }
     let mut queue = Queue::new(None).map_err(|e| os_err("compiler completion queue", e))?;
     let capture = File::capture().map_err(|e| os_err(&format!("cannot capture {label}"), e))?;
     let child = launch(&queue, &args, input, &capture, &capture)
         .map_err(|(code, cause)| format!("{label} failed (exit {code}): {cause}"))?;
-    let (_, stats) = queue.wait(&mut vec![(child, ())]).map_err(|e| os_err("compiler wait", e))?;
+    let (_, code) = queue.wait(&mut vec![(child, ())]).map_err(|e| os_err("compiler wait", e))?;
     let out = capture.read_all().map_err(|e| os_err(&format!("cannot read {label}"), e))?;
-    if stats.exit_code != 0 { return Err(format!("{label} failed (exit {}): {}", stats.exit_code, out.trim())); }
-    Ok(if with_stats { format!("{stats}\n{out}") } else { out })
+    if code != 0 { return Err(format!("{label} failed (exit {code}): {}", out.trim())); }
+    Ok(out)
 }
 
 struct Chain<'a> { index: usize, next_step: usize, job: &'a Job<'a>, logs: Vec<&'a str>, log: Option<File> }
 
 impl<'a> Chain<'a> {
-    fn advance(&mut self, queue: &Queue) -> Result<Option<(usize, Child)>, Failure> {
+    fn advance(&mut self, queue: &Queue) -> Result<Option<Child>, Failure> {
         let Some(step) = self.job.steps.get(self.next_step) else { return Ok(None) };
-        let step_idx = self.next_step;
         self.next_step += 1;
         if self.log.is_none() {
             self.log = Some(File::open(Access::Truncate, self.job.log).map_err(|e| file_error(self.job.log, e))?);
@@ -97,8 +96,7 @@ impl<'a> Chain<'a> {
         let log = self.log.as_ref().unwrap();
         let (output, errors) = (redirect(step.output)?, redirect(step.errors)?);
         if errors.is_some() { self.logs.push(step.errors); }
-        launch(queue, &step.args, "", output.as_ref().unwrap_or(log), errors.as_ref().unwrap_or(log))
-            .map(|child| Some((step_idx, child)))
+        launch(queue, &step.args, "", output.as_ref().unwrap_or(log), errors.as_ref().unwrap_or(log)).map(Some)
     }
     fn failure(self, (code, cause): Failure) -> String {
         let mut msg = format!("{} failed (exit {code}): ", self.job.label);
@@ -117,9 +115,9 @@ fn wait_error(e: i32) -> String {
     if e == libc::ETIMEDOUT { "job deadline expired".into() } else { os_err("compiler wait", e) }
 }
 
-fn supervise(jobs: &[Job<'_>], width: usize, timeout: Option<u64>, with_stats: bool) -> Result<String, String> {
+fn supervise(jobs: &[Job<'_>], width: usize, timeout: Option<u64>) -> Result<String, String> {
     let mut queue = Queue::new(timeout).map_err(|e| os_err("compiler completion queue", e))?;
-    let (mut active, mut failed, mut receipts) = (Vec::new(), vec![None; jobs.len()], Vec::new());
+    let (mut active, mut failed) = (Vec::new(), vec![None; jobs.len()]);
     let mut waiting = jobs.iter().enumerate().map(|(index, job)| Chain { index, next_step: 0, job, logs: Vec::new(), log: None });
     let mut resumed = None;
     loop {
@@ -128,34 +126,26 @@ fn supervise(jobs: &[Job<'_>], width: usize, timeout: Option<u64>, with_stats: b
             queue.remaining().map_err(wait_error)?;
             let i = chain.index;
             match chain.advance(&queue) {
-                Ok(Some((step_idx, child))) => active.push((child, (step_idx, chain))),
+                Ok(Some(child)) => active.push((child, chain)),
                 Ok(None) => {}
                 Err(error) => failed[i] = Some(chain.failure(error)),
             }
         }
         if active.is_empty() { break; }
-        let ((step_idx, chain), stats) = queue.wait(&mut active).map_err(wait_error)?;
-        if with_stats { receipts.push((chain.index, step_idx, stats)); }
-        if stats.exit_code == 0 { resumed = Some(chain); }
-        else { let i = chain.index; failed[i] = Some(chain.failure((stats.exit_code, String::new()))); }
+        let (chain, code) = queue.wait(&mut active).map_err(wait_error)?;
+        if code == 0 { resumed = Some(chain); }
+        else { let i = chain.index; failed[i] = Some(chain.failure((code, String::new()))); }
     }
     let failures: String = failed.into_iter().flatten().collect();
-    if !failures.is_empty() { return Err(failures); }
-    if !with_stats { return Ok(String::new()); }
-    let mut out = format!("{}\n", receipts.len());
-    for (job_idx, step_idx, s) in receipts { let _ = writeln!(out, "{job_idx} {step_idx} {s}"); }
-    Ok(out)
+    if failures.is_empty() { Ok(failures) } else { Err(failures) }
 }
 
 unsafe extern "C" { fn idris_rt_tool_budget(workers: u32) -> Admission; }
 
 fn run(request: &str) -> Result<String, String> {
     if request.as_bytes().contains(&0) { return Err("NUL in command".into()); }
-    if let Some(rest) = request.strip_prefix('C') { return command_with_stats(Fields(rest), false); }
-    if let Some(rest) = request.strip_prefix('D') { return command_with_stats(Fields(rest), true); }
-    let (with_stats, body) = if let Some(rest) = request.strip_prefix('T') { (true, rest) }
-        else { (false, request.strip_prefix('J').ok_or("unknown process request")?) };
-    let mut fields = Fields(body);
+    if let Some(rest) = request.strip_prefix('C') { return command(Fields(rest)); }
+    let mut fields = Fields(request.strip_prefix('J').ok_or("unknown process request")?);
     let workers = u32::try_from(fields.count()?).map_err(|_| "invalid worker count")?;
     if workers == 0 { return Err("empty CPU grant".into()); }
     let timeout = match fields.text()? { "" => None, ms => Some(ms.parse().map_err(|_| "invalid timeout")?) };
@@ -166,7 +156,7 @@ fn run(request: &str) -> Result<String, String> {
         return Err(format!("{} (requested {}, available {}, physical {}, bound {}, error {})",
             grant.reason(), grant.requested, grant.available, grant.physical, grant.bound, grant.error));
     }
-    supervise(&jobs, grant.admitted as usize, timeout, with_stats)
+    supervise(&jobs, grant.admitted as usize, timeout)
 }
 
 fn budget(n: u32) -> Result<Admission, i32> {

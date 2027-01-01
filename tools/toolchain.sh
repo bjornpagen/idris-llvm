@@ -133,7 +133,7 @@ fi
 checkout_prefix=${IDRIS_LLVM_HOSTED:+$IDRIS_LLVM_HOSTED/prefix}
 host_prefix=${IDRIS_LLVM_HOSTED:+$IDRIS_LLVM_HOSTED/host}
 idris_llvm=${IDRIS_LLVM_HOSTED:+$IDRIS_LLVM_HOSTED/exec/idris-llvm}
-# The stage-2 LLVM: clang, lld, opt, llc, llvm-nm, FileCheck, not, count,
+# The stage-2 LLVM: clang, wasm-ld, opt, llc, llvm-nm, FileCheck, not, count,
 # with the runtimes beside them and their configuration file. Upstream
 # projects using CMake read the installed toolchain file.
 llvm_prefix=$toolchain/llvm
@@ -168,6 +168,31 @@ C
 llvm_stage2_current() {
   [ "$(stamp_field "$llvm_prefix" targets)" = "$llvm_targets" ] && llvm_targets_ready
 }
+
+# Include the adapter, static binding and patch in the installed linker's identity.
+mold_identity() (
+  cd "$root" || exit 1
+  sha256 tools/mold/build.sh tools/mold/main.rs tools/mold/elf.h \
+    upstream/181-mold-static/mold.patch upstream/181-mold-static/mold-llvm.patch \
+    packages/rust2idris/rustc-commit
+)
+
+mold_ready() (
+  stamp=$llvm_prefix/mold.json
+  case $(stamp_field "$llvm_prefix" libc) in
+    libSystem) selector=ld64.mold ;;
+    glibc) selector=ld.mold ;;
+    *) exit 1 ;;
+  esac
+  cfg=$llvm_bin/$(stamp_field "$llvm_prefix" triple).cfg
+  [ -x "$llvm_bin/idris-mold" ] && [ -s "$stamp" ] &&
+    [ "$(readlink "$llvm_bin/$selector")" = idris-mold ] &&
+    grep -qxF -- -fuse-ld=mold "$cfg" &&
+    [ "$(stamp_value "$stamp" revision)" = "$(lock_value mold revision)" ] &&
+    [ "$(stamp_value "$stamp" llvm_revision)" = "$(lock_value llvm revision)" ] &&
+    [ "$(stamp_value "$stamp" sources)" = "$(mold_identity | tr '\n' ' ')" ] &&
+    [ "$(stamp_value "$stamp" binary)" = "$(sha256 < "$llvm_bin/idris-mold")" ]
+)
 
 # Build outputs consumed by the self-host and the developer commands.
 dev_prefix=$root/build/dev

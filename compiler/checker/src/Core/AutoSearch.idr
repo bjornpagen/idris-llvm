@@ -3,7 +3,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module Core.AutoSearch
 
-import Core.Context.Log
+import Core.Context
 import Core.Env
 import Core.Meta.Store
 import Core.Normalise
@@ -776,5 +776,4 @@ searchType {vars} fc rigc defaults trying track def checkdets top env target
 -- search : FC -> RigCount -> (defaults : Bool) ->
 --          (defining : Name) -> (goal : ClosedTerm) -> Core (Searched ClosedTerm)
 Core.Unify.search fc rigc defaults def goal
-    = do countWork { searches $= S }
-         searchType fc rigc defaults [] (MkTrack 0 AtTop []) def True goal Env.empty goal
+    = searchType fc rigc defaults [] (MkTrack 0 AtTop []) def True goal Env.empty goal

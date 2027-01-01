@@ -4,7 +4,7 @@
 module Core.Unify
 
 import Core.Case.CaseTree
-import Core.Context.Log
+import Core.Context
 import Core.Env
 import Core.LinearCheck
 import Core.Meta.Frontier
@@ -97,17 +97,15 @@ record UnifyResult where
   addLazy : AddLazy
 
 export
-joinPostponed : {auto c : Ref Ctxt Defs} -> Maybe Postponed -> Maybe Postponed -> Core (Maybe Postponed)
-joinPostponed Nothing ys = pure ys
-joinPostponed xs Nothing = pure xs
-joinPostponed (Just xs) (Just ys) = do
-  countWork { constraintJoinWork $= S }
-  pure (Just (Both xs ys))
+joinPostponed : Maybe Postponed -> Maybe Postponed -> Maybe Postponed
+joinPostponed Nothing ys = ys
+joinPostponed xs Nothing = xs
+joinPostponed (Just xs) (Just ys) = Just (Both xs ys)
 
-union : {auto c : Ref Ctxt Defs} -> UnifyResult -> UnifyResult -> Core UnifyResult
-union u1 u2 = do
-  cs <- joinPostponed (constraints u1) (constraints u2)
-  pure (MkUnifyResult cs (holesSolved u1 || holesSolved u2) NoLazy)
+union : UnifyResult -> UnifyResult -> Core UnifyResult
+union u1 u2 =
+  let cs = joinPostponed (constraints u1) (constraints u2)
+  in pure (MkUnifyResult cs (holesSolved u1 || holesSolved u2) NoLazy)
 
 constrain : Int -> UnifyResult
 constrain c = MkUnifyResult (Just (One c)) False NoLazy

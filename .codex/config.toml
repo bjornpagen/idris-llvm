@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+[mcp_servers.tracy]
+command = "./tools/tracy/mcp"
+startup_timeout_sec = 30
+tool_timeout_sec = 300
+enabled_tools = ["list_captures", "load_capture", "list_instances", "eval", "task", "unload_capture"]

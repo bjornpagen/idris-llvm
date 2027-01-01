@@ -8,7 +8,7 @@ module Core.Binary
 import public Core.Binary.Prims
 import Core.BuildKey
 import Core.Case.CaseTree
-import Core.Context.Log
+import Core.Context
 import Core.Coverage
 import Core.Env
 import Core.Normalise
@@ -348,11 +348,11 @@ encodeTTCWithKey : (HasNames extra, TTC extra) =>
                    {auto u : Ref UST UState} ->
                    extra -> BuildKey -> List (ModuleIdent, Digest) -> Bool -> Core (List Binary)
 encodeTTCWithKey extradata bkey depDigs hadWarnings
-    = traceCore "checker.ttc.encode" "checker" [] $ do
+    = do
          defs <- get Ctxt
          sp <- initSpelling
          atotal <- resolved defs.gamma (NS builtinNS (knownUN Kassert_total))
-         gdefs <- traceCore "checker.ttc.definitions" "checker" [] (getSaveDefs atotal)
+         gdefs <- getSaveDefs atotal
          unless (reverse (map (.path) defs.imported) == map fst depDigs) (corrupt "unchecked import edges")
          body <- writtenBy 65536 (\b => writeBody defs (nextName !(get UST)) gdefs extradata)
          tables <- writtenBy 16384 (\b => putTables sp)
@@ -394,10 +394,9 @@ writeToTTCWithKey : (HasNames extra, TTC extra) =>
                     extra -> (ttcFileName : String) -> BuildKey -> List (ModuleIdent, Digest) -> Bool -> Core TTCSource
 writeToTTCWithKey extradata ttcFileName bkey depDigs hadWarnings
     = do parts <- encodeTTCWithKey extradata bkey depDigs hadWarnings
-         traceCore "checker.ttc.write" "checker" [] $ do
-           Right () <- coreLift $ writeSegmentsAtomic ttcFileName (toHex (buildKeyDigest bkey)) parts
-                 | Left err => throw (InternalError (ttcFileName ++ ": " ++ show err))
-           pure (OnDisk ttcFileName)
+         Right () <- coreLift $ writeSegmentsAtomic ttcFileName (toHex (buildKeyDigest bkey)) parts
+               | Left err => throw (InternalError (ttcFileName ++ ": " ++ show err))
+         pure (OnDisk ttcFileName)
 
 ||| The file of a module this snapshot settled, as every module read is.
 export

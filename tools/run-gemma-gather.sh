@@ -70,7 +70,7 @@ echo "Only Apple M2 Max can run here. Other Metal profiles and PTX are source on
 cxx=$toolchain/llvm
 sdk=$("$timeout_cmd" 10 xcrun --show-sdk-path)
 "$timeout_cmd" 120 "$llvm_bin/clang++" -std=c++26 -O3 -ffp-contract=off -mcpu=apple-m2 \
-  -isysroot "$sdk" -mmacosx-version-min=26.0 -fobjc-arc -fuse-ld=lld -Wl,-dead_strip \
+  -isysroot "$sdk" -mmacosx-version-min=26.0 -fobjc-arc -fuse-ld=mold -Wl,-dead_strip \
   -fno-exceptions -fno-rtti -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE \
   -UNDEBUG -Wall -Wextra -Werror -nostdinc++ -nostdlib++ -isystem "$cxx/include/c++/v1" \
   -I"$root/runtime/Shard" "$wl/gemma_runner.mm" \

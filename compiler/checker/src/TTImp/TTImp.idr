@@ -2,7 +2,7 @@
 -- Copyright (c) 2020 Edwin Brady
 module TTImp.TTImp
 
-import Core.Context.Log
+import Core.Context
 import Core.Env
 import Core.UnifyState
 import Core.Value

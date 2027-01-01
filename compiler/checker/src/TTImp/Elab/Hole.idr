@@ -3,7 +3,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module TTImp.Elab.Hole
 
-import Core.Context.Log
+import Core.Context
 import Core.Env
 import Core.Normalise
 import Core.Unify

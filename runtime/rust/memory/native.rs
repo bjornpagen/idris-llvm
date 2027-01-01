@@ -6,6 +6,14 @@ use super::heap::{self, Local, current};
 use crate::end;
 use core::{alloc::{GlobalAlloc, Layout}, ptr};
 
+// A counted cell's lifetime ends on return to its cache, even if the
+// backing allocation remains mapped until the allocator is drained.
+#[cfg(feature = "tracy")]
+unsafe extern "C" {
+    fn idris_trace_cell(cell: *mut u8, bytes: usize);
+    fn idris_trace_drop(cell: *mut u8);
+}
+
 #[global_allocator]
 static ALLOCATOR: Managed = Managed;
 
@@ -118,6 +126,8 @@ pub(super) mod cache {
                     drain(local, b, cap / 2);
                     cur = *b;
                 }
+                #[cfg(feature = "tracy")]
+                super::idris_trace_drop(cell);
                 cur.push(cell);
                 if !idris_rt_last_maybe_cell(next) { break; }
                 cell = next;
@@ -222,6 +232,14 @@ unsafe fn new_block_slow(size: usize) -> *mut u8 {
 
 #[inline(always)]
 pub(super) unsafe fn new_block(size: usize) -> *mut u8 {
+    let block = unsafe { acquire_block(size) };
+    #[cfg(feature = "tracy")]
+    unsafe { idris_trace_cell(block, size) };
+    block
+}
+
+#[inline(always)]
+unsafe fn acquire_block(size: usize) -> *mut u8 {
     #[cfg(not(idris_rt_checked))]
     unsafe {
         let cached = cache::pop(crate::platform::local::cache(), size);
@@ -241,6 +259,8 @@ pub(super) unsafe fn new_block(size: usize) -> *mut u8 {
 
 #[inline]
 pub(crate) unsafe fn free_cell(cell: *mut u8) {
+    #[cfg(feature = "tracy")]
+    unsafe { idris_trace_drop(cell) };
     #[cfg(idris_rt_checked)]
     unsafe { cell.cast::<usize>().sub(1).write(0); CELLS_HELD.fetch_sub(1, Ordering::Relaxed); }
     #[cfg(not(idris_rt_checked))]
@@ -257,5 +277,9 @@ pub(super) unsafe fn free_sized(cell: *mut u8, size: usize) {
         free_cell(cell);
     }
     #[cfg(not(idris_rt_checked))]
-    unsafe { cache::push(cell, size) }
+    unsafe {
+        #[cfg(feature = "tracy")]
+        idris_trace_drop(cell);
+        cache::push(cell, size)
+    }
 }

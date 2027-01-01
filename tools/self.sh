@@ -88,7 +88,7 @@ snapshot() {
 
 # Append before propagating failure so a partial self-host has the same
 # index as a complete one. Paths are relative to this run, outside parity.
-printf 'stage\tstep\tprogram\toutcome\tstatus\tstart_epoch_us\twall_us\tmemory_metric\tpeak_kib\ttrace\n' > "$run/phases.tsv"
+printf 'stage\tstep\tprogram\toutcome\tstatus\tstart_epoch_us\twall_us\tmemory_metric\tpeak_kib\n' > "$run/phases.tsv"
 record_phase() {
   finished=$("$date_cmd" +%s%6N) || return 1
   wall=$((finished - started))
@@ -96,11 +96,10 @@ record_phase() {
   echo "$seconds" > "$log-seconds" || return 1
   peak=-
   if [ -s "$log-kib" ]; then read -r peak < "$log-kib" || peak=-; fi
-  if [ "$trace" != - ] && [ ! -s "$run/$trace" ]; then trace=missing; fi
   echo "${out##*/} $label $1 $status in ${seconds}s, $memory_metric $peak KiB"
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "${out##*/}" "$label" "${program#"$run"/}" "$1" "$status" "$started" "$wall" \
-    "$memory_metric" "$peak" "$trace" >> "$run/phases.tsv"
+    "$memory_metric" "$peak" >> "$run/phases.tsv"
 }
 
 # Measure the process inside timeout, and forward signals to its group.
@@ -109,11 +108,6 @@ phase() {
   program=$2
   shift 2
   log=$out/$label
-  trace=-
-  if [ "$program" = "$prev/idris-llvm" ]; then
-    trace=${out##*/}/$label.trace.json
-    set -- "--time-trace=$run/$trace" "$@"
-  fi
   started=$("$date_cmd" +%s%6N)
   "$timeout_cmd" -k 10 3600 sh -c '. "$0"; peak_memory "$@"' \
     "$run/host.sh" "$log-kib" "$program" "$@" > "$log-stdout" 2> "$log-stderr" &

@@ -2,7 +2,12 @@ idris-llvm
 Copyright (c) 2026 Bjorn Pagen
 
 This product includes software under the Apache License 2.0 with
-LLVM Exceptions: the LLVM Project (LLVM, Clang, LLD and LLVM runtimes).
+LLVM Exceptions: the LLVM Project (LLVM, Clang, wasm-ld and LLVM runtimes).
+
+The native linker uses mold, Copyright (c) 2023 Rui Ueyama, under the MIT
+license in .toolchain/mold/LICENSE. Traced programs include Tracy Profiler,
+Copyright (c) 2017-2026 Bartosz Taudul, under the BSD 3-Clause license in
+the Tracy source distribution.
 
 compiler/checker/, libs/idris-json/, libs/idris-contrib/ and compiler/front/src/Front/Holes.idr
 contain code derived from Idris 2 (https://github.com/idris-lang/Idris2),

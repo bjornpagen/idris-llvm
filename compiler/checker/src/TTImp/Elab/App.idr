@@ -294,7 +294,7 @@ settleArg elabinfo env fc idx metaval argv spine@(Applied tm gty pending) = do
       case constraints res of
         Just cs => do
           let checked = if onLHS (elabMode elabinfo) then checkedArg idx argv tm else tm
-          pure (Applied checked gty !(joinPostponed pending (Just cs)))
+          pure (Applied checked gty (joinPostponed pending (Just cs)))
         Nothing => do
           revised <- updateSolution env metaval argv
           when (not revised && !(isCurrentHole idx)) $
@@ -503,7 +503,7 @@ parameters {vars : Scope}
       let expfnty = gnf env (Bind fc argn (Pi fc top Explicit argTy) (weaken retTy))
       Applied body ty' pending <- checkAppWith' fntm fnty expargs' autoargs namedargs rest
       cres <- Check.convert fc elabinfo env (glueBack env ty) expfnty
-      pure (Applied body ty' !(joinPostponed pending (constraints cres)))
+      pure (Applied body ty' (joinPostponed pending (constraints cres)))
     checkAppWith' tm ty [] autoargs namedargs rest =
       finishApp tm ty autoargs namedargs rest
 

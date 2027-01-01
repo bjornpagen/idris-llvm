@@ -4,7 +4,7 @@
 //! Stock Idris 2 on Chez host builder and package-local shared library installer.
 //!
 //! Upstream host means stock Idris 2 on Chez only. Builds the generated Rust `cdylib`
-//! using the pinned nightly toolchain + LLVM Clang/LLD, builds and installs the
+//! using the pinned nightly toolchain + Clang and mold, builds and installs the
 //! `--total -Werror` Idris 2 package into a self-contained prefix, and writes a
 //! relocatable package-local environment helper so downstream executables run from
 //! outside the generation and build directories.
@@ -34,7 +34,7 @@ pub fn build_upstream_chez(
     let clang = tools.llvm_bin.join("clang");
     let linker_env_key = cargo_linker_env_key(&contract.target.rust_triple);
     let rustflags = if contract.target.rust_triple.contains("apple-darwin") {
-        "-Dwarnings -Clink-arg=-fuse-ld=lld"
+        "-Dwarnings -Clink-arg=-fuse-ld=mold"
     } else {
         "-Dwarnings"
     };

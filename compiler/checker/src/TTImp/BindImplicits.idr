@@ -2,7 +2,7 @@
 -- Copyright (c) 2020 Edwin Brady
 module TTImp.BindImplicits
 
-import Core.Context.Log
+import Core.Context
 import TTImp.TTImp
 import TTImp.Utils
 

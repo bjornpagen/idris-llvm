@@ -608,7 +608,7 @@ kernelIntent :
   Subset (Execution (kernelHardware ord) UOp.ExtSym.noImports)
          (\intent => intent.artifact = EmitKernel (constructKernel spec) ord)
 kernelIntent delivery ord spec =
-  Element (Requested 1 Nothing True False False False []
+  Element (Requested 1 Nothing True False False False False []
              (EmitKernel (constructKernel spec) ord)
              (sourceGraph (constructKernel spec)).fnName
              delivery

@@ -8,7 +8,7 @@
 #
 #   cmake     CMake, built with the host's C++ compiler    -> .toolchain/cmake
 #   ninja     Ninja, built with the pinned CMake            -> .toolchain/ninja
-#   stage1    clang and lld, with the backends of both      -> .toolchain/stage1
+#   stage1    host clang and native backends                -> .toolchain/stage1
 #             targets, built with the host's C++ compiler;
 #             they build the next three steps
 #   libc      the system's C library, recorded: glibc on    -> .toolchain/sysroot
@@ -17,7 +17,7 @@
 #   runtimes  compiler-rt's builtins and the C++ runtimes   -> .toolchain/runtimes,
 #             (libc++ and libc++abi; libunwind on Linux),      and beside stage 1
 #             built with stage 1 for the target
-#   stage2    LLVM, clang, lld and the test tools,          -> .toolchain/llvm
+#   stage2    LLVM, clang, wasm-ld and the test tools,      -> .toolchain/llvm
 #             with WebAssembly, built with stage 1 against the
 #             runtimes, which it installs beside itself
 #   gmp       GMP (third_party/gmp), static, built with the -> .toolchain/sysroot
@@ -34,7 +34,8 @@
 #             the pinned Chez Scheme
 #   deps      static snmalloc and simdutf bindings          -> .toolchain/runtime-libs
 #   rust      runtime and Rust2Idris nightly via rustup     -> .toolchain/rustup
-#   llvm      stage1, libc, runtimes and stage2
+#   mold      native linker with static LLVM               -> .toolchain/llvm/bin
+#   llvm      stage1, libc, runtimes, stage2, rust and mold
 #   all       every step, in the order above
 #
 # --identity=WHAT prints a compiler as the compiler cache knows it and
@@ -236,7 +237,7 @@ native_cmake_flags() {
 
 usage() {
   if [ $# -gt 0 ]; then printf 'bootstrap: %s\n' "$*" >&2; fi
-  echo 'usage: tools/bootstrap.sh STEP...  (cmake ninja stage1 libc runtimes stage2 gmp snmalloc simdutf simdjson chez idris deps rust llvm all)' >&2
+  echo 'usage: tools/bootstrap.sh STEP...  (cmake ninja stage1 libc runtimes stage2 mold gmp snmalloc simdutf simdjson chez idris deps rust llvm all)' >&2
   echo '       tools/bootstrap.sh --identity=host|stage1' >&2
   exit 2
 }
@@ -247,9 +248,9 @@ query=
 for arg in "$@"; do
   case $arg in
     --identity=host | --identity=stage1) query=${arg#--identity=}_identity ;;
-    cmake | ninja | stage1 | libc | runtimes | stage2 | gmp | snmalloc | simdutf | deps | simdjson | chez | idris | rust) steps="$steps $arg" ;;
-    llvm) steps="$steps stage1 libc runtimes stage2" ;;
-    all) steps="$steps cmake ninja stage1 libc runtimes stage2 gmp snmalloc simdutf simdjson chez idris deps rust" ;;
+    cmake | ninja | stage1 | libc | runtimes | stage2 | mold | gmp | snmalloc | simdutf | deps | simdjson | chez | idris | rust) steps="$steps $arg" ;;
+    llvm) steps="$steps stage1 libc runtimes stage2 rust mold" ;;
+    all) steps="$steps cmake ninja stage1 libc runtimes stage2 rust mold gmp snmalloc simdutf simdjson chez idris deps" ;;
     -h | --help)
       sed -n '2,/^$/s/^# \{0,1\}//p' "$0"
       exit 0
@@ -275,8 +276,8 @@ jobs=$ncpu
 # in another directory, or another checkout, makes the same object (our
 # build maps its paths away); and a compiler known by its content, not its
 # time, unless the step names it (ccache_flags): stage 2 and our code are
-# compiled by clangs this script builds, and a rebuilt clang the pinned
-# lld links is the same binary and keeps every entry. The
+# compiled by clangs this script builds. A byte-identical rebuilt clang
+# keeps every entry. The
 # cache is .toolchain/ccache, a symlink where the cache is shared, by
 # checkouts or by machines. What a user of the cache names is CCACHE_DIR
 # and its own root, CCACHE_BASEDIR, under which paths are hashed relative
@@ -435,6 +436,7 @@ stamp_of() {
     libc | gmp) echo "$sysroot/provenance/$1.json" ;;
     runtimes) echo "$runtimes_prefix/provenance.json" ;;
     stage2) echo "$llvm_prefix/provenance.json" ;;
+    mold) echo "$llvm_prefix/mold.json" ;;
     snmalloc) echo "$snmalloc_prefix/provenance.json" ;;
     simdutf) echo "$simdutf_prefix/provenance.json" ;;
     deps) echo "$deps_prefix/provenance.json" ;;
@@ -460,6 +462,7 @@ current() {
   [ "$(stamp_value "$current_stamp" inputs)" = "$current_inputs" ] || return 1
   case $1 in
     stage2) llvm_stage2_current ;;
+    mold) mold_ready ;;
     deps) deps_ready ;;
     simdjson) simdjson_ready ;;
   esac
@@ -860,21 +863,21 @@ install_staged() {
 # is the host's arm64-apple-darwin<kernel version>, never the triple LLVM
 # was configured with, so a caller that did not name it would find no file.
 # On every target: the system's C library and headers, linked dynamically
-# (libc_flags); compiler-rt's builtins, the pinned libc++ and lld beside
+# (libc_flags); compiler-rt's builtins and the pinned libc++ beside
 # this clang, linked statically; GMP in the sysroot beside it, its headers
 # system headers. Executables are PIE, both drivers' default.
 config_file() {
   cat << CFG
 # idris-llvm's toolchain for $triple, written by tools/bootstrap.sh:
 # the system's C library ($libc_version), linked dynamically; the pinned
-# libc++, compiler-rt and lld beside this clang, linked statically; GMP in
+# libc++ and compiler-rt beside this clang, linked statically; GMP in
 # the sysroot beside it.
 --rtlib=compiler-rt
--fuse-ld=lld
 $libc_flags
 -isystem<CFGDIR>/../../sysroot/usr/include
 -L<CFGDIR>/../../sysroot/usr/lib
 CFG
+  if [ "${1-}" = mold ]; then printf '%s\n' '-fuse-ld=mold'; fi
 }
 
 # The CMake toolchain file for upstream builds such as simdjson. Its paths
@@ -886,7 +889,6 @@ set(CMAKE_C_COMPILER "\${CMAKE_CURRENT_LIST_DIR}/bin/clang")
 set(CMAKE_CXX_COMPILER "\${CMAKE_CURRENT_LIST_DIR}/bin/clang++")
 set(CMAKE_C_COMPILER_TARGET "$triple")
 set(CMAKE_CXX_COMPILER_TARGET "$triple")
-set(CMAKE_LINKER_TYPE LLD)
 set(CMAKE_AR "\${CMAKE_CURRENT_LIST_DIR}/bin/llvm-ar" CACHE FILEPATH "the pinned archiver")
 set(CMAKE_RANLIB "\${CMAKE_CURRENT_LIST_DIR}/bin/llvm-ranlib" CACHE FILEPATH "the pinned ranlib")
 set(CMAKE_NM "\${CMAKE_CURRENT_LIST_DIR}/bin/llvm-nm" CACHE FILEPATH "the pinned nm")
@@ -952,7 +954,7 @@ recipe_ninja() {
 # Only what the next steps use: the compilers, the linker, the archiver
 # and nm, and the tools that read an executable (readelf for ELF, objdump
 # for Mach-O).
-stage1_components='clang;clang-resource-headers;lld;llvm-ar;llvm-ranlib;llvm-nm;llvm-objdump;llvm-readobj;llvm-readelf'
+stage1_components='clang;clang-resource-headers;llvm-ar;llvm-ranlib;llvm-nm;llvm-objdump;llvm-readobj;llvm-readelf'
 
 # What stage 1 is made from: the pinned llvm, the patches it reads, and the
 # host's C++ compiler.
@@ -963,7 +965,9 @@ stage1_from() {
 
 # ClangIR would bring MLIR into both stages as an implicit dependency.
 compiler_projects() {
-  printf '%s\n' '-DLLVM_ENABLE_PROJECTS=clang;lld' "-DLLVM_TARGETS_TO_BUILD=$1" \
+  projects=clang
+  case ";$2;" in *";lld;"*) projects='clang;lld' ;; esac
+  printf '%s\n' "-DLLVM_ENABLE_PROJECTS=$projects" "-DLLVM_TARGETS_TO_BUILD=$1" \
     "-DLLVM_DEFAULT_TARGET_TRIPLE=$triple" \
     -DCLANG_ENABLE_CIR=OFF -DCLANG_ENABLE_STATIC_ANALYZER=OFF -DCLANG_PLUGIN_SUPPORT=OFF \
     "-DLLVM_DISTRIBUTION_COMPONENTS=$2"
@@ -1074,7 +1078,7 @@ recipe_runtimes() {
   args_libcxx
 }
 
-# What stage 2 installs (clang + lld + LLVM libraries only, no MLIR).
+# The WebAssembly driver is distributed as part of LLVM's linker project.
 stage2_components='clang;llvm-config;clang-scan-deps;clang-resource-headers;lld;llvm-ar;llvm-ranlib;llvm-nm;llvm-objcopy;llvm-strip;llvm-objdump;llvm-readobj;llvm-readelf;llvm-symbolizer;opt;llc;FileCheck;not;count;llvm-headers;llvm-libraries;cmake-exports'
 
 # Stage 2, by stage 1, against the runtimes beside it, with assertions
@@ -1100,10 +1104,10 @@ args_stage2() {
   native_cmake_flags
   case $object_format in
     elf)
-      printf '%s\n' "-DCMAKE_LINKER=$stage1/bin/ld.lld" -DLLVM_ENABLE_PIC=OFF
+      printf '%s\n' -DLLVM_ENABLE_PIC=OFF
       ;;
     macho)
-      printf '%s\n' "-DCMAKE_LINKER=$stage1/bin/ld64.lld" -DLLVM_ENABLE_PIC=ON -DLLVM_BUILD_STATIC=OFF
+      printf '%s\n' -DLLVM_ENABLE_PIC=ON -DLLVM_BUILD_STATIC=OFF
       ;;
   esac
   llvm_without_host_libraries
@@ -1134,6 +1138,49 @@ args_gmp() {
   printf '%s\n' --with-pic --disable-shared --enable-static --enable-alloca=malloc-reentrant \
     "CC=$llvm_prefix/bin/clang --target=$triple" "CFLAGS=-O2 -pipe -ffp-contract=off -fstack-clash-protection" \
     "AR=$llvm_prefix/bin/llvm-ar" "NM=$llvm_prefix/bin/llvm-nm" "RANLIB=$llvm_prefix/bin/llvm-ranlib"
+}
+
+recipe_mold() {
+  printf '%s\n' "$triple" "$llvm_revision" "$(lock_value mold revision)"
+  mold_identity
+  config_file mold
+}
+
+step_mold() {
+  begin mold "mold $(lock_value mold version) with static LLVM" || return 0
+  [ "$(stamp_field "$llvm_prefix" llvm_revision)" = "$llvm_revision" ] &&
+    llvm_stage2_current || die "mold requires the pinned stage 2 LLVM"
+  rustc=$(project_rustc) || die "mold requires tools/bootstrap.sh rust"
+  need git patch
+  clone_pinned mold "$toolchain/mold"
+  build_dir
+  # Read the pinned tree even when another checkout has local modifications.
+  run "export LLVM linker interfaces" git -C "$llvm_source" archive \
+    -o "$build/interfaces.tar" "$llvm_revision" llvm/tools/lto llvm/tools/gold llvm/lib/IR
+  tar -xf "$build/interfaces.tar" -C "$build"
+  set --
+  if [ "$object_format" = macho ]; then
+    set -- "SDKROOT=$sdk" "MACOSX_DEPLOYMENT_TARGET=${triple##*macosx}"
+  fi
+  run "build native linker" env "$@" RUSTC="$rustc" RUSTUP_HOME="$toolchain/rustup" \
+    CARGO_HOME="$toolchain/cargo" CARGO_BUILD_JOBS="$jobs" PATH="${rustc%/*}:$PATH" \
+    "$root/tools/mold/build.sh" "$toolchain/mold" "$build" "$llvm_prefix" "$build/mold"
+  check_executable "$llvm_prefix" "$llvm_bin/idris-mold"
+  case $object_format in
+    macho) linker=ld64.mold ;;
+    elf) linker=ld.mold ;;
+  esac
+  ln -sf idris-mold "$llvm_bin/$linker"
+  printf 'int main(void) {return 0;}\n' > "$build/main.c"
+  run "verify native link" "$llvm_bin/clang" "--target=$triple" -fuse-ld=mold \
+    "$build/main.c" -o "$build/main"
+  run "verify native executable" "$build/main"
+  config_file mold > "$llvm_bin/$triple.cfg.new"
+  mv "$llvm_bin/$triple.cfg.new" "$llvm_bin/$triple.cfg"
+  write_stamp "$(stamp_of mold)" step mold revision "$(lock_value mold revision)" \
+    llvm_revision "$llvm_revision" inputs "$step_inputs" sources "$(mold_identity | tr '\n' ' ')" \
+    binary "$(sha256 < "$llvm_bin/idris-mold")"
+  finish
 }
 
 recipe_gmp() {
@@ -1266,10 +1313,10 @@ step_ninja() {
   finish
 }
 
-# Stage 1, the host compiler's clang and lld from the patched tree; nothing
+# Stage 1, the host compiler's clang from the patched tree; nothing
 # else.
 step_stage1() {
-  begin stage1 "clang and lld $llvm_name, with the host's C++ compiler" || return 0
+  begin stage1 "clang $llvm_name, with the host's C++ compiler" || return 0
   require cmake ninja
   need git python3 "$host_cc" "$host_cxx"
   llvm_tree
@@ -1286,7 +1333,6 @@ step_stage1() {
   run install "$ninja" -C "$build" install-distribution
   config_file > "$stage1/bin/$triple.cfg"
   version_is "$stage1/bin/clang" "clang version $llvm_version"
-  version_is "$stage1/bin/ld.lld" "LLD $lld_version"
   [ "$("$stage1/bin/clang" "--target=$triple" -print-resource-dir)" = "$stage1/lib/clang/$llvm_major" ] ||
     die "stage 1's resource directory is not $stage1/lib/clang/$llvm_major"
   write_stamp "$(stamp_of stage1)" step stage1 revision "$llvm_revision" "$llvm_name_key" "$llvm_name" \
@@ -1366,14 +1412,14 @@ CC
   finish
 }
 
-# Stage 2: LLVM, clang and lld (no MLIR), by stage 1, against the
+# Stage 2: LLVM, clang and wasm-ld (no MLIR), by stage 1, against the
 # runtimes, into .toolchain/llvm, with the runtimes, the configuration file
 # and the toolchain file beside them. The build makes the distribution's
 # targets alone; then the objects are deleted, so that one copy of the
 # libraries is on disk, and the install runs the commands of
 # install-distribution without Ninja, which would rebuild the objects.
 step_stage2() {
-  begin stage2 "LLVM, clang and lld $llvm_name, with stage 1" || return 0
+  begin stage2 "LLVM, clang and wasm-ld $llvm_name, with stage 1" || return 0
   require cmake ninja stage1 libc runtimes
   need git python3
   llvm_tree
@@ -1393,7 +1439,7 @@ step_stage2() {
   install_runtimes "$llvm_prefix"
   config_file > "$llvm_prefix/bin/$triple.cfg"
   toolchain_file > "$llvm_prefix/toolchain.cmake"
-  for stage2_file in bin/clang bin/clang++ bin/ld.lld bin/ld64.lld bin/wasm-ld bin/clang-scan-deps \
+  for stage2_file in bin/clang bin/clang++ bin/wasm-ld bin/clang-scan-deps \
     bin/opt bin/llc bin/llvm-config bin/llvm-nm bin/llvm-ar bin/llvm-ranlib bin/llvm-readelf bin/llvm-readobj bin/llvm-objdump \
     bin/FileCheck bin/not bin/count \
     lib/cmake/llvm/LLVMConfig.cmake lib/libLLVMSupport.a \
@@ -1402,13 +1448,12 @@ step_stage2() {
     [ -e "$llvm_prefix/$stage2_file" ] || die "stage 2 installed no $stage2_file"
   done
   version_is "$llvm_prefix/bin/clang" "clang version $llvm_version"
-  version_is "$llvm_prefix/bin/ld.lld" "LLD $lld_version"
   version_is "$llvm_prefix/bin/wasm-ld" "LLD $lld_version"
   version_is "$llvm_prefix/bin/opt" "LLVM version $llvm_version"
   version_is "$llvm_prefix/bin/llc" "LLVM version $llvm_version"
   run "check: wasm64 SIMD128 with clang, opt, llc and wasm-ld" llvm_targets_ready
   version_is "$llvm_prefix/bin/FileCheck" "LLVM version $llvm_version"
-  for stage2_file in bin/clang bin/opt bin/llc bin/ld.lld bin/wasm-ld; do
+  for stage2_file in bin/clang bin/opt bin/llc bin/wasm-ld; do
     check_executable "$llvm_prefix" "$llvm_prefix/$stage2_file"
   done
   for stage2_file in $builtins_files "$cxx_libdir/libc++.a"; do

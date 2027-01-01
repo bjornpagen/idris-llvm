@@ -161,7 +161,7 @@ metal root dest timer command = do
   objects <- traverse (device c ["-O2"]) ["Ml/Runner.mm", "Ml/MetalSession.mm", "Ml/Plan.cc"]
   archive c metalLib objects Nothing
   main <- device c ["-O2"] "Ml/Main.c"
-  command (clang c "clang" ++ ["-fuse-ld=lld", "-nostdlib++", main, metalLib, dest ++ "/libidris_rt.a",
+  command (clang c "clang" ++ ["-fuse-ld=mold", "-nostdlib++", main, metalLib, dest ++ "/libidris_rt.a",
            lib ++ "libc++.a", lib ++ "libc++abi.a", "-framework", "Foundation",
            "-framework", "Metal", "-lobjc", "-o", dest ++ "/idris-ml-run"])
 
@@ -323,7 +323,7 @@ linkCheck c label headers lib = do
       whole = if mac then ["-Wl,-force_load," ++ lib] else
               ["-Wl,--whole-archive", lib, "-Wl,--no-whole-archive", "--unwindlib=none", "-lpthread"]
       check = c.dest ++ "/idris_rt_link_check_" ++ label
-  c.command (clang c "clang" ++ headers ++ ["-fuse-ld=lld", c.linkCheckC] ++ whole ++ ["-o", check])
+  c.command (clang c "clang" ++ headers ++ ["-fuse-ld=mold", c.linkCheckC] ++ whole ++ ["-o", check])
   c.command [check]
 
 runtimeWith : Layout -> IO ()
@@ -390,7 +390,7 @@ chezSupportWith machine llvmBin runtimeDir stockSupport outDir providers command
   let stage = trim rawStage
       cleanup : IO ()
       cleanup = ignore (System.Escaped.run ["rm", "-rf", stage])
-      cmd = [llvmBin ++ "/clang", "--target=" ++ machine.triple, "-fuse-ld=lld"]
+      cmd = [llvmBin ++ "/clang", "--target=" ++ machine.triple, "-fuse-ld=mold"]
             ++ linkArgs ++ [runtimeDir ++ "/libidris_rt.a", "-o", stage ++ "/" ++ image]
   code <- System.runProcessingOutput putStr (escapeCmd cmd)
   unless (code == 0) $ do

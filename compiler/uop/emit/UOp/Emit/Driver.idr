@@ -2,7 +2,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Pure-Idris native LLVM 24 pipeline driver, hardware target descriptors,
 ||| CLI schema, compile-time acyclic stack-depth verification, and parallel
-||| sharded CGU + ThinLTO + lld linking across all four first-class targets.
+||| native CGUs, ThinLTO and mold, plus the standalone Wasm64 driver.
 module UOp.Emit.Driver
 
 import Concurrent.Parallel
@@ -32,8 +32,10 @@ import Front
 import UOp.Emit.LLVM.Types
 import UOp.Emit.LLVM.Module
 import public UOp.Emit.Stack
-import UOp.Emit.TimeTrace
 import UOp.Pass.Pipeline
+import UOp.Pass.FrameCycles
+import UOp.Emit.LLVM.PieceLayout
+import Data.SortedMap as SM
 import UOp.Op
 import UOp.Pass.Layout
 import UOp.Rust
@@ -62,17 +64,23 @@ executableLayoutArgs tp =
                else ["-Wl,--push-state,--as-needed,-lm,--pop-state", "-pie",
                      "-Wl,-z,relro,-z,now,-z,noexecstack,-z,separate-code",
                      "-Wl,-z,max-page-size=" ++ page ++ ",-z,common-page-size=" ++ page]
-  in policy ++ [if tp.isDarwin then "-Wl,-dead_strip" else "-Wl,--gc-sections", "-Wl,--icf=all"]
+  in policy ++ if tp.isDarwin then ["-Wl,-dead_strip", "-Wl,-deduplicate"]
+               else ["-Wl,--gc-sections", "-Wl,--icf=all"]
 
-thinLtoFlags : String -> List String
-thinLtoFlags lvl = ["-flto=thin", "-Wl,--lto-O" ++ lvl, "-Wl,--lto-CGO" ++ lvl]
+nativeLinkFlags : String -> Nat -> List String
+nativeLinkFlags bin n = ["--ld-path=" ++ bin ++ "/idris-mold", "-Wl,--threads=" ++ show n]
 
-linkFlagsForTarget : TargetProfile -> Maybe ProcessRequest -> Either CompileError String
-linkFlagsForTarget tp request =
+thinLtoFlags : TargetProfile -> Nat -> String -> List String
+thinLtoFlags tp n lvl = "-flto=thin" ::
+  if tp.isDarwin then ["-Wl,-mllvm,-threads=" ++ show n, "-Wl,-mllvm,-O" ++ lvl]
+  else ["-Wl,--thinlto-jobs=" ++ show n, "-Wl,--lto-O" ++ lvl]
+
+linkFlagsForTarget : String -> TargetProfile -> Maybe ProcessRequest -> Either CompileError String
+linkFlagsForTarget bin tp request =
   let triple = "--target=" ++ targetTriple tp.targetId in
   case (hwBackend tp.hw, request) of
     (BackendWasm64, Nothing) => Right (triple ++ " -nostdlib -Wl,--no-entry -Wl,--export-memory")
-    (BackendCpu, Just n) => Right (unwords (triple :: thinLtoFlags "2" ++ ["-fuse-ld=lld", "-Wl,--threads=" ++ show (requestedProcesses n)] ++ executableLayoutArgs tp))
+    (BackendCpu, Just n) => Right (unwords (triple :: thinLtoFlags tp (requestedProcesses n) "2" ++ nativeLinkFlags bin (requestedProcesses n) ++ executableLayoutArgs tp))
     (BackendCpu, Nothing) => Left NoLinkBudget
     _ => Left NoLinkFlags
 
@@ -154,7 +162,7 @@ record Parsed where
   optimize, enableLto : Bool
   ltoCache       : Maybe FileName
   debugInfo      : Bool
-  timeTrace      : Maybe FileName
+  tracy          : Bool
   rustPackages   : List String
   llvmBinDir, runtimeDir : Maybe FileName
   delivery       : Delivery
@@ -170,16 +178,12 @@ export
 (.outputPath) : CompileCli -> String
 (.outputPath) (Command c) = c.outputPath
 
-export
-(.timeTrace) : CompileCli -> Maybe FileName
-(.timeTrace) (Command c) = c.timeTrace
-
 public export
 record SourceOptions where
   constructor MkSourceOptions
   sourceDir, prefixDir : Maybe FileName
   pkgPaths, packages : List String
-  noPrelude, dumpUir, totalDefault, traceLower : Bool
+  noPrelude, dumpUir, totalDefault : Bool
 
 public export data PackageAction = BuildPackage | InstallPackage
 public export data SourceProduct = MainProgram | PublicLibrary
@@ -206,8 +210,8 @@ record RawCli where
 
 emptyRawCli : RawCli
 emptyRawCli = MkRawCli Nothing Nothing ByTarget Nothing Nothing
-  (MkSourceOptions Nothing Nothing [] [] False False False False)
-  (Arguments "" "" SpecHost EmitExe 1 Nothing False False False OptNotesNone True True Nothing False Nothing [] Nothing Nothing (GenerateCode Nothing))
+  (MkSourceOptions Nothing Nothing [] [] False False False)
+  (Arguments "" "" SpecHost EmitExe 1 Nothing False False False OptNotesNone True True Nothing False False [] Nothing Nothing (GenerateCode Nothing))
 
 public export
 usageText : String
@@ -222,7 +226,7 @@ usageText = fastUnlines
   , "  --source-dir <path>           Set the root of the source namespace"
   , "  -p, --package <name>          Import a package"
   , "  --no-prelude, --total         Suppress the Prelude or require totality"
-  , "  --trace, --dump-uir           Trace lowering or print the source graph"
+  , "  --dump-uir                    Print the source graph"
   , "  --emit=request -o <path>      Write the canonical request and stop"
   , "  --save-request=<path>         Save the canonical request and continue"
   , "  --replay-request=<path>       Require an exact match against current source and packages"
@@ -234,20 +238,20 @@ usageText = fastUnlines
   , "  --checked                     Link libidris_rt_checked.a (leak/UAF checks)"
   , "  --no-opt                      Disable LLVM O3 optimization"
   , "  --rust-package <dir>          Verify and link a Rust2Idris native package"
-  , "  --no-lto                      Disable ThinLTO (still links with lld)"
+  , "  --no-lto                      Disable ThinLTO (still links with mold)"
   , "  --lto-cache=<dir>             Enable ThinLTO incremental cache in <dir> (default: disabled)"
   , "  --no-lto-cache                Disable incremental ThinLTO cache"
   , "  --llvm-bin=<dir>              Explicit absolute path to LLVM bin directory"
   , "  --runtime-dir=<dir>           Explicit absolute path to runtime archive directory"
   , "  -g, --debug                   Emit DWARF v4 line/inline debug info (and .dSYM on macOS)"
-  , "  --time-trace=<path.json>      Write Chrome/Perfetto/Tracy JSON phase trace"
+  , "  --tracy                       Instrument a macOS executable for native Tracy capture"
   , "  --stats                       Print target, CGU, layout, and stack-size stats"
   , "  --dump-layout                 Print DMP pointer-first and niche ADT layouts"
   , "  --opt-notes[=<path>]          Emit structured optimization notes (stderr or file)"
   , "  --opt-notes-filter=<substr>   Filter optimization notes by function name substring"
   , "  --print-cpu-flags             Print target clang CPU flags and exit"
   , "  --print-target-triple         Print target LLVM triple and exit"
-  , "  --print-link-flags            Print target ThinLTO+lld linker flags and exit"
+  , "  --print-link-flags            Print target ThinLTO+mold linker flags and exit"
   , "  --help                        Show this help message" ]
 
 export
@@ -283,7 +287,7 @@ parseCli args = go args emptyRawCli
           inspect = \cmd => case (r.output, r.saveRequest, r.config.outputPath) of
             (ByTarget, Nothing, "") => Right (ActSource r.source cmd (Command cli))
             _ => Left InspectionOutput
-      in if noLink && isJust cli.toolProcesses then Left ProcessesUnused else case r.selection of
+      in if noLink && cli.tracy then Left TracyNeedsLink else if noLink && isJust cli.toolProcesses then Left ProcessesUnused else case r.selection of
           Just (SelectPkg cmd _) => case (r.output, r.saveRequest, r.config.outputPath) of
             (ByTarget, Nothing, "") => if nativeLink then Right (ActPackage r.source cmd (Command cli)) else Left PackageTarget
             _ => Left PackageFile
@@ -341,7 +345,6 @@ parseCli args = go args emptyRawCli
         "--runtime-dir" => Just $ withPath (\d => { config->runtimeDir := Just d })
         "--save-request" => Just $ req Save
         "--replay-request" => Just $ req Revalidate
-        "--time-trace" => Just $ withPath (\d => { config->timeTrace := Just d })
         "--opt-notes" => Just $ withPath (\d, r => { config->optNotes := OptNotesFile d.text (optFilter r.config.optNotes) } r)
         "--opt-notes-filter" => Just $ pureSet (\v, r => { config->optNotes := setOptFilter v r.config.optNotes } r)
         "--prefix" => Just $ withPath (\d => { source->prefixDir := Just d })
@@ -356,7 +359,7 @@ parseCli args = go args emptyRawCli
     boolFlags : List (String, RawCli -> RawCli)
     boolFlags =
       [ ("--total", { source->totalDefault := True }), ("--no-prelude", { source->noPrelude := True })
-      , ("--dump-uir", { source->dumpUir := True }), ("--trace", { source->traceLower := True })
+      , ("--dump-uir", { source->dumpUir := True }), ("--tracy", { config->tracy := True })
       , ("--print-cpu-flags", { query := Just QueryCpuFlags }), ("--print-target-triple", { query := Just QueryTargetTriple })
       , ("--print-link-flags", { query := Just (QueryLinkFlags Nothing) }), ("--checked", { config->checkedRuntime := True })
       , ("--stats", { config->showStats := True }), ("--debug", { config->debugInfo := True }), ("-g", { config->debugInfo := True })
@@ -423,8 +426,8 @@ externalOptSummary env =
         EmitAsm => [o3 | opt] ++ [llc]
         EmitObj => [o3 | opt] ++ [llc]
         EmitExe => if hwBackend env.profile.hw == BackendWasm64 then [o3 | opt] ++ [llc, "wasm-ld-gc-strip"]
-                   else if env.cli.enableLto then ["opt-thinlto-bc", if opt then "lld-thinlto-O2" else "lld-thinlto-O0", "lld-gc-sections"]
-                   else [o3 | opt] ++ [llc, "lld-gc-sections"]
+                   else if env.cli.enableLto then ["opt-thinlto-bc", if opt then "mold-thinlto-O2" else "mold-thinlto-O0", "mold-gc-sections"]
+                   else [o3 | opt] ++ [llc, "mold-gc-sections"]
         _ => []
   in case ps of
        [] => "none"
@@ -437,6 +440,47 @@ record RuntimeLink where
 
 builtStackPlan : TargetProfile -> Nat -> Nat -> (Nat, Nat)
 builtStackPlan _ maxStackBytes maxFrameBytes = (maxOf (maxStackBytes + 65536) 131072, maxOf maxFrameBytes 4096)
+
+-- A dispatcher can serve several declarations. Admit its source only
+-- when every activation, including the sentinel, has the same origin.
+frameNames : {0 table : LayoutTable} -> List (Activation table) -> UIRModule -> List (String, String)
+frameNames events m =
+  let owners = foldl claim SM.empty events
+      names = SM.fromList (map (\f => (f.fnId, f.fnName)) m.fns)
+  in mapMaybe (\(fn, parent) => do
+        caller <- parent
+        name <- SM.lookup fn names
+        original <- SM.lookup caller names
+        Just (name, original)) (SM.toList owners)
+  where
+    claim : SM.SortedMap FnId (Maybe FnId) -> Activation table -> SM.SortedMap FnId (Maybe FnId)
+    claim seen a =
+      let same : Maybe FnId -> Maybe FnId -> Maybe FnId
+          same = \x, y => if x == y then x else Nothing
+          updated = SM.insertWith same a.dispatch (Just a.original) seen
+      in case a.continuation of
+           Continue resume => SM.insertWith same resume (Just a.original) updated
+           _ => updated
+
+-- Only an executable entry forwarding to one worker has a declaration.
+entryName : ImageKind -> UIRModule -> Maybe (String, String)
+entryName ProgramImage m = do
+  [root] <- pure (forget m.roots) | _ => Nothing
+  wrapper <- find (\g => g.fnId == root) m.fns
+  [call] <- pure (mapMaybe directCall wrapper.nodes) | _ => Nothing
+  worker <- find (\g => g.fnId == call.callee) m.fns
+  Just (bodyName, worker.fnName)
+entryName _ _ = Nothing
+
+-- Two zero-terminated sequences. Share declaration records by emitting
+-- aliases in dependency order, keeping symbol resolution in the client.
+traceTable : TraceSites -> List (String, String) -> String
+traceTable sites aliases =
+  let records = concatMap (\(worker, name, loc) => [worker, name, loc.file, show loc.line, show loc.col]) sites
+      fields = records ++ ("" :: concatMap (\(worker, parent) => [worker, parent]) aliases)
+      bytes = foldl (\n, field => n + stringByteLength field + 1) (the Int 1) fields
+      dataBytes = fastConcat (map (\field => escapeLlvmString field ++ "\\00") fields)
+  in "@idris_trace_map = dso_local constant [" ++ show bytes ++ " x i8] c\"" ++ dataBytes ++ "\\00\", align 1\n"
 
 emitProgramBuiltIR : TargetProfile -> String -> Nat -> Nat -> String
 emitProgramBuiltIR tp progName maxStackBytes maxFrameBytes =
@@ -505,7 +549,7 @@ baseName p = case lastSegment p of
 export
 execution : (i : BuildInputs) -> Execution i.profile.hw i.leaves
 execution inputs@(Admitted env _ _) = let c = env.cli in
-  Requested c.cguCount env.budget c.checkedRuntime c.optimize c.debugInfo c.enableLto
+  Requested c.cguCount env.budget c.checkedRuntime c.optimize c.debugInfo c.tracy c.enableLto
             (map (.digest) env.imports) c.emit (baseName c.outputPath) c.delivery (BoundInputs inputs)
 
 data Artifact : BackendKind -> EmitKind -> Maybe ProcessBudget -> Type where
@@ -528,8 +572,7 @@ record Stage {0 src : SourceGraph hw imports} {0 image : Image src cg}
   0 providers : rustLeaves env.imports = Right imports
   0 exact : src.intent ~=~ execution (Admitted env imports providers)
   action : Artifact (hwBackend env.profile.hw) emit env.budget
-  name : String
-  tracer : TimeTracer
+  name, traceData : String
   dir : String
   0 written : (stageLlvm cg image work dir).fst
   reactor : RustStack
@@ -567,15 +610,18 @@ readStackSizesArgs : ToolchainPaths -> String -> List String
 readStackSizesArgs tc objPath = [tc.llvmDir ++ "/llvm-readobj", "--stack-sizes", objPath]
 
 thinLtoCachePolicy : String
-thinLtoCachePolicy = "cache_size_bytes=536870912:prune_after=86400s:prune_interval=3600s"
+thinLtoCachePolicy = "536870912"
 
 thinLtoScratchPolicy : String
-thinLtoScratchPolicy = "cache_size_bytes=2147483648:prune_after=86400s:prune_interval=3600s"
+thinLtoScratchPolicy = "2147483648"
 
 thinLtoCacheArgs : TargetProfile -> String -> FileName -> List String
 thinLtoCacheArgs tp policy dir =
-  [ if tp.isDarwin then "-Wl,-cache_path_lto," ++ dir.text else "-Wl,--thinlto-cache-dir=" ++ dir.text
-  , "-Wl,--thinlto-cache-policy=" ++ policy ]
+  if tp.isDarwin then
+    map ("-Wl,-mllvm,-legacy-thinlto-cache-" ++) ["dir=" ++ dir.text, "max-size-bytes=" ++ policy,
+                                                  "entry-expiration=86400", "pruning-interval=3600"]
+  else ["-Wl,--thinlto-cache-dir=" ++ dir.text,
+        "-Wl,--thinlto-cache-policy=cache_size_bytes=" ++ policy ++ ":prune_after=86400s:prune_interval=3600s"]
 
 data LinkMode = Direct | ThinLto (Maybe (FileName, String)) String
 
@@ -592,8 +638,9 @@ linkCommand work opts budget mode rustArchives rtLinks =
           let cacheFlags = maybe [] (\(cDir, pol) => thinLtoCacheArgs tp pol cDir) mCache
               objFlags = "-Wl,-mllvm,-pass-remarks-analysis=prolog-epilog" ::
                 (if tp.isDarwin then ["-Wl,-object_path_lto," ++ objs] else ["-Wl,-mllvm,-stack-size-section", "-Wl,--lto-obj-path=" ++ objs ++ "/unit"])
-          in ("-O" ++ ltoLvl) :: thinLtoFlags ltoLvl ++ cacheFlags ++ objFlags
-  in [tc.llvmDir ++ "/clang", "--target=" ++ targetTriple tp.targetId, "-Wno-override-module", "-fuse-ld=lld", "-Wl,--threads=" ++ show (budgetProcesses budget)]
+          in ("-O" ++ ltoLvl) :: thinLtoFlags tp (budgetProcesses budget) ltoLvl ++ cacheFlags ++ objFlags
+  in [tc.llvmDir ++ "/clang", "--target=" ++ targetTriple tp.targetId, "-Wno-override-module"]
+     ++ nativeLinkFlags tc.llvmDir (budgetProcesses budget)
      ++ linkFlags ++ (if tp.isDarwin then ["-Wl,-oso_prefix," ++ dir ++ "/"] else []) ++ tp.mitigationFlags
      ++ [cpuFlagsForTarget tp] ++ maybe [] (\(path, _) => [path]) rtLinks.bitcode
      ++ map (\sh => unitPath dir sh ".o") (codeUnits (partitionPlan work))
@@ -613,31 +660,6 @@ toolCall = MkEitherT . map (mapFst ToolFailed)
 
 runStep : String -> List String -> Build String
 runStep label = toolCall . runCommand label ""
-
-traceBuild : TimeTracer -> String -> String -> List (String, String) -> Build a -> Build a
-traceBuild TracerOff _ _ _ act = act
-traceBuild tr name cat detail act = MkEitherT (traceLazyIO tr name cat detail (runEitherT act))
-
-traceCgus : TimeTracer -> List (CguShard m lays) -> List (String, String)
-traceCgus TracerOff _ = []
-traceCgus (TracerOn {}) units = [("cgus", show (length units))]
-
-traceSites : TimeTracer -> UIRModule -> PipelineStats -> IO ()
-traceSites TracerOff _ _ = pure ()
-traceSites (TracerOn tr) m stats = do
-  t0 <- nowMicros
-  let (shared, fresh, writers) = foldl (\acc, f => foldl countSite acc f.nodes) (0, 0, 0) m.fns
-      (tailCount, recCount) = writerCounts stats
-  t1 <- nowMicros
-  recordSpanUs tr "trace.output_graph" "trace" t0 t1
-    [("staticCafSites", show shared), ("ioRefSites", show fresh), ("builderSites", show writers), ("tailWriters", show tailCount), ("recursiveWriters", show recCount)]
-  where
-    countSite : (Nat, Nat, Nat) -> UOpNode -> (Nat, Nat, Nat)
-    countSite (a, b, c) n = case n.instr of
-      InstAlloc AllocCaf => (S a, b, c)
-      InstAlloc AllocIORef => (a, S b, c)
-      InstAlloc AllocBuilder => (a, b, S c)
-      _ => (a, b, c)
 
 buildCguJob : Stage work EmitExe -> CguShard m lays -> ParallelJob
 buildCguJob opts sh =
@@ -701,14 +723,25 @@ stageManifestFile env manifestText dst name = do
 stageRuntime : Environment -> String -> Build RuntimeLink
 stageRuntime env dir = do
   let rt = \f => env.tools.runtimeDir ++ "/" ++ f
+      source = \f => if env.cli.tracy then "tracy/" ++ f else f
       lib = if env.cli.checkedRuntime then "libidris_rt_checked.a" else "libidris_rt.a"
-  unless !(exists (rt lib)) (throwE (MissingArtifact (rt lib)))
+  unless !(exists (rt (source lib))) (throwE (MissingArtifact (rt (source lib))))
   manifestText <- readRuntimeManifest env
-  (archive, _) <- stageManifestFile env manifestText (dir ++ "/" ++ lib) lib
+  (archive, _) <- stageManifestFile env manifestText (dir ++ "/" ++ lib) (source lib)
+  libraries <- if env.cli.tracy then do
+      let name = "libidris_trace.a"
+      unless !(exists (rt name)) (throwE (MissingArtifact (rt name)))
+      (client, _) <- stageManifestFile env manifestText (dir ++ "/" ++ name) name
+      -- Function hooks materialize only after the archive scan in ThinLTO.
+      pure ["-Wl,-u,___cyg_profile_func_enter", client, archive]
+    else pure [archive]
   if not env.cli.checkedRuntime && env.cli.enableLto then do
-    thin <- stageManifestFile env manifestText (dir ++ "/idris_rt.thin.o") "idris_rt.thin.o"
-    pure (Linking (Just thin) [archive])
-   else pure (Linking Nothing [archive])
+    thin <- stageManifestFile env manifestText (dir ++ "/idris_rt.thin.o") (source "idris_rt.thin.o")
+    -- The verified private copy contributes only support members. The
+    -- Thin input owns every definition from the runtime's main unit.
+    ignore (runStep "stage runtime support" [env.tools.llvmDir ++ "/llvm-ar", "d", archive, "idris_rt.o"])
+    pure (Linking (Just thin) libraries)
+   else pure (Linking Nothing libraries)
 
 stageWasmRuntime : Environment -> String -> Build String
 stageWasmRuntime env dir = do
@@ -736,21 +769,21 @@ stageRustArchives env dir = case env.bindings of
 
 record CacheDirs where
   constructor MkCacheDirs
-  lldDir, receiptDir : FileName
+  objectDir, receiptDir : FileName
   policy : String
 
 covering
 openThinCacheDirs : String -> FileName -> Build CacheDirs
 openThinCacheDirs policy root = do
-  let lldPath = root.text ++ "/lld-cache-v4"
-      peiPath = root.text ++ "/pei-receipts-v4"
+  let objectPath = root.text ++ "/mold-cache"
+      peiPath = root.text ++ "/pei-mold-v1"
       touchDir : String -> Build ()
       touchDir p = do
         ensureDirExists p
         Right h <- openDir p | Left err => throwE (FileFailed (WriteScratch p) err)
         closeDir h
-  touchDir lldPath >> touchDir peiPath
-  case (fileName lldPath, fileName peiPath) of
+  touchDir objectPath >> touchDir peiPath
+  case (fileName objectPath, fileName peiPath) of
     (Just l, Just r) => pure (MkCacheDirs l r policy)
     _ => throwE BadCache
 
@@ -792,11 +825,11 @@ linkedFrames : RuntimeLink -> Environment -> StackPlan -> Maybe FileName -> Stri
 linkedFrames runtime env plan receiptDir dir log = do
   fresh <- liftEither (machineRows log)
   files <- onFile (ReadFrames dir) (listDir dir)
-  -- LLD reserves task zero for regular LTO. The first Thin input keeps
-  -- task one even if the backend schedules it last or uses its cache.
+  -- The Darwin backend numbers Thin inputs from zero. ELF reserves
+  -- slot zero for a merged object. Input order fixes runtime ownership.
   let arch = pack (takeWhile (/= '-') (unpack (targetTriple env.profile.targetId)))
       task : Nat -> String
-      task i = if env.profile.isDarwin then show i ++ "." ++ arch ++ ".lto.o" else "unit" ++ show i
+      task i = if env.profile.isDarwin then show (minus i 1) ++ "." ++ arch ++ ".thinlto.o" else "unit" ++ show i
       count = maybe env.cli.cguCount (const (S env.cli.cguCount)) runtime.bitcode
       seen = foldl (\m, f => smInsert f () m) smEmpty files
   for_ [1..count] $ \i =>
@@ -816,7 +849,9 @@ linkedFrames runtime env plan receiptDir dir log = do
           RuntimeTask _ => throwE (MissingFrameReceipt obj)
           ProgramTask => pure Nothing
         AllOwned names =>
-          if env.profile.isDarwin then Just <$> objectMeasurements owner receiptDir obj fresh names
+          if env.profile.isDarwin then do
+            measured <- liftEither (textEntryFrames report fresh names)
+            Just <$> objectMeasurements owner receiptDir obj measured names
           else do
             txt <- runStep "llvm-readobj" (readStackSizesArgs env.tools obj)
             cap <- liftEither (captureElfObject owner obj txt names)
@@ -881,22 +916,22 @@ compileShards work opts action actual granted = do
       priced = \extra, log => liftEither (captureCodegen log >>= \cap => chargeFrames work opts (cap :: extra))
       assembly : {0 m : UIRModule} -> {0 lays : LayoutTable} -> CguShard m lays -> List String -> String -> Build (Charge opts)
       assembly = \sh, flags, obj => do
-        ignore (traceBuild opts.tracer "driver.opt" "driver" [] (runStep "opt" (optArgs opts.env IRBitcode (raw sh) bc)))
-        sizes <- traceBuild opts.tracer "driver.llc" "driver" [] (runStep "llc" (llcArgs opts.env flags bc obj))
+        ignore (runStep "opt" (optArgs opts.env IRBitcode (raw sh) bc))
+        sizes <- runStep "llc" (llcArgs opts.env flags bc obj)
         discardTemp (raw sh)
         discardTemp bc
         priced [] sizes
   case (action, works) of
     (LlvmText, [sh]) => do
       -- opt prints its input name as ModuleID. Keep the private scratch path out of the artifact.
-      ignore (traceBuild opts.tracer "driver.opt" "driver" [] (toolCall (runCommand "opt" (raw sh) (optArgs opts.env IRText "-" outPath))))
+      ignore (toolCall (runCommand "opt" (raw sh) (optArgs opts.env IRText "-" outPath)))
       discardTemp (raw sh) >> pure Printed
     (NativeAsm, [sh]) => Sized <$> assembly sh ["-filetype=asm", "-relocation-model=pic"] outPath
     (NativeObj, [sh]) => do
-      log <- traceBuild opts.tracer "driver.clang_obj" "driver" [] (runStep "clang(obj)" (emitObjArgs tc tp opts.env.cli.optimize (raw sh) outPath))
+      log <- runStep "clang(obj)" (emitObjArgs tc tp opts.env.cli.optimize (raw sh) outPath)
       discardTemp (raw sh)
       section <- if tp.isDarwin then pure [] else do
-        txt <- traceBuild opts.tracer "driver.readobj" "driver" [] (runStep "llvm-readobj" (readStackSizesArgs tc outPath))
+        txt <- runStep "llvm-readobj" (readStackSizesArgs tc outPath)
         cap <- liftEither (captureElfReadObj outPath txt)
         pure [cap]
       Sized <$> priced section log
@@ -907,8 +942,7 @@ compileShards work opts action actual granted = do
       account <- assembly sh ["-filetype=obj"] obj
       wasm <- stageWasmRuntime opts.env opts.dir
       let (stackBytes, _) = builtStackPlan tp account.report.maxStackBytes account.report.maxFrameBytes
-      ignore $ traceBuild opts.tracer "driver.wasm_ld" "driver" [] $
-        runStep "wasm-ld" ([tc.llvmDir ++ "/wasm-ld", "-mwasm64", "--threads=1", "--no-entry", "--export-memory", "--stack-first",
+      ignore $ runStep "wasm-ld" ([tc.llvmDir ++ "/wasm-ld", "-mwasm64", "--threads=1", "--no-entry", "--export-memory", "--stack-first",
           "-z", "stack-size=" ++ show stackBytes, "--fatal-warnings", "--gc-sections", "--strip-debug"]
           ++ map ("--export=" ++) ["begin", "input", "run", "output", "length", "end"] ++ [obj, wasm, "-o", outPath])
       discardTemp obj >> pure (Sized account)
@@ -923,17 +957,14 @@ compileShards work opts action actual granted = do
           units = codeUnits (partitionPlan work)
           object = emitObjArgs tc tp False (base ++ ".ll") (base ++ ".o")
           jobs = map (buildCguJob opts) units
-          counts = traceCgus opts.tracer units
-          metadata = \r => onFile (WriteScratch (base ++ ".ll")) (writeFile (base ++ ".ll") (emitProgramBuiltIR tp opts.name r.maxStackBytes r.maxFrameBytes))
+          metadata = \r => onFile (WriteScratch (base ++ ".ll")) (writeFile (base ++ ".ll") (emitProgramBuiltIR tp opts.name r.maxStackBytes r.maxFrameBytes ++ opts.traceData))
           bounds = \r => builtStackPlan tp r.maxStackBytes r.maxFrameBytes
           compile : List ParallelJob -> Build ()
-          compile tasks = traceBuild opts.tracer "driver.compile_cgus" "driver" counts $ case opts.tracer of
-            TracerOff => toolCall (runJobs grant tasks)
-            TracerOn tr => toolCall (runJobsTraced grant tasks) >>= liftIO . ingestProcessReceipts tr 2 "cgu"
+          compile tasks = toolCall (runJobs grant tasks)
           unlinkIr : Build ()
           unlinkIr = traverse_ (\sh => discardTemp (unitPath opts.dir sh ".ll")) units
-          account : String -> Build (List FrameCapture, List (String, String)) -> Build (Charge opts)
-          account phase collect = traceBuild opts.tracer "driver.stack_account" "driver" [("image", phase)] $ do
+          account : Build (List FrameCapture, List (String, String)) -> Build (Charge opts)
+          account collect = do
             (captures, pending) <- collect
             charge <- liftEither (chargeFrames work opts captures)
             traverse_ (\(recPath, body) =>
@@ -945,23 +976,16 @@ compileShards work opts action actual granted = do
       rustArchives <- stageRustArchives opts.env opts.dir
       let command : LinkMode -> List String
           command mode = linkCommand work opts grant mode rustArchives rtPaths
-          runTracedLink : String -> String -> List String -> Build String
-          runTracedLink phase label cmd = case opts.tracer of
-            TracerOff => runStep label cmd
-            TracerOn tr => traceBuild opts.tracer phase "driver" counts $ do
-              (out, mRec) <- toolCall (runCommandTraced label "" cmd)
-              whenJust mRec (\r => liftIO (ingestProcessReceipts tr 2 phase [r]))
-              pure out
-          relink : String -> Charge opts -> List String -> Build String
-          relink = \phase, c, cmd => discardTemp (productPath opts) >> metadata c.report >> ignore (runStep "clang(built.o)" object) >> runTracedLink phase "clang(lld)" cmd
+          relink : Charge opts -> List String -> Build String
+          relink = \c, cmd => discardTemp (productPath opts) >> metadata c.report >> ignore (runStep "clang(built.o)" object) >> runStep "clang(mold)" cmd
       case opts.env.cli.enableLto of
         False => do
           compile jobs
-          charge <- account "direct" $ do
+          charge <- account $ do
             captures <- collectCguStackFrames True jobs
             unlinkIr
             pure (captures, [])
-          charge <$ relink "driver.direct_link" charge (command Direct)
+          charge <$ relink charge (command Direct)
         True => do
           let initial = MkStackReport 0 0
           metadata initial
@@ -971,17 +995,17 @@ compileShards work opts action actual granted = do
             Just root => Just <$> openThinCacheDirs thinLtoCachePolicy root
             Nothing => maybe (pure Nothing) (\d => Just <$> openThinCacheDirs thinLtoScratchPolicy d)
                          (fileName (opts.dir ++ "/relink-cache"))
-          let lldDir = map (\c => (c.lldDir, c.policy)) mCache
+          let objectDir = map (\c => (c.objectDir, c.policy)) mCache
               objects = opts.dir ++ "/lto_objs"
               measure = linkedFrames rtPaths opts.env (stackPlan work) (map (.receiptDir) mCache)
           onFile (WriteScratch objects) (createDir objects)
-          log <- runTracedLink "driver.thinlto_link" "clang(thinlto+lld)" (command (ThinLto lldDir objects))
-          charge <- account "initial" (measure objects log)
+          log <- runStep "clang(thinlto+mold)" (command (ThinLto objectDir objects))
+          charge <- account (measure objects log)
           if bounds charge.report == bounds initial then pure charge else do
             let finalObjects = opts.dir ++ "/lto_final"
             onFile (WriteScratch finalObjects) (createDir finalObjects)
-            finalLog <- relink "driver.thinlto_relink" charge (command (ThinLto lldDir finalObjects))
-            actual <- account "final" (measure finalObjects finalLog)
+            finalLog <- relink charge (command (ThinLto objectDir finalObjects))
+            actual <- account (measure finalObjects finalLog)
             if bounds actual.report == bounds charge.report then pure actual else throwE StackMoved
 
 taggedEntitlements : String
@@ -1072,7 +1096,7 @@ runQuery query spec = do
     QueryCpuFlags => putStrLn (cpuFlagsForTarget tp)
     QueryTargetTriple => putStrLn (targetTriple tp.targetId)
     QueryLinkFlags request => do
-      flags <- liftEither (linkFlagsForTarget tp request)
+      flags <- liftEither (linkFlagsForTarget tc.llvmDir tp request)
       putStrLn flags
     QueryHelp => putStr usageText
 
@@ -1120,6 +1144,7 @@ loadInputs (Command cli) cfg = do
           _ => ProfileOnly
         _ => InstalledRuntime
   tp <- resolveTarget tc use cli.targetSpec
+  when (cli.tracy && not tp.isDarwin) (throwE TracyNeedsDarwin)
   rtPkg <- case hwBackend tp.hw of
     BackendCpu => do
       let path = tc.runtimeDir ++ "/idris_rt.r2i"
@@ -1183,7 +1208,7 @@ distinctFiles cli output sources = do
       notes = case cli.optNotes of
                 OptNotesFile p _ => Just p
                 _ => Nothing
-      files = catMaybes [map (.text) output, req, notes, map (.text) cli.timeTrace]
+      files = catMaybes [map (.text) output, req, notes]
       dirs = catMaybes [map (\o => o.text ++ ".dSYM") output, map (\o => o.text ++ ".idris-build") output]
   for_ files $ \p => do
     different cli.inputPath p
@@ -1204,10 +1229,6 @@ distinctFiles cli output sources = do
     disjoint : List String -> Build ()
     disjoint [] = pure ()
     disjoint (p :: ps) = traverse_ (different p) ps *> disjoint ps
-
-export
-inspectOutputs : CompileCli -> List String -> Build ()
-inspectOutputs (Command cli) sources = when (isJust cli.timeTrace) (distinctFiles cli Nothing sources)
 
 export
 data Outputs : BuildInputs -> Type where
@@ -1241,15 +1262,12 @@ deliver work job optNotesSpecs = do
   when (isImageArtifact job.action) (verifyArtifactHeader tp.targetId path)
   hasDsym <- case linksNative job.action of
     True => do
-      when (cli.debugInfo && tp.isDarwin) $ ignore $ traceBuild job.tracer "driver.dsymutil" "driver" []
-        (runStep "dsymutil" ["/usr/bin/dsymutil", "--oso-prepend-path", job.dir, path, "-o", path ++ ".dSYM"])
+      when (cli.debugInfo && tp.isDarwin) $ ignore $ runStep "dsymutil" ["/usr/bin/dsymutil", "--oso-prepend-path", job.dir, path, "-o", path ++ ".dSYM"]
       when (isTaggedMacTarget tp.targetId) $ do
         let plist = job.dir ++ "/module.plist"
         onFile (WriteScratch plist) (writeFile plist taggedEntitlements)
-        ignore $ traceBuild job.tracer "driver.codesign" "driver" []
-          (runStep "sign tagged executable" ["/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", "--options", "runtime", "--entitlements", plist, path])
-        ignore $ traceBuild job.tracer "driver.codesign_verify" "driver" []
-          (runStep "verify tagged executable" ["/usr/bin/codesign", "--verify", "--strict", path])
+        ignore $ runStep "sign tagged executable" ["/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", "--options", "runtime", "--entitlements", plist, path]
+        ignore $ runStep "verify tagged executable" ["/usr/bin/codesign", "--verify", "--strict", path]
       pure (cli.debugInfo && tp.isDarwin)
     _ => pure False
   when cli.showStats $ onFile WriteStdout $ fPutStr stderr
@@ -1272,28 +1290,28 @@ Translation : (0 i : BuildInputs) -> CheckedWorld -> Type
 Translation i w = AdmittedSource i.profile.hw i.leaves (execution i) w
 
 export
-runModuleTraced : TimeTracer -> (i : BuildInputs) -> (0 paths : Outputs i) -> Exists (Translation i) -> Build ()
-runModuleTraced tracer (Admitted env imports providers) _ (Evidence world (Element src agreement)) = do
+runModule : (i : BuildInputs) -> (0 paths : Outputs i) -> Exists (Translation i) -> Build ()
+runModule (Admitted env imports providers) _ (Evidence world (Element src agreement)) = do
   let 0 exact = Builtin.fst agreement
-  delivery <- traceBuild tracer "driver.authorize_output" "driver" [] (authorizeOutput env.profile.hw env.cli.outputPath src)
+  delivery <- authorizeOutput env.profile.hw env.cli.outputPath src
   when env.options.dumpUir $ putStr (printModuleAscii src.input.mod)
   True <- pure delivery | False => pure ()
   let cli = env.cli
       opts = optNotesConfigOf cli.optNotes
   dest <- liftEither (destination (hwBackend env.profile.hw) src.product env.cli.emit env.budget)
-  inline <- stage "middle.defunc" (sizeOfModule src.input.mod) (\() => prepareFunctions opts env.profile.hw imports (subjectOf src))
-  arrays <- stage "middle.inline_transitions_columns" [] inline
-  scheduled <- stage "middle.arrays" [] arrays
-  suspend <- stage "middle.rewrite_caf_writers" (sizeOfModule (arrayModule scheduled)) (\() => finishProgram (subjectOf src) scheduled (\_, result => result))
-  promote <- stage "middle.suspensions" [] suspend
-  layout <- stage "middle.promotion_direct_results" [] promote
-  allocate <- stage "middle.layout" [] layout
-  reuse <- stage "middle.perceus_ownership" [] allocate
-  loops <- stage "middle.reuse" [] reuse
-  frames <- stage "middle.tail_counted" [] loops
-  planned <- stage "middle.frames_verify" [] frames
+  inline <- stage (prepareFunctions opts cli.tracy env.profile.hw imports (subjectOf src))
+  arrays <- stage (inline ())
+  (scheduled, clones) <- stage (arrays ())
+  suspend <- stage (finishProgram (subjectOf src) scheduled (\events, _, result =>
+    (result, if cli.tracy then frameNames events (emissionModule result) else [])))
+  promote <- stage (suspend ())
+  layout <- stage (promote ())
+  allocate <- stage (layout ())
+  reuse <- stage (allocate ())
+  loops <- stage (reuse ())
+  frames <- stage (loops ())
+  (planned, owners) <- stage (frames ())
   let mod = emissionModule planned
-  liftIO (traceSites tracer mod (pipelineStats planned))
   when cli.showStats $ ignore (fPutStrLn stderr (show (pipelineStats planned)))
   when cli.dumpLayout $ ignore (fPutStr stderr (dumpLayoutTable (emissionLayouts planned)))
   let optNotesSpecs : List PublishSpec
@@ -1313,16 +1331,14 @@ runModuleTraced tracer (Admitted env imports providers) _ (Evidence world (Eleme
     Submit permit physical action => do
       checkUnits action cli.cguCount
       image <- liftEither (sealImage imports src env.profile planned Refl permit (rewrite exact in physical))
-      work <- liftEither =<< traceLazyPure tracer "llvm.partition_stack" "llvm" (sizeOfModule mod) (\() => distribute src (llvmOptions src env.profile imports planned) image)
+      work <- liftEither (distribute src (llvmOptions src env.profile imports planned) image)
       reactor <- reactorFrames env.tools env.imports
       withScratch (outputFile env) $ \dir => do
-        Because written <- traceBuild tracer "llvm.emit_write_shards" "llvm" (traceCgus tracer (codeUnits (partitionPlan work)))
-          (stageLlvm (llvmOptions src env.profile imports planned) image work dir).snd
-        deliver work (Staging env providers exact action src.intent.programName tracer dir written reactor) optNotesSpecs
+        Because written <- (stageLlvm (llvmOptions src env.profile imports planned) image work dir).snd
+        let traceData = if cli.tracy
+              then traceTable src.traceSites (clones ++ maybe owners (:: owners) (entryName src.product src.input.mod))
+              else ""
+        deliver work (Staging env providers exact action src.intent.programName traceData dir written reactor) optNotesSpecs
   where
-    sizeOfModule : UIRModule -> List (String, String)
-    sizeOfModule input = case tracer of
-      TracerOff => []
-      _ => [("fns", show (length input.fns))]
-    stage : String -> List (String, String) -> (() -> Either PipelineError a) -> Build a
-    stage name detail run = liftEither . mapFst MiddleEnd =<< traceLazyPure tracer name "middle" detail run
+    stage : Either PipelineError a -> Build a
+    stage = liftEither . mapFst MiddleEnd

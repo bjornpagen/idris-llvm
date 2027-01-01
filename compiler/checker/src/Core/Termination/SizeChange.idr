@@ -59,7 +59,7 @@ module Core.Termination.SizeChange
 
 import Array
 
-import Core.Context.Log
+import Core.Context
 import Core.Termination.References
 
 import Libraries.Data.List.Finite

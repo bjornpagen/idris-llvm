@@ -76,7 +76,7 @@ fi
 for name in cmake ninja chez llvm sysroot simdjson; do
   if "$pins" "$name" 2> /dev/null; then
     case $name in
-      llvm) echo "Pinned llvm: $llvm_version (clang, lld, $llvm_targets; ${llvm_prefix#"$root"/})" ;;
+      llvm) echo "Pinned llvm: $llvm_version (clang, wasm-ld, mold $(lock_field mold version), $llvm_targets; ${llvm_prefix#"$root"/})" ;;
       sysroot) echo "Pinned sysroot: the target's C library, the LLVM runtimes, GMP $(lock_field gmp version), snmalloc $(lock_field snmalloc version), simdutf $(lock_field simdutf version)" ;;
       *) echo "Pinned $name: $(lock_field "$name" version)" ;;
     esac
@@ -104,14 +104,14 @@ for prefix in "$host_prefix" "$checkout_prefix"; do
 done
 if [ -f "$llvm_prefix/provenance.json" ]; then
   echo "Local LLVM tools: built at $(stamp_field "$llvm_prefix" llvm_revision)"
-  for tool in clang ld.lld opt llc llvm-nm FileCheck \
+  for tool in clang wasm-ld opt llc llvm-nm FileCheck \
               not count; do
     case $tool in
       not | count)
         # Test utilities without --version.
         if [ -f "$llvm_bin/$tool" ]; then echo "  $tool: present"; else echo "  $tool: MISSING"; fi
         ;;
-      ld.lld)
+      wasm-ld)
         # lld's version has no `git` suffix where LLVM's has one.
         if "$llvm_bin/$tool" --version 2> /dev/null | grep -qF "LLD ${llvm_version%git}"; then
           echo "  $tool: matches lock"

@@ -4,7 +4,6 @@ module Core.Options
 
 import Core.Core
 import public Core.Options.Log
-import Core.Trace
 import Core.TT
 
 import System.Path
@@ -96,12 +95,6 @@ record ElabDirectives where
   -- default: yes
   prefixRecordProjections : Bool
 
-||| Time already charged to nested details, and the per-category count
-||| and exclusive microseconds of details too short to emit individually.
-public export
-TraceDetails : Type
-TraceDetails = IORef (Integer, List (String, Nat, Integer))
-
 ||| Which messages a run prints: errors always, notes and warnings at InfoLvl.
 public export
 data VerbosityLvl = ErrorLvl | InfoLvl
@@ -112,10 +105,6 @@ record Session where
   noprelude : Bool
   totalReq : TotalReq
   ignoreMissingPkg : Bool -- a missing package is no error
-
-  -- Troubleshooting
-  logTimings : Maybe Nat -- log level, higher means more details
-  traceDetails : Maybe (ActiveTrace, TraceDetails)
 
   -- Warnings
   warningsAsErrors : Bool
@@ -149,7 +138,7 @@ defaultPPrint : PPrinter
 defaultPPrint = MkPPOpts { fullNamespace = False }
 
 defaultSession : Session
-defaultSession = MkSessionOpts False CoveringOnly False Nothing Nothing False True ErrorLvl Nothing
+defaultSession = MkSessionOpts False CoveringOnly False False True ErrorLvl Nothing
 
 defaultElab : ElabDirectives
 defaultElab = MkElabDirectives True True CoveringOnly True

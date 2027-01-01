@@ -46,16 +46,15 @@ llvm_unbuilt='bolt cross-project-tests flang flang-rt libclc libsycl lldb llvm-l
 # whole of its project. What a step never reads is named, and everything
 # else counts as read, so a directory a new pin starts to read (as LLVM's
 # Support reads libc/'s shared headers) makes the step stale when patched,
-# never current without its patch. Stage 1 builds clang and lld and the
-# LLVM they link (llvm/, the top's cmake/, third-party/, libc/, libunwind's
-# headers for lld's Mach-O writer); the runtimes build compiler-rt's
+# never current without its patch. Stage 1 builds clang and LLVM. The
+# runtimes build compiler-rt's
 # builtins and the C++ runtimes with LLVM's CMake modules; stage 2 builds
-# LLVM, clang, and lld. The runtimes and stage 2
+# LLVM, clang and lld for Wasm. The runtimes and stage 2
 # record the steps they build with too, so a patch to stage 1's sources
 # makes them stale through it.
 step_source() {
   case $1 in
-    stage1) printf '%s\n' "llvm $llvm_unbuilt mlir clang-tools-extra compiler-rt libcxx libcxxabi runtimes" ;;
+    stage1) printf '%s\n' "llvm $llvm_unbuilt mlir lld clang-tools-extra compiler-rt libcxx libcxxabi runtimes" ;;
     runtimes) printf '%s\n' "llvm $llvm_unbuilt mlir clang clang-tools-extra lld" ;;
     stage2) printf '%s\n' "llvm $llvm_unbuilt mlir clang-tools-extra compiler-rt libcxx libcxxabi runtimes" ;;
     chez | idris | snmalloc | simdutf) printf '%s\n' "$1" ;;

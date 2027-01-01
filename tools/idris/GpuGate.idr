@@ -124,7 +124,7 @@ run ["--plan", plan, "--expect-plan", digest] = do
         _ => ["-pthread","-lm"]
   True <- invoke timeout (["env","-u","LIBRARY_PATH","-u","CPATH",llvm ++ "/bin/clang++",
       "--target=" ++ host.triple,"-std=c++26","-fno-exceptions","-fno-rtti","-Wall","-Wextra","-Werror",
-      "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE","-fuse-ld=lld","-nostdlib++"] ++
+      "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE","-fuse-ld=mold","-nostdlib++"] ++
       baseline host.platform ++ ["-O3","-UNDEBUG","-ffp-contract=off",ml ++ "Plan.cc",
                                  "-x","c++",root ++ "/tools/idris/MetalProbe.m","-x","none"] ++
       extra ++ [runtime ++ "/libidris_rt.a",llvm ++ "/lib/libc++.a",

@@ -5,7 +5,7 @@
 
 use super::{Access, errno, monotonic_ns, read_some, stat};
 use alloc::{ffi::CString, string::String, vec::Vec};
-use core::{ffi::c_char, fmt, mem, ptr};
+use core::{ffi::c_char, mem, ptr};
 
 pub(crate) struct File(pub(crate) i32);
 
@@ -53,6 +53,12 @@ impl Drop for Redirect { fn drop(&mut self) { unsafe { libc::posix_spawn_file_ac
 struct Signals(libc::posix_spawnattr_t);
 impl Drop for Signals { fn drop(&mut self) { unsafe { libc::posix_spawnattr_destroy(&mut self.0); } } }
 
+#[cfg(feature = "tracy")]
+unsafe extern "C" {
+    fn idris_trace_spawn(argv: *const *mut c_char, pid: i32, error: i32);
+    fn idris_trace_status(pid: i32, status: i32);
+}
+
 fn launch(argv: &[*mut c_char], files: [i32; 3], grouped: bool) -> Result<i32, i32> {
     unsafe {
         let (mut actions, mut attrs, mut mask) = (mem::zeroed(), mem::zeroed(), mem::zeroed());
@@ -69,32 +75,16 @@ fn launch(argv: &[*mut c_char], files: [i32; 3], grouped: bool) -> Result<i32, i
         if grouped { check(libc::posix_spawnattr_setpgroup(&mut attrs.0, 0))?; flags |= libc::POSIX_SPAWN_SETPGROUP; }
         check(libc::posix_spawnattr_setflags(&mut attrs.0, flags as _))?;
         let mut pid = 0;
-        check(libc::posix_spawnp(&mut pid, argv[0], &actions.0, &attrs.0, argv.as_ptr() as _, super::environ() as _))?;
+        let result = libc::posix_spawnp(&mut pid, argv[0], &actions.0, &attrs.0, argv.as_ptr() as _, super::environ() as _);
+        #[cfg(feature = "tracy")]
+        idris_trace_spawn(argv.as_ptr(), pid, result);
+        check(result)?;
         Ok(pid)
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ReapStats {
-    pub(crate) pid: i32,
-    pub(crate) start_us: u64,
-    pub(crate) end_us: u64,
-    pub(crate) user_us: u64,
-    pub(crate) sys_us: u64,
-    pub(crate) max_rss_kib: u64,
-    pub(crate) exit_code: i32,
-}
-
-impl fmt::Display for ReapStats {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {} {} {} {} {} {}",
-            self.pid, self.start_us, self.end_us, self.user_us, self.sys_us, self.max_rss_kib, self.exit_code)
     }
 }
 
 pub(crate) struct Child {
     pid: i32,
-    start_us: u64,
     grouped: bool,
     #[cfg(target_os = "linux")]
     witness: Option<File>,
@@ -103,22 +93,18 @@ pub(crate) struct Child {
 }
 
 impl Child {
-    fn reap(&mut self) -> Result<ReapStats, i32> {
-        let (pid, us) = (self.pid, |tv: libc::timeval| (tv.tv_sec as u64).saturating_mul(1_000_000).saturating_add(tv.tv_usec as u64));
+    fn reap(&mut self) -> Result<i32, i32> {
         loop {
-            let (mut code, mut usage) = (0, unsafe { mem::zeroed() });
-            if unsafe { libc::wait4(self.pid, &mut code, 0, &mut usage) } < 0 {
+            let mut code = 0;
+            if unsafe { libc::wait4(self.pid, &mut code, 0, ptr::null_mut()) } < 0 {
                 match errno() { libc::EINTR => continue, libc::ECHILD => { self.pid = 0; return Err(libc::ECHILD); } e => return Err(e) }
             }
             if libc::WIFEXITED(code) || libc::WIFSIGNALED(code) {
+                let status = if libc::WIFEXITED(code) { libc::WEXITSTATUS(code) } else { 128 + libc::WTERMSIG(code) };
+                #[cfg(feature = "tracy")]
+                unsafe { idris_trace_status(self.pid, status) };
                 self.pid = 0;
-                let end_us = monotonic_ns().unwrap_or(0) / 1000;
-                let exit_code = if libc::WIFEXITED(code) { libc::WEXITSTATUS(code) } else { 128 + libc::WTERMSIG(code) };
-                let max_rss_kib = (usage.ru_maxrss as u64) >> if cfg!(target_vendor = "apple") { 10 } else { 0 };
-                return Ok(ReapStats {
-                    pid, start_us: self.start_us, end_us: end_us.max(self.start_us),
-                    user_us: us(usage.ru_utime), sys_us: us(usage.ru_stime), max_rss_kib, exit_code,
-                });
+                return Ok(status);
             }
         }
     }
@@ -169,10 +155,10 @@ impl Queue {
     pub(crate) fn spawn(&self, args: &[&str], files: [i32; 3]) -> Result<Child, i32> {
         let args = args.iter().map(|&s| CString::new(s)).collect::<Result<Vec<_>, _>>().map_err(|_| libc::EINVAL)?;
         let argv: Vec<_> = args.iter().map(|s| s.as_ptr().cast_mut()).chain([ptr::null_mut()]).collect();
-        let (grouped, start_us) = (self.deadline.is_some(), monotonic_ns()? / 1000);
+        let grouped = self.deadline.is_some();
         let pid = unsafe { super::local::with_child_cpus(|| launch(&argv, files, grouped)) }?;
         let mut child = Child {
-            pid, start_us, grouped,
+            pid, grouped,
             #[cfg(target_vendor = "apple")] done: false,
             #[cfg(target_os = "linux")] witness: None,
         };
@@ -195,7 +181,7 @@ impl Queue {
         Ok(child)
     }
 
-    pub(crate) fn wait<T>(&mut self, active: &mut Vec<(Child, T)>) -> Result<(T, ReapStats), i32> {
+    pub(crate) fn wait<T>(&mut self, active: &mut Vec<(Child, T)>) -> Result<(T, i32), i32> {
         let i = loop {
             let remaining = self.remaining()?;
             let timeout = remaining.as_ref().map_or(ptr::null(), ptr::from_ref);

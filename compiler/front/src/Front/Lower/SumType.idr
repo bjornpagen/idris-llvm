@@ -39,7 +39,6 @@ import Libraries.Data.IntMap
 import Data.SortedMap
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
-import System.File
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
@@ -589,10 +588,10 @@ mapAliasUnitPos ar extra argIdxs (Just tIdx) =
 ||| Recognize a pure single-argument action unwrap (`runCore act`, `runSTAct act`),
 ||| a two-argument state-execution unwrap (`execST act st`), or an eta-expanded
 ||| forwarding alias to one.
-lookupIOUnwrapFnVisited : Lowers (List Name -> Name -> Core (Maybe IOUnwrapKind))
+lookupIOUnwrapFnVisited : Lowers (NameMap () -> Name -> Core (Maybe IOUnwrapKind))
 lookupIOUnwrapFnVisited visited rawF = do
   fullF <- toFullNames rawF
-  False <- pure (elem fullF visited) | True => pure Nothing
+  Nothing <- pure (NameMap.lookup fullF visited) | Just _ => pure Nothing
   cachedNameMap (.ioUnwrapFnMap) (\f, s => { ioUnwrapFnMap $= f } s) fullF (compute fullF)
   where
     extractDomUnitParam : {vs : Scope} -> Nat -> Env Term vs -> WrapperSpec -> Term vs -> Core (Maybe (Maybe Nat))
@@ -652,7 +651,7 @@ lookupIOUnwrapFnVisited visited rawF = do
               Just mUnitP <- checkUnwrapType 0 ar idx mStParam (Just spec) Env.empty gTy Nothing Nothing | Nothing => pure Nothing
               pure (Just (maybe (IOUnwrap ar idx mUnitP) (\stParam => IOExec ar idx stParam mUnitP) mStParam))
             Right (target, extra, argIdxs) => do
-              Just kind <- lookupIOUnwrapFnVisited (fullF :: visited) target | Nothing => pure Nothing
+              Just kind <- lookupIOUnwrapFnVisited (NameMap.insert fullF () visited) target | Nothing => pure Nothing
               let (uAr, act, state, unit) = case kind of
                     IOUnwrap size a u => (size, a, Nothing, u)
                     IOExec size a s u => (size, a, Just s, u)
@@ -667,7 +666,7 @@ lookupIOUnwrapFnVisited visited rawF = do
 
 public export
 lookupIOUnwrapFn : Lowers (Name -> Core (Maybe IOUnwrapKind))
-lookupIOUnwrapFn = lookupIOUnwrapFnVisited []
+lookupIOUnwrapFn = lookupIOUnwrapFnVisited NameMap.empty
 
 lookupExecArity : Lowers (Name -> Core (Maybe (Nat, Nat, Nat, Maybe Nat)))
 lookupExecArity rawF = do
@@ -1017,7 +1016,6 @@ mutual
               Just (Right (sid, reg1)) => withinLayout ReserveSum fc declName (map termKey keyArgs) $ do
                 st1 <- get LSt
                 let userHook = isLNatTyCon declName && isUserFCSet st1.userModSet tdef.location
-                when st1.traceLower $ coreLift (ignore $ fPutStrLn stderr ("[sum#" ++ show sid ++ "] " ++ show declName))
                 update LSt { sumReg := reg1 }
                 bindL (lowerCtorSpecs fc declName relPos keyArgs dcons) $ \specs => do
                   st2 <- get LSt

@@ -551,12 +551,12 @@ record ReadIn where
 ||| pure, immutable `CheckedWorld` (full names only, `FrozenBody`).
 data ReadMode
   = ReadInContext ReadIn
-  | ReadFrozen TimeTracer
+  | ReadFrozen
 
 ||| A name a writer wrote by `writeFull`, as the reader resolves it.
 refName : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadMode -> Core Name
 refName (ReadInContext r) = resolvedName r.inContext r.resolving ids !nameNumber
-refName (ReadFrozen _) = tableName ids <$> nameNumber
+refName ReadFrozen = tableName ids <$> nameNumber
 
 ------------------------------------------------------------------------------
 -- The arena's columns
@@ -1057,7 +1057,7 @@ readDefinition r a
                      ReadInContext _ => do
                        slots <- coreLift (newIORef Nothing)
                        pure (PMDef pi args (StoredBody (MkStoredTree ct slots) cs))
-                     ReadFrozen _ =>
+                     ReadFrozen =>
                        pure (PMDef pi args (FrozenBody ct cs))
            2 => ExternDef <$> fromBuf
            3 => [| ForeignDef fromBuf fromBuf |]
@@ -1134,9 +1134,6 @@ readGlobal r
          name <- fromBuf
          a <- readArena r
          ty <- Stored.decode zero <$> readRoot a zero
-         case r of
-           ReadInContext ctx => chargeWork ctx.inContext.sessionTrace { typeDecodes $= S }
-           ReadFrozen tr => chargeWork tr { typeDecodes $= S, worldFreezeDecodes $= S }
          refs <- case !getTag of
                       0 => pure Nothing
                       1 => Just <$> readCounted [| MkPair (refName r) (fromBuf {a = RefUse}) |]
@@ -1174,9 +1171,9 @@ Core.Context.readBinding _ _ (Decoded binding) = pure binding
 ||| all cross-declaration references keep their full names (zero `Resolved i`
 ||| slots), and `PMDef`s use `FrozenBody` (zero `StoredTree` `IORef`s).
 export
-decodeFrozenEntry : TimeTracer -> ContextEntry -> Core GlobalDef
-decodeFrozenEntry tracer (Coded (MkFileOrigin _ _ tables _) name bin)
-    = do def <- readWhole "definition" bin (\b => readGlobal {ids = tables} (ReadFrozen tracer))
+decodeFrozenEntry : ContextEntry -> Core GlobalDef
+decodeFrozenEntry (Coded (MkFileOrigin _ _ tables _) name bin)
+    = do def <- readWhole "definition" bin (\b => readGlobal {ids = tables} ReadFrozen)
          unless (name == def.fullname) (corrupt "TTC definition identity")
          pure def
-decodeFrozenEntry _ (Decoded _) = throw (InternalError "decodeFrozenEntry: expected Coded TTC entry, got Decoded")
+decodeFrozenEntry (Decoded _) = throw (InternalError "decodeFrozenEntry: expected Coded TTC entry, got Decoded")

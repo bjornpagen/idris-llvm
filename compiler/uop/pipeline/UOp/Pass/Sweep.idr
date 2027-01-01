@@ -650,7 +650,7 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Pass
   RevInlineImage : {0 p : Program PhPostDefunc imports} -> {0 done : Inlined imports p.roots} ->
                    {0 valid : LinkedProof PhPostDefunc imports (programModule p)} ->
                    (0 observed : demandProgram d = programModule p) ->
-                   (0 _ : runInlining cfg p d observed valid = Right done) -> Revision src Nothing Nothing PhPostDefunc PhPostDefunc (programModule p) done.inlinedModule
+                   (0 _ : runInlining {keepOrigins} cfg p d observed valid = Right done) -> Revision src Nothing Nothing PhPostDefunc PhPostDefunc (programModule p) done.inlinedModule
   RevPruned : (0 _ : LinkedProof PhPostDefunc imports m) -> (0 _ : pruneDispatch m input = Right (RevisedRows outFns delta)) -> (0 _ : LinkedProof PhPostDefunc imports (MkUIRModule m.roots m.nextFn m.sums m.closures outFns)) -> Revision src Nothing Nothing PhPostDefunc PhPostDefunc m (MkUIRModule m.roots m.nextFn m.sums m.closures outFns)
   RevSplitColumns : (0 _ : LinkedProof PhPostDefunc imports m) -> (0 _ : unboxColumns hw m = Right (RevisedRows outFns delta, stats)) -> (0 _ : LinkedProof PhPostDefunc imports (MkUIRModule m.roots m.nextFn m.sums m.closures outFns)) -> Revision src Nothing Nothing PhPostDefunc PhPostDefunc m (MkUIRModule m.roots m.nextFn m.sums m.closures outFns)
   RevSmallNat : (0 _ : LinkedProof PhPostArrays imports m) ->
@@ -713,7 +713,7 @@ export 0 admitCarrierImage : (0 _ : LinkedProof PhPostDefunc imports x) -> (0 _ 
 admitCarrierImage = RevCarrier
 export 0 admitLiftedFunctions : {0 p : Program PhPostDefunc imports} -> {0 liftOut : ClosedImage} -> {0 liftStats : DefuncStats} -> (0 _ : liftFunctions src.input = Right (liftOut, liftStats)) -> (0 _ : programModule p = installClosed src.input.mod liftOut) -> Revision src Nothing Nothing PhPreDefunc PhPostDefunc src.input.mod (programModule p)
 admitLiftedFunctions = RevLiftedFunctions
-export 0 admitInlineImage : {0 p : Program PhPostDefunc imports} -> {0 done : Inlined imports p.roots} -> {0 valid : LinkedProof PhPostDefunc imports (programModule p)} -> (0 obs : demandProgram d = programModule p) -> (0 _ : runInlining cfg p d obs valid = Right done) -> Revision src Nothing Nothing PhPostDefunc PhPostDefunc (programModule p) done.inlinedModule
+export 0 admitInlineImage : {0 p : Program PhPostDefunc imports} -> {0 done : Inlined imports p.roots} -> {0 valid : LinkedProof PhPostDefunc imports (programModule p)} -> (0 obs : demandProgram d = programModule p) -> (0 _ : runInlining {keepOrigins} cfg p d obs valid = Right done) -> Revision src Nothing Nothing PhPostDefunc PhPostDefunc (programModule p) done.inlinedModule
 admitInlineImage = RevInlineImage
 export 0 admitPruned : (0 _ : LinkedProof PhPostDefunc imports m) -> (0 _ : pruneDispatch m input = Right (RevisedRows outFns delta)) -> (0 _ : LinkedProof PhPostDefunc imports (MkUIRModule m.roots m.nextFn m.sums m.closures outFns)) -> Revision src Nothing Nothing PhPostDefunc PhPostDefunc m (MkUIRModule m.roots m.nextFn m.sums m.closures outFns)
 admitPruned = RevPruned

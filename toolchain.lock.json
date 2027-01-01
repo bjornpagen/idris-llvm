@@ -6,6 +6,12 @@
     "describe": "llvmorg-24-init-g91f4fb3e5914",
     "version": "24.0.0git"
   },
+  "mold": {
+    "repository": "https://github.com/rui314/mold.git",
+    "revision": "8293c8b8f50c0fddb35cfb02ec1af445732841c0",
+    "tag": "v3.1.0",
+    "version": "3.1.0"
+  },
   "cmake": {
     "repository": "https://github.com/Kitware/CMake.git",
     "revision": "2803b0fd98c2b0e000d36ef834cf5c2d4992e653",

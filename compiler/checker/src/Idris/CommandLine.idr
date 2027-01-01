@@ -4,9 +4,6 @@ module Idris.CommandLine
 
 import Core.Options
 
-import Data.Maybe
-import Libraries.Utils.String
-
 %default total
 
 ||| The options a package's `opts` field may give, which is where the
@@ -27,7 +24,6 @@ data CLOpt
    ||| Add a package as a dependency
   PkgPath String |
   IgnoreMissingIPKG |
-  Timing (Maybe Nat) |
    ||| Treat warnings as errors
   WarningsAsErrors |
    ||| Do not print shadowing warnings
@@ -38,15 +34,6 @@ data CLOpt
 ||| An option by itself, or one that takes an argument: how an error shows
 ||| the argument, and what a value of it means, or what it should have been.
 data Option = Alone CLOpt | Taking String (String -> Either String CLOpt)
-
-checkNat : Integer -> Maybe Nat
-checkNat n = toMaybe (n >= 0) (integerToNat n)
-
-timing : String -> Either String CLOpt
-timing "auto" = Right (Timing Nothing)
-timing x = case parseSigned x >>= checkNat of
-  Just n => Right (Timing (Just n))
-  Nothing => Left "Nat or \"auto\""
 
 logging : String -> Either String CLOpt
 logging x = case parseLogLevel x of
@@ -64,7 +51,6 @@ option "--total" = Just (Alone Total)
 option "-Werror" = Just (Alone WarningsAsErrors)
 option "-Wno-shadowing" = Just (Alone IgnoreShadowingWarnings)
 option "--ignore-missing-ipkg" = Just (Alone IgnoreMissingIPKG)
-option "--timing" = Just (Taking "<level>" timing)
 option "--log" = Just (Taking "<log level>" logging)
 option _ = Nothing
 

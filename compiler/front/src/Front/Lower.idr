@@ -7,7 +7,6 @@ module Front.Lower
 import Algebra
 import Core.Case.CaseTree
 import Core.Context
-import Core.Context.Log
 import Core.Core
 import Core.Env
 import Core.Evaluation
@@ -55,7 +54,7 @@ import Libraries.Data.IntMap
 import Libraries.Data.List.SizeOf
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
-import System.File
+import System.Path
 import UOp.Arena
 import UOp.Emit.Driver
 import UOp.Literal
@@ -306,8 +305,6 @@ mutual
                   st1 <- get LSt
                   let (key, seen) = sharedKey key st1.operandMap
                   info <- reserveWorkerM owner execIO body.pClasses (targetTy tgt)
-                  when (st1.traceLower && mod (cast {to = Int} info.fnId.raw) 1000 == 0) $
-                    coreLift (ignore $ fPutStrLn stderr ("[trace] fn#" ++ show info.fnId ++ " sums=" ++ show (registryNextSum st1.sumReg) ++ " " ++ show fullN))
                   update LSt { operandMap := seen, instances $= putSpec key (SpecPending info)
                              , specStack := active, activeFn := current }
                   let bodyFc = if gdef.location == EmptyFC then fc else gdef.location
@@ -315,11 +312,7 @@ mutual
                   st2 <- get LSt
                   put LSt ({ specStack := curStack, activeFn := st1.activeFn } st2)
                   case res of
-                    Left err => do
-                      when st2.traceLower $
-                        coreLift (ignore $ fPutStrLn stderr ("[trace] while lowering " ++ info.mangledName ++
-                          " parameters=" ++ show body.pmArgs ++ " runtime=" ++ show rtParams ++ " at " ++ show fc))
-                      rejectSpec key err
+                    Left err => rejectSpec key err
                     Right fg => do
                       let keep = st2.actionFlows
                           add = \step => SortedMap.insert info.fnId step keep
@@ -620,6 +613,38 @@ adapters world bds fc (Library api) worker =
       bindL (resultGroups fc info.retTy) $ \args =>
         map (map ((info, args) ::)) (more rest)
 
+-- Read only the declarations that produced workers. Keep package paths
+-- module-relative when the checked input is a TTC without its original root.
+declarationSites : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> LowerState w -> List FnGraph -> Core TraceSites
+declarationSites w st fns = do
+  cwd <- getWorkingDir
+  dirs <- getDirs
+  let base = fromMaybe "" dirs.source_dir
+      root = if isAbsolute base then base else cwd </> base
+      -- Closure lifting numbers the ordered input, including functions
+      -- without lambdas. A sparse source identifier is not that ordinal.
+      parents = IntMap.fromList (mapMaybe lifted (zip [0 .. length fns] fns))
+  concat <$> traverse (sites root parents) (NameMap.toList st.instances)
+  where
+    lifted : (Nat, FnGraph) -> Maybe (Int, Nat)
+    lifted (i, f) =
+      if any (\n => case n.instr of InstLambda {} => True; _ => False) f.nodes
+        then Just (cast f.fnId.raw, i) else Nothing
+
+    sites : String -> IntMap Nat -> (Name, SortedMap SpecInputs SpecStatus) -> Core TraceSites
+    sites root parents (n, workers) = do
+      Just (gd ** _) <- resolveDeclaration w n | Nothing => pure []
+      let loc = fcToLoc gd.location
+          file = if isUserFCSet st.userModSet gd.location then cleanPath (root </> loc.file) else loc.file
+          at = MkLoc file loc.line loc.col
+          rows : SpecStatus -> TraceSites
+          rows (SpecResolved info) =
+            (info.mangledName, show n, at) :: case IntMap.lookup (cast info.fnId.raw) parents of
+              Nothing => []
+              Just i => [("__idris_lam_" ++ show i, "lambda in " ++ show n, at)]
+          rows _ = []
+      pure (concatMap rows (SortedMap.values workers))
+
 export
 lowerModule : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
               (inputs : BuildInputs) -> (world : CheckedWorld) ->
@@ -627,7 +652,6 @@ lowerModule : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
               Providers KnownFn world inputs.leaves -> Core (Either FrontErr (Translation inputs world))
 lowerModule inputs world entry path providers = do
   let mainMod = worldRoot world
-      doTrace = inputs.options.traceLower
   defs <- get Ctxt
   Just buf <- coreLift (newBuffer 8)
     | Nothing => failE (ErrInternal (show mainMod) (NoSpace 8))
@@ -644,25 +668,23 @@ lowerModule inputs world entry path providers = do
     Just (mainDef ** owner) => do
       Yes localRoot <- pure (decEq (producerModule owner == worldRoot world) True)
         | No _ => failE (refuse RefUnsupported mainDef.location "entry belongs to a dependency" "define it in the root module")
-      Right () <- traceCore "front.audit_source" "front" [] (bindL (auditSource world) $ \() => case entry of
+      Right () <- bindL (auditSource world) $ \() => case entry of
         Library {} => ok ()
-        Program => auditMain mainMod (declarationName owner) mainDef)
+        Program => auditMain mainMod (declarationName owner) mainDef
         | Left err => failE err
       let buildMods = map Builtin.fst (worldLocalSources world)
       bds <- newRef Bds (the (SortedMap FnId BuiltBody) SortedMap.empty)
       let addSupport : BuiltBody -> Core ()
           addSupport body = update Bds (SortedMap.insert body.bodyGraph.fnId body)
-      ls <- newRef LSt (initialLowerState world buf (mainMod :: buildMods) doTrace inputs.leaves providers addSupport)
-      bindL (traceCore "front.specialize" "front" [] $
-             specialize world bds (executes (entryImage entry)) mainDef owner RootBody mainDef.location Nothing LNil []) $ \worker =>
-        bindL (traceCore "front.adapters" "front" [] (adapters world bds mainDef.location entry worker)) $ \plan =>
-        bindL (traceCore "front.poly_sites" "front" [] (lowerPendingPolySites world bds)) $ \() =>
-        bindL (traceCore "front.audit_lowered" "front" [] (auditAfterLowerWorld world)) $ \() =>
-        traceCore "front.admit" "front" [] $ do
+      ls <- newRef LSt (initialLowerState world buf (mainMod :: buildMods) inputs.leaves providers addSupport)
+      bindL (specialize world bds (executes (entryImage entry)) mainDef owner RootBody mainDef.location Nothing LNil []) $ \worker =>
+        bindL (adapters world bds mainDef.location entry worker) $ \plan =>
+        bindL (lowerPendingPolySites world bds) $ \() =>
+        bindL (auditAfterLowerWorld world) $ \() =>
+        do
           stFin <- get LSt
           recorded <- get Bds
           let support = values recorded
-          when doTrace $ coreLift (ignore $ fPutStrLn stderr ("[trace] lowered " ++ show stFin.nextFn.limit ++ " fns, " ++ show (registryNextSum stFin.sumReg) ++ " sums"))
           Right (wrappers, end) <- pure (wrap mainDef.location worker plan stFin.nextFn)
             | Left err => failE err
           Just signatures <- pure (closureSignatures stFin.closTable)
@@ -671,9 +693,9 @@ lowerModule inputs world entry path providers = do
               allSums = map (\si => (si.sumId, map (.fieldTys) si.ctors)) (values finSums)
           let bodies = worker :: (support ++ forget wrappers)
               allFns = assembled bodies
-          when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] checking mutable cycles")
           case checkMutableCycles entry (firstMade stFin.userModSet mainDef.location bodies) finSums allFns of
             Left err => failE err
-            Right () =>
-              pure (admitTranslation inputs.leaves world (execution inputs) (entryImage entry) path owner localRoot
+            Right () => do
+              sites <- if (execution inputs).tracy then declarationSites world stFin allFns else pure []
+              pure (admitTranslation inputs.leaves world (execution inputs) (entryImage entry) path sites owner localRoot
                                         (MkUIRModule (map (\w => w.bodyGraph.fnId) wrappers) end allSums signatures allFns))

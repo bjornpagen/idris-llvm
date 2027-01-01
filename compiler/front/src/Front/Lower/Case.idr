@@ -41,7 +41,6 @@ import Front.Lower.Types
 import Front.Prims.Hooks
 import Front.Prims.Types
 import Libraries.Data.IntMap
-import System.File
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
@@ -244,11 +243,6 @@ mutual
       [DefaultCase sc] =>
         lowerTreeWith cb onLeaf fc leaf lenv sc tgt b0
       _ => do
-        st <- get LSt
-        when st.traceLower $ do
-          scrut <- scrutTyAct
-          coreLift (ignore $ fPutStrLn stderr ("[trace] ambiguous erased case " ++ origin ++ maybe "" (\i => " index=" ++ show i) mIdx
-                   ++ " type=" ++ show (substStaticEnv lenv scrut) ++ " at " ++ show fc))
         failE (refuse RefUnsupported fc "case on an erased value has multiple live alternatives"
                        "keep the scrutinee at runtime or make the result independent of it")
     where

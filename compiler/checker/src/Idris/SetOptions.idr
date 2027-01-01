@@ -144,7 +144,6 @@ preOpt (PkgPath p) = addPkgDir p anyBounds
 preOpt (SourceDir d) = setSourceDir (Just d)
 preOpt (BuildDir d) = setBuildDir d
 preOpt (OutputDir d) = setOutputDir (Just d)
-preOpt (Timing tm) = updateSession ({ logTimings := Just (fromMaybe 10 tm) })
 preOpt IgnoreMissingIPKG = updateSession ({ ignoreMissingPkg := True })
 preOpt (Logging _) = pure ()
 preOpt WarningsAsErrors = updateSession ({ warningsAsErrors := True })

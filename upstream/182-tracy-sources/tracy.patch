@@ -1,0 +1,46 @@
+--- a/public/client/TracyCallstack.cpp
++++ b/public/client/TracyCallstack.cpp
+@@ -2079,6 +2079,8 @@
+ }
+ 
+ #elif TRACY_HAS_CALLSTACK == 5
++
++extern "C" const char* idris_trace_source( const char*, const char**, uint32_t* );
+ 
+ void InitCallstackCritical()
+ {
+@@ -2119,7 +2121,14 @@
+ {
+-    const char* symloc = nullptr;
+     Dl_info dlinfo;
+-    if( dladdr( (void*)ptr, &dlinfo ) ) symloc = dlinfo.dli_fname;
++    if( dladdr( (void*)ptr, &dlinfo ) )
++    {
++        const char* name = dlinfo.dli_sname;
++        uint32_t line;
++        if( name )
++        {
++            if( auto file = idris_trace_source( name, &name, &line ) )
++                return CallstackSymbolData { file, line, false, (uint64_t)dlinfo.dli_saddr };
++        }
++    }
+-    if( !symloc ) symloc = "[unknown]";
+-    return CallstackSymbolData { symloc, 0, false, 0 };
++    return CallstackSymbolData { "[unknown]", 0, false, 0 };
+ }
+@@ -2146,6 +2155,7 @@
+         if( demangled ) symname = demangled;
+     }
+ 
++    auto file = symname ? idris_trace_source( symname, &symname, &cb.line ) : nullptr;
+     if( !symname ) symname = "[unknown]";
+     if( !symloc ) symloc = "[unknown]";
+ 
+@@ -2166,6 +2176,6 @@
+         cb.name = name;
+     }
+ 
+-    cb.file = CopyString( "[unknown]" );
++    cb.file = CopyString( file ? file : "[unknown]" );
+     cb.symLen = 0;
+     cb.symAddr = (uint64_t)symaddr;

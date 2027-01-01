@@ -4,7 +4,7 @@
 module TTImp.Elab.Delayed
 
 import Core.Case.CaseTree
-import Core.Context.Log
+import Core.Context
 import Core.Env
 import Core.Normalise
 import Core.Unify

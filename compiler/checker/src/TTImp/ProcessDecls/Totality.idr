@@ -2,7 +2,7 @@
 -- Copyright (c) 2020 Edwin Brady
 module TTImp.ProcessDecls.Totality
 
-import Core.Context.Log
+import Core.Context
 import Core.Termination
 
 import Libraries.Data.NameMap
@@ -48,7 +48,7 @@ checkTotalityOK n
 
     checkTotality : FC -> Core (Maybe Error)
     checkTotality fc
-        = do ignore $ logTime "checker.termination" 3 ("Checking Termination " ++ show n) (checkTotal fc n)
+        = do ignore $ checkTotal fc n
              -- ^ checked lazily, so better calculate here
              t <- getTotality fc n
              err <- checkCovering fc (isCovering t)
@@ -68,7 +68,7 @@ getTotalityErrors : {auto c : Ref Ctxt Defs} ->
 getTotalityErrors
     = do defs <- get Ctxt
          let names = keys defs.toSave
-         traceCore "checker.totality.reopen" "checker" [] (traverse_ reopen names)
-         traceCore "checker.totality.refute_type" "checker" [] (traverse_ refuteType names)
-         errs <- traceEach "checker.totality_def" show checkTotalityOK names
+         traverse_ reopen names
+         traverse_ refuteType names
+         errs <- traverse checkTotalityOK names
          pure (mapMaybe id errs)

@@ -6,7 +6,7 @@ module Idris.ProcessIdr
 -- that elaborates must load Core.AutoSearch, which nothing else imports.
 import Core.AutoSearch
 import Core.BuildKey
-import Core.Context.Log
+import Core.Context
 import Core.Directory
 import Core.Env
 import Core.InitPrimitives
@@ -66,7 +66,7 @@ processDecl decl
                         pure [err])
 
 processDecls decls
-    = do errs <- concat <$> traceEach "checker.declaration" site processDecl decls
+    = do errs <- concat <$> traverse processDecl decls
          qttErrs <- if null errs
                        then catch (drainAllPendingQtt *> pure []) (\e => pure [e])
                        else clearAllPendingQtt *> pure []
@@ -74,17 +74,6 @@ processDecls decls
          Nothing <- checkDelayedHoles
              | Just err => pure (if null errs' then [err] else errs')
          pure errs'
-  where
-    site : PDecl -> String
-    site (MkFCVal fc decl) = case decl of
-      PClaim {} => "claim " ++ show fc
-      PDef {} => "definition " ++ show fc
-      PData {} => "data " ++ show fc
-      PMutual {} => "mutual " ++ show fc
-      PImplementation {} => "implementation " ++ show fc
-      PInterface {} => "interface " ++ show fc
-      PRecord {} => "record " ++ show fc
-      _ => show fc
 
 -- The type of each hole left, as its goal and the module's file show it: with
 -- no solved unknown, which the file does not keep. A later declaration may
@@ -254,8 +243,7 @@ readAsMain : {auto c : Ref Ctxt Defs} ->
              CheckedFile ->
              Core (NameMap (arity : Nat ** PrimFn arity))
 readAsMain checked
-    = do prims <- traceCore "checker.primitives" "checker" [] $
-                    resetContext {a = NameMap (arity : Nat ** PrimFn arity)}
+    = do prims <- resetContext {a = NameMap (arity : Nat ** PrimFn arity)}
                       (\acc, n, ar, op => NameMap.insert n (ar ** op) acc) NameMap.empty
          let mainIdent = (checkedNumber checked).moduleName
          (syn, more) <- readTTCAs {extra = SyntaxInfo} True EmptyFC
@@ -335,11 +323,10 @@ processMod sourceFileName msg sourcebytes origin
 
         iputStrLn msg
         Right (ws, uses, spelling, mod) <-
-            logPhase "checker.parse" 2 ("Parsing " ++ sourceFileName) $
-              runParserBytes (PhysicalIdrSrc origin)
-                             False
-                             sourcebytes
-                             prog
+            runParserBytes (PhysicalIdrSrc origin)
+                           False
+                           sourcebytes
+                           prog
           | Left err => pure ([err], [])
         traverse_ recordWarning ws
 
@@ -358,18 +345,15 @@ processMod sourceFileName msg sourcebytes origin
         -- read import ttcs in full here
         -- Note: We should only import .ttc - assumption is that there's
         -- a phase before this which builds the dependency graph
-        logPhase "checker.imports" 2 "Reading imports" $ do
-           traverse_ (readImport False) allImports
-           holdProgram mod.headerLoc (map path allImports)
+        traverse_ (readImport False) allImports
+        holdProgram mod.headerLoc (map path allImports)
 
         let owner = miAsNamespace origin
         provider <- coreLift (naturalProvider owner sourcebytes)
         setNS (miAsNamespace ns)
         update Ctxt { ownNS := owner, naturalSource := provider }
-        errs <- logPhase "checker.declarations" 2 "Processing decls" $
-                    processDecls (decls mod)
+        errs <- processDecls (decls mod)
         when (null errs) finishHoles
-        totErrs <- logPhase "checker.totality" 3 "Totality check overall"
-                    getTotalityErrors
+        totErrs <- getTotalityErrors
         pure (errs ++ totErrs, decls mod))
           (\err => pure ([err], []))

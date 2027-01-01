@@ -11,11 +11,11 @@ import Data.Either
 import Data.List
 import Data.Maybe
 import Data.Nat
-import Data.SortedMap
 import Front.Diag
 import Front.Lower.Env
 import Front.Prims.Types
 import Idris.Snapshot
+import Libraries.Data.IntMap
 import Libraries.Data.NameMap
 import UOp.Types
 
@@ -152,11 +152,11 @@ data SlotAudit = SlotTrusted | SlotRejected
 
 export
 data ProofClosureLedger : (0 w : CheckedWorld) -> Type where
-  MkClosureLedger : SortedMap (DeclHandle w) SlotAudit -> ProofClosureLedger w
+  MkClosureLedger : IntMap SlotAudit -> ProofClosureLedger w
 
 export
 emptyClosureLedger : ProofClosureLedger w
-emptyClosureLedger = MkClosureLedger SortedMap.empty
+emptyClosureLedger = MkClosureLedger IntMap.empty
 
 public export
 data ClosureStep : (0 w : CheckedWorld) -> (0 seeds : List (DeclHandle w)) -> Type where
@@ -232,25 +232,6 @@ closureDeps w name gd = case signatureRefs gd of
     let extras = case gd.definition of TCon _ _ _ _ mut dcs _ => mut ++ fromMaybe [] dcs; _ => []
     in resolveDepsInWorld w (map fst (refersTo gd) ++ extras ++ types)
 
-walkClosure : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> {0 roots : List (DeclHandle w)} ->
-              ProofClosureLedger w -> Nat -> List (DeclHandle w) -> SortedMap (DeclHandle w) SlotAudit -> Core (ClosureStep w roots)
-walkClosure _ _ _ [] trial = pure (ClosureTrusted (MkClosureLedger trial))
-walkClosure w ledger@(MkClosureLedger m) rem (h :: hs) trial = case SortedMap.lookup h trial of
-  Just SlotTrusted => walkClosure w ledger rem hs trial
-  prior => do
-    (gd ** decl ** _) <- resolveHandle w h
-    fullN <- toFullNames (declarationName decl)
-    Nothing <- pure prior | Just _ => pure (ClosureRejected ledger fullN)
-    let rej : ProofClosureLedger w = MkClosureLedger (SortedMap.insert h SlotRejected m)
-    case rem of
-      Z => pure (ClosureRejected ledger fullN)
-      S r => do
-        False <- pure (gd.isEscapeHatch || any (usesAssertion . snd) (refersTo gd) || isForbiddenHatch fullN)
-          | True => pure (ClosureRejected rej fullN)
-        True <- pure (defTrusted gd) | False => pure (ClosureRejected rej fullN)
-        Right deps <- closureDeps w fullN gd | Left bad => pure (ClosureRejected rej bad)
-        walkClosure w ledger r (deps ++ hs) (SortedMap.insert h SlotTrusted trial)
-
 export
 resolveProofTermRoots : {auto c : Ref Ctxt Defs} -> {0 vs : Scope} -> (w : CheckedWorld) -> Term vs -> Core (Maybe (List (DeclHandle w)))
 resolveProofTermRoots w tm = case keys <$> mentionsTerm GradeBody tm (Just NameMap.empty) of
@@ -259,7 +240,25 @@ resolveProofTermRoots w tm = case keys <$> mentionsTerm GradeBody tm (Just NameM
 
 export startProofClosure : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> ProofClosureLedger w ->
                            (roots : List (DeclHandle w)) -> Core (ClosureStep w roots)
-startProofClosure w ledger@(MkClosureLedger settled) roots = walkClosure w ledger (worldSlotCount w) roots settled
+startProofClosure w ledger@(MkClosureLedger settled) roots = walk (worldSlotCount w) roots settled
+  where
+    walk : Nat -> List (DeclHandle w) -> IntMap SlotAudit -> Core (ClosureStep w roots)
+    walk _ [] trial = pure (ClosureTrusted (MkClosureLedger trial))
+    walk rem (h :: hs) trial = case IntMap.lookup (getSlot h) trial of
+      Just SlotTrusted => walk rem hs trial
+      prior => do
+        (gd ** decl ** _) <- resolveHandle w h
+        fullN <- toFullNames (declarationName decl)
+        Nothing <- pure prior | Just _ => pure (ClosureRejected ledger fullN)
+        let rej : ProofClosureLedger w = MkClosureLedger (IntMap.insert (getSlot h) SlotRejected settled)
+        case rem of
+          Z => pure (ClosureRejected ledger fullN)
+          S r => do
+            False <- pure (gd.isEscapeHatch || any (usesAssertion . snd) (refersTo gd) || isForbiddenHatch fullN)
+              | True => pure (ClosureRejected rej fullN)
+            True <- pure (defTrusted gd) | False => pure (ClosureRejected rej fullN)
+            Right deps <- closureDeps w fullN gd | Left bad => pure (ClosureRejected rej bad)
+            walk r (deps ++ hs) (IntMap.insert (getSlot h) SlotTrusted trial)
 
 ||| Sealed representation certificate tied to a checked world and declaration handle.
 ||| Constructor is private: issued solely by `startSealRep`.

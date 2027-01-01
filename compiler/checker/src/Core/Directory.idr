@@ -3,7 +3,7 @@
 module Core.Directory
 
 import Core.Binary
-import Core.Context.Log
+import Core.Context
 import Core.Options
 import Data.String
 

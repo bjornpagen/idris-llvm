@@ -74,7 +74,7 @@ ours='2026 Bjorn Pagen'
 # else is adapted from Idris, which holds Idris's files and ours.
 parts() {
   cat << EOF
-*/BUILD.bazel compiler/checker/src/Core/BuildKey.idr compiler/checker/src/Core/Trace.idr -- 0BSD -- $ours
+*/BUILD.bazel compiler/checker/src/Core/BuildKey.idr -- 0BSD -- $ours
 compiler/checker/* -- BSD-3-Clause|MIT|BSD-3-Clause AND MIT
 libs/idris-json/* libs/idris-contrib/* compiler/front/src/Front/Holes.idr -- BSD-3-Clause
 bench/elaborator/README.md -- 0BSD -- $ours

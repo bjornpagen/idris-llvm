@@ -1,0 +1,132 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+set -eu
+[ "$#" -gt 0 ] || { echo "usage: $0 CAPTURE.tracy [...]" >&2; exit 1; }
+here=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
+out=${IDRIS_LLVM_TRACY_DIR:-$here/../../build/tracy}
+py=$out/mcp/.venv/bin/python
+[ -x "$py" ] || { echo "run tools/tracy/bindings.sh $out first" >&2; exit 1; }
+exec "$py" -IB - "$here/mcp" "$out" "$@" <<'PY'
+import asyncio
+from pathlib import Path
+import sys
+from mcp import ClientSession, StdioServerParameters, stdio_client
+
+# Execute one fixed query next to the worker. Only totals cross stdio.
+query = r'''
+from collections import defaultdict
+
+phases = {
+    "checker.declarations", "checker.totality", "checker.snapshot", "checker.freeze",
+    "front.elaborate", "front.lower", "front.specialize", "middle.inline_transitions_columns",
+    "llvm.partition_stack", "llvm.emit_write_shards", "driver.compile_cgus", "CGU 00",
+    "driver.thinlto_link", "Initial link",
+}
+families = {
+    "Typecheck declarations", "Typecheck totality", "Typecheck module",
+    "Checker snapshot", "Checker freeze", "Lower specialization", "LLVM IR", "LLVM driver", "Read import",
+}
+rows = defaultdict(list)
+threads = {t["id"] for t in ctx.get_threads()}
+total = ctx.get_zone_count()
+counts = ctx.get_zone_counts()
+files = ctx.get_source_file_cache()
+for name, count in counts.items():
+    family, sep, symbol = name.partition(" / ")
+    if name in phases:
+        label = name
+    elif sep and family in families:
+        label = family + " (functions)"
+    elif name.startswith("Package "):
+        label = "packages"
+    else:
+        continue
+    # Name-keyed stats can discard other locations with the same name.
+    # Occurrences include all locations. The API's default truncates large groups.
+    for start, duration, tid in ctx.get_zone_occurrences_with_thread(name, count):
+        if tid not in threads:
+            raise ValueError("unknown zone thread")
+        rows[label].append((start, start + duration, tid))
+
+def covered(events):
+    # A recursive call or a nested member of one family contributes once.
+    ends = {}
+    ns = 0
+    for start, stop, tid in sorted(events):
+        previous = ends.get(tid, start)
+        ns += max(0, stop - max(previous, start))
+        ends[tid] = max(previous, stop)
+    return ns
+
+print(f"{ctx.get_capture_program()}  {total} zones, {sum(counts.values())} closed")
+print(f"Lock events  {ctx.get_lock_count()}    Tracked mutexes  {len(ctx.get_locks())}")
+print(f"{len(files)} cached files, {sum(files.values())} bytes")
+messages = ctx.get_messages()
+for m in messages:
+    if m.text == "full" or m.text.startswith("overview:"):
+        print("Mode", m.text)
+        break
+for plot in ctx.get_plots():
+    if plot.name in ("Block allocations", "Block frees", "Cell allocations", "Cell frees",
+                    "snmalloc committed bytes", "snmalloc live block bytes", "Process physical footprint"):
+        print(f"{plot.name}  {int(plot.max)} maximum across {plot.count} readings")
+for pool in ctx.get_memory_pools():
+    print(f"{pool.name}  {pool.alloc_count} allocations, {pool.usage} bytes live at end")
+print("Times in seconds from capture start. Rows can overlap.")
+print("first_s\tthread_s\tgroup")
+origin = ctx.get_first_time()
+for label, events in sorted(rows.items(), key=lambda item: min(item[1])):
+    first = min(events)[0] - origin
+    duration = covered(events)
+    print(f"{first/1e9:.9f}\t{duration/1e9:.9f}\t{label}")
+    if label == "checker.declarations":
+        for scope in ("packages", "front.elaborate"):
+            if scope in rows:
+                inside = duration + covered(rows[scope]) - covered(events + rows[scope])
+                print(f"-\t{inside/1e9:.9f}\t  declarations inside {scope}")
+for name, pair in (("Declaration checking and final totality", ("checker.declarations", "checker.totality")),
+                   ("Typecheck function coverage", ("Typecheck declarations (functions)", "Typecheck totality (functions)"))):
+    if all(rows.get(k) for k in pair):
+        both = rows[pair[0]] + rows[pair[1]]
+        print(f"-\t{covered(both)/1e9:.9f}\t{name}")
+print(f"{len(messages)} messages")
+for prefix in ("LLVM tool", "LLVM link"):
+    first = min((m.time for m in messages if m.text.startswith(prefix + " ")), default=None)
+    if first is not None:
+        print(f"{(first-origin)/1e9:.9f}\t-\t{prefix} launch")
+for m in messages:
+    if m.text.startswith("Spawn failed ") or (m.text.startswith("Child pid=") and not m.text.endswith(" status=0")):
+        print(f"{(m.time-origin)/1e9:.9f}\t-\t{m.text}")
+'''
+
+async def run():
+    server, out, *paths = sys.argv[1:]
+    params = StdioServerParameters(command=server, env={"IDRIS_LLVM_TRACY_DIR": out})
+    async with stdio_client(params) as streams, ClientSession(*streams) as session:
+        await session.initialize()
+        await session.list_tools()
+        async def call(tool, **args):
+            result = await session.call_tool(tool, args)
+            if result.is_error:
+                raise RuntimeError(result.content[0].text)
+            return result
+
+        for path in paths:
+            capture = Path(path).resolve(strict=True)
+            print(capture, flush=True)
+            async with asyncio.timeout(300):
+                loaded = await call("load_capture", path=str(capture), alias="input")
+                while True:
+                    instances = (await call("list_instances")).structured_content["result"]
+                    if not instances:
+                        raise RuntimeError(loaded.content[0].text)
+                    if instances[0]["background_done"]:
+                        break
+                    await asyncio.sleep(0.1)
+                report = await call("eval", instance_id="input", code=query)
+                print(report.content[0].text)
+                await call("unload_capture", instance_id="input")
+
+asyncio.run(run())
+PY

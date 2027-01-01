@@ -2,7 +2,7 @@
 -- Copyright (c) 2020 Edwin Brady
 module TTImp.ProcessFnOpt
 
-import Core.Context.Log
+import Core.Context
 import Core.Env
 import Core.Normalise
 import Core.Value

@@ -103,10 +103,6 @@ record PipelineStats where
   tailStats      : TailStats
   frameStats     : FrameStats
 
-export
-writerCounts : PipelineStats -> (Nat, Nat)
-writerCounts s = (s.strWriterStats.tailAccLowered, s.strWriterStats.selfRecLowered)
-
 public export
 Show PipelineStats where
   show s = "PipelineStats{" ++ show s.defuncStats ++ ", " ++ show s.inlineStats
@@ -178,21 +174,21 @@ Next : Type -> Type
 Next a = () -> Either PipelineError a
 
 export
-prepareFunctions : OptNotesConfig -> (hw : HwTarget) -> (imports : RustRegistry) ->
-                (src : PassInput hw imports) -> Either PipelineError (Next (Next (ArrayProgram imports hw src)))
-prepareFunctions cfg hw imports src = do
+prepareFunctions : OptNotesConfig -> Bool -> (hw : HwTarget) -> (imports : RustRegistry) ->
+                (src : PassInput hw imports) -> Either PipelineError (Next (Next (ArrayProgram imports hw src, List (String, String))))
+prepareFunctions cfg keepOrigins hw imports src = do
   Revised (closed, ds) a <- mapFst ErrDefunc (defunctionalizeModuleChecked imports src)
   linked <- mapFst (ErrVerifyStage "defunc(PostDefunc)") (linkProgram closed)
   Right $ \() => do
-    Advanced preMod preLinked revPre (iStats, iNotes) <-
-      the (Either PipelineError (Prepared src PhPostDefunc (InlineStats, List OptNote))) $
+    Advanced preMod preLinked revPre (iStats, iNotes, owners) <-
+      the (Either PipelineError (Prepared src PhPostDefunc (InlineStats, List OptNote, List (String, String)))) $
       if src.improve
         then do
           Revised observed discovery <- takeInput (\p => Either PipelineError (Change {a=DemandPlan imports} src Nothing Nothing PhPostDefunc PhPostDefunc
             (programModule p) (\r => programModule (plannedProgram r)))) (enterStage {licence = ()} (AtStartInline cfg) closed a linked) $
             \_, p, _, lk => mapFst ErrDemand (discoverDemands src imports p lk)
           Element done inlinedExact <- recorded inlineError
-            (runInlining cfg (plannedProgram observed) (plannedDemands observed) (plannedGraph observed) (plannedLink observed))
+            (runInlining {keepOrigins} cfg (plannedProgram observed) (plannedDemands observed) (plannedGraph observed) (plannedLink observed))
           let valid = done.inlinedLink
               0 revInline = compose (compose a discovery) (admitInlineImage (plannedGraph observed) inlinedExact)
           Advanced transMod accepted revTrans _ <-
@@ -212,22 +208,22 @@ prepareFunctions cfg hw imports src = do
                 (checkSameSpaceDelta (UpgradeRefl PhPostDefunc) imports m lk colFns colDelta)
               Right (Advanced (MkUIRModule m.roots m.nextFn m.sums m.closures colFns) colOk
                               (compose history (admitSplitColumns lk columns colOk)) ())
-          Right (Advanced colMod colOk revCol (done.inlinedStats, done.inlinedNotes))
+          Right (Advanced colMod colOk revCol (done.inlinedStats, done.inlinedNotes, done.specializations))
         else
-          Right (Advanced (programModule closed) linked a (emptyInlineStats, []))
+          Right (Advanced (programModule closed) linked a (emptyInlineStats, [], []))
     Right $ \() => do
       Revised (arrMod ** (ok, counts)) e <-
         mapFst (either ErrArrays (ErrVerifyStage "arrays(PostArrays)"))
                (runArraysPassWithStats src preMod preLinked)
-      Right (Scheduled arrMod ok (compose revPre e) cfg ds iStats counts iNotes)
+      Right (Scheduled arrMod ok (compose revPre e) cfg ds iStats counts iNotes, owners)
 
 export
 prepareArrays : OptNotesConfig -> (hw : HwTarget) -> (imports : RustRegistry) ->
                 (src : PassInput hw imports) -> Either PipelineError (ArrayProgram imports hw src)
 prepareArrays cfg hw imports src = do
-  inline <- prepareFunctions cfg hw imports src
+  inline <- prepareFunctions cfg False hw imports src
   arrays <- inline ()
-  arrays ()
+  map fst (arrays ())
 
 -- The initial charge covers the owned rows. The residual check certifies
 -- the entire edited spine before tail lowering changes it again.
@@ -351,7 +347,7 @@ reuseMod m r = MkUIRModule m.roots m.nextFn m.sums m.closures r.bodies
 export
 finishProgram : {hw : HwTarget} -> {imports : RustRegistry} -> (src : PassInput hw imports) ->
                 ArrayProgram imports hw src ->
-                (VerifiedModule PhPostTRMC imports -> PipelineResult imports hw src -> a) ->
+                ({0 table : LayoutTable} -> List (Activation table) -> VerifiedModule PhPostTRMC imports -> PipelineResult imports hw src -> a) ->
                 Either PipelineError (Next (Next (Next (Next (Next (Next (Next a)))))))
 finishProgram {hw} {imports} src (Scheduled raw evidence path cfg ds counts as0 ns) receive = do
   let improve = src.improve
@@ -437,7 +433,7 @@ finishProgram {hw} {imports} src (Scheduled raw evidence path cfg ds counts as0 
                 let 0 split = admitFramed valid credits loans final paid
                     0 full = compose preMem (compose (compose mem (compose reuse loops)) split)
                     0 meta = computeLayoutsMeta src.product cfg (demandProgram selected) hw layouts layoutNotes layoutExact
-                Right $ receive (MkVerifiedModule finalMod valid) $
+                Right $ receive (activations loans) (MkVerifiedModule finalMod valid) $
                        Sealed layouts (fst meta) (snd meta) plan planExact (demandProgram selected) finalMod valid credits
                               (MkVerifiedModule frames final) (computeUnsizedCtors layouts frames) (frameRoles loans)
                               (Settled calls selected returns Refl memory loans paid audited) full (totals ts fs) (log ++ tNotes)

@@ -496,7 +496,7 @@ pub fn ensure_extractor(
 
     let res = run_checked(
         Command::new(&tc.rustc)
-            .args(["--edition=2024", "-Clink-arg=-fuse-ld=lld", "-Dwarnings"])
+            .args(["--edition=2024", "-Clink-arg=-fuse-ld=mold", "-Dwarnings"])
             .arg(format!("-Clinker={}", tc.llvm_bin.join("clang").display()))
             .arg(&src)
             .args(["-L", &format!("native={}", lib_dir.display())])

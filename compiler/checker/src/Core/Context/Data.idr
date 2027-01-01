@@ -4,7 +4,7 @@
 
 module Core.Context.Data
 
-import Core.Context.Log
+import Core.Context
 import Core.Env
 import Core.Normalise
 import Core.Normalise.Run

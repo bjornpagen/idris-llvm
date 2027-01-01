@@ -131,7 +131,7 @@ data CompileError
   | UnownedObjectSymbols String (List String) | BadArchive String String
   | MissingFrameReceipt String
   | BadReactorStack | StackCycle String | StackMoved
-  | EmptyUnits Nat Nat | WrongUnits | WrongImage | MetalElsewhere | PtxElsewhere
+  | EmptyUnits Nat Nat | WrongUnits | TracyNeedsDarwin | WrongImage | MetalElsewhere | PtxElsewhere
   | CheckedWasm | WasmContract ContractError | WasmRefused String WasmRefusal
   | UnknownHost String String | RuntimeTargetMismatch ConcreteTarget ConcreteTarget | MissingBinding String
   | MissingArtifact String | ArtifactWriteFailed String
@@ -166,6 +166,7 @@ Show CompileError where
   show (StackCycle fn)        = "unbounded native stack cycle through " ++ fn
   show StackMoved             = "stack plan changed while linking"
   show (EmptyUnits n most)    = "--cgu=" ++ show n ++ " exceeds the nonempty units of this program: " ++ show most
+  show TracyNeedsDarwin       = "--tracy requires an arm64 macOS target"
   show WrongUnits             = "invalid code generation unit count"
   show WrongImage             = "target cannot emit this product"
   show MetalElsewhere         = "Metal emission is handled by UOp.Emit.Metal (use --emit=llvm/obj/asm/exe here)"
@@ -200,7 +201,7 @@ Show ValuePlace where
 public export
 data UsageError
   = UnknownOption String | UnknownEmit String | UnknownTarget String
-  | BadUnits String | BadProcesses BudgetError | RepeatedProcesses | ProcessesUnused
+  | BadUnits String | BadProcesses BudgetError | RepeatedProcesses | ProcessesUnused | TracyNeedsLink
   | MissingValue String | EmptyPath ValuePlace
   | NoInput | ManyInputs | ManyActions | PackageFile | PackageTarget | InspectionOutput
   | SaveAndRequest | SavePath | RequestPath | RequestSource
@@ -213,6 +214,7 @@ Show UsageError where
   show (BadUnits count)       = "invalid --cgu value: " ++ count ++ " (expected positive integer)"
   show (BadProcesses e)       = show e
   show RepeatedProcesses      = "duplicate --tool-processes"
+  show TracyNeedsLink         = "--tracy requires a native executable"
   show ProcessesUnused        = "--tool-processes requires a native link"
   show (MissingValue option)  = "missing argument after " ++ option
   show (EmptyPath place)      = "empty path " ++ show place

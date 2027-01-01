@@ -61,8 +61,8 @@ export total
 decode : Context -> KeptEntry -> ContextEntry -> Core GlobalDef
 decode gam kept entry = either id snd <$> readBinding gam kept entry
 
-initCtxt : Ref Interned Idents -> TimeTracer -> Core Context
-initCtxt ids work
+initCtxt : Ref Interned Idents -> Core Context
+initCtxt ids
     = do aref <- coreLift (Array.World.new 10000)
          undoTrail <- coreLift (newUndoTrail)
          resolving <- coreLift (Array.World.new 64)
@@ -80,7 +80,6 @@ initCtxt ids work
             , lookupReturns = ReturnsEvery
             , hidden = empty
             , idents = ids
-            , sessionTrace = work
             , resolvedIn = resolving
             , unimported = unimporting
             , reachedVerdicts = empty
@@ -1096,10 +1095,10 @@ data Ctxt : Type where
 
 
 ||| A context holding nothing, over the session's table of identifiers and
-||| what the session found of the modules' files, and of the work it did.
-initDefsWith : Ref Interned Idents -> Ref Files ModuleFiles -> TimeTracer -> Core Defs
-initDefsWith ids files work
-    = do gam <- initCtxt ids work
+||| what the session found of the modules' files.
+initDefsWith : Ref Interned Idents -> Ref Files ModuleFiles -> Core Defs
+initDefsWith ids files
+    = do gam <- initCtxt ids
          ms  <- coreLift newMetaStore
          opts <- defaults
          pure $ MkDefs
@@ -1131,11 +1130,11 @@ initDefsWith ids files work
 
 ||| Every session owns its identifiers, files and world sequence.
 export
-initDefs : {default TracerOff tracer : TimeTracer} -> Core Defs
-initDefs {tracer} = do
+initDefs : Core Defs
+initDefs = do
   ids <- newRef Interned !(coreLift seededSession)
   files <- newRef Files (MkModuleFiles empty 0 empty empty empty empty empty [] empty)
-  initDefsWith ids files tracer
+  initDefsWith ids files
 
 ||| A module's number in the session: the one it was given when the session
 ||| first found it, or the next, given now, where it is first found.
@@ -1186,23 +1185,6 @@ rootIdent (DN _ n) = rootIdent n
 rootIdent (Nested _ n) = rootIdent n
 rootIdent n = intern (nameRoot n)
 
--- No counter exists outside a recorded invocation. Readers which already
--- own the context can charge it without fetching the current definitions.
-%inline
-export
-chargeWork : TimeTracer -> (WorkDone -> WorkDone) -> Core ()
-chargeWork TracerOff _ = pure ()
-chargeWork (TracerOn session) f = coreLift (modifyIORef session.counters f)
-
-export %inline
-chargeWorkNbE : TimeTracer -> (WorkDone -> WorkDone) -> NbE ()
-chargeWorkNbE TracerOff _ = pure ()
-chargeWorkNbE (TracerOn session) f = liftIO (modifyIORef session.counters f)
-
-export
-countWork : {auto c : Ref Ctxt Defs} -> (WorkDone -> WorkDone) -> Core ()
-countWork f = chargeWork (gamma !(get Ctxt)).sessionTrace f
-
 -- Reset the context, except for the options the session chose and the source
 -- being checked, which an error shows after the reset. Of what an earlier
 -- module set, only `%logging`, a session option, reaches the next.
@@ -1214,7 +1196,7 @@ clearCtxt
          let opts = defs.options
          put Ctxt ({ options := sessionOptions opts.dirs opts.printing opts.session,
                      currentElabSource := defs.currentElabSource }
-                   !(initDefsWith defs.gamma.idents defs.files defs.gamma.sessionTrace))
+                   !(initDefsWith defs.gamma.idents defs.files))
 
 -- The definition `n` names, which there must be.
 export

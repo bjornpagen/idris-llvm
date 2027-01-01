@@ -16,10 +16,10 @@ export SDKROOT="$(xcrun --show-sdk-path)"
 archive=${GPUP_RUNTIME_ARCHIVE:-$runtime/libidris_rt.a}
 if [ -z "${GPUP_HASH:-}" ]; then
   export GPUP_HASH="$work/hash"
-  "$timeout_cmd" 30 "$llvm_bin/clang" -fuse-ld=lld "$PYTHONPATH/hash.c" \
+  "$timeout_cmd" 30 "$llvm_bin/clang" -fuse-ld=mold "$PYTHONPATH/hash.c" \
     "$archive" "$sysroot/usr/lib/libgmp.a" -o "$GPUP_HASH"
 fi
-"$timeout_cmd" 30 "$llvm_bin/clang" -fuse-ld=lld -std=c++26 -fno-exceptions -fno-rtti \
+"$timeout_cmd" 30 "$llvm_bin/clang" -fuse-ld=mold -std=c++26 -fno-exceptions -fno-rtti \
   -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE -UNDEBUG -Wall -Wextra -Werror \
   -I"$root/packages/device-hosts" "$PYTHONPATH/decode.cc" "$runtime/libidris_ml_metal.a" \
   "$archive" "$sysroot/usr/lib/libgmp.a" "$llvm_prefix/lib/libc++.a" "$llvm_prefix/lib/libc++abi.a" \

@@ -214,59 +214,6 @@ testIdentity _ _ tmp = inDir tmp "identity" $ \dir => do
   if a == b && changed /= a then pure True
     else issue "identity" ("two copies gave " ++ a ++ " and " ++ b ++ ", one byte more " ++ changed)
 
--- A warm request must do real freeze work, even when no module needs rechecking.
-traceArgs : String -> String -> String -> Maybe JSON
-traceArgs raw status phase = do
-  JArray events <- parse raw >>= lookup "traceEvents" | _ => Nothing
-  summary <- args "total" events
-  True <- pure (lookup "status" summary == Just (JString status)) | _ => Nothing
-  args phase events
-  where
-    args : String -> List JSON -> Maybe JSON
-    args name events = do
-      let [ev] = filter (\e => lookup "name" e == Just (JString name)) events | _ => Nothing
-      JString "X" <- lookup "ph" ev | _ => Nothing
-      JNumber _ <- lookup "ts" ev | _ => Nothing
-      JNumber _ <- lookup "dur" ev | _ => Nothing
-      lookup "args" ev
-
-testTimeTrace : Budget -> List String -> String -> IO Bool
-testTimeTrace budget cli tmp = inDir tmp "trace" $ \dir => do
-  let request = expectReq budget cli "trace" dir
-      trace = \path => ["--total", "--time-trace=" ++ dir ++ "/" ++ path]
-      output = dir ++ "/out.uir"
-      accepted : Int -> String -> Bool
-      accepted = \rc, _ => rc == 0
-  writeT02 dir "1" "1"
-  True <- request ["--total"] accepted "initial build" | False => pure False
-  original <- bytes output
-  source <- bytes (dir ++ "/Main.idr")
-  writeStr output "must be replaced"
-  True <- request (trace "ok.json") accepted "warm build" | False => pure False
-  True <- pure (not (null original) && !(bytes output) == original) | _ => issue "trace" "request changed"
-  Just work <- pure (traceArgs !(text (dir ++ "/ok.json")) "ok" "checker.freeze")
-    | _ => issue "trace" "missing successful freeze"
-  Just (S _) <- pure (count work "typeDecodes") | _ => issue "trace" "no type decodes"
-  True <- pure (all (isJust . count work) ["searches","coverageTrees","definitionRuns","constraintJoinWork"])
-    | _ => issue "trace" "missing freeze counters"
-  refused <- for ["Main.idr","out.uir"] $ \path =>
-    request (trace ("./" ++ path)) (\rc, m => rc == 1 && isInfixOf "overlapping compiler paths" m) path
-  True <- pure (all id refused) | _ => pure False
-  True <- pure (!(bytes (dir ++ "/Main.idr")) == source && !(bytes output) == original)
-    | _ => issue "trace" "alias overwrote input or output"
-  writeT02 dir "1" "2"
-  rejected <- for [["--total"], trace "bad.json"] $ \flags =>
-    request flags (\rc, m => rc == 3 && isInfixOf "right hand side of ok" m) "bad proof"
-  True <- pure (all id rejected) | _ => pure False
-  Just err <- pure (traceArgs !(text (dir ++ "/bad.json")) "error" "front.elaborate")
-    | _ => issue "trace" "missing failed elaboration"
-  if lookup "outcome" err == Just (JString "throw") then pure True else issue "trace" "lost checker error"
-  where
-    count : JSON -> String -> Maybe Nat
-    count work key = do
-      JString n <- lookup key work | _ => Nothing
-      parsePositive n
-
 export
 run : String -> String -> IO Bool
 run compiler packages = do
@@ -277,7 +224,7 @@ run compiler packages = do
     oks <- traverse (\t => t budget cli tmp)
              [ testT02FixedAndSkewedTimestamps, testCorruptAndTruncatedTtc
              , testOptionSensitivity, testReopenedPositivity, testDraftIsolationAndParity
-             , testDeletedImport, testIdentity, testTimeTrace ]
+             , testDeletedImport, testIdentity ]
     when (all id oks) $ putStrLn (show (length oks) ++ " checks hold")
     pure (if all id oks then 0 else 1)
   pure (rc == 0)

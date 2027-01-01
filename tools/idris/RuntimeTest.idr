@@ -229,7 +229,7 @@ runRuntimeShard budget env tmp = do
     let exe = tmp ++ "/shard"
     True <- runChecked b60 ("link shard " ++ lib) tmp tmp
       ([env.llvmBin ++ "/clang++", "--target=" ++ env.triple, "-std=c++23", "-O2", "-UNDEBUG",
-        "-Wall", "-Wextra", "-Werror", "-fuse-ld=lld", "-nostdinc++", "-nostdlib++",
+        "-Wall", "-Wextra", "-Werror", "-fuse-ld=mold", "-nostdinc++", "-nostdlib++",
         "-isystem", cxxSite, "-isystem", cxx ++ "/include/c++/v1",
         "-I" ++ env.root ++ "/runtime", "-I" ++ env.root ++ "/runtime/Tables",
         "-I" ++ env.sysroot ++ "/usr/include",
@@ -366,7 +366,7 @@ runRuntimeReactors budget env tmp = do
     let probe = tmp ++ "/probe"
     True <- runChecked (Limit env.timer (min 60 budget.seconds)) ("link " ++ archive) tmp tmp
       [rustc, "--edition", "2024", "-Dwarnings", "-O", "-C", "linker=" ++ env.llvmBin ++ "/clang",
-       "-C", "link-arg=-fuse-ld=lld", "--extern", "reactor=" ++ tmp ++ "/libreactor.rlib",
+       "-C", "link-arg=-fuse-ld=mold", "--extern", "reactor=" ++ tmp ++ "/libreactor.rlib",
        "-C", "link-arg=" ++ env.runtimeDir ++ "/lib" ++ archive ++ ".a",
        "-C", "link-arg=" ++ env.sysroot ++ "/usr/lib/libgmp.a",
        env.dir ++ "/main.rs", "-o", probe] | False => pure False
@@ -448,7 +448,7 @@ runRuntimeLimbs budget env tmp = do
       buildBin out extra =
         runChecked (Limit env.timer (min 60 budget.seconds)) ("rustc " ++ baseName out) tmp tmp
           ([rustc, "--edition", "2024", "-Dwarnings", "-O",
-            "-C", "linker=" ++ env.llvmBin ++ "/clang", "-C", "link-arg=-fuse-ld=lld"]
+            "-C", "linker=" ++ env.llvmBin ++ "/clang", "-C", "link-arg=-fuse-ld=mold"]
            ++ extra ++ [src, "-o", out])
       hostBin = tmp ++ "/limbs-host"
   True <- buildBin hostBin [] | False => pure False

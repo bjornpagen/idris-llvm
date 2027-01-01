@@ -76,12 +76,26 @@ rejects the call before code generation.
 beside the source file. Use `--checked` for runtime ownership checks,
 `-p PACKAGE` for an installed package or `--rust-package DIR` for a prepared
 [Rust binding](packages/rust2idris/README.md). `--tool-processes=N` limits
-concurrent external tools.
+concurrent external tools. `--cgu=N` fixes the number of code-generation
+units independently of the number of workers. The compiler defaults to
+one unit and the self-host recipe fixes 16 for reproducibility.
+
+For faster development builds, pass `--no-lto`. This keeps UOp optimization
+and compiles each unit separately, with stack checks before linking. Release builds use
+ThinLTO by default so LLVM can optimize across units and import runtime
+fast paths.
+
+On arm64 macOS, [record and analyze a native Tracy capture](tools/tracy/README.md)
+with `--tracy`. The compiler inserts profiling hooks automatically. A normal
+build has no Tracy dependency.
 
 ## How compilation works
 
 1. The [checker](compiler/checker/) elaborates the program and checks usage,
-   coverage and totality. The [frontend](compiler/front/src/Front/Lower/)
+   coverage and totality. It [freezes checked declarations](compiler/checker/src/Idris/Snapshot.idr)
+   into a dense vector indexed by declaration ID. When the checker still
+   has the same encoded definition, both readers share the decoded data.
+   The [frontend](compiler/front/src/Front/Lower/)
    erases quantity-zero arguments and specializes calls. A value used at
    runtime, such as an explicit length argument, can survive even when it
    also occurs in a type.
@@ -96,7 +110,11 @@ concurrent external tools.
    releases. [Reuse analysis](compiler/uop/pipeline/UOp/Pass/ExpandReuse.idr)
    can then rebuild a value in a uniquely owned cell.
 4. The [LLVM emitter](compiler/uop/emit/UOp/Emit/LLVM/) lowers the graph to
-   LLVM IR. Native release builds use LLVM 24, ThinLTO and `lld`. The
+   LLVM IR. Native builds use LLVM 24 and [mold](tools/mold/main.rs).
+   The Rust process supervisor runs Clang, which selects the pinned
+   `idris-mold` worker. That worker calls the Rust mold library with
+   statically linked LLVM. Its process owns the linker state and worker
+   pool. Wasm64 uses LLVM’s `wasm-ld` (the Wasm driver of LLD). The
    [runtime](runtime/rust/) supplies arbitrary-precision arithmetic, strings,
    I/O and storage for recursive calls that outgrow their native frame budget.
 

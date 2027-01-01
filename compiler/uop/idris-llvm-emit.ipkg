@@ -22,7 +22,6 @@ modules
   , UOp.Emit.Error
   , UOp.Emit.Delivery
   , UOp.Emit.LLVM.Shard
-  , UOp.Emit.TimeTrace
   , UOp.Emit.Stack
   , UOp.Emit.Driver
   , UOp.Emit.LLVM.Types

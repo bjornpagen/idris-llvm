@@ -381,8 +381,7 @@ parameters {0 free : Scope}
       let Solved rhs _ = entry.state
         | Unsolved => pure (Just (NApp loc (NMeta nm idx margs) stk))
       if metaUnfolds defs topopts scope entry
-         then do chargeWorkNbE defs.gamma.sessionTrace { definitionRuns $= S }
-                 Just <$> eval Leaf LocalEnv.empty rhs (foldr (\c, rest => (EmptyFC, c) :: rest) stk margs)
+         then Just <$> eval Leaf LocalEnv.empty rhs (foldr (\c, rest => (EmptyFC, c) :: rest) stk margs)
          else pure Nothing
     unfoldHead loc (UHTopVar fn) stk = case !(refDecision defs topopts scope (askedTop fn stk)) of
       Withheld _ => pure Nothing
@@ -392,7 +391,6 @@ parameters {0 free : Scope}
         Right start <- evalNatural loc fn flgs stk | Left v => pure (Just v)
         let AllGiven locs rest = argsFromStack args start
           | ShortBy more => pure (Just (stuckTop loc fn (UnderApplied more) start))
-        chargeWorkNbE defs.gamma.sessionTrace { definitionRuns $= S }
         Just <$> walkTreeNbE body (\leaf, tree => do
           AtLeaf locs' leafAt <- evalTree locs tree
             | StuckWith b locs' => pure (stuckTop loc fn b (respine start locs'))

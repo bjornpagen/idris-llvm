@@ -4,7 +4,7 @@
 module Core.UnifyState
 
 import Core.Case.CaseTree
-import Core.Context.Log
+import Core.Context
 import Core.Env
 import Core.Meta.Frontier
 import Core.Meta.Store

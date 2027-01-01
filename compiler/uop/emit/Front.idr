@@ -96,6 +96,7 @@ record Execution (0 hw : HwTarget) (0 imports : RustRegistry) where
   checked : Bool
   improve : Bool
   debug : Bool
+  tracy : Bool
   thin : Bool
   providers : List String
   artifact : EmitKind
@@ -282,9 +283,15 @@ data Admission : CheckedWorld -> ImageKind -> VerifiedModule PhPreDefunc imports
                  (0 siteRecorded : facts.kernelOrigin = Just site) ->
                  Admission world ProgramImage chk facts
 
+||| Per-specialization link name, source spelling and declaration coordinates.
+||| These are diagnostics, outside the checked graph and its binary encoding.
+public export
+TraceSites : Type
+TraceSites = List (String, String, Loc)
+
 export
 data SourceGraph : (0 hw : HwTarget) -> (0 imports : RustRegistry) -> Type where
-  Translated : {0 world : CheckedWorld} -> Execution hw imports -> (image : ImageKind) -> String ->
+  Translated : {0 world : CheckedWorld} -> Execution hw imports -> (image : ImageKind) -> (String, TraceSites) ->
                (checked : VerifiedModule PhPreDefunc imports) -> (facts : Interpretation) ->
                ImageLibrary image ->
                (0 issued : Admission world image checked facts) -> SourceGraph hw imports
@@ -296,7 +303,9 @@ export (.intent) : SourceGraph hw imports -> Execution hw imports
 export (.product) : SourceGraph hw imports -> ImageKind
 (.product) (Translated _ image _ _ _ _ _) = image
 export (.origin) : SourceGraph hw imports -> String
-(.origin) (Translated _ _ path _ _ _ _) = path
+(.origin) (Translated _ _ (path, _) _ _ _ _) = path
+export (.traceSites) : SourceGraph hw imports -> TraceSites
+(.traceSites) (Translated _ _ (_, sites) _ _ _ _) = sites
 export (.input) : SourceGraph hw imports -> VerifiedModule PhPreDefunc imports
 (.input) (Translated _ _ _ graph _ _ _) = graph
 export (.interpretation) : SourceGraph hw imports -> Interpretation
@@ -344,17 +353,17 @@ export
 admitTranslation : {0 gd : GlobalDef} -> {0 hw : HwTarget} ->
                    (imports : RustRegistry) ->
                    (world : CheckedWorld) -> (intent : Execution hw imports) ->
-                   (image : ImageKind) -> (path : String) ->
+                   (image : ImageKind) -> (path : String) -> TraceSites ->
                    (0 owner : Declaration world gd) ->
                    (0 localRoot : (producerModule owner == worldRoot world) = True) ->
                    (raw : UIRModule) ->
                    Either FrontErr (AdmittedSource hw imports intent world)
-admitTranslation imports world intent image path owner localRoot raw = do
+admitTranslation imports world intent image path sites owner localRoot raw = do
   (m, _) <- mapFst (ErrInternal path . Misbuilt . show) (numbered raw)
   linked <- mapFst (ErrInternal path . Unadmitted . ErrAdmitVerify) (checkLinked PhPreDefunc imports m)
   entryFns <- mapFst (ErrInternal path . Unadmitted) (imageEntries image m.roots Prelude.Basics.id (\fn => find (\f => f.fnId == fn) m.fns))
   lib <- mapFst (ErrInternal path . Unadmitted) (admitImageContract image (linkedDeclarations linked) entryFns)
-  Right (Element (Translated {world} intent image path (MkVerifiedModule m linked)
+  Right (Element (Translated {world} intent image (path, sites) (MkVerifiedModule m linked)
     (Interpreted (producerKeys world) Nothing) lib
     (Issued owner localRoot Builtin.Refl Builtin.Refl (linkedDistinctLabels linked)))
     (Builtin.Refl, Builtin.Refl))
@@ -378,7 +387,7 @@ admitKernel world owner localRoot site input ord provenance intent intentEq path
     (ErrInternal path (Unadmitted (ErrKernelOrigin "empty checked world producer closure")))
   Element linked _ <- checkOk (checkLinked PhPreDefunc UOp.ExtSym.noImports (kernelModule (sourceGraph input) []))
     (ErrInternal path . Unadmitted . ErrAdmitVerify)
-  Right (Element (Translated {world} intent ProgramImage path
+  Right (Element (Translated {world} intent ProgramImage (path, [])
     (MkVerifiedModule (kernelModule (sourceGraph input) []) linked)
     (Interpreted (p :: ps) (Just site)) NoLibrary
     (KernelIssued owner localRoot site (sym prodEq) Builtin.Refl input ord provenance Builtin.Refl (linkedDistinctLabels linked) Builtin.Refl))
@@ -451,7 +460,7 @@ admitDagKernel world p (Policy {gd} owner localRoot req declared) input grant pa
     makeIntent : (ord : KernelOrder) ->
                  Subset (Execution (kernelHardware ord) UOp.ExtSym.noImports)
                         (\intent => intent.artifact = EmitKernel input ord)
-    makeIntent ord = Element (Requested 1 Nothing True False False False [] (EmitKernel input ord)
+    makeIntent ord = Element (Requested 1 Nothing True False False False False [] (EmitKernel input ord)
                        (sourceGraph input).fnName (GenerateCode Nothing) (BoundInputs (ord, input))) Builtin.Refl
 
     issue : (grant : FpContract) -> (chosen : PlanRequest p) ->

@@ -12,7 +12,6 @@ import public Core.Name
 import public Core.Name.Naturals
 import public Core.Options.Log
 import public Core.TT
-import public Core.Trace
 import public Core.WithData
 
 import public Algebra.SizeChange
@@ -493,10 +492,6 @@ record Context where
     -- process meets, so it is shared by every context the process makes
     -- (a reload, a branch that backtracks) and never rebuilt.
     idents : Ref Interned Idents
-    -- The work the session's elaboration has done, shared by every context
-    -- the session makes, as `idents` is: work done stays done, so no
-    -- restore of a saved context rolls it back.
-    sessionTrace : TimeTracer
     -- The names of each module's file as this context resolves them, by the
     -- module's dense sequential number: at a name's number in the file's
     -- table, its entry here once the context holds the name. A context made

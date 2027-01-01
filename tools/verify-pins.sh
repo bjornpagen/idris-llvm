@@ -117,6 +117,7 @@ check() {
       patched stage2 "$prefix/provenance.json"
       llvm_stage2_current ||
         fail "LLVM needs $llvm_targets with working wasm64 SIMD128 tools; rerun tools/bootstrap.sh stage2"
+      mold_ready || fail "Native linker missing or stale; rerun tools/bootstrap.sh mold"
       ;;
     sysroot)
       # What programs link against, as the steps that made it recorded it

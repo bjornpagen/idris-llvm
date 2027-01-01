@@ -521,7 +521,6 @@ record LowerState (0 world : CheckedWorld) where
   argSlotMap  : NameMap (List ArgSlot)
   bodyReadMap : SortedMap (Name, Nat) Bool
   closureLedger : ProofClosureLedger world
-  traceLower  : Bool
   polyMems         : IntMap (Nat, SnocList PolyMember)
   polySites        : SortedMap ApplyKey PolyApplySite
   polySitesBySid   : IntMap (List ApplyKey)
@@ -541,13 +540,13 @@ record LowerState (0 world : CheckedWorld) where
   castShapes : (Nat, SortedMap (Ty, List KeyNode) (Nat, ClosedTerm))
 
 export
-initialLowerState : (world : CheckedWorld) -> Buffer -> List ModuleIdent -> Bool ->
+initialLowerState : (world : CheckedWorld) -> Buffer -> List ModuleIdent ->
                     (imports : RustRegistry) -> Providers KnownFn world imports ->
                     (BuiltBody -> Core ()) -> LowerState world
-initialLowerState world buf mods tracing imports providers installSupport =
+initialLowerState world buf mods imports providers installSupport =
   MkLowerState world Refl buf emptySumRegistry (NameMap.empty, NameMap.empty) emptyClosTable emptyBound SortedMap.empty NameMap.empty
     empty empty installSupport NameMap.empty (SSet.fromList mods) (MkFnScope Nothing True False Nothing Nothing Nothing [] 0 [])
-    NameMap.empty NameMap.empty NameMap.empty NameMap.empty empty emptyClosureLedger tracing
+    NameMap.empty NameMap.empty NameMap.empty NameMap.empty empty emptyClosureLedger
     empty empty empty [] SSet.empty
     imports providers NameMap.empty NameMap.empty NameMap.empty
     NameMap.empty NameMap.empty NameMap.empty NameMap.empty NameMap.empty SortedMap.empty (0, empty)

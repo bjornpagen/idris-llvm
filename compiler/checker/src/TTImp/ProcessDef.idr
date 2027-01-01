@@ -457,8 +457,7 @@ checkClause {vars} mult vis totreq n opts nest env (PatClause fc lhs_in rhs)
              checkClauseLHS mult n opts nest env fc lhs_in
          let rhsMode = if isErased mult then InType else InExpr
 
-         rhstm <- logTime "checker.rhs" 3 ("Check RHS " ++ show fc) $
-                    wrapErrorC opts (InRHS fc !(getFullName (Resolved n))) $
+         rhstm <- wrapErrorC opts (InRHS fc !(getFullName (Resolved n))) $
                        checkTermSub n rhsMode opts nest' env' env sub' rhs (gnf env' lhsty')
 
          pure (Right (MkClause env' lhstm' rhstm unified))
@@ -761,24 +760,20 @@ processDef opts nest env fc n_in cs_in
        let clauses = rights cs
 
        (cargs ** (tree_ct, covers, unreachable)) <-
-           logTime "checker.case_tree" 3 ("Building compile time case tree for " ++ show n) $
-              definitionTree fc mult n ty clauses
+           definitionTree fc mult n ty clauses
 
        traverse_ warnUnreachable unreachable
 
-
-       logTime "checker.size_change" 3 ("Building size change graphs " ++ show n) $
-         if InCase `elem` opts
-            then do let body = PMDef defaultPI cargs (PendingCase tree_ct clauses)
-                    ignore $ addDef (Resolved nidx) ({ definition := body } gdef)
-            else do atotal <- toResolvedNames (NS builtinNS (knownUN Kassert_total))
-                    installTree atotal (Resolved nidx) gdef defaultPI (LiveBody tree_ct clauses)
-                    sc <- calculateSizeChange n clauses
-                    setSizeChange fc n sc
+       if InCase `elem` opts
+          then do let body = PMDef defaultPI cargs (PendingCase tree_ct clauses)
+                  ignore $ addDef (Resolved nidx) ({ definition := body } gdef)
+          else do atotal <- toResolvedNames (NS builtinNS (knownUN Kassert_total))
+                  installTree atotal (Resolved nidx) gdef defaultPI (LiveBody tree_ct clauses)
+                  sc <- calculateSizeChange n clauses
+                  setSizeChange fc n sc
        addToSave n
 
-       cov <- logTime "checker.coverage" 3 ("Checking Coverage " ++ show n) $
-                checkCoverage nidx ty mult (toMaybe (covers && all isRight cs) (cargs ** tree_ct)) clauses cs
+       cov <- checkCoverage nidx ty mult (toMaybe (covers && all isRight cs) (cargs ** tree_ct)) clauses cs
        setCovering fc n cov
   where
     -- Move `withTotality` to Core.Context if we need it elsewhere
@@ -857,5 +852,4 @@ processDef opts nest env fc n_in cs_in
         coverageTree : List Clause -> Core (args ** CaseTree args)
         coverageTree covcs
             = do (_ ** (ctree, _)) <- getPMDef fc (CompileTime mult CheckingCoverage) (Resolved n) ty covcs
-                 countWork { coverageTrees $= S }
                  pure (_ ** ctree)

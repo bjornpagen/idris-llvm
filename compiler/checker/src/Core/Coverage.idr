@@ -4,7 +4,7 @@ module Core.Coverage
 
 import Core.Case.CaseTree
 import Core.Case.Util
-import Core.Context.Log
+import Core.Context
 import Core.Env
 import Core.Normalise
 import Core.Normalise.Run

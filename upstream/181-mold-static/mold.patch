@@ -1,0 +1,408 @@
+diff --git a/macho/lto.rs b/macho/lto.rs
+--- a/macho/lto.rs
++++ b/macho/lto.rs
+@@ -3,21 +3,13 @@
+ //! instead of machine code, and the linker has LLVM compile them into
+ //! machine code at link time, when it can see the whole program.
+ //!
+-//! How the linker talks to LLVM differs. mold's ELF linker uses GNU ld's
+-//! linker plugin interface (LLVMgold.so, or GCC's plugin), in which the
+-//! plugin calls back into the linker. On macOS, the linker instead loads
+-//! libLTO.dylib, an LLVM library with a plain C API, and calls it. It gives
+-//! libLTO every bitcode module, tells it which symbols must survive (those
+-//! code outside the bitcode refers to, the exported ones and a few more;
+-//! see lto_roots), and has it compile the modules into Mach-O object
+-//! files, which then join the link like any other input. The modules clang
++//! The static libLTO API takes all bitcode modules, with the symbols
++//! that must survive. These include exports and references from
++//! outside the bitcode. The API produces Mach-O objects which
++//! join the link like any other input. The modules clang
+ //! built for ThinLTO (-flto=thin) become one object file each, through
+ //! libLTO's thinlto_* functions, and the others are merged into one module
+ //! and compiled into one object file.
+-//!
+-//! libLTO is the one clang names with -lto_library, or else the one in the
+-//! lib directory beside the bin directory the linker is in, or else the one
+-//! the dynamic loader finds by its name.
+
+ use std::ffi::{CStr, CString, c_char, c_int, c_void};
+ use std::path::{Path, PathBuf};
+@@ -49,56 +41,67 @@
+
+ pub const LTO_CODEGEN_PIC_MODEL_DYNAMIC: u32 = 1;
+
+-/// The subset of libLTO's C API the linker uses, resolved with dlsym.
+-#[derive(Clone, Copy)]
+-pub struct Plugin {
+-    pub get_error_message: unsafe extern "C" fn() -> *const c_char,
+-    pub module_create_in_local_context:
+-        unsafe extern "C" fn(*const c_void, usize, *const c_char) -> *mut c_void,
+-    pub module_create_from_memory_with_path:
+-        unsafe extern "C" fn(*const c_void, usize, *const c_char) -> *mut c_void,
+-    pub module_dispose: unsafe extern "C" fn(*mut c_void),
+-    pub module_get_num_symbols: unsafe extern "C" fn(*mut c_void) -> u32,
+-    pub module_get_symbol_name: unsafe extern "C" fn(*mut c_void, u32) -> *const c_char,
+-    pub module_get_symbol_attribute: unsafe extern "C" fn(*mut c_void, u32) -> u32,
+-    pub module_get_target_triple: unsafe extern "C" fn(*mut c_void) -> *const c_char,
+-    pub module_has_objc_category: unsafe extern "C" fn(*const c_void, usize) -> bool,
+-    pub codegen_create: unsafe extern "C" fn() -> *mut c_void,
+-    pub codegen_add_module: unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool,
+-    pub codegen_set_pic_model: unsafe extern "C" fn(*mut c_void, u32) -> bool,
+-    pub codegen_add_must_preserve_symbol: unsafe extern "C" fn(*mut c_void, *const c_char),
+-    pub codegen_set_cpu: unsafe extern "C" fn(*mut c_void, *const c_char),
+-    pub codegen_debug_options_array: unsafe extern "C" fn(*mut c_void, *const *const c_char, c_int),
+-    pub codegen_set_should_embed_uselists: unsafe extern "C" fn(*mut c_void, bool),
+-    pub codegen_write_merged_modules: unsafe extern "C" fn(*mut c_void, *const c_char) -> bool,
+-    pub codegen_optimize: unsafe extern "C" fn(*mut c_void) -> bool,
+-    pub codegen_compile_optimized: unsafe extern "C" fn(*mut c_void, *mut usize) -> *const c_void,
+-    pub module_is_thinlto: unsafe extern "C" fn(*mut c_void) -> bool,
+-    pub thinlto_debug_options: unsafe extern "C" fn(*const *const c_char, c_int),
+-    pub thinlto_create_codegen: unsafe extern "C" fn() -> *mut c_void,
+-    pub thinlto_codegen_set_pic_model: unsafe extern "C" fn(*mut c_void, u32) -> bool,
+-    pub thinlto_codegen_set_cpu: unsafe extern "C" fn(*mut c_void, *const c_char),
+-    pub thinlto_codegen_add_must_preserve_symbol:
+-        unsafe extern "C" fn(*mut c_void, *const c_char, c_int),
+-    pub thinlto_codegen_add_cross_referenced_symbol:
+-        unsafe extern "C" fn(*mut c_void, *const c_char, c_int),
+-    pub thinlto_codegen_add_module:
+-        unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, c_int),
+-    pub thinlto_set_generated_objects_dir: unsafe extern "C" fn(*mut c_void, *const c_char),
+-    pub thinlto_codegen_set_savetemps_dir: unsafe extern "C" fn(*mut c_void, *const c_char),
+-    pub thinlto_codegen_set_cache_dir: unsafe extern "C" fn(*mut c_void, *const c_char),
+-    pub thinlto_codegen_set_cache_pruning_interval: unsafe extern "C" fn(*mut c_void, c_int),
+-    pub thinlto_codegen_set_cache_entry_expiration: unsafe extern "C" fn(*mut c_void, u32),
+-    pub thinlto_codegen_set_final_cache_size_relative_to_available_space:
+-        unsafe extern "C" fn(*mut c_void, u32),
+-    pub thinlto_codegen_set_codegen_only: unsafe extern "C" fn(*mut c_void, bool),
+-    pub thinlto_codegen_process: unsafe extern "C" fn(*mut c_void),
+-    pub thinlto_module_get_num_objects: unsafe extern "C" fn(*mut c_void) -> u32,
+-    pub thinlto_module_get_object: unsafe extern "C" fn(*mut c_void, u32) -> ObjectBuffer,
+-    pub thinlto_module_get_num_object_files: unsafe extern "C" fn(*mut c_void) -> u32,
+-    pub thinlto_module_get_object_file: unsafe extern "C" fn(*mut c_void, u32) -> *const c_char,
++// The compiler supplies a single static LLVM. Declare each C ABI once
++// for both the imported symbol and its typed slot in the linker.
++macro_rules! lib_lto {
++    ($($field:ident => $name:ident($($arg:ty),*) $(-> $ret:ty)?;)*) => {
++        #[derive(Clone, Copy)]
++        pub struct Plugin {
++            $(pub $field: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)*
++        }
++
++        // Clang can still supply its default -lto_library path.
++        pub fn load_plugin(_: Option<&Path>) -> Plugin {
++            unsafe extern "C" {
++                $(fn $name($(_: $arg),*) $(-> $ret)?;)*
++            }
++            Plugin { $($field: $name,)* }
++        }
++    };
+ }
+
++lib_lto! {
++    get_error_message => lto_get_error_message() -> *const c_char;
++    module_create_in_local_context => lto_module_create_in_local_context(*const c_void, usize, *const c_char) -> *mut c_void;
++    module_create_from_memory_with_path => lto_module_create_from_memory_with_path(*const c_void, usize, *const c_char) -> *mut c_void;
++    module_dispose => lto_module_dispose(*mut c_void);
++    module_get_num_symbols => lto_module_get_num_symbols(*mut c_void) -> u32;
++    module_get_symbol_name => lto_module_get_symbol_name(*mut c_void, u32) -> *const c_char;
++    module_get_symbol_attribute => lto_module_get_symbol_attribute(*mut c_void, u32) -> u32;
++    module_get_target_triple => lto_module_get_target_triple(*mut c_void) -> *const c_char;
++    module_has_objc_category => lto_module_has_objc_category(*const c_void, usize) -> bool;
++    codegen_create => lto_codegen_create() -> *mut c_void;
++    codegen_add_module => lto_codegen_add_module(*mut c_void, *mut c_void) -> bool;
++    codegen_set_pic_model => lto_codegen_set_pic_model(*mut c_void, u32) -> bool;
++    codegen_add_must_preserve_symbol => lto_codegen_add_must_preserve_symbol(*mut c_void, *const c_char);
++    codegen_set_cpu => lto_codegen_set_cpu(*mut c_void, *const c_char);
++    codegen_debug_options_array => lto_codegen_debug_options_array(*mut c_void, *const *const c_char, c_int);
++    codegen_set_should_embed_uselists => lto_codegen_set_should_embed_uselists(*mut c_void, bool);
++    codegen_write_merged_modules => lto_codegen_write_merged_modules(*mut c_void, *const c_char) -> bool;
++    codegen_optimize => lto_codegen_optimize(*mut c_void) -> bool;
++    codegen_compile_optimized => lto_codegen_compile_optimized(*mut c_void, *mut usize) -> *const c_void;
++    module_is_thinlto => lto_module_is_thinlto(*mut c_void) -> bool;
++    thinlto_debug_options => thinlto_debug_options(*const *const c_char, c_int);
++    thinlto_create_codegen => thinlto_create_codegen() -> *mut c_void;
++    thinlto_codegen_set_pic_model => thinlto_codegen_set_pic_model(*mut c_void, u32) -> bool;
++    thinlto_codegen_set_cpu => thinlto_codegen_set_cpu(*mut c_void, *const c_char);
++    thinlto_codegen_add_must_preserve_symbol => thinlto_codegen_add_must_preserve_symbol(*mut c_void, *const c_char, c_int);
++    thinlto_codegen_add_cross_referenced_symbol => thinlto_codegen_add_cross_referenced_symbol(*mut c_void, *const c_char, c_int);
++    thinlto_codegen_add_module => thinlto_codegen_add_module(*mut c_void, *const c_char, *const c_char, c_int);
++    thinlto_set_generated_objects_dir => thinlto_set_generated_objects_dir(*mut c_void, *const c_char);
++    thinlto_codegen_set_savetemps_dir => thinlto_codegen_set_savetemps_dir(*mut c_void, *const c_char);
++    thinlto_codegen_set_cache_dir => thinlto_codegen_set_cache_dir(*mut c_void, *const c_char);
++    thinlto_codegen_set_cache_pruning_interval => thinlto_codegen_set_cache_pruning_interval(*mut c_void, c_int);
++    thinlto_codegen_set_cache_entry_expiration => thinlto_codegen_set_cache_entry_expiration(*mut c_void, u32);
++    thinlto_codegen_set_final_cache_size_relative_to_available_space => thinlto_codegen_set_final_cache_size_relative_to_available_space(*mut c_void, u32);
++    thinlto_codegen_set_codegen_only => thinlto_codegen_set_codegen_only(*mut c_void, bool);
++    thinlto_codegen_process => thinlto_codegen_process(*mut c_void);
++    thinlto_module_get_num_objects => thinlto_module_get_num_objects(*mut c_void) -> u32;
++    thinlto_module_get_object => thinlto_module_get_object(*mut c_void, u32) -> ObjectBuffer;
++    thinlto_module_get_num_object_files => thinlto_module_get_num_object_files(*mut c_void) -> u32;
++    thinlto_module_get_object_file => thinlto_module_get_object_file(*mut c_void, u32) -> *const c_char;
++}
++
+ /// libLTO's LTOObjectBuffer: an object ThinLTO compiled in memory.
+ #[repr(C)]
+ pub struct ObjectBuffer {
+@@ -127,140 +130,6 @@
+     }
+ }
+
+-/// Resolves one libLTO entry point as the function pointer type the
+-/// caller expects.
+-///
+-/// # Safety
+-///
+-/// `handle` must be a live dlopen handle and `T` the C signature of the
+-/// named function.
+-#[cfg(not(windows))]
+-unsafe fn dlsym<T>(handle: *mut c_void, name: &CStr) -> T {
+-    // SAFETY: dlsym with a valid handle and a NUL-terminated name.
+-    let sym = unsafe { libc::dlsym(handle, name.as_ptr()) };
+-    if sym.is_null() {
+-        fatal!("libLTO does not provide {}", name.to_string_lossy());
+-    }
+-    assert_eq!(size_of::<T>(), size_of::<*mut c_void>());
+-    // SAFETY: T is a function pointer type of the same size as the
+-    // symbol address, per the caller's contract.
+-    unsafe { std::mem::transmute_copy::<*mut c_void, T>(&sym) }
+-}
+-
+-/// The host's name for LLVM's LTO library, when -lto_library does not
+-/// say: clang's macOS toolchains ship libLTO.dylib, Linux ones libLTO.so.
+-#[cfg(not(windows))]
+-const DEFAULT_LTO_LIBRARY: &str =
+-    if cfg!(target_os = "macos") { "libLTO.dylib" } else { "libLTO.so" };
+-
+-/// The LTO library of the toolchain the linker is installed in, if
+-/// there is one: ld-prime links the libLTO in lib beside its bin
+-/// directory (@rpath, which is @executable_path/../lib), as ld64 looked
+-/// for it by its own real path, and clang passes -lto_library with the
+-/// one beside it in the same way.
+-#[cfg(not(windows))]
+-fn toolchain_lto_library() -> Option<std::path::PathBuf> {
+-    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+-    let path = exe.parent()?.parent()?.join("lib").join(DEFAULT_LTO_LIBRARY);
+-    path.is_file().then_some(path)
+-}
+-
+-/// Loads libLTO from the given path (from -lto_library), or else the
+-/// linker's toolchain's, or else the one the dynamic loader finds by
+-/// name in its search path.
+-#[cfg(not(windows))]
+-pub fn load_plugin(path: Option<&Path>) -> Plugin {
+-    let default = path.is_none().then(toolchain_lto_library).flatten();
+-    let path = path.or(default.as_deref());
+-    let path =
+-        CString::new(path.map_or(DEFAULT_LTO_LIBRARY.as_bytes(), mold_common::path::path_bytes))
+-            .unwrap_or_else(|_| fatal!("-lto_library: path contains a NUL byte"));
+-    // SAFETY: dlopen/dlsym with valid NUL-terminated strings.
+-    unsafe {
+-        let handle = libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
+-        if handle.is_null() {
+-            fatal!(
+-                "could not load the LTO library {}; is -lto_library missing?",
+-                display(path.as_bytes())
+-            );
+-        }
+-
+-        Plugin {
+-            get_error_message: dlsym(handle, c"lto_get_error_message"),
+-            module_create_in_local_context: dlsym(handle, c"lto_module_create_in_local_context"),
+-            module_create_from_memory_with_path: dlsym(
+-                handle,
+-                c"lto_module_create_from_memory_with_path",
+-            ),
+-            module_dispose: dlsym(handle, c"lto_module_dispose"),
+-            module_get_num_symbols: dlsym(handle, c"lto_module_get_num_symbols"),
+-            module_get_symbol_name: dlsym(handle, c"lto_module_get_symbol_name"),
+-            module_get_symbol_attribute: dlsym(handle, c"lto_module_get_symbol_attribute"),
+-            module_get_target_triple: dlsym(handle, c"lto_module_get_target_triple"),
+-            module_has_objc_category: dlsym(handle, c"lto_module_has_objc_category"),
+-            codegen_create: dlsym(handle, c"lto_codegen_create"),
+-            codegen_add_module: dlsym(handle, c"lto_codegen_add_module"),
+-            codegen_set_pic_model: dlsym(handle, c"lto_codegen_set_pic_model"),
+-            codegen_add_must_preserve_symbol: dlsym(
+-                handle,
+-                c"lto_codegen_add_must_preserve_symbol",
+-            ),
+-            codegen_set_cpu: dlsym(handle, c"lto_codegen_set_cpu"),
+-            codegen_debug_options_array: dlsym(handle, c"lto_codegen_debug_options_array"),
+-            codegen_set_should_embed_uselists: dlsym(
+-                handle,
+-                c"lto_codegen_set_should_embed_uselists",
+-            ),
+-            codegen_write_merged_modules: dlsym(handle, c"lto_codegen_write_merged_modules"),
+-            codegen_optimize: dlsym(handle, c"lto_codegen_optimize"),
+-            codegen_compile_optimized: dlsym(handle, c"lto_codegen_compile_optimized"),
+-            module_is_thinlto: dlsym(handle, c"lto_module_is_thinlto"),
+-            thinlto_debug_options: dlsym(handle, c"thinlto_debug_options"),
+-            thinlto_create_codegen: dlsym(handle, c"thinlto_create_codegen"),
+-            thinlto_codegen_set_pic_model: dlsym(handle, c"thinlto_codegen_set_pic_model"),
+-            thinlto_codegen_set_cpu: dlsym(handle, c"thinlto_codegen_set_cpu"),
+-            thinlto_codegen_add_must_preserve_symbol: dlsym(
+-                handle,
+-                c"thinlto_codegen_add_must_preserve_symbol",
+-            ),
+-            thinlto_codegen_add_cross_referenced_symbol: dlsym(
+-                handle,
+-                c"thinlto_codegen_add_cross_referenced_symbol",
+-            ),
+-            thinlto_codegen_add_module: dlsym(handle, c"thinlto_codegen_add_module"),
+-            thinlto_set_generated_objects_dir: dlsym(handle, c"thinlto_set_generated_objects_dir"),
+-            thinlto_codegen_set_savetemps_dir: dlsym(handle, c"thinlto_codegen_set_savetemps_dir"),
+-            thinlto_codegen_set_cache_dir: dlsym(handle, c"thinlto_codegen_set_cache_dir"),
+-            thinlto_codegen_set_cache_pruning_interval: dlsym(
+-                handle,
+-                c"thinlto_codegen_set_cache_pruning_interval",
+-            ),
+-            thinlto_codegen_set_cache_entry_expiration: dlsym(
+-                handle,
+-                c"thinlto_codegen_set_cache_entry_expiration",
+-            ),
+-            thinlto_codegen_set_final_cache_size_relative_to_available_space: dlsym(
+-                handle,
+-                c"thinlto_codegen_set_final_cache_size_relative_to_available_space",
+-            ),
+-            thinlto_codegen_set_codegen_only: dlsym(handle, c"thinlto_codegen_set_codegen_only"),
+-            thinlto_codegen_process: dlsym(handle, c"thinlto_codegen_process"),
+-            thinlto_module_get_num_objects: dlsym(handle, c"thinlto_module_get_num_objects"),
+-            thinlto_module_get_object: dlsym(handle, c"thinlto_module_get_object"),
+-            thinlto_module_get_num_object_files: dlsym(
+-                handle,
+-                c"thinlto_module_get_num_object_files",
+-            ),
+-            thinlto_module_get_object_file: dlsym(handle, c"thinlto_module_get_object_file"),
+-        }
+-    }
+-}
+-
+-#[cfg(windows)]
+-pub fn load_plugin(_path: Option<&Path>) -> Plugin {
+-    fatal!("LTO is not supported on Windows");
+-}
+-
+ /// Hands the code generator the -mllvm options, which libLTO parses as
+ /// LLVM's command line when it optimizes (an unknown one ends the
+ /// process there, as it ends ld-prime).
+diff --git a/elf/lto.rs b/elf/lto.rs
+--- a/elf/lto.rs
++++ b/elf/lto.rs
+@@ -197,7 +197,6 @@
+     resolution: i32,
+ }
+
+-type OnloadFn = unsafe extern "C" fn(*const TagValue) -> c_int;
+ type ClaimFileHandler = unsafe extern "C" fn(*const PluginInputFile, *mut c_int) -> c_int;
+ type Hook = unsafe extern "C" fn() -> c_int;
+ type NewInputHandler = unsafe extern "C" fn(*const PluginInputFile) -> c_int;
+@@ -565,76 +564,17 @@
+     LAPI_V0
+ }
+
+-#[cfg(windows)]
+-#[link(name = "dl")]
++// The compiler and linker share one pinned LLVM. The clang driver
++// supplies its plugin options, including the worker and cache policy.
+ unsafe extern "C" {
+-    fn dlerror() -> *mut c_char;
+-    fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+-    fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+-}
+-
+-#[cfg(not(windows))]
+-unsafe fn dynamic_error() -> *mut c_char {
+-    unsafe { libc::dlerror() }
+-}
+-
+-#[cfg(windows)]
+-unsafe fn dynamic_error() -> *mut c_char {
+-    unsafe { dlerror() }
+-}
+-
+-#[cfg(not(windows))]
+-unsafe fn dynamic_open(path: *const c_char) -> *mut c_void {
+-    unsafe { libc::dlopen(path, libc::RTLD_NOW | libc::RTLD_LOCAL) }
+-}
+-
+-#[cfg(windows)]
+-unsafe fn dynamic_open(path: *const c_char) -> *mut c_void {
+-    unsafe { dlopen(path, 0) }
+-}
+-
+-#[cfg(not(windows))]
+-unsafe fn dynamic_symbol(handle: *mut c_void, name: *const c_char) -> *mut c_void {
+-    unsafe { libc::dlsym(handle, name) }
+-}
+-
+-#[cfg(windows)]
+-unsafe fn dynamic_symbol(handle: *mut c_void, name: *const c_char) -> *mut c_void {
+-    unsafe { dlsym(handle, name) }
+-}
+-
+-fn dlerror_string() -> String {
+-    // SAFETY: dlerror returns a static string or null.
+-    unsafe {
+-        let err = dynamic_error();
+-        if err.is_null() {
+-            String::new()
+-        } else {
+-            CStr::from_ptr(err).to_string_lossy().into_owned()
+-        }
+-    }
++    fn onload(tv: *const TagValue) -> c_int;
+ }
+
+-/// dlopen the linker plugin file
+ fn load_plugin<E: Target>(ctx: &Context<E>) {
+     // The file reader claims IR files serially in the command line order.
+     if LOADED.swap(true, Ordering::Relaxed) {
+         return;
+     }
+-    let path = CString::new(ctx.args.plugin.as_os_str().as_encoded_bytes()).unwrap();
+-    // SAFETY: plain dlopen/dlsym calls.
+-    let onload: OnloadFn = unsafe {
+-        let handle = dynamic_open(path.as_ptr());
+-        if handle.is_null() {
+-            fatal!("could not open plugin file: {}", dlerror_string());
+-        }
+-        let onload = dynamic_symbol(handle, c"onload".as_ptr());
+-        if onload.is_null() {
+-            fatal!("failed to load plugin {}: {}", ctx.args.plugin.display(), dlerror_string());
+-        }
+-        std::mem::transmute::<*mut c_void, OnloadFn>(onload)
+-    };
+-
+     // Strings in the transfer vector must outlive the plugin.
+     let cstr = |s: &[u8]| CString::new(s).unwrap().into_raw() as *const c_void;
+     let output = if ctx.args.relocatable {
+diff --git a/elf/c/lto-message.c b/elf/c/lto-message.c
+--- a/elf/c/lto-message.c
++++ b/elf/c/lto-message.c
+@@ -2,17 +2,25 @@
+ // C-variadic functions can't be defined in stable Rust, so this adapter
+ // formats the message and hands it to Rust.
+ 
++#define _GNU_SOURCE
+ #include <stdarg.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ 
+ void mold_lto_report(int level, const char *msg);
+ 
+ int mold_lto_message(int level, const char *fmt, ...) {
+-  char buf[1000];
++  // Stack reports must include the complete mangled function name.
++  char *buf;
+   va_list ap;
+   va_start(ap, fmt);
+-  vsnprintf(buf, sizeof(buf), fmt, ap);
++  int len = vasprintf(&buf, fmt, ap);
+   va_end(ap);
++  if (len < 0) {
++    fputs("mold: could not format LTO diagnostic\n", stderr);
++    exit(EXIT_FAILURE);
++  }
+   mold_lto_report(level, buf);
++  free(buf);
+   return 0;
+ }

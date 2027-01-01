@@ -49,7 +49,6 @@ import Libraries.Data.IntMap
 import Libraries.Data.NatSet
 import System.Path
 import Data.SortedMap
-import System.File
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
@@ -276,8 +275,6 @@ mutual
   checkTransport : FC -> Basis -> NatSet -> IndexAgreement -> UOpId -> (src, dst : Ty) -> CastEnd src -> CastEnd dst ->
                    FnBuilder -> LowerM (UOpId, FnBuilder)
   checkTransport fc basis unchanged why uid srcTy dstTy src dst b0 = do
-    when (traceLower !(get LSt)) $ coreLift (ignore $ fPutStrLn stderr
-      ("[transport] " ++ show src.payload ++ " (" ++ show srcTy ++ ") -> " ++ show dst.payload ++ " (" ++ show dstTy ++ ") at " ++ show fc))
     let loc = fcToLoc fc
         mDstBnd = case dst.bounds of CheckFin n => Just n; _ => Nothing
         missing = case (basis, dst.bounds) of (ByWitness, UnknownFin) => True; (ByWitness, UnknownRange) => True; _ => False

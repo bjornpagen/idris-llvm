@@ -45,6 +45,7 @@ record LlvmEmitOptions where
   checkedRuntime : Bool
   optimize       : Bool
   debugInfo      : Bool
+  tracy          : Bool
   programName    : String
   rustImports    : RustRegistry
   frameRoles     : FnFacts FrameRole
@@ -59,7 +60,7 @@ public export
 llvmOptions : (src : SourceGraph hw imports) -> TargetProfile -> RustRegistry ->
               PipelineResult imports hw (subjectOf src) -> LlvmEmitOptions
 llvmOptions src target imports result =
-  let run = src.intent in MkLlvmEmitOptions target run.checked run.improve run.debug
+  let run = src.intent in MkLlvmEmitOptions target run.checked run.improve run.debug run.tracy
                        run.programName imports (emissionRoles result)
 
 ||| Sealed emission image tying layout target, image kind, and Wasm release mode
@@ -690,6 +691,35 @@ classifyObjectSymbols owner imports plan@(Components tp _ _ _ _ _ _) report =
              in if belongs sym then (sym :: os, bs) else (os, sym :: bs)
       [] => acc
       _ => (os, row :: bs)
+
+-- Mach-O text aliases share a single machine entry point. LLVM emits one
+-- frame measurement for that code. Keep every owned name in the receipt.
+export
+textEntryFrames : String -> MachineRows -> List String -> Either CompileError MachineRows
+textEntryFrames report measured@(Observed rows) names =
+  if all (\n => isJust (smLookup n rows)) names then Right measured else do
+    let entries = mapMaybe textEntry (lines report)
+    byAddress <- foldlM witness smEmpty entries
+    Right (Observed (foldl (fill byAddress) rows entries))
+  where
+    textEntry : String -> Maybe (String, String)
+    textEntry line = case words line of
+      [raw, kind, address, _] =>
+        if (kind == "T" || kind == "t") && isPrefixOf "_" raw &&
+           address /= "" && all isHexDigit (unpack address)
+          then Just (substr 1 (length raw) raw, address)
+          else Nothing
+      _ => Nothing
+    witness : StrMap Nat -> (String, String) -> Either CompileError (StrMap Nat)
+    witness seen (name, address) = case smLookup name rows of
+      Nothing => Right seen
+      Just n => case smLookup address seen of
+        Nothing => Right (smInsert address n seen)
+        Just m => if n == m then Right seen else Left (UnreadFrames name "conflicting entry sizes")
+    fill : StrMap Nat -> StrMap Nat -> (String, String) -> StrMap Nat
+    fill sizes acc (name, address) = case smLookup address sizes of
+      Just n => smInsert name n acc
+      Nothing => acc
 
 export
 sizesFor : MachineRows -> List String -> Either CompileError String

@@ -18,7 +18,7 @@ LlvmToolchainInfo = provider(
         "llvm_objdump": "File",
         "llvm_readobj": "File",
         "wasm_ld": "File",
-        "lld": "File",
+        "mold": "File",
         "clang_cfg": "File: bin/<triple>.cfg",
         "snmalloc_hdrs": "depset[File]",
         "simdutf_srcs": "depset[File]",
@@ -127,9 +127,10 @@ def _local_toolchain_repo_impl(rctx):
     if lock.get("schema_version") != 4:
         fail("toolchain.lock.json must have schema_version 4")
 
-    # Watch all 9 provenance files once: read, validate pin, and hash.
+    # Read, validate and hash each provenance file.
     prov_specs = [
         ("llvm", "llvm/provenance.json", "llvm_revision", lock["llvm"]["revision"], "llvm"),
+        ("mold", "llvm/mold.json", "revision", lock["mold"]["revision"], "mold"),
         ("runtimes", "runtimes/provenance.json", "revision", lock["llvm"]["revision"], "runtimes"),
         ("libc", "sysroot/provenance/libc.json", None, None, "libc"),
         ("gmp", "sysroot/provenance/gmp.json", "revision", lock["gmp"]["revision"], "gmp"),
@@ -166,18 +167,20 @@ def _local_toolchain_repo_impl(rctx):
     cargo_lock_path = rctx.path(rctx.attr.rust_cargo_lock)
     rctx.watch(cargo_lock_path)
 
-    # Bootstrap uses a project rustup home. Resolve the pinned compiler there
-    # before copying it and its sibling Cargo into the action inputs.
-    for script in ["tools/toolchain.sh", "tools/host.sh"]:
-        rctx.watch(ws_root.get_child(script))
+    # Check the linker before the physical copy dereferences its selector.
+    for src in ["tools/toolchain.sh", "tools/host.sh", "tools/mold/build.sh", "tools/mold/main.rs", "tools/mold/elf.h"]:
+        rctx.watch(ws_root.get_child(src))
     rust = rctx.execute(["sh", "-ec", """
 root=$1
 unset IDRIS_LLVM_TOOLCHAIN
 . "$root/tools/toolchain.sh"
+mold_ready || exit 2
 compiler=$(project_rustc)
 printf '%s\\n' "$compiler"
 "$compiler" -vV | sed -n 's/^host: //p'
 """, "_", str(ws_root)], timeout = 30)
+    if rust.return_code == 2:
+        fail("missing or stale native linker; run tools/bootstrap.sh mold")
     lines = rust.stdout.splitlines()
     if rust.return_code or len(lines) != 2 or not lines[0].startswith(str(tc) + "/rustup/"):
         fail("missing or stale project Rust toolchain; run tools/bootstrap.sh rust")
@@ -259,7 +262,7 @@ llvm_toolchain_def(
     llvm_objdump = "llvm/bin/llvm-objdump",
     llvm_readobj = "llvm/bin/llvm-readobj",
     wasm_ld = "llvm/bin/wasm-ld",
-    lld = "llvm/bin/lld",
+    mold = "llvm/bin/idris-mold",
     clang_cfg = "llvm/bin/{triple}.cfg",
     snmalloc_hdrs = glob(["snmalloc/src/**"], allow_empty = False),
     simdutf_srcs = glob(["simdutf/src/**"], allow_empty = True),
@@ -379,7 +382,7 @@ def _llvm_toolchain_def_impl(ctx):
             llvm_objdump = ctx.file.llvm_objdump,
             llvm_readobj = ctx.file.llvm_readobj,
             wasm_ld = ctx.file.wasm_ld,
-            lld = ctx.file.lld,
+            mold = ctx.file.mold,
             clang_cfg = ctx.file.clang_cfg,
             snmalloc_hdrs = depset(ctx.files.snmalloc_hdrs),
             simdutf_srcs = depset(ctx.files.simdutf_srcs),
@@ -405,7 +408,7 @@ llvm_toolchain_def = rule(
         "llvm_objdump": attr.label(mandatory = True, allow_single_file = True),
         "llvm_readobj": attr.label(mandatory = True, allow_single_file = True),
         "wasm_ld": attr.label(mandatory = True, allow_single_file = True),
-        "lld": attr.label(mandatory = True, allow_single_file = True),
+        "mold": attr.label(mandatory = True, allow_single_file = True),
         "clang_cfg": attr.label(mandatory = True, allow_single_file = True),
         "snmalloc_hdrs": attr.label_list(allow_files = True),
         "simdutf_srcs": attr.label_list(allow_files = True),

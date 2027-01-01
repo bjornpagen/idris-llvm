@@ -125,24 +125,24 @@ sweepCaller sess countVisit i = do
   Just f <- lookupST sess.bodies i | Nothing => pure (Right False)
   recordDirtyVisitST sess i countVisit
   True <- pure (anyList isCallNode f.nodes) | False => pure (Right False)
-  scope <- indexBody f; spliced <- newSTRef False
+  scope <- indexBody f; before <- readSTRef sess.novelRound
   callerKey <- specKeyOf sess f
-  opened <- newSTRef (the (List UOpId) [])
-  let visit : UOpId -> ST s ()
+  let visit : UOpId -> ST s (List UOpId)
       visit u = do
-        Just n <- indexedNode scope u | Nothing => pure ()
+        Just n <- indexedNode scope u | Nothing => pure []
         let tail = n.op == OpTailCall
-        Just ct <- pure (directCall n) | Nothing => pure ()
-        Just cal <- lookupST sess.bodies ct.callee | Nothing => pure ()
+        Just ct <- pure (directCall n) | Nothing => pure []
+        Just cal <- lookupST sess.bodies ct.callee | Nothing => pure []
         let ci = cal.fnId
             note = emitOptNoteST sess.optNotes PassInline f.fnName (SubjCallee cal.fnName)
-        False <- pure (ci == f.fnId) | True => note (OptDeclined DeclInlineSelfRec)
-        False <- isFixedSessST sess ci | True => note (OptDeclined DeclInlineFixed)
-        Just info <- lookupST sess.infoTbl ci | Nothing => pure ()
-        Just root <- pure (fastRootRegion cal) | Nothing => pure ()
+            decline = \why => note (OptDeclined why) >> pure (the (List UOpId) [])
+        False <- pure (ci == f.fnId) | True => decline DeclInlineSelfRec
+        False <- isFixedSessST sess ci | True => decline DeclInlineFixed
+        Just info <- lookupST sess.infoTbl ci | Nothing => pure []
+        Just root <- pure (fastRootRegion cal) | Nothing => pure []
         let (width, key) = case info.switchInput of { TagOf k _ => selectInput k n.src; _ => (length n.src, Nothing) }
-        True <- pure (cal.retTy == (if tail then f.retTy else n.ty) && length root.args == width) | False => pure ()
-        True <- originalSite scope u | False => pure ()
+        True <- pure (cal.retTy == (if tail then f.retTy else n.ty) && length root.args == width) | False => pure []
+        True <- originalSite scope u | False => pure []
         count <- lookupNatMapOr sess.callCount ci 0
         retained <- isRetainedSessST sess ci; cyclic <- containsST sess.recursive ci
         let whole = admitWholeBody info tail retained count cyclic
@@ -156,7 +156,7 @@ sweepCaller sess countVisit i = do
             map (map (Arm cid r)) (canPeelArmST cal r p sid cid fs (n.op == OpCall))
           _ => pure Nothing
         Just choice <- pure (peeled <|> either (const Nothing) (Just . Body) whole)
-          | Nothing => note (OptDeclined (either id (const DeclInlineSpliceFailed) whole))
+          | Nothing => decline (either id (const DeclInlineSpliceFailed) whole)
         let retiring = case (choice, retained) of (Body True, False) => True; _ => False
             usedNodes = case choice of Body _ => cal.nodes; Arm _ _ pl => pl.armNodes
         -- Known constructors could unroll a cycle for ever: each arm of one is
@@ -164,10 +164,10 @@ sweepCaller sess countVisit i = do
         calKey <- specKeyOf sess cal
         let turn = case choice of { Arm c _ _ => if cyclic then Just (callerKey, calKey, c) else Nothing; _ => Nothing }
         prior <- readSTRef sess.spentInlines
-        False <- pure (maybe False (\k => isJust (SM.lookup k prior)) turn) | True => note (OptDeclined DeclInlineHistorySeen)
+        False <- pure (maybe False (\k => isJust (SM.lookup k prior)) turn) | True => decline DeclInlineHistorySeen
         ifST !(keepsDrops scope usedNodes root n) (do
           mEdit <- case choice of Body _ => spliceAt scope cal n cal.root Nothing; Arm _ entry pl => spliceAt scope cal n entry (Just pl)
-          Just edit <- pure mEdit | Nothing => note (OptDeclined DeclInlineSpliceFailed)
+          Just edit <- pure mEdit | Nothing => decline DeclInlineSpliceFailed
           calCons <- lookupNatMapOr sess.conOrigins ci SM.empty
           callerCons0 <- lookupNatMapOr sess.conOrigins i SM.empty
           let callerCons1 = foldl (\acc, (oldId, newId) => maybe acc (\orig => SM.insert newId orig acc) (SM.lookup oldId calCons))
@@ -179,21 +179,19 @@ sweepCaller sess countVisit i = do
           note (OptApplied (case choice of Arm _ _ _ => AppInlinePeel; Body _ => if tail then AppInlineTail else AppInlineCall))
           modifySTRef sess.statsRef (\a => case choice of Arm _ _ _ => { armsPeeled $= S } a; Body _ => if tail then { tailCallsInlined $= S } a else { callsInlined $= S } a)
           whenJustST turn (\k => modifySTRef sess.spentInlines (SM.insert k ()))
-          writeSTRef opened (broughtIn edit)
-          modifySTRef sess.novelRound S; writeSTRef spliced True; publish scope edit) (note (OptDeclined DeclInlineRetained))
+          modifySTRef sess.novelRound S; publish scope edit
+          pure (broughtIn edit)) (decline DeclInlineRetained)
       -- Going on into what a splice brings in moves a chain of sole callees
       -- once. What `steps` leaves is there for the next sweep.
       through : (steps : Nat) -> List UOpId -> ST s ()
       through _ [] = pure ()
-      through Z us = forEachST us visit
+      through Z us = forEachST us (ignore . visit)
       through (S less) (u :: us) = do
-        visit u
-        new <- readSTRef opened
-        writeSTRef opened []
+        new <- visit u
         if null new then through (S less) us else through less (new ++ us)
   functions <- map (.size) (readSTRef sess.nextFn)
-  forEachST f.regions (\r => writeSTRef opened [] >> through (functions * sess.sumFactor) (r.stmts ++ [r.term]))
-  if !(readSTRef spliced)
+  forEachST f.regions (\r => through (functions * sess.sumFactor) (r.stmts ++ [r.term]))
+  if !(readSTRef sess.novelRound) /= before
     then do
       after <- readBody scope f
       callerCons <- lookupNatMapOr sess.conOrigins i SM.empty
@@ -403,7 +401,7 @@ buildFinalDeltaST sess added orig = go orig [] [] RDNil Refl 0 (length added) wh
 
 data SessionResult : (0 orig : List FnGraph) -> Type where
   UnchangedSession : InlineStats -> List OptNote -> InlineWorkCounts -> SessionResult orig
-  ChangedSession   : Bound Functions -> FinalSnapshot orig -> InlineStats -> List OptNote -> InlineWorkCounts -> SessionResult orig
+  ChangedSession   : Bound Functions -> FinalSnapshot orig -> List (String, String) -> InlineStats -> List OptNote -> InlineWorkCounts -> SessionResult orig
 
 export
 record Inlined (0 imports : RustRegistry) (0 roots : List1 FnId) where
@@ -411,6 +409,7 @@ record Inlined (0 imports : RustRegistry) (0 roots : List1 FnId) where
   inlined : UIRModule
   linked : LinkedProof PhPostDefunc imports inlined
   0 entries : inlined.roots = roots
+  owners : List (String, String)
   counts : InlineStats
   notes : List OptNote
   work : InlineWorkCounts
@@ -423,6 +422,8 @@ export (.inlinedLink) : (p : Inlined imports roots) -> LinkedProof PhPostDefunc 
 (.inlinedLink) p = p.linked
 export 0 inlineRoots : (p : Inlined imports roots) -> p.inlinedModule.roots = roots
 inlineRoots p = p.entries
+export (.specializations) : Inlined imports roots -> List (String, String)
+(.specializations) p = p.owners
 export (.inlinedStats) : Inlined imports roots -> InlineStats
 (.inlinedStats) p = p.counts
 export (.inlinedNotes) : Inlined imports roots -> List OptNote
@@ -431,9 +432,9 @@ export (.inlinedWork) : Inlined imports roots -> InlineWorkCounts
 (.inlinedWork) p = p.work
 
 runInliningWith : {0 imports : RustRegistry} -> {0 roots : List1 FnId} ->
-                  OptNotesConfig -> (m0 : UIRModule) -> LinkedProof PhPostDefunc imports m0 ->
+                  Bool -> OptNotesConfig -> (m0 : UIRModule) -> LinkedProof PhPostDefunc imports m0 ->
                   (0 rtEq : m0.roots = roots) -> Either InlineFailure (Inlined imports roots)
-runInliningWith {imports} cfg m0 ok rtEq =
+runInliningWith {imports} keepOrigins cfg m0 ok rtEq =
   let res : Either InlineFailure (SessionResult m0.fns)
       res = runST (\s => do
         sess <- initInlineSessionST {s} cfg m0
@@ -463,18 +464,24 @@ runInliningWith {imports} cfg m0 ok rtEq =
           else do
             addedIds <- toListSTVec sess.addedOrder
             addedFns <- map reverse $ foldListST (\acc, fn => map (maybe acc (:: acc)) (lookupST sess.bodies fn)) (the (List FnGraph) []) addedIds
+            -- Specialization records retain the first callee, even if its
+            -- body was eliminated. Resolve it against the admitted input.
+            owners <- ifST keepOrigins (foldListST (\acc, f => do
+              Just source <- lookupST sess.origins f.fnId | Nothing => pure acc
+              Just body <- pure (linkedBody ok source.origFn) | Nothing => pure acc
+              pure ((f.fnName, (checkedGraph body).fnName) :: acc)) [] addedFns) (pure [])
             snap <- buildFinalDeltaST sess addedFns m0.fns
             finalNext <- readSTRef sess.nextFn
-            pure (Right (ChangedSession finalNext snap statsOut notesOut ({ linkAdmissions := 1, keptBodies := snap.keptCount, recheckedBodies := snap.rechecked } workOut))))
+            pure (Right (ChangedSession finalNext snap owners statsOut notesOut ({ linkAdmissions := 1, keptBodies := snap.keptCount, recheckedBodies := snap.rechecked } workOut))))
   in case res of
     Left err => Left err
     Right (UnchangedSession stats notes work) =>
-      Right (Settled m0 ok rtEq stats notes work 0 Refl)
-    Right (ChangedSession finalNext snap stats notes work) => do
+      Right (Settled m0 ok rtEq [] stats notes work 0 Refl)
+    Right (ChangedSession finalNext snap owners stats notes work) => do
       ok' <- mapFst InlineFailureAtLink (checkModuleDelta (UpgradeRefl PhPostDefunc) imports m0 ok m0.roots finalNext snap.afterFns snap.delta)
-      Right (Settled (MkUIRModule m0.roots finalNext m0.sums m0.closures snap.afterFns) ok' rtEq stats notes work 0 Refl)
+      Right (Settled (MkUIRModule m0.roots finalNext m0.sums m0.closures snap.afterFns) ok' rtEq owners stats notes work 0 Refl)
 
-export runInlining : OptNotesConfig -> (p : Program PhPostDefunc imports) -> (d : Demands) ->
+export runInlining : {default False keepOrigins : Bool} -> OptNotesConfig -> (p : Program PhPostDefunc imports) -> (d : Demands) ->
                      (0 observed : demandProgram d = programModule p) -> LinkedProof PhPostDefunc imports (programModule p) ->
                      Either InlineFailure (Inlined imports p.roots)
-runInlining cfg p _ _ ok = runInliningWith cfg (programModule p) ok (programRoots p)
+runInlining {keepOrigins} cfg p _ _ ok = runInliningWith keepOrigins cfg (programModule p) ok (programRoots p)

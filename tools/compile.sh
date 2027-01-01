@@ -9,7 +9,7 @@ root=$(cd "$(dirname "$0")/.." && pwd -P)
 . "$root/tools/toolchain.sh"
 
 usage() {
-  echo "usage: tools/compile.sh [-p PKG ...] [--rust-package DIR ...] [--checked] --tool-processes=N [--cgu=N] <Main.idr> <out-name>" >&2
+  echo "usage: tools/compile.sh [-p PKG ...] [--rust-package DIR ...] [--checked] [--no-lto] [--tracy --runtime-dir=DIR] --tool-processes=N [--cgu=N] <Main.idr> <out-name>" >&2
   exit 2
 }
 
@@ -18,7 +18,7 @@ remaining=$#
 while [ "$remaining" -gt 2 ]; do
   case "$1" in
     -p|--rust-package) set -- "$@" "$1" "$2"; shift 2; remaining=$((remaining - 2)) ;;
-    --checked|--cgu=*|--tool-processes=*)
+    --checked|--cgu=*|--tool-processes=*|--tracy|--runtime-dir=*|--no-lto)
       set -- "$@" "$1"; shift; remaining=$((remaining - 1)) ;;
     *) usage ;;
   esac

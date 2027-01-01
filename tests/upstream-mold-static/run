@@ -1,0 +1,27 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# Parallel ThinLTO backends must emit complete, unambiguous stack records.
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
+set -e
+
+# The first probe exceeds the old fixed-size ELF diagnostic buffer.
+for u in 0 1 2 3 4 5; do
+  awk -v u="$u" 'BEGIN {
+    if (!u) print "int main(void) { return 0; }"
+    for (i = 0; i < 96; ++i)
+      printf "__attribute__((used,noinline)) int probe_%d_%s(int x) { volatile int y = x; return y; }\n", u, (u || i) ? i : sprintf("%01024d", 0)
+  }' > "$work/$u.c"
+  bounded "$llvm_bin/clang" --target="$triple" -flto=thin -O2 -c "$work/$u.c" -o "$work/$u.o"
+done
+
+for jobs in 1 6; do
+  bounded "$idris_llvm" --tool-processes="$jobs" --print-link-flags > "$work/link"
+  bounded "$llvm_bin/clang" @"$work/link" -Wl,-mllvm,-pass-remarks-analysis=prolog-epilog \
+    "$work"/*.o -o "$work/app" > "$work/log" 2>&1 || { show "$work/log"; exit 1; }
+  sed -n "s/^.*: \([0-9][0-9]* stack bytes in function 'probe_[0-9_]*'\)$/\1/p" "$work/log" |
+    LC_ALL=C sort > "$work/$jobs"
+  [ "$(wc -l < "$work/$jobs")" -eq $((6 * 96)) ] || { say "$jobs workers: missing or malformed stack reports"; exit 1; }
+done
+cmp "$work/1" "$work/6"
+say "parallel ThinLTO stack reports match"

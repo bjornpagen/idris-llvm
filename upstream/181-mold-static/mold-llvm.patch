@@ -1,0 +1,41 @@
+diff --git a/llvm/lib/IR/LLVMContext.cpp b/llvm/lib/IR/LLVMContext.cpp
+--- a/llvm/lib/IR/LLVMContext.cpp
++++ b/llvm/lib/IR/LLVMContext.cpp
+@@ -13,6 +13,7 @@
+ 
+ #include "llvm/IR/LLVMContext.h"
+ #include "LLVMContextImpl.h"
++#include "llvm/ADT/SmallString.h"
+ #include "llvm/ADT/SmallVector.h"
+ #include "llvm/ADT/StringMap.h"
+ #include "llvm/ADT/StringRef.h"
+@@ -25,6 +26,7 @@
+ #include "llvm/Support/ErrorHandling.h"
+ #include "llvm/Support/raw_ostream.h"
+ #include <cassert>
++#include <mutex>
+ #include <string>
+ #include <utility>
+ 
+@@ -276,10 +278,18 @@
+     return;
+ 
+   // Otherwise, print the message with a prefix based on the severity.
+-  DiagnosticPrinterRawOStream DP(errs());
+-  errs() << getDiagnosticMessagePrefix(DI.getSeverity()) << ": ";
++  SmallString<128> Message;
++  raw_svector_ostream OS(Message);
++  DiagnosticPrinterRawOStream DP(OS);
++  OS << getDiagnosticMessagePrefix(DI.getSeverity()) << ": ";
+   DI.print(DP);
+-  errs() << "\n";
++  OS << '\n';
++
++  // ThinLTO workers share stderr. Format outside the lock so a diagnostic
++  // raised by the printer can complete before the outer one is written.
++  static std::mutex DiagnosticMutex;
++  std::lock_guard<std::mutex> Lock(DiagnosticMutex);
++  errs() << OS.str();
+ }
+ 
+ //===----------------------------------------------------------------------===//

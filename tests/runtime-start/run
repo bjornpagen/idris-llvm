@@ -13,8 +13,15 @@ set -ef
 rt=${IDRIS_LLVM_RUNTIME_DIR:-$root/build/dev/runtime}
 lib=${IDRIS_RT_TEST_ARCHIVE:-$rt/libidris_rt_checked.a}
 cc=${1:-$idris_llvm}
+flags=$lib.c-flags
+if [ -n "${2:-}" ]; then
+  # The ThinLTO object provides the main runtime unit for this link.
+  cp "$lib" "$work/support.a"
+  lib=$work/support.a
+  bounded "$llvm_bin/llvm-ar" d "$lib" idris_rt.o
+fi
 bounded "$cc" --tool-processes=1 --print-link-flags > "$work/link"
-bounded "$root/.toolchain/llvm/bin/clang" -O2 @"$lib.c-flags" "$here/start.c" \
+bounded "$llvm_bin/clang" -O2 @"$flags" "$here/start.c" \
   ${2:+"$2"} "$lib" @"$work/link" -o "$work/start"
 # start MODE: the program in MODE on a 256 KiB process stack; its status,
 # stdout and stderr.

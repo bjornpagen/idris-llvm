@@ -22,8 +22,8 @@
 
 Measure native stages on one clean revision. Preserve byte identity between
 stages 2 and 3 and the results of the fresh client checks. Use
-`build/self/run.*/phases.tsv` and the stage traces to separate compiler
-work from LLVM optimization and linking. Record retired instructions, elapsed
+`build/self/run.*/phases.tsv` and [native Tracy captures](tools/tracy/README.md)
+to separate compiler work from tool process lifetimes. Record retired instructions, elapsed
 time and peak physical footprint. Compare identical inputs under similar load.
 
 - [ ] Bring the stage 2 base build down to 43.6 billion instructions, checker

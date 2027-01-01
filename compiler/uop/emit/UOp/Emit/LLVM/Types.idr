@@ -564,7 +564,12 @@ targetBaseFnAttrs opts =
   in fmtAttrs
        [ (True, "nounwind")
        , (hasPac, "\"branch-target-enforcement\"")
-       , (keepFp, "\"frame-pointer\"=\"non-leaf\"")
+       -- Instrument surviving bodies after inlining. LLVM places the exit
+       -- before musttail transfers, where the caller still owns its frame.
+       , (opts.tracy, "\"instrument-function-entry-inlined\"=\"__cyg_profile_func_enter\"")
+       , (opts.tracy, "\"instrument-function-exit-inlined\"=\"__cyg_profile_func_exit\"")
+       , (opts.tracy, "uwtable \"frame-pointer\"=\"all\"")
+       , (keepFp && not opts.tracy, "\"frame-pointer\"=\"non-leaf\"")
        , (hasPac, "\"sign-return-address\"=\"non-leaf\" \"sign-return-address-key\"=\"a_key\"")
        , (cpu /= "", "\"target-cpu\"=\"" ++ cpu ++ "\"")
        , (ft /= "", "\"target-features\"=\"" ++ ft ++ "\"")
@@ -757,38 +762,38 @@ renderFnBufST fb errors loc = do
     incoming <- newSTNatMap {a = List Nat} size
     let reject : AdmitError -> ST s ()
         reject err = modifySTRef errors (<|> Just err)
+    -- Visit successors in branch order on the LIFO worklist. Keeping each
+    -- arm together avoids long gaps in the live ranges of its captures.
+    order <- newSTVec {a = STBlock s} size
     Right reachedView <- visitOnceCheckedST size [0] (\bid => do
-      mbb <- readSTVec fb.blocks bid
-      case mbb of
-        Nothing => pure []
-        Just bb => case !(readSTRef bb.termRef) of
-          Nothing => pure []
-          Just tm => do
-            forEachST tm.succs (\dest => consNatMap incoming dest bid)
-            pure tm.succs) | Left bad => reject (ErrUnterminatedBlock ("missing successor #" ++ show bad)) >> pure ["\n", "}\n"]
+      Just bb <- readSTVec fb.blocks bid | Nothing => pure []
+      ignore (pushSTVec order bb)
+      Just tm <- readSTRef bb.termRef | Nothing => pure []
+      foldListST (\todo, dest => do
+        consNatMap incoming dest bid
+        pure (dest :: todo)) [] tm.succs) | Left bad => reject (ErrUnterminatedBlock ("missing successor #" ++ show bad)) >> pure ["\n", "}\n"]
     let reached = memberVisited reachedView
         suffix = maybe "" (\lid => ", !dbg !" ++ show lid) loc
         line : String -> List String -> List String
         line text below = "  " :: text :: suffix :: "\n" :: below
         lines : STVec s String -> List String -> ST s (List String)
         lines texts = drainBackST texts (\_, text, below => pure (line text below))
-    blocks <- drainBackST fb.blocks (\bid, bb, below => do
-      live <- reached bid
-      ifST (not live) (pure below) $ do
-        Just term <- readSTRef bb.termRef | Nothing => do reject (ErrUnterminatedBlock bb.label); pure below
-        insts <- lines bb.insts (line term.line below)
-        start <- ifST (bid == 0) (lines fb.entryAllocas insts) (pure insts)
-        phis <- drainBackST bb.phis (\_, pn, rest => do
-          edges <- drainBackST pn.incoming (\_, edge, more => do
-            known <- reached (fst edge)
-            pure (if known then edge :: more else more)) []
-          preds <- lookupST incoming bid
-          let ordered = sortBy (\a, b => compare (fst a) (fst b)) edges
-          let True = maybe False (\ps => matchesPhi pn.ty (sort ps) ordered) preds
-            | False => do reject (ErrInvalidPhi bb.label pn.reg); pure rest
-          let from = fastJoinBy ", " (map (\(_, v, lbl) => "[ " ++ v.repr ++ ", " ++ lbl ++ " ]") edges)
-          pure ("  " :: pn.reg :: " = phi " :: showLlvmTy pn.ty :: " " :: from :: "\n" :: rest)) start
-        pure (bb.label :: ":\n" :: phis)) ["}\n"]
+    blocks <- drainBackST order (\_, bb, below => do
+      let bid = bb.bbId
+      Just term <- readSTRef bb.termRef | Nothing => do reject (ErrUnterminatedBlock bb.label); pure below
+      insts <- lines bb.insts (line term.line below)
+      start <- ifST (bid == 0) (lines fb.entryAllocas insts) (pure insts)
+      phis <- drainBackST bb.phis (\_, pn, rest => do
+        edges <- drainBackST pn.incoming (\_, edge, more => do
+          known <- reached (fst edge)
+          pure (if known then edge :: more else more)) []
+        preds <- lookupST incoming bid
+        let ordered = sortBy (\a, b => compare (fst a) (fst b)) edges
+        let True = maybe False (\ps => matchesPhi pn.ty (sort ps) ordered) preds
+          | False => do reject (ErrInvalidPhi bb.label pn.reg); pure rest
+        let from = fastJoinBy ", " (map (\(_, v, lbl) => "[ " ++ v.repr ++ ", " ++ lbl ++ " ]") edges)
+        pure ("  " :: pn.reg :: " = phi " :: showLlvmTy pn.ty :: " " :: from :: "\n" :: rest)) start
+      pure (bb.label :: ":\n" :: phis)) ["}\n"]
     pure ("\n" :: blocks)
 
 -- 5. Module, Function-Builder, and Per-Function Lowering Contexts (`ModCtx`, `EmitCtx`, `FnCtx`)

@@ -3,7 +3,7 @@
 module Core.Termination.Positivity
 
 import Core.Case.CaseTree
-import Core.Context.Log
+import Core.Context
 import Core.Env
 import Core.Meta.Store
 import Core.Normalise

@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+"""Connect the pinned recorder to a single instrumented native program."""
+import argparse
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import time
+
+out = Path(os.getenv("IDRIS_LLVM_TRACY_DIR", Path(__file__).resolve().parents[2] / "build/tracy"))
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--overview", action="store_true",
+                    help="compiler function families, complete counters, 1/4096 address sample in Memory")
+parser.add_argument("--depth", type=int, default=12, help="stack frames per event, 0 to disable")
+parser.add_argument("output", type=Path)
+parser.add_argument("command", nargs=argparse.REMAINDER)
+args = parser.parse_args()
+if not args.command or args.output.suffix != ".tracy" or not 0 <= args.depth <= 62:
+    parser.error("expected [--depth 0..62] FILE.tracy PROGRAM [ARG ...]")
+if args.output.exists():
+    parser.error("capture already exists")
+args.output.parent.mkdir(parents=True, exist_ok=True)
+with socket.socket() as sock:
+    sock.bind(("127.0.0.1", 0))
+    port = str(sock.getsockname()[1])
+env = dict(os.environ, TRACY_PORT=port, IDRIS_TRACY_DEPTH=str(args.depth),
+           IDRIS_TRACY_CAPTURE="overview" if args.overview else "full")
+env.setdefault("IDRIS_LLVM_ROOT", str(Path(__file__).resolve().parents[2]))
+target = subprocess.Popen(args.command, env=env)
+reader = None
+try:
+    # A large Mach-O can take longer to start than the first TCP attempt.
+    # Retry only an incomplete handshake, never re-execute the program.
+    for delay in (0.3, 0.5, 1.0, 2.0):
+        time.sleep(delay)
+        if target.poll() is not None or args.output.exists():
+            break
+        reader = subprocess.Popen([out / "tracy-capture", "-a", "127.0.0.1", "-p", port,
+                                   "-o", args.output], stdout=sys.stderr)
+        try:
+            if reader.wait(timeout=0.25) != 3:
+                break
+        except subprocess.TimeoutExpired:
+            break
+    if reader is None:
+        sys.exit("No Tracy connection. Check that the executable was built with --tracy.")
+    status = target.wait()
+    try:
+        recorded = reader.wait(timeout=600)
+    except subprocess.TimeoutExpired:
+        sys.exit("Tracy recorder did not finish. Check that the executable was built with --tracy.")
+    if recorded or not args.output.is_file() or not args.output.stat().st_size:
+        sys.exit("Tracy capture failed")
+    sys.exit(status if status >= 0 else 128 - status)
+finally:
+    for proc in (reader, target):
+        if proc and proc.poll() is None:
+            proc.terminate()
+            proc.wait()

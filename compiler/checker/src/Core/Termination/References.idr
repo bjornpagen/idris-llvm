@@ -3,7 +3,7 @@
 module Core.Termination.References
 
 import Core.Case.CaseTree
-import Core.Context.Log
+import Core.Context
 import Core.Value
 
 import Control.Applicative.Const

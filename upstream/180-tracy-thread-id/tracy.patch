@@ -1,0 +1,345 @@
+--- a/python/bindings/ServerModule.cpp
++++ b/python/bindings/ServerModule.cpp
+@@ -1,5 +1,6 @@
+ #include <pybind11/pybind11.h>
+ #include <pybind11/stl.h>
++#include <algorithm>
+ #include <unordered_map>
+ 
+ #ifdef _MSC_VER
+@@ -37,6 +38,116 @@
+         auto lock = w.ObtainLockForMainThread();
+         return f( w, args... );
+     };
++}
++
++// The statistics index excludes zones that open and close in the same tick.
++// Visit both inline file events and the pointers in live timelines. A parent
++// may still be open even after one or more of its children have closed.
++template<typename F>
++static void ClosedZones( const Worker& w, F visit )
++{
++    using Timeline = decltype( ThreadData::timeline );
++    std::vector<const Timeline*> pending;
++    for( const auto* td : w.GetThreadData() )
++    {
++        if( !td ) continue;
++        pending.push_back( &td->timeline );
++        while( !pending.empty() )
++        {
++            const auto* list = pending.back();
++            pending.pop_back();
++            for( size_t i = 0; i < list->size(); i++ )
++            {
++                const auto* z = list->is_magic()
++                    ? reinterpret_cast<const ZoneEvent*>( list->data() ) + i
++                    : (*list)[i].get();
++                if( !z ) continue;
++                if( z->HasChildren() ) pending.push_back( &w.GetZoneChildren( z->Child() ) );
++                if( z->IsEndValid() && z->End() >= z->Start() ) visit( *z, td->id );
++            }
++        }
++    }
++}
++
++using ZoneRow = std::tuple<int64_t, int64_t, uint64_t>;
++
++struct ZoneHit
++{
++    ZoneRow row;
++    size_t ordinal;
++    const ZoneEvent* zone;
++    bool operator<( const ZoneHit& other ) const
++    {
++        return std::tie( row, ordinal ) < std::tie( other.row, other.ordinal );
++    }
++};
++
++enum class ZonePart { All, Text, Stack };
++
++static std::vector<ZoneHit> SelectZones( const Worker& w, const std::string& name, size_t limit, ZonePart part = ZonePart::All )
++{
++    std::vector<ZoneHit> rows;
++    size_t ordinal = 0;
++    if( !limit ) return rows;
++    // Resolve each signed 16-bit location once, including dynamically allocated IDs.
++    std::vector<int8_t> match( 1u << 16 );
++    ClosedZones( w, [&]( const ZoneEvent& z, uint64_t tid ) {
++        auto& hit = match[uint16_t( z.SrcLoc() )];
++        if( !hit ) hit = name == w.GetZoneName( w.GetSourceLocation( z.SrcLoc() ) ) ? 1 : -1;
++        if( hit < 0 ) return;
++
++        // Retain only the earliest samples across all threads and source locations.
++        if( part != ZonePart::All )
++        {
++            if( !w.HasZoneExtra( z ) ) return;
++            const auto& extra = w.GetZoneExtra( z );
++            if( part == ZonePart::Text ? !extra.text.Active() : !extra.callstack.Val() ) return;
++        }
++        ZoneHit row{ { z.Start(), z.End() - z.Start(), tid }, ordinal++, &z };
++        if( rows.size() < limit )
++        {
++            rows.push_back( row );
++            if( rows.size() == limit ) std::make_heap( rows.begin(), rows.end() );
++        }
++        else if( row < rows.front() )
++        {
++            std::pop_heap( rows.begin(), rows.end() );
++            rows.back() = row;
++            std::push_heap( rows.begin(), rows.end() );
++        }
++    } );
++    std::sort( rows.begin(), rows.end() );
++    return rows;
++}
++
++static std::vector<ZoneRow> Occurrences( const Worker& w, const std::string& name, size_t limit )
++{
++    std::vector<ZoneRow> rows;
++    for( const auto& hit : SelectZones( w, name, limit ) ) rows.push_back( hit.row );
++    return rows;
++}
++
++static py::list Frames( const Worker& w, uint32_t callstackIdx )
++{
++    py::list result;
++    if( callstackIdx == 0 || callstackIdx > w.GetCallstackPayloadCount() ) return result;
++    const auto& cs = w.GetCallstack( callstackIdx );
++    for( size_t i = 0; i < cs.size(); ++i )
++    {
++        const auto* fd = w.GetCallstackFrame( cs[i] );
++        if( !fd ) continue;
++        for( uint8_t j = 0; j < fd->size; ++j )
++        {
++            const auto& frame = fd->data[j];
++            py::dict d;
++            d["name"] = std::string( w.GetString( frame.name ) );
++            d["file"] = std::string( w.GetString( frame.file ) );
++            d["line"] = frame.line;
++            d["addr"] = frame.symAddr;
++            result.append( d );
++        }
++    }
++    return result;
+ }
+ 
+ PYBIND11_MODULE( TracyServerBindings, m )
+@@ -323,61 +434,19 @@
+ 
+         // --- Per-occurrence zone data (for temporal correlation / distribution) ---
+         .def( "get_zone_durations", locked( +[]( const Worker& w, const std::string& name, size_t maxSamples ) {
+-            // Accumulates across ALL srclocs with this name (same name can appear at multiple srclocs)
+         std::vector<int64_t> result;
+-#ifndef TRACY_NO_STATISTICS
+-        for( const auto& kv : w.GetSourceLocationZones() )
+-        {
+-            if( std::string( w.GetZoneName( w.GetSourceLocation( kv.first ) ) ) != name ) continue;
+-            for( const auto& ztd : kv.second.zones )
+-            {
+-                if( result.size() >= maxSamples ) goto done_durations;
+-                const auto* z = ztd.Zone();
+-                if( z && z->IsEndValid() ) result.push_back( z->End() - z->Start() );
+-            }
+-        }
+-    done_durations:;
+-#endif
++        for( const auto& row : Occurrences( w, name, maxSamples ) ) result.push_back( std::get<1>( row ) );
+         return result;
+     } ), "name"_a, "max_samples"_a = 100000 )
+         .def( "get_zone_occurrences", locked( +[]( const Worker& w, const std::string& name, size_t maxSamples ) {
+-            // Returns list of (start_ns, duration_ns) — accumulates across all srclocs with this name
+         std::vector<std::pair<int64_t, int64_t>> result;
+-#ifndef TRACY_NO_STATISTICS
+-        for( const auto& kv : w.GetSourceLocationZones() )
+-        {
+-            if( std::string( w.GetZoneName( w.GetSourceLocation( kv.first ) ) ) != name ) continue;
+-            for( const auto& ztd : kv.second.zones )
+-            {
+-                if( result.size() >= maxSamples ) goto done_occurrences;
+-                const auto* z = ztd.Zone();
+-                if( z && z->IsEndValid() ) result.emplace_back( z->Start(), z->End() - z->Start() );
+-            }
+-        }
+-    done_occurrences:;
+-#endif
++        for( const auto& row : Occurrences( w, name, maxSamples ) ) result.emplace_back( std::get<0>( row ), std::get<1>( row ) );
+         return result;
+     } ), "name"_a, "max_samples"_a = 100000 )
+         .def( "get_zone_annotations", locked( +[]( const Worker& w, const std::string& name, size_t maxSamples ) {
+-            // Returns text annotations attached to individual zone occurrences
+         std::vector<std::string> result;
+-#ifndef TRACY_NO_STATISTICS
+-        for( const auto& kv : w.GetSourceLocationZones() )
+-        {
+-            if( std::string( w.GetZoneName( w.GetSourceLocation( kv.first ) ) ) != name ) continue;
+-            for( const auto& ztd : kv.second.zones )
+-            {
+-                if( result.size() >= maxSamples ) goto done_annotations;
+-                const auto* z = ztd.Zone();
+-                if( z && w.HasZoneExtra( *z ) )
+-                {
+-                    const auto& extra = w.GetZoneExtra( *z );
+-                    if( extra.text.Active() ) result.push_back( w.GetString( extra.text ) );
+-                }
+-            }
+-        }
+-    done_annotations:;
+-#endif
++        for( const auto& hit : SelectZones( w, name, maxSamples, ZonePart::Text ) )
++            result.emplace_back( w.GetString( w.GetZoneExtra( *hit.zone ).text ) );
+         return result;
+     } ), "name"_a, "max_samples"_a = 10000 )
+         .def( "get_gpu_zone_durations", locked( +[]( const Worker& w, const std::string& name, size_t maxSamples ) {
+@@ -412,26 +481,7 @@
+     } ), "name"_a, "max_samples"_a = 100000 )
+ 
+         // --- Callstack resolution ---
+-        .def( "get_callstack_frames", locked( +[]( const Worker& w, uint32_t callstackIdx ) {
+-        py::list result;
+-        const auto& cs = w.GetCallstack( callstackIdx );
+-        for( size_t i = 0; i < cs.size(); ++i )
+-        {
+-            const auto* fd = w.GetCallstackFrame( cs[i] );
+-            if( !fd ) continue;
+-            for( uint8_t j = 0; j < fd->size; ++j )
+-            {
+-                const auto& frame = fd->data[j];
+-                py::dict d;
+-                d["name"] = std::string( w.GetString( frame.name ) );
+-                d["file"] = std::string( w.GetString( frame.file ) );
+-                d["line"] = frame.line;
+-                d["addr"] = frame.symAddr;
+-                result.append( d );
+-            }
+-        }
+-        return result;
+-    } ), "callstack_idx"_a )
++        .def( "get_callstack_frames", locked( Frames ), "callstack_idx"_a )
+ 
+         // --- Context switches per thread ---
+         .def( "get_thread_context_switches", locked( +[]( const Worker& w, uint64_t tid, size_t maxSamples ) {
+@@ -467,28 +517,25 @@
+     } ) )
+ 
+         // --- Zone occurrences with thread attribution ---
+-        .def( "get_zone_occurrences_with_thread", locked( +[]( const Worker& w, const std::string& name, size_t maxSamples ) {
+-            // Returns list of (start_ns, duration_ns, thread_id) — thread_id is the OS thread ID
+-        std::vector<std::tuple<int64_t, int64_t, uint64_t>> result;
+-#ifndef TRACY_NO_STATISTICS
+-        const auto& threads = w.GetThreadData();
+-        for( const auto& kv : w.GetSourceLocationZones() )
+-        {
+-            if( std::string( w.GetZoneName( w.GetSourceLocation( kv.first ) ) ) != name ) continue;
+-            for( const auto& ztd : kv.second.zones )
+-            {
+-                if( result.size() >= maxSamples ) goto done_occ_thread;
+-                const auto* z = ztd.Zone();
+-                if( !z || !z->IsEndValid() ) continue;
+-                const uint16_t tidx = ztd.Thread();
+-                const uint64_t tid = ( tidx < threads.size() && threads[tidx] ) ? threads[tidx]->id : 0;
+-                result.emplace_back( z->Start(), z->End() - z->Start(), tid );
+-            }
+-        }
+-    done_occ_thread:;
+-#endif
++        .def( "get_zone_occurrences_with_thread", locked( Occurrences ), "name"_a, "max_samples"_a = 100000 )
++        .def( "get_zone_counts", locked( +[]( const Worker& w ) {
++        std::unordered_map<int16_t, uint64_t> counts;
++        ClosedZones( w, [&]( const ZoneEvent& z, uint64_t ) { counts[z.SrcLoc()]++; } );
++        std::unordered_map<std::string, uint64_t> result;
++        for( const auto& [id, count] : counts ) result[w.GetZoneName( w.GetSourceLocation( id ) )] += count;
+         return result;
+-    } ), "name"_a, "max_samples"_a = 100000 )
++    } ) )
++        .def( "get_source_file_cache", locked( +[]( const Worker& w ) {
++        std::unordered_map<std::string, uint32_t> files;
++        for( const auto& [path, block] : w.GetSourceFileCache() ) files.emplace( path, block.len );
++        return files;
++    } ) )
++        .def( "get_source_file", locked( +[]( const Worker& w, const std::string& path ) -> py::object {
++        if( path.find( '\0' ) != std::string::npos ) return py::none();
++        const auto file = w.GetSourceFileFromCache( path.c_str() );
++        if( !file.data ) return py::none();
++        return py::bytes( file.data, file.len );
++    } ), "path"_a, "Return embedded bytes or None. Never reads the local filesystem." )
+ 
+         // --- Child zone stats: aggregate direct children of all occurrences of a parent zone ---
+         .def( "get_child_zone_stats", locked( +[]( const Worker& w, const std::string& name, size_t maxParents ) {
+@@ -594,40 +641,24 @@
+         // --- Per-zone callstack samples (call paths leading into a zone) ---
+         .def( "get_zone_callstacks", locked( +[]( const Worker& w, const std::string& name, size_t maxSamples ) {
+         py::list result;
+-#ifndef TRACY_NO_STATISTICS
+-        for( const auto& kv : w.GetSourceLocationZones() )
++        for( const auto& hit : SelectZones( w, name, maxSamples, ZonePart::Stack ) )
++            result.append( Frames( w, w.GetZoneExtra( *hit.zone ).callstack.Val() ) );
++        return result;
++    } ), "name"_a, "max_samples"_a = 1000 )
++
++        // Preserve the relationship between a specific interval, source, machine symbol and stack.
++        .def( "get_zone_records", locked( +[]( const Worker& w, const std::string& name, size_t maxSamples ) {
++        py::list result;
++        for( const auto& hit : SelectZones( w, name, maxSamples ) )
+         {
+-            if( std::string( w.GetZoneName( w.GetSourceLocation( kv.first ) ) ) != name ) continue;
+-            for( const auto& ztd : kv.second.zones )
+-            {
+-                if( (size_t)result.size() >= maxSamples ) goto done_callstacks;
+-                const auto* z = ztd.Zone();
+-                if( !z || !w.HasZoneExtra( *z ) ) continue;
+-                const auto& extra = w.GetZoneExtra( *z );
+-                const uint32_t csIdx = extra.callstack.Val();
+-                if( csIdx == 0 ) continue;
+-                py::list frames;
+-                const auto& cs = w.GetCallstack( csIdx );
+-                for( size_t i = 0; i < cs.size(); ++i )
+-                {
+-                    const auto* fd = w.GetCallstackFrame( cs[i] );
+-                    if( !fd ) continue;
+-                    for( uint8_t j = 0; j < fd->size; ++j )
+-                    {
+-                        const auto& frame = fd->data[j];
+-                        py::dict d;
+-                        d["name"] = std::string( w.GetString( frame.name ) );
+-                        d["file"] = std::string( w.GetString( frame.file ) );
+-                        d["line"] = frame.line;
+-                        d["addr"] = frame.symAddr;
+-                        frames.append( d );
+-                    }
+-                }
+-                result.append( frames );
+-            }
++            const auto& [start, duration, tid] = hit.row;
++            const auto& sl = w.GetSourceLocation( hit.zone->SrcLoc() );
++            const auto* extra = w.HasZoneExtra( *hit.zone ) ? &w.GetZoneExtra( *hit.zone ) : nullptr;
++            result.append( py::dict( "start"_a=start, "duration"_a=duration, "thread"_a=tid,
++                "function"_a=w.GetString( sl.function ), "file"_a=w.GetString( sl.file ), "line"_a=sl.line,
++                "callstack_idx"_a=extra ? extra->callstack.Val() : 0,
++                "text"_a=extra && extra->text.Active() ? w.GetString( extra->text ) : "" ) );
+         }
+-    done_callstacks:;
+-#endif
+         return result;
+     } ), "name"_a, "max_samples"_a = 1000 )
+ 
+@@ -731,8 +762,10 @@
+                 d["size"] = ev.Size();
+                 d["time_alloc"] = ev.TimeAlloc();
+                 d["time_free"] = ev.TimeFree();
+-                d["thread_alloc"] = (uint32_t)ev.ThreadAlloc();
++                d["thread_alloc"] = w.DecompressThread( ev.ThreadAlloc() );
++                d["thread_free"] = ev.TimeFree() < 0 ? 0 : w.DecompressThread( ev.ThreadFree() );
+                 d["callstack_idx"] = (uint32_t)ev.CsAlloc();
++                d["free_callstack_idx"] = (uint32_t)ev.csFree.Val();
+                 result.append( d );
+             }
+             if( !poolName.empty() ) break;
+@@ -993,7 +1026,7 @@
+                 msg.time,
+                 std::string( w.GetString( msg.ref ) ),
+                 msg.color,
+-                (uint64_t)msg.thread } );
++                w.DecompressThread( msg.thread ) } );
+         }
+         return result;
+     } ) )

@@ -143,9 +143,7 @@ quoteClearedAtNbE defs env = quoteNF defs env (lengthInt env) ReturnsReducing
 
 quoteAtNbE : {0 vars : Scope} ->
              LookupScope -> Defs -> Env Term vars -> NbE (NF vars) -> NbE (Term vars)
-quoteAtNbE scope defs env v = do
-  chargeWorkNbE defs.gamma.sessionTrace { allocations $= S }
-  quoteNF defs env (lengthInt env) {bound = []} scope 0 !v
+quoteAtNbE scope defs env v = quoteNF defs env (lengthInt env) {bound = []} scope 0 !v
 
 export
 quote : Quote tm => {0 vars : Scope} -> Defs -> Env Term vars -> tm vars -> Core (Term vars)
@@ -224,6 +222,4 @@ abstractedIn own n defs env tm =
 ||| the metavariable's own arguments.
 export
 abstractedBy : Defs -> (own, n : Nat) -> ClosedTerm -> Core (Abstracted Scope.empty)
-abstractedBy defs own n tm = liftNbE $ do
-  chargeWorkNbE defs.gamma.sessionTrace { allocations $= S }
-  abstractedIn own n defs Env.empty tm
+abstractedBy defs own n tm = liftNbE $ abstractedIn own n defs Env.empty tm

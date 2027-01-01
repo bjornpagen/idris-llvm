@@ -26,10 +26,10 @@ import UOp.Wire
 
 %default total
 
-||| Independent request envelope version (`UIRQ 22`). Body encoding stays `UIRM 19`.
+||| Independent request envelope version (`UIRQ 23`). Body encoding stays `UIRM 20`.
 public export
 requestVersion : Bits8
-requestVersion = 22
+requestVersion = 23
 
 public export
 uirReqMagic : List Bits8
@@ -123,7 +123,7 @@ encodeConstructionClaim (Just (spec, Right (ArrayClaim r c))) =
 encodeKernelSite : KernelSite -> List Bits8
 encodeKernelSite s = encodeLoc s.loc ++ encodeNat s.ordinal ++ encodeProducer s.producer
 
--- Version the claim independently of `UIRM 19`. Seven length-framed sections
+-- Version the claim independently of `UIRM 20`. Seven length-framed sections
 -- separate closure, kernel site, optimization flag, physical layout,
 -- numerical mode, effects/providers, and process grant.
 export
@@ -143,7 +143,7 @@ claim hw src =
       equationsSec = encodeBool run.improve
       layoutSec =
         concreteTargetCode t :: maybe [] (\p => [gpuProfileCode p]) (executionProfile t) ++
-        encodeNat run.units ++ encodeBool run.debug ++ encodeBool run.thin ++ output run.artifact
+        encodeNat run.units ++ encodeBool run.debug ++ encodeBool run.tracy ++ encodeBool run.thin ++ output run.artifact
       numericSec = encodeBool run.checked ++ kernelFp
       effectsSec = encodeList encodeString run.providers
       grantSec = encodeMaybe (encodeNat . budgetProcesses) run.tools
@@ -187,7 +187,7 @@ foldChunksM _ _ acc [] = pure acc
 foldChunksM enc step acc (x :: xs) =
   step acc (enc x) >>= \next => foldChunksM enc step next xs
 
-||| Single canonical streaming fold over the checked `UIRQ 22` request:
+||| Single canonical streaming fold over the checked `UIRQ 23` request:
 ||| emits the framed header chunk followed by each encoded `FnGraph` body in
 ||| exact module order. Consumed by `Delivery` (`Save` / `Revalidate`) and
 ||| `GpuPlan` with bounded live scratch buffers (zero whole-request copy).
@@ -204,7 +204,7 @@ foldRequestChunks : (acc -> List Bits8 -> acc) -> acc ->
 foldRequestChunks step init hw src =
   runIdentity (foldRequestChunksM {f = Identity} (\a, bs => Id (step a bs)) init hw src)
 
-||| Stream the canonical `UIRQ 22` request chunk by chunk via `foldRequestChunksM`.
+||| Stream the canonical `UIRQ 23` request chunk by chunk via `foldRequestChunksM`.
 export
 feedRequestChunks : Monad f => (List Bits8 -> f ()) -> (hw : HwTarget) -> SourceGraph hw imports -> f ()
 feedRequestChunks emit = foldRequestChunksM (\(), chunk => emit chunk) ()
