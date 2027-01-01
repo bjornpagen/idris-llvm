@@ -417,8 +417,83 @@ foldMaxBytes acc [] = acc
 foldMaxBytes (MkMaxAligned b p) (cl :: rest) =
   foldMaxBytes (MkMaxAligned (maxOf b (ctorTotalBytes cl)) (maxOfAligned8 p (ctorTotalAligned8 cl))) rest
 
-collectPinnedInlineSums : UIRModule -> SM.SortedMap Nat ()
-collectPinnedInlineSums mod = runST (\s => do
+-- All edges of a closed result convention already agree on the logical
+-- field numbers. Keep those instructions and the same product type. Only
+-- the representation of the one private sum changes, across every edge.
+record ResultUses where
+  constructor Uses
+  outputs, inputs, blocked : SS.SortedSet Nat
+
+-- Keep the candidate and root indices outside the edge walk. A local
+-- predicate closing over their construction can rebuild them for every use.
+resultEdges : SS.SortedSet Nat -> SS.SortedSet FnId -> ResultUses -> FnGraph -> ResultUses
+resultEdges candidates roots u f =
+  let args = concatMap (.args) f.regions
+      seed = foldl (\acc,a => embed acc a.argTy)
+                (foldl (\acc,n => embed acc n.ty) (embed u f.retTy) f.nodes) args
+  in if possible f.retTy || anyList (possible . (.argTy)) args || anyList (possible . (.ty)) f.nodes
+        then inspect (SS.contains f.fnId roots || isGpuKernelFn f) f
+               (foldl (\acc,n => foldl (\m,x => SM.insertWith (++) x [n] m) acc n.src) SM.empty f.nodes) seed
+        else seed
+  where
+    possible : Ty -> Bool
+    possible (TSum sid) = SS.contains sid candidates
+    possible _ = False
+
+    embed : ResultUses -> Ty -> ResultUses
+    embed acc (TSum _) = acc
+    embed acc t = { blocked $= \xs => foldl (flip SS.insert) xs (collectSumIds t []) } acc
+
+    inspect : Bool -> FnGraph -> SM.SortedMap UOpId (List UOpNode) -> ResultUses -> ResultUses
+    inspect ext f refs init =
+      let users = \u => fromMaybe [] (SM.lookup u refs)
+          -- A single textual use in a descendant loop may consume the
+          -- same shell repeatedly. Require every edge to stay within
+          -- the straight-line region producing or receiving that shell.
+          field : RegionId -> Nat -> UOpNode -> Bool
+          field home i n = case n.instr of
+            InstField j 0 _ => home == n.home && i == j
+            _ => False
+          receives : RegionId -> Nat -> List UOpNode -> Bool
+          receives home i [] = False
+          receives home i [n] = field home i n || (home == n.home && isJust (directCall n))
+          receives home i ns = all (field home i) ns
+          arg : Bool -> ResultUses -> BlockArg -> ResultUses
+          arg root acc a = case a.argTy of
+            TSum i => if root && not ext && all (field f.root i) (users a.argId)
+                      then acc else {blocked $= SS.insert i} acc
+            _ => acc
+          ret : ResultUses -> UOpNode -> ResultUses
+          ret acc n = case n.ty of
+            TSum i => case (n.instr,users n.nodeId) of
+              (InstCon _ 0 FreshCell,[out]) =>
+                if not ext && n.home == out.home && out.op == OpReturn then {outputs $= SS.insert i} acc
+                else {blocked $= SS.insert i} acc
+              (InstCall _ _,ns) => if receives n.home i ns then {inputs $= SS.insert i} acc
+                                   else {blocked $= SS.insert i} acc
+              _ => {blocked $= SS.insert i} acc
+            _ => acc
+          seed = case f.retTy of
+            TSum i => if ext then {blocked $= SS.insert i} init else init
+            _ => init
+      in foldl ret (foldl (\acc,r => foldl (arg (r.rgnId == f.root)) acc r.args) seed f.regions) f.nodes
+
+privateProducts : UIRModule -> SS.SortedSet Nat
+privateProducts m =
+  let constructors : (Nat, List (List Ty)) -> Maybe Nat
+      constructors (sid,[a :: b :: rest]) =
+        if all (not . isStrictlyLinearTy) (a :: b :: rest) then Just sid else Nothing
+      constructors _ = Nothing
+      unique = SS.fromList (concatMap (\f => mapMaybe uniqueSumId (fromMaybe [] f.rootArgs)) m.fns)
+      plausible = SS.intersection unique (SS.fromList (mapMaybe constructors m.sums))
+      nested = concatMap (\(_,cs) => concatMap (\fs => collectSumIdsList fs []) cs) m.sums
+      ids = foldl (flip SS.delete) plausible nested
+  in if null (Prelude.toList ids) then SS.empty else
+       let seen = foldl (resultEdges ids (SS.fromList (forget m.roots))) (Uses SS.empty SS.empty SS.empty) m.fns
+       in SS.difference (SS.intersection ids (SS.intersection seen.outputs seen.inputs)) seen.blocked
+
+collectPinnedInlineSums : SS.SortedSet Nat -> UIRModule -> SM.SortedMap Nat ()
+collectPinnedInlineSums closed mod = runST (\s => do
   pinRef <- newSTRef {s} (the (SM.SortedMap Nat ()) SM.empty)
   let pin : Nat -> ST s ()
       pin sid = modifySTRef pinRef (SM.insert sid ())
@@ -435,7 +510,9 @@ collectPinnedInlineSums mod = runST (\s => do
   forEachST mod.fns (\fg => do
     unlessST (isUniqueIdentityFn fg) $
       forEachST fg.regions (\r => forEachST r.args (\a =>
-        whenST (a.argMode == Unique) (pinTy a.argTy)))
+        whenST (a.argMode == Unique) (case a.argTy of
+          TSum i => unlessST (SS.contains i closed) (pin i)
+          _ => pinTy a.argTy)))
     mDefs <- ifST (any needsDef fg.nodes) (Just <$> definitionTableST fg) (pure Nothing)
     let pinSrcs : List UOpId -> ST s ()
         pinSrcs us = whenJustST mDefs (\defs => forEachST us (\u => whenJustST !(lookupST defs u) (pinTy . defTy)))
@@ -812,14 +889,14 @@ classifyOrderedST _ tgt arr adj comps pinned wasmPinned forceTagged = do
 classifyProgramSums : UIRModule -> HwTarget -> (SM.SortedMap Nat SumRepr, SM.SortedMap Nat Bool)
 classifyProgramSums mod tgt = runST (\s => do
   (_, arr, adj, _, comps) <- orderedSumsST {s} mod.sums (concatMap (\fs => reverse (collectSumIdsList fs [])))
-  classifyOrderedST mod tgt arr adj comps (collectPinnedInlineSums mod) SM.empty SM.empty)
+  classifyOrderedST mod tgt arr adj comps (collectPinnedInlineSums (if hwResultLeaves tgt > 1 then privateProducts mod else SS.empty) mod) SM.empty SM.empty)
 
 classifyAllSumsForImage : ImageKind -> List (Nat, SumRole) -> UIRModule -> HwTarget ->
                           Either WasmRootClosureError (SM.SortedMap Nat SumRepr, SM.SortedMap Nat Bool)
 classifyAllSumsForImage ProgramImage _ mod tgt = Right (classifyProgramSums mod tgt)
 classifyAllSumsForImage (LibraryImage contract) roles mod tgt = runST (\s => do
   (slots, arr, adj, missing, comps) <- orderedSumsST {s} mod.sums (concatMap (\fs => reverse (collectSumIdsList fs [])))
-  let basePinned = collectPinnedInlineSums mod
+  let basePinned = collectPinnedInlineSums SS.empty mod
       effectiveRoles = case (hwBackend tgt, roles, contract) of
         (BackendWasm64, [], _ :: _) =>
           let fnMap = foldl (\m, fg => SM.insert fg.fnId fg m) (the (SM.SortedMap FnId FnGraph) SM.empty) mod.fns

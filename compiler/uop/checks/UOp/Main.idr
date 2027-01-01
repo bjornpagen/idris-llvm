@@ -27,9 +27,11 @@ import UOp.Pass.Carrier
 import UOp.Pass.Inline
 import UOp.Pass.Layout
 import UOp.Pass.OptNotes
+import UOp.Pass.Perceus
 import UOp.Pass.Pipeline.Steps
 import UOp.Pass.Rewrite.Search
 import UOp.Props
+import UOp.Refusal
 import UOp.Run
 import UOp.RustAbi
 import UOp.Target
@@ -202,6 +204,59 @@ checkPromotion = do
           reach = \i => i :: fields i ++ concatMap fields (fields i)
           decl = \i => MkSumMeta i [[], map TSum (fields i) ++ (if elem i blocked then [TBuffer] else [])] False
        in expect ("promotion " ++ show rows) (map (not . any live . reach) ids) (allowed (map decl ids))
+
+-- An argument may be used only once in the text and still be shared
+-- across loop iterations. Moving its producer into the body must be legal.
+checkLoopOwnership : Tested (List String)
+checkLoopOwnership = traverse trial [False, True]
+  where
+    pair : Ty
+    pair = TSum 0
+
+    build : Bool -> UIRModule
+    build inside =
+      let create = MkFnGraph 1 "make" pair 0
+            [ allocatedNode 2 pair 0 [0,1] (InstCon 0 0 FreshCell)
+            , (mkTermNode 3 0 [2] InstReturn).node ]
+            [MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 ti64 Owned, MkBlockArg 1 ti64 Owned] [] [2] 3]
+          step = MkFnGraph 2 "step" pair 0
+            [ allocatedNode 2 ti64 0 [0] (InstField 0 0 0)
+            , allocatedNode 3 ti64 0 [0] (InstField 0 0 1)
+            , allocatedNode 4 ti64 0 [2,1] (InstAlu AluAdd)
+            , allocatedNode 5 pair 0 [4,3] (InstCon 0 0 FreshCell)
+            , (mkTermNode 6 0 [5] InstReturn).node ]
+            [MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 pair Unique, MkBlockArg 1 ti64 Owned] [] [2,3,5] 6]
+          pre = if inside then [] else [2]
+          start = MkFnGraph 0 "count" ti64 0
+            [ allocatedNode 2 pair (if inside then 3 else 0) [0,1] (InstCall 1 Nothing)
+            , (mkTermNode 3 0 [0,1] (InstJump 1)).node
+            , (mkTermNode 6 1 [4] (InstSwitch [(0,2)] 3)).node
+            , (mkTermNode 7 2 [5] InstReturn).node
+            , allocatedNode 8 pair 3 [2,5] (InstCall 2 (Just (MkLoc "Loop.idr" 11 1)))
+            , allocatedNode 9 ti64 3 [8] (InstField 0 0 0)
+            , allocatedNode 10 ti64 3 [] (InstConst (CBits W64 Signed 1))
+            , allocatedNode 11 ti64 3 [4,10] (InstAlu AluSub)
+            , (mkTermNode 12 3 [11,9] (InstJump 1)).node ]
+            [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 ti64 Owned, MkBlockArg 1 ti64 Owned] [(length pre,1)] pre 3
+            , MkRegionNode 1 (Just 0) RgnLoop [MkBlockArg 4 ti64 Owned, MkBlockArg 5 ti64 Owned] [] [] 6
+            , MkRegionNode 2 (Just 1) RgnSwitchArm [] [] [] 7
+            , MkRegionNode 3 (Just 1) RgnSwitchArm [] [] (if inside then [2,8,9] else [8,9]) 12 ]
+       in MkUIRModule (0 ::: []) (boundAt 3) [(0,[[ti64,ti64]])] [] [start,create,step]
+
+    trial : Bool -> Tested String
+    trial inside = do
+      let m = build inside
+          uses = observeCalls m
+          layouts = computeLayouts m (targetHardware defaultHostTarget)
+      _ <- assertOk "link loop" (checkLinked PhPostArrays noImports m)
+      alloc <- assertOk "allocate loop" (allocateRowsWithNotes noImports OptNotesOff (const False) layouts uses)
+      let post = ownedGraph uses alloc.outFns
+      linked <- assertOk "link loop after allocation" (checkLinked PhPostMemory noImports post)
+      case checkUniquenessPromises layouts post linked of
+        Right _ => assertEq "fresh loop owner" True inside
+        Left (MkDiag (MkRefusal RefUniqueness _ _) (MkLoc "Loop.idr" 11 1)) =>
+          assertEq "shared loop owner" False inside
+        Left err => Left (Broken (formatDiag err))
 
 checkLinkage : Tested (List String)
 checkLinkage = do
@@ -439,6 +494,7 @@ main = do
     , Delay checkWire
     , Delay runHardwareChecks
     , Delay checkPromotion
+    , Delay checkLoopOwnership
     , Delay checkLinkage
     , Delay checkPredecessor
     , Delay checkInlineIncremental
