@@ -523,7 +523,8 @@ resolvedName gam names tables k
 
 export
 HasNames Name where
-  onNames ToFull gam n = liftNbE (fullNameNbE gam n)
+  onNames ToFull gam n@(Resolved _) = liftNbE (fullNameNbE gam n)
+  onNames ToFull _ n = pure n
   onNames ToResolved gam n = pure (resolvedNameFast gam n)
 
 -- Making a term's names full and resolving them are one traversal, given

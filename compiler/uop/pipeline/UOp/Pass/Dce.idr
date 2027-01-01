@@ -127,16 +127,16 @@ dceAndCompactWith mCarry permit fg =
         Result nd => whenST (floatingRecipe nd && isMustKeepNode permit nd) (consNatMap extraMust nd.home nd.nodeId)
         _ => pure ())
     forEachST fg.regions (\rn => insertNatMap rgnTbl rn.rgnId rn)
-    rootSeed <- ifST !(containsNatMap rgnTbl fg.root) (pure [fg.root]) (pure [])
-    Right (liveN, liveR) <- visitTwoOnceCheckedST nodeIds.extent regionIds.extent [] rootSeed
+    -- Relocation requires every reached edge. Only inventoried rows can get a rank.
+    Right (liveN, liveR) <- visitTwoOnceCheckedST nodeIds.extent regionIds.extent [] [fg.root]
       (\u => do
         Just (Result nd) <- lookupNatMap nodeTbl u | _ => pure ([], [])
-        pure (!(filterListST (containsNatMap nodeTbl) nd.src), !(filterListST (containsNatMap rgnTbl) (nodeRefRegions nd))))
+        pure (nd.src, nodeRefRegions nd))
       (\r => do
         Just rn <- lookupNatMap rgnTbl r | Nothing => pure ([], [])
         mustStmts <- filterListST (\sid => map (\case Just (Result nd) => isMustKeepNode permit nd; _ => False) (lookupNatMap nodeTbl sid)) rn.stmts
         floatingMust <- lookupNatMapOr extraMust r []
-        pure (!(filterListST (containsNatMap nodeTbl) (rn.term :: map argId rn.args ++ mustStmts ++ floatingMust)), []))
+        pure (rn.term :: map argId rn.args ++ mustStmts ++ floatingMust, []))
       | Left _ => pure (fg, 0, fromMaybe SM.empty mCarry)
     -- Skip `rankLive` and `packGraphST` when the function is already dense and
     -- every definition and region is live (no dead code to compact).

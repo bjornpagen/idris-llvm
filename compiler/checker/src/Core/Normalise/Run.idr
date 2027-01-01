@@ -64,10 +64,10 @@ mkClosure : {0 free, vars, ext : Scope} ->
             LocalEnv free vars -> Env Term free ->
             Term (vars ++ ext) -> Closure free
 mkClosure o opts EmptyL env tm = MkClosure o opts EmptyL env tm
-mkClosure o opts locs env tm@(Local _ _ ix) = lookupOrClose ix.unIx locs
+mkClosure o opts locs env (Local fc m ix) = lookupOrClose ix.unIx locs
   where
     lookupOrClose : {0 vs : Scope} -> Int -> LocalEnv free vs -> Closure free
-    lookupOrClose _ EmptyL = MkClosure o opts locs env tm
+    lookupOrClose _ EmptyL = MkClosure o opts locs env (Local fc m ix)
     lookupOrClose i (ConsL x rest) = if i == 0 then heldFor opts x else lookupOrClose (i - 1) rest
 mkClosure o opts locs env tm = MkClosure o opts locs env tm
 

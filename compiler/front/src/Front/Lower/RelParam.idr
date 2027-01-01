@@ -118,13 +118,25 @@ advance uses env sc v = do
   v <- if NatSet.elem 0 used then readTypeBy ReturnsReducing v else pure (Erased EmptyFC Placeholder)
   pure (MkPast (v :: env) sc later)
 
+total
+closePi : SizeOf outer -> SubstEnv vs [] -> Term (outer ++ vs) -> Term (outer ++ [])
+closePi n env t = case stays env of
+  Just Refl => t
+  Nothing => scopeTerm (FillScope WeakenTerm n env) t
+  where
+    -- An empty substitution still turns an index beyond the local
+    -- binders into nowhere. Only share when no index needs that edit.
+    stays : {0 xs : Scope} -> SubstEnv xs [] -> Maybe (xs = [])
+    stays [] = toMaybe (foldDependencies (\_, _ => id) (\_, _ => False) n.sizeInt True t) Refl
+    stays _ = Nothing
+
 ||| The next binder, with its domain and codomain closed, and the way past it.
 export
 openPi : {auto c : Ref Ctxt Defs} -> Past -> Core (Maybe NextPi)
 openPi (MkPast env ty uses) = do
   Arrow {x} sub rig dom sc <- (if isNil uses then opened env ty else piHead env ty) | NonPi => pure Nothing
-  pure (Just (x ** (rig, Delay (instantiateAll sub dom),
-                    Delay (scopeTerm (FillScope WeakenTerm (the (SizeOf [x]) (suc zero)) sub) sc),
+  pure (Just (x ** (rig, Delay (closePi zero sub dom),
+                    Delay (closePi (the (SizeOf [x]) (suc zero)) sub sc),
                     advance uses sub sc)))
 
 -- `put` gives what stands for an argument, by position and quantity, or stops.
