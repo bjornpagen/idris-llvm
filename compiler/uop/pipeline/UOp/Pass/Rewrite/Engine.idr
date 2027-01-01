@@ -1150,36 +1150,84 @@ isDescST tbl (S k) target cur =
   if cur == target then pure True
   else lookupST tbl cur >>= maybe (pure False) (maybe (pure False) (isDescST tbl k target) . (.parent))
 
--- How far one round moves the counter `p`. Down is only the predecessor, which
--- stops at zero: a difference of Integers passes it, and no bound holds then.
-stepDeltaTbl : STMap UOpId s UOpNode -> (up : Bool) -> UOpId -> UOpId -> ST s (Maybe Integer)
-stepDeltaTbl nodes up p stepId = if stepId == p then pure (Just 0) else do
-  Just nd <- lookupST nodes stepId | Nothing => pure Nothing
-  let posK = \kid => map (\case { Just n => case n.instr of { InstConst (CBig k) => if k >= 1 then Just k else Nothing; _ => Nothing }; Nothing => Nothing }) (lookupST nodes kid)
-  case (up, matchBigOp nd, nd.src) of
-    (False, Just BOPred, [x])     => pure (if x == p then Just 1 else Nothing)
-    (True,  Just BOAdd, [x, kid]) => if x == p then posK kid else if kid == p then posK x else pure Nothing
-    _ => pure Nothing
+-- Every back edge preserves the lane or moves in the same direction.
+-- Pred saturates at zero. A subtraction on Integer can cross it.
+data Motion = FixedLane | DownLane | UpLane Integer
 
-stepDelta : SnCtx s -> (up : Bool) -> UOpId -> UOpId -> ST s (Maybe Integer)
-stepDelta c = stepDeltaTbl c.nodes
+motionST : STMap UOpId s UOpNode -> UOpId -> List EdgeInfo -> ST s (Maybe Motion)
+motionST nodes p = foldListST step (Just FixedLane)
+  where
+    step : Maybe Motion -> EdgeInfo -> ST s (Maybe Motion)
+    step Nothing _ = pure Nothing
+    step (Just dir) e = if e.actual == p then pure (Just dir) else do
+      Just nd <- lookupST nodes e.actual | Nothing => pure Nothing
+      case (matchBigOp nd, nd.src, dir) of
+        (Just BOPred, [x], UpLane _) => pure Nothing
+        (Just BOPred, [x], _) => pure (if x == p then Just DownLane else Nothing)
+        (Just BOAdd, [x,y], DownLane) => pure Nothing
+        (Just BOAdd, [x,y], _) => do
+          True <- pure (x == p || y == p) | False => pure Nothing
+          Just c <- lookupST nodes (if x == p then y else x) | Nothing => pure Nothing
+          let InstConst (CBig k) = c.instr | _ => pure Nothing
+          let prev = case dir of UpLane n => n; _ => 0
+          pure (if k > 0 then Just (UpLane (max prev k)) else Nothing)
+        _ => pure Nothing
 
-countUpLimitST : SnCtx s -> Nat -> RegionNode -> UOpId -> List EdgeInfo -> Integer -> ST s (Maybe Integer)
-countUpLimitST c depth hdr p backEdges stepK = do
-  Just term <- lookupST c.nodes hdr.term | Nothing => pure Nothing
-  let (InstSwitch arms defR, [condId]) = (term.instr, term.src) | _ => pure Nothing
-  Just cmp <- lookupST c.nodes condId | Nothing => pure Nothing
-  let (Just BOCmp, [a, b]) = (matchBigOp cmp, cmp.src) | _ => pure Nothing
-      matched : Maybe (UOpId, Bool, RegionId) =
-        if a == p then case arms of [(-1, r)] => Just (b, True, r); [(1, _)] => if b /= p then Just (b, False, defR) else Nothing; _ => Nothing
-        else if b == p then case arms of [(1, r)] => Just (a, True, r); _ => Nothing
-        else Nothing
-  let Just (limId, strict, guardR) = matched | Nothing => pure Nothing
-  Just limR <- getFitRangeST c limId | Nothing => pure Nothing
-  guarded <- allListST (\e => if e.actual == p then pure True else isDescST c.rgnTbl depth guardR e.fromRgn) backEdges
-  let top = if strict then limR.hi - 1 + stepK else limR.hi + stepK
-  pure (if guarded && guardR /= hdr.rgnId && top <= i64Max then Just (max limR.hi top) else Nothing)
+-- Decode the inequality witnessed by the selected arm. A true select
+-- of the form (p ? q : p) witnesses both p and q.
+armLimitST : STMap UOpId s UOpNode -> UOpId -> RegionId -> UOpNode -> ST s (Maybe (UOpId, Bool))
+armLimitST nodes p arm term = do
+  let (InstSwitch [(k, hit)] miss, [u]) = (term.instr, term.src) | _ => pure Nothing
+  False <- pure (hit == miss || (arm /= hit && arm /= miss)) | True => pure Nothing
+  Just test <- lookupST nodes u | Nothing => pure Nothing
+  let chosen = hit == arm
+  if test.ty == TBool && (k == 0 || k == 1)
+    then case (test.instr, test.src, chosen == (k == 1)) of
+      (InstWhere, [x, y, z], True) => if x == z then do
+        Nothing <- comparison x True | Just b => pure (Just b)
+        comparison y True
+        else pure Nothing
+      (_, _, truth) => comparison u truth
+    else pure (if k == -1 || k == 1 then bound test ((k == -1) == chosen) chosen else Nothing)
+  where
+    bound : UOpNode -> Bool -> Bool -> Maybe (UOpId, Bool)
+    bound cmp lt strict = do
+      (Just BOCmp, [a, b]) <- Just (matchBigOp cmp, cmp.src) | _ => Nothing
+      let (lo, hi) = if lt then (a,b) else (b,a)
+      if lo == p && hi /= p then Just (hi, strict) else Nothing
 
+    comparison : UOpId -> Bool -> ST s (Maybe (UOpId, Bool))
+    comparison u truth = do
+      Just test <- lookupST nodes u | Nothing => pure Nothing
+      let (InstAlu op, [x,y]) = (test.instr, test.src) | _ => pure Nothing
+      True <- pure (op == AluSLt || op == AluSLe) | False => pure Nothing
+      Just a <- lookupST nodes x | Nothing => pure Nothing
+      Just b <- lookupST nodes y | Nothing => pure Nothing
+      let zero = InstConst (CBits W32 Signed 0)
+          strict = (op == AluSLt) == truth
+      pure (if b.instr == zero then bound a truth strict
+            else if a.instr == zero then bound b (not truth) strict else Nothing)
+
+-- A limit need not be tested at the loop header. Walk the enclosing
+-- regions of an advancing edge and require the arm to dominate every
+-- other advance. An unchanged edge needs no bound.
+stepLimitST : STMap UOpId s UOpNode -> STMap RegionId s RegionNode -> Nat ->
+              RegionId -> UOpId -> List EdgeInfo -> ST s (Maybe (UOpId, Bool))
+stepLimitST nodes regions depth root p edges = case find (\e => e.actual /= p) edges of
+  Nothing => pure Nothing
+  Just e => go depth e.fromRgn
+  where
+    go : Nat -> RegionId -> ST s (Maybe (UOpId, Bool))
+    go Z _ = pure Nothing
+    go (S k) arm = do
+      False <- pure (root == arm) | True => pure Nothing
+      Just child <- lookupST regions arm | Nothing => pure Nothing
+      let Just parent = child.parent | Nothing => pure Nothing
+      Just rn <- lookupST regions parent | Nothing => pure Nothing
+      Just term <- lookupST nodes rn.term | Nothing => pure Nothing
+      Just cap <- armLimitST nodes p arm term | Nothing => go k parent
+      ifST !(allListST (\e => if e.actual == p then pure True else isDescST regions depth arm e.fromRgn) edges)
+           (pure (Just cap)) (go k parent)
 joinEdgeRangesST : SnCtx s -> List EdgeInfo -> (requireNonNeg : Bool) -> ST s (Maybe VBounds)
 joinEdgeRangesST c edges nonNeg =
   map (>>= id) (foldListST step (Just (the (Maybe VBounds) Nothing)) edges)
@@ -1258,16 +1306,26 @@ rangeStepST c fg = do
             whenJustST !(joinEdgeRangesST c ents True) $ \er =>
               if not (fitsI64Bounds er) then setR arg.argId topBounds
               else do
-                downOk <- allListST (\e => map isJust (stepDelta c False arg.argId e.actual)) backs
-                if downOk then setR arg.argId (MkVBounds 0 er.hi)
-                  else do
-                    mStep <- foldListST (\acc, e => case acc of
-                      Nothing => pure Nothing
-                      Just ms => map (map (max ms)) (stepDelta c True arg.argId e.actual)) (Just (the Integer 0)) backs
-                    whenJustST mStep $ \k => whenST (k >= 1) $
-                      case !(countUpLimitST c depth rn arg.argId backs k) of
-                        Just lim => whenJustST (mkBounds er.lo (max er.hi lim)) (setR arg.argId)
-                        Nothing  => whenST (isJust curR) (setR arg.argId topBounds)
+                case !(motionST c.nodes arg.argId backs) of
+                  Nothing => pure ()
+                  Just (UpLane k) => do
+                    Just (limit, strict) <- stepLimitST c.nodes c.rgnTbl depth rn.rgnId arg.argId backs
+                      | Nothing => pure ()
+                    Just lim <- getFitRangeST c limit
+                      | Nothing => whenST (isJust curR) (setR arg.argId topBounds)
+                    Just d <- lookupST c.defs limit | Nothing => pure ()
+                    -- A changing endpoint could depend on the very counter
+                    -- being bounded. Do not feed that cycle into widening.
+                    stable <- case d of
+                      Result n => case n.instr of
+                        InstConst _ => pure True
+                        _ => not <$> isDescST c.rgnTbl depth rn.rgnId n.home
+                      Argument r _ => if r /= rn.rgnId then not <$> isDescST c.rgnTbl depth rn.rgnId r
+                        else allListST (\e => if e.actual == limit then pure True
+                                            else not <$> isDescST c.rgnTbl depth r e.fromRgn)
+                                       !(lookupNatMapOr c.incoming limit [])
+                    whenST stable $ setR arg.argId (MkVBounds er.lo (max er.hi (lim.hi + k - (if strict then 1 else 0))))
+                  _ => setR arg.argId (MkVBounds 0 er.hi)
         _ => pure ()
   readSTRef changed
 
@@ -1368,16 +1426,25 @@ mutual
               sub <- emitSnPure c nd.home i64Ty [a64, !(cI64 1)] (InstAlu AluSub)
               if ra.lo >= 1 then finish sub else do
                 z <- cI64 0
-                gt <- emitSnPure c nd.home TBool [z, a64] (InstAlu AluSLt)
+                gt <- if ra.lo >= 0
+                        then emitSnPure c nd.home TBool [z, a64] (InstAlu AluNe)
+                        else emitSnPure c nd.home TBool [z, a64] (InstAlu AluSLt)
                 emitSnPure c nd.home i64Ty [gt, sub, z] InstWhere >>= finish
             _ => pure ()
       (Just BOCmp, [a, b]) => do
         Just a64 <- ensureI64 fuel c a | Nothing => pure ()
         Just b64 <- ensureI64 fuel c b | Nothing => pure ()
-        lt <- emitSnPure c nd.home TBool [a64, b64] (InstAlu AluSLt)
+        Just ra <- getFitRangeST c a | Nothing => pure ()
+        Just rb <- getFitRangeST c b | Nothing => pure ()
         eq <- emitSnPure c nd.home TBool [a64, b64] (InstAlu AluEq)
-        s1 <- emitSnPure c nd.home i32Ty [eq, !(cI32 0), !(cI32 1)] InstWhere
-        emitSnPure c nd.home i32Ty [lt, !(cI32 (-1)), s1] InstWhere >>= \out => dropAs out ({ cmpsDemoted $= S })
+        let choose = \n => do
+              z <- cI32 0
+              other <- cI32 n
+              emitSnPure c nd.home i32Ty [eq, z, other] InstWhere
+        out <- if ra.hi <= rb.lo then choose (-1) else if ra.lo >= rb.hi then choose 1 else do
+          lt <- emitSnPure c nd.home TBool [a64, b64] (InstAlu AluSLt)
+          emitSnPure c nd.home i32Ty [lt, !(cI32 (-1)), !(choose 1)] InstWhere
+        dropAs out ({ cmpsDemoted $= S })
       (Just bop, [a, b]) => whenJustST (binSpec bop) $ \sp => do
         Just a64 <- ensureI64 fuel c a | Nothing => pure ()
         Just b64 <- ensureI64 fuel c b | Nothing => pure ()
@@ -1413,8 +1480,8 @@ mutual
           emitSnPure c nd.home i64Ty [cond, t64, f64] InstWhere >>= finish
         _ => pure ()
 
--- Promote a self-tail-recursive function with a countdown `TBig` parameter into
--- an entry-range-guarded fast `RgnLoop` (0 <= p <= i64Max) plus the untouched
+-- Promote a self-tail-recursive function with a bounded `TBig` recurrence into
+-- an entry-range-guarded fast `RgnLoop` (nonnegative immediate inputs) plus the untouched
 -- original `TBig` slow fallback, preserving the exact function signature.
 promoteSelfBigLoopST : FnGraph -> ST s (Maybe (FnGraph, List (UOpId, VBounds)))
 promoteSelfBigLoopST fg = do
@@ -1425,17 +1492,28 @@ promoteSelfBigLoopST fg = do
       selfTails = filter (\n => n.instr == InstTailCall fg.fnId Nothing && length n.src == arity) fg.nodes
   False <- pure (isNil selfTails) | True => pure Nothing
   nodes <- loadNodeTblST fg.nodes
-  guarded <- foldListST (\acc, (idx, a) =>
-    if a.argTy /= TBig then pure acc else do
-      (allOk, anyDec) <- foldListST (\(ok, dec), tc =>
-        if not ok then pure (False, dec) else case listNth idx tc.src of
-          Nothing => pure (False, dec)
-          Just act => map (\case Just d => (True, dec || d >= 1); Nothing => (False, dec)) (stepDeltaTbl nodes False a.argId act))
-        (True, False) selfTails
-      pure (if allOk && anyDec then a.argId :: acc else acc)) [] (indexFrom 0 origRoot.args)
-  False <- pure (isNil guarded) | True => pure Nothing
-  let nCap = definitionCapacity fg
+  let smallMax : Integer = 4611686018427387903
+      nCap = definitionCapacity fg
       rCap = regionCapacity fg
+  regions <- loadRgnTblST fg.regions
+  incoming <- newSTTable nCap
+  forEachST selfTails $ \tc => forEachST (zip origRoot.args tc.src) $ \(a,u) =>
+    consNatMap incoming a.argId (MkEdgeInfo tc.home u)
+  required <- newSTBitSet nCap
+  forEachST origRoot.args $ \a => whenST (a.argTy == TBig) $ do
+    let p = a.argId
+    edges <- lookupNatMapOr incoming p []
+    case !(motionST nodes p edges) of
+      Just DownLane => setBitST required p
+      Just (UpLane k) => do
+        Just (limit, _) <- stepLimitST nodes regions (S (length fg.regions)) origRoot.rgnId p edges
+          | Nothing => pure ()
+        Just limits <- lookupST incoming limit | Nothing => pure ()
+        whenST (k <= smallMax && all (\e => e.actual == limit) limits)
+               (setBitST required p >> setBitST required limit)
+      _ => pure ()
+  guarded <- filterListST (testBitST required) (map (.argId) origRoot.args)
+  False <- pure (isNil guarded) | True => pure Nothing
   nextN <- newSTRef nCap
   nextR <- newSTRef rCap
   idMap <- newSTTable nCap
@@ -1482,7 +1560,6 @@ promoteSelfBigLoopST fg = do
                  {auto 0 ok : opRole (instructionOp ins) = RoleStmt} ->
                  {auto 0 ar : Fits ins xs} -> {auto 0 res : Concludes ins ty} -> ST s UOpId
       emitStmt h ty xs ins {ok} {ar} {res} = do u <- allotST nextN; addN (mkStmtNode u ty h xs ins {ok} {arity = ar} {result = res}).node
-  let smallMax : Integer = 4611686018427387903
   c0      <- emitPure rNewRoot TBig  [] (InstConst (CBig 0))
   cMax    <- emitPure rNewRoot TBig  [] (InstConst (CBig smallMax))
   cZero32 <- emitPure rNewRoot i32Ty [] (InstConst (CBits W32 Signed 0))
@@ -1501,7 +1578,7 @@ promoteSelfBigLoopST fg = do
   swId <- allotST nextN
   ignore (addN (mkTermNode swId rNewRoot [condId] (InstSwitch [(1, rFast)] origRoot.rgnId)).node)
   (fastArgsRev, fastStmtsRev, seeds) <- foldListST (\(as, sts, sds), a =>
-    if not (elem a.argId guarded) then pure (a.argId :: as, sts, sds) else do
+    if not !(testBitST required a.argId) then pure (a.argId :: as, sts, sds) else do
       u64  <- emitPure rFast i64Ty [a.argId] (InstCast CastNumNarrow)
       uBox <- emitPure rFast TBig  [u64]     (InstCast CastNumWiden)
       pure (uBox :: as, uBox :: u64 :: sts, (uBox, MkVBounds 0 smallMax) :: sds))
