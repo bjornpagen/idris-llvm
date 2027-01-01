@@ -1,13 +1,6 @@
 --- a/python/bindings/ServerModule.cpp
 +++ b/python/bindings/ServerModule.cpp
-@@ -1,5 +1,6 @@
- #include <pybind11/pybind11.h>
- #include <pybind11/stl.h>
-+#include <algorithm>
- #include <unordered_map>
- 
- #ifdef _MSC_VER
-@@ -37,6 +38,116 @@
+@@ -39,6 +39,116 @@
          auto lock = w.ObtainLockForMainThread();
          return f( w, args... );
      };
@@ -124,7 +117,7 @@
  }
  
  PYBIND11_MODULE( TracyServerBindings, m )
-@@ -323,61 +434,19 @@
+@@ -361,61 +471,19 @@
  
          // --- Per-occurrence zone data (for temporal correlation / distribution) ---
          .def( "get_zone_durations", locked( +[]( const Worker& w, const std::string& name, size_t maxSamples ) {
@@ -190,7 +183,7 @@
          return result;
      } ), "name"_a, "max_samples"_a = 10000 )
          .def( "get_gpu_zone_durations", locked( +[]( const Worker& w, const std::string& name, size_t maxSamples ) {
-@@ -412,26 +481,7 @@
+@@ -450,26 +518,7 @@
      } ), "name"_a, "max_samples"_a = 100000 )
  
          // --- Callstack resolution ---
@@ -218,7 +211,7 @@
  
          // --- Context switches per thread ---
          .def( "get_thread_context_switches", locked( +[]( const Worker& w, uint64_t tid, size_t maxSamples ) {
-@@ -467,28 +517,25 @@
+@@ -505,26 +554,25 @@
      } ) )
  
          // --- Zone occurrences with thread attribution ---
@@ -226,7 +219,6 @@
 -            // Returns list of (start_ns, duration_ns, thread_id) — thread_id is the OS thread ID
 -        std::vector<std::tuple<int64_t, int64_t, uint64_t>> result;
 -#ifndef TRACY_NO_STATISTICS
--        const auto& threads = w.GetThreadData();
 -        for( const auto& kv : w.GetSourceLocationZones() )
 -        {
 -            if( std::string( w.GetZoneName( w.GetSourceLocation( kv.first ) ) ) != name ) continue;
@@ -235,21 +227,21 @@
 -                if( result.size() >= maxSamples ) goto done_occ_thread;
 -                const auto* z = ztd.Zone();
 -                if( !z || !z->IsEndValid() ) continue;
--                const uint16_t tidx = ztd.Thread();
--                const uint64_t tid = ( tidx < threads.size() && threads[tidx] ) ? threads[tidx]->id : 0;
+-                const uint64_t tid = w.DecompressThread( ztd.Thread() );
 -                result.emplace_back( z->Start(), z->End() - z->Start(), tid );
 -            }
 -        }
 -    done_occ_thread:;
 -#endif
+-        return result;
+-    } ), "name"_a, "max_samples"_a = 100000 )
 +        .def( "get_zone_occurrences_with_thread", locked( Occurrences ), "name"_a, "max_samples"_a = 100000 )
 +        .def( "get_zone_counts", locked( +[]( const Worker& w ) {
 +        std::unordered_map<int16_t, uint64_t> counts;
 +        ClosedZones( w, [&]( const ZoneEvent& z, uint64_t ) { counts[z.SrcLoc()]++; } );
 +        std::unordered_map<std::string, uint64_t> result;
 +        for( const auto& [id, count] : counts ) result[w.GetZoneName( w.GetSourceLocation( id ) )] += count;
-         return result;
--    } ), "name"_a, "max_samples"_a = 100000 )
++        return result;
 +    } ) )
 +        .def( "get_source_file_cache", locked( +[]( const Worker& w ) {
 +        std::unordered_map<std::string, uint32_t> files;
@@ -265,22 +257,13 @@
  
          // --- Child zone stats: aggregate direct children of all occurrences of a parent zone ---
          .def( "get_child_zone_stats", locked( +[]( const Worker& w, const std::string& name, size_t maxParents ) {
-@@ -594,40 +641,24 @@
+@@ -630,40 +678,24 @@
          // --- Per-zone callstack samples (call paths leading into a zone) ---
          .def( "get_zone_callstacks", locked( +[]( const Worker& w, const std::string& name, size_t maxSamples ) {
          py::list result;
 -#ifndef TRACY_NO_STATISTICS
 -        for( const auto& kv : w.GetSourceLocationZones() )
-+        for( const auto& hit : SelectZones( w, name, maxSamples, ZonePart::Stack ) )
-+            result.append( Frames( w, w.GetZoneExtra( *hit.zone ).callstack.Val() ) );
-+        return result;
-+    } ), "name"_a, "max_samples"_a = 1000 )
-+
-+        // Preserve the relationship between a specific interval, source, machine symbol and stack.
-+        .def( "get_zone_records", locked( +[]( const Worker& w, const std::string& name, size_t maxSamples ) {
-+        py::list result;
-+        for( const auto& hit : SelectZones( w, name, maxSamples ) )
-         {
+-        {
 -            if( std::string( w.GetZoneName( w.GetSourceLocation( kv.first ) ) ) != name ) continue;
 -            for( const auto& ztd : kv.second.zones )
 -            {
@@ -309,6 +292,19 @@
 -                }
 -                result.append( frames );
 -            }
+-        }
+-    done_callstacks:;
+-#endif
++        for( const auto& hit : SelectZones( w, name, maxSamples, ZonePart::Stack ) )
++            result.append( Frames( w, w.GetZoneExtra( *hit.zone ).callstack.Val() ) );
++        return result;
++    } ), "name"_a, "max_samples"_a = 1000 )
++
++        // Preserve the relationship between a specific interval, source, machine symbol and stack.
++        .def( "get_zone_records", locked( +[]( const Worker& w, const std::string& name, size_t maxSamples ) {
++        py::list result;
++        for( const auto& hit : SelectZones( w, name, maxSamples ) )
++        {
 +            const auto& [start, duration, tid] = hit.row;
 +            const auto& sl = w.GetSourceLocation( hit.zone->SrcLoc() );
 +            const auto* extra = w.HasZoneExtra( *hit.zone ) ? &w.GetZoneExtra( *hit.zone ) : nullptr;
@@ -316,13 +312,11 @@
 +                "function"_a=w.GetString( sl.function ), "file"_a=w.GetString( sl.file ), "line"_a=sl.line,
 +                "callstack_idx"_a=extra ? extra->callstack.Val() : 0,
 +                "text"_a=extra && extra->text.Active() ? w.GetString( extra->text ) : "" ) );
-         }
--    done_callstacks:;
--#endif
++        }
          return result;
      } ), "name"_a, "max_samples"_a = 1000 )
  
-@@ -731,8 +762,10 @@
+@@ -767,8 +799,10 @@
                  d["size"] = ev.Size();
                  d["time_alloc"] = ev.TimeAlloc();
                  d["time_free"] = ev.TimeFree();
@@ -334,12 +328,3 @@
                  result.append( d );
              }
              if( !poolName.empty() ) break;
-@@ -993,7 +1026,7 @@
-                 msg.time,
-                 std::string( w.GetString( msg.ref ) ),
-                 msg.color,
--                (uint64_t)msg.thread } );
-+                w.DecompressThread( msg.thread ) } );
-         }
-         return result;
-     } ) )

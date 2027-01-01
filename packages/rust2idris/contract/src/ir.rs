@@ -587,7 +587,7 @@ impl SealedContract {
             return RefusalReason::ToolchainMismatch.err(
                 format!("extractor ran under unpinned rustc `{}` (expected commit `{PINNED_RUSTC_COMMIT}`)", probe.rustc_version),
                 "toolchain pin",
-                "use the pinned nightly-2026-10-09 toolchain from packages/rust2idris/rust-toolchain.toml",
+                "use the pinned nightly-2027-01-01 toolchain from packages/rust2idris/rust-toolchain.toml",
             );
         }
         if !RuntimeProfile::matches(runtime.as_ref(), &probe.cpu, &probe.features) {

@@ -877,7 +877,13 @@ $libc_flags
 -isystem<CFGDIR>/../../sysroot/usr/include
 -L<CFGDIR>/../../sysroot/usr/lib
 CFG
-  if [ "${1-}" = mold ]; then printf '%s\n' '-fuse-ld=mold'; fi
+  if [ "${1-}" = mold ]; then
+    printf '%s\n' '-fuse-ld=mold'
+    # Clang assumes recent ld64 class stubs. Mold accepts ordinary selector stubs.
+    if [ "$object_format" = macho ]; then
+      printf '%s\n' '-fno-objc-msgsend-class-selector-stubs'
+    fi
+  fi
 }
 
 # The CMake toolchain file for upstream builds such as simdjson. Its paths
@@ -1096,6 +1102,7 @@ args_stage2() {
   stage1_tools
   compiler_projects "$llvm_targets" "$stage2_components"
   printf '%s\n' "-DCMAKE_INSTALL_PREFIX=$llvm_prefix" \
+    -DLLD_SYMLINKS_TO_CREATE=wasm-ld \
     "-DLLVM_HOST_TRIPLE=$triple" \
     -DLLVM_ENABLE_LIBCXX=ON -DLLVM_INSTALL_UTILS=ON \
     -DLLVM_ENABLE_LTO=OFF -DLLVM_ENABLE_PLUGINS=OFF

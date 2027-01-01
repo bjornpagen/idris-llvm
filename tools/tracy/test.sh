@@ -52,7 +52,9 @@ assert any("body" in frame["name"] for frame in w.get_callstack_frames(turns[0][
 assert w.get_lock_count() > 0
 launch = next(m for m in w.get_messages() if m.text.startswith("Process sh pid="))
 status = next(m for m in w.get_messages() if m.text == "Child " + launch.text.split()[-1] + " status=7")
-assert launch.time <= status.time
+wait, = [z for z in w.get_zone_records("Child process wait") if z["text"] == launch.text]
+assert wait["thread"] == launch.thread == status.thread and wait["callstack_idx"]
+assert wait["start"] <= launch.time <= status.time <= wait["start"] + wait["duration"]
 PY
 done
 "$timeout_cmd" 90 "$root/tools/tracy/analyze" "$work/cells0.tracy" "$work/cells1.tracy"

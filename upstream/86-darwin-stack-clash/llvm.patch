@@ -1,7 +1,7 @@
 Subject: [PATCH] [clang][Driver] Allow -fstack-clash-protection for Darwin targets
 
 `RenderSCPOptions` passes `-fstack-clash-protection` to cc1 only on Linux,
-FreeBSD and Fuchsia, so on Darwin the flag is reported unused and nothing
+FreeBSD, Fuchsia and Hexagon, so on Darwin the flag is reported unused and nothing
 is probed. Nothing in the implementation is Darwin-specific: the X86 and
 AArch64 backends probe inline on every target that is not Windows
 (`hasInlineStackProbe`), with no run-time support, and Darwin's stacks,
@@ -13,25 +13,24 @@ that it stays off by default; a codegen test checks the AArch64 probe
 loop for a Mach-O target.
 ---
 diff --git a/clang/lib/Driver/ToolChains/Clang.cpp b/clang/lib/Driver/ToolChains/Clang.cpp
-index d8819c9..f9644ff 100644
 --- a/clang/lib/Driver/ToolChains/Clang.cpp
 +++ b/clang/lib/Driver/ToolChains/Clang.cpp
-@@ -3879,7 +3879,7 @@ static void RenderSCPOptions(const ToolChain &TC, const ArgList &Args,
-   const llvm::Triple &EffectiveTriple = TC.getEffectiveTriple();
+@@ -4006,7 +4006,8 @@ static void RenderSCPOptions(const ToolChain &TC, const ArgList &Args,
+   bool IsHexagon = EffectiveTriple.getArch() == llvm::Triple::hexagon;
  
-   if (!EffectiveTriple.isOSFreeBSD() && !EffectiveTriple.isOSLinux() &&
--      !EffectiveTriple.isOSFuchsia())
-+      !EffectiveTriple.isOSFuchsia() && !EffectiveTriple.isOSDarwin())
+   if (!IsHexagon && !EffectiveTriple.isOSFreeBSD() &&
+-      !EffectiveTriple.isOSLinux() && !EffectiveTriple.isOSFuchsia())
++      !EffectiveTriple.isOSLinux() && !EffectiveTriple.isOSFuchsia() &&
++      !EffectiveTriple.isOSDarwin())
      return;
  
-   if (!EffectiveTriple.isX86() && !EffectiveTriple.isSystemZ() &&
+   if (!IsHexagon && !EffectiveTriple.isX86() && !EffectiveTriple.isSystemZ() &&
 diff --git a/clang/test/Driver/stack-clash-protection.c b/clang/test/Driver/stack-clash-protection.c
-index 9188db9..597fb01 100644
 --- a/clang/test/Driver/stack-clash-protection.c
 +++ b/clang/test/Driver/stack-clash-protection.c
-@@ -35,6 +35,11 @@
- // RUN: %clang --target=aarch64-unknown-fuchsia -fstack-clash-protection -### %s 2>&1 | FileCheck %s --check-prefix=ENABLED
- // RUN: %clang --target=riscv64-unknown-fuchsia -fstack-clash-protection -### %s 2>&1 | FileCheck %s --check-prefix=ENABLED
+@@ -40,6 +40,11 @@
+ // RUN: %clang --target=hexagon-unknown-elf -fstack-clash-protection -### %s 2>&1 | FileCheck %s --check-prefix=ENABLED --implicit-check-not="argument unused"
+ // RUN: %clang --target=hexagon-unknown-elf -### %s 2>&1 | FileCheck %s --check-prefix=DISABLED --implicit-check-not='"-fstack-clash-protection"'
  
 +// RUN: %clang --target=arm64-apple-macosx14.0 -fstack-clash-protection -### %s 2>&1 | FileCheck %s --check-prefix=ENABLED
 +// RUN: %clang --target=x86_64-apple-macosx14.0 -fstack-clash-protection -### %s 2>&1 | FileCheck %s --check-prefix=ENABLED

@@ -8,61 +8,49 @@ The session starts a read-only transaction. Each Idris pull grants exactly one E
 
 Use a **private disposable** server with Unix sockets in a directory accessible only to its owner. This probe sends no password, negotiates no TLS and accepts only PostgreSQL AuthenticationOk. It always uses the dedicated `idr` role and the `postgres` database.
 
-## Run on both hosts
+## Check the native client
 
-Build and publish the native compiler with `./dev self` from the checkout root. Follow the [importer setup](../../packages/rust2idris/README.md#build-the-importer) and have PostgreSQL server tools on PATH.
+Start at the repository root after `./dev bootstrap` and `./dev self`, with
+`rustup` on `PATH`. As in the [Rust2Idris examples](../../packages/rust2idris/README.md#build-test-and-run-the-native-examples),
+the native compiler, package prefix and runtime come from one published run.
+Cargo fetches the locked dependencies and Rust's core library dependencies
+into a temporary directory. All subsequent steps run offline.
 
-The importer resolves the [locked workload](Cargo.lock) offline. Check the driver before starting a server. The project bootstrap covers the runtime and importer, so its Cargo home may lack `thiserror` and `thiserror-impl`. If the project has their sparse index entries and your local crates.io cache has both archives, you can use this private Cargo home for the rest of the session. Skip this block if your Cargo home already has the locked dependencies.
-
-```sh
-set -eu
-registry=index.crates.io-1949cf8c6b5b557f
-private="$work/pg-cargo"
-mkdir -m 700 "$private"
-mkdir -p "$private/registry/index" "$private/registry/cache"
-for part in index cache; do
-  cp -R "$toolchain/cargo/registry/$part/$registry" "$private/registry/$part/"
-done
-for crate in thiserror thiserror-impl; do
-  cp "$HOME/.cargo/registry/cache/$registry/$crate-2.0.21.crate" "$private/registry/cache/$registry/"
-done
-export CARGO_HOME="$private"
-```
-
-Cargo checks the archives against the lockfile on extraction. Regenerate the package and rebuild its clients together when the lockfile changes. The importer includes its digest in the contract and names the exported symbols using that contract.
-
-The selected runtime must supply the symbols required by `./dev chez-support`. If the published native runtime predates that command, you can use the [hosted runtime](../../packages/rust2idris/README.md#poll-wait-and-cancel-on-both-hosts) for generation. With a matching hosted build, run the following after `use_native_compiler` and before `generate`. The final native compile selects its own release.
+Leave `PG_SOCKET` unset to build the driver, verify the generated imports
+and compile the checked client without a server. To exercise the transaction
+and cancellation paths, export `PG_SOCKET` with the full path to the private
+server's socket file before running the block.
 
 ```sh
-hosted=$(selected_run "$root/build/hosted" current)
-cmp "$IDRIS_LLVM_RUNTIME_DIR/rust-target" "$hosted/runtime/rust-target"
-export IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_HOSTED="$hosted" IDRIS_LLVM_RUNTIME_DIR="$hosted/runtime"
+(
+  set -eu
+  root=$(pwd -P)
+  . "$root/tools/toolchain.sh"
+  use_native_compiler
+  RUSTC=$(project_rustc)
+  export RUSTC RUSTUP_HOME="$toolchain/rustup" LLVM_BIN="$llvm_bin"
+  work=$(mktemp -d "${TMPDIR:-/tmp}/pg.XXXXXXXX")
+  trap 'rm -rf "$work"' EXIT
+  export CARGO_HOME="$work/cargo" CARGO_TARGET_DIR="$work/target"
+  export PATH="$CARGO_TARGET_DIR/debug:${RUSTC%/*}:$LLVM_BIN:$PATH"
+  pg="$root/workloads/async-postgres"
+  cd "$work"
+  export CARGO_NET_OFFLINE=false
+  cargo fetch --locked --target host-tuple --manifest-path "$rust_project/Cargo.toml"
+  cargo fetch --locked --target host-tuple -Zbuild-std=core --manifest-path "$pg/Cargo.toml"
+  export CARGO_NET_OFFLINE=true
+  cargo build --locked --manifest-path "$rust_project/Cargo.toml" --bin rust2idris
+  cargo build --locked --release --manifest-path "$pg/Cargo.toml" -p pg_stream
+  rust2idris generate --host native --manifest "$pg/RustImports.toml" --out "$work/portal"
+  rust2idris verify --out "$work/portal"
+  "$idris_llvm" --prefix "$checkout_prefix" --tool-processes=1 --rust-package "$work/portal" \
+    --total --checked "$pg/Main.idr" -o "$work/client"
+  if [ -n "${PG_SOCKET:-}" ]; then "$work/client" "$PG_SOCKET"; fi
+)
 ```
 
-Run the check, generate the package and exercise both clients in the importer shell.
-
-```sh
-set -eu
-pg="$root/workloads/async-postgres"
-cargo build --locked --offline --release --manifest-path "$pg/Cargo.toml" -p pg_stream
-use_native_compiler
-# Select the hosted runtime here if needed.
-"$cli" generate --host both --manifest "$pg/RustImports.toml" --out "$work/portal"
-"$cli" verify --out "$work/portal"
-mkdir -m 700 "$work/socket"
-initdb -D "$work/data" -U idr --auth-local=trust --auth-host=reject --no-locale --encoding=UTF8
-pg_ctl -D "$work/data" -l "$work/server.log" -w start \
-  -o "-c listen_addresses='' -k $work/socket -p 57693 -c unix_socket_permissions=0700"
-trap 'pg_ctl -D "$work/data" -m fast -w stop' EXIT
-socket="$work/socket/.s.PGSQL.57693"
-mkdir "$work/application"
-cd "$work/application"
-cp "$pg/Main.idr" .
-sh "$work/portal/upstream/with-package.sh" "$stock" --cg chez --total -Werror -p rust-portal -o portal Main.idr
-sh "$work/portal/upstream/with-package.sh" build/exec/portal "$socket"
-"$root/tools/compile.sh" --rust-package "$work/portal" --checked Main.idr portal-native
-build/exec/portal-native "$socket"
-```
+Regenerate the package and rebuild the client together after changing
+[Cargo.lock](Cargo.lock). Its digest is part of the import contract.
 
 ## Provider boundaries
 

@@ -17,7 +17,7 @@ pub mod runtime_catalog;
 
 pub const CONTRACT_SCHEMA_VERSION: u32 = 14;
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
-pub const PINNED_RUSTC_CHANNEL: &str = "nightly-2026-10-09";
+pub const PINNED_RUSTC_CHANNEL: &str = "nightly-2027-01-01";
 pub const PINNED_RUSTC_COMMIT: &str = include_str!("../../rustc-commit").trim_ascii();
 
 pub use extract_wire::{

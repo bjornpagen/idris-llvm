@@ -1107,10 +1107,6 @@ nextBinder (MkOpening past Nothing) = bindL (openSlot past) $ ok . map (\(b, slo
 nextBinder opening = ok opening.next
 
 export
-unopened : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core Opening
-unopened ty = (`MkOpening` Nothing) . begin <$> toFullNames ty
-
-export
 classifyArgs : {default Nothing callee : Maybe GlobalDef} -> Maybe GlobalDef -> FC -> Nat -> Opening -> List (Term vars, Maybe ClosedTerm) -> LocalEnv vars -> LowerM (Opening, Params, List RtArg)
 classifyArgs {callee} target fc (S k) opening (actual@(arg, _) :: restArgs) lenv = bindL (nextBinder opening) $ \case
     Just (binder@(x ** (rig, dom, cod, pass)), slot, latest) =>

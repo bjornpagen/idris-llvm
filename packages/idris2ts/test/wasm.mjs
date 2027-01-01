@@ -79,7 +79,7 @@ test("source, Wasm loader, scope lifetime and offline consumer", async t => {
 
   writeFileSync(join(dir, "package.json"), JSON.stringify({
     type: "module", name: "example-operations", version: "1.0.0", files: ["dist"], exports: "./dist/call.js",
-    peerDependencies: { effect: "4.0.0-rc.118 || 4.1.7", "@idris-llvm/idris2ts": "0.1.0" }
+    peerDependencies: { effect: "4.2.3", "@idris-llvm/idris2ts": "0.1.0" }
   }))
   const consumer = isolated(t), archives = join(consumer, "tgz")
   mkdirSync(archives)

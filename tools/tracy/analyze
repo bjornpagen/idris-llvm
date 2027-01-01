@@ -16,16 +16,19 @@ from mcp import ClientSession, StdioServerParameters, stdio_client
 # Execute one fixed query next to the worker. Only totals cross stdio.
 query = r'''
 from collections import defaultdict
+import re
 
 phases = {
     "checker.declarations", "checker.totality", "checker.snapshot", "checker.freeze",
     "front.elaborate", "front.lower", "front.specialize", "middle.inline_transitions_columns",
     "llvm.partition_stack", "llvm.emit_write_shards", "driver.compile_cgus", "CGU 00",
     "driver.thinlto_link", "Initial link",
+    "Linker wait / LLVM link", "LLVM tool wait", "Child process wait",
 }
 families = {
     "Typecheck declarations", "Typecheck totality", "Typecheck module",
     "Checker snapshot", "Checker freeze", "Lower specialization", "LLVM IR", "LLVM driver", "Read import",
+    "Program", "Frontend", "Middle end", "Verify", "Partition CGUs", "Code generation",
 }
 rows = defaultdict(list)
 threads = {t["id"] for t in ctx.get_threads()}
@@ -73,7 +76,7 @@ for plot in ctx.get_plots():
         print(f"{plot.name}  {int(plot.max)} maximum across {plot.count} readings")
 for pool in ctx.get_memory_pools():
     print(f"{pool.name}  {pool.alloc_count} allocations, {pool.usage} bytes live at end")
-print("Times in seconds from capture start. Rows can overlap.")
+print("Times in seconds from capture start. Thread durations include waits. Rows can overlap.")
 print("first_s\tthread_s\tgroup")
 origin = ctx.get_first_time()
 for label, events in sorted(rows.items(), key=lambda item: min(item[1])):
@@ -95,9 +98,37 @@ for prefix in ("LLVM tool", "LLVM link"):
     first = min((m.time for m in messages if m.text.startswith(prefix + " ")), default=None)
     if first is not None:
         print(f"{(first-origin)/1e9:.9f}\t-\t{prefix} launch")
-for m in messages:
-    if m.text.startswith("Spawn failed ") or (m.text.startswith("Child pid=") and not m.text.endswith(" status=0")):
+# Tracy orders messages by time. Track all launches so a reused PID cannot
+# complete an earlier link whose status was lost.
+pending = {}
+links = {}
+for i, m in enumerate(messages):
+    if launch := re.fullmatch(r"(LLVM link|LLVM tool|Process) .+ pid=(\d+)", m.text):
+        kind, pid = launch.groups()
+        pending[pid] = i
+        if kind == "LLVM link":
+            links[i] = None
+    elif result := re.fullmatch(r"Child pid=(\d+) status=(\d+)", m.text):
+        pid, status = result.groups()
+        start = pending.pop(pid, None)
+        if start in links:
+            links[start] = (m.time, status)
+        if start is None or status != "0":
+            note = " (missing launch)" if start is None else ""
+            print(f"{(m.time-origin)/1e9:.9f}\t-\t{m.text}{note}")
+    elif m.text.startswith(("Spawn failed ", "Child ", "LLVM link ")):
         print(f"{(m.time-origin)/1e9:.9f}\t-\t{m.text}")
+if links:
+    print("External link waits observed by the compiler, from launch to child status.")
+    print("Elapsed intervals may overlap. Linker CPU time is outside this capture.")
+    print("start_s\telapsed_s\tstatus\tchild")
+    for i, result in links.items():
+        start = messages[i]
+        elapsed, status = "-", "missing"
+        if result is not None:
+            stop, status = result
+            elapsed = f"{(stop-start.time)/1e9:.9f}"
+        print(f"{(start.time-origin)/1e9:.9f}\t{elapsed}\t{status}\t{start.text}")
 '''
 
 async def run():

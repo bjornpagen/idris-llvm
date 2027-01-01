@@ -806,16 +806,16 @@ partsOf False (Erased _ (Dotted _)) _ = Nothing
 partsOf False tm ps = case tm of PrimVal {} => Just ps; Erased {} => Just ps; _ => Nothing
 partsOf _ _ _ = Nothing
 
--- Whether a part of a type computes, so that what it mentions is not settled.
+-- On a fixed type the same walk tells us whether a name needs resolving.
 export
-computes : Term vars -> Bool
-computes tm = isNothing (partsOf False tm (False, []))
+fixedParts : Term vars -> Maybe (Bool, List Name)
+fixedParts tm = partsOf False tm (False, [])
 
 -- Nothing if a reading evaluates the type, else whether it has a name to make full.
 settled : {auto c : Ref Ctxt Defs} -> Term vars -> Core (Maybe Bool)
 settled tm = do
   let False = opens tm | True => pure Nothing
-      Just (toName, fns) = partsOf False tm (False, []) | Nothing => pure Nothing
+      Just (toName, fns) = fixedParts tm | Nothing => pure Nothing
   if isNil fns then pure (Just toName) else do
     gam <- (.gamma) <$> get Ctxt
     reduced <- anyM (\n => maybe False (\d => case d.definition of PMDef info _ _ => info.alwaysReduce; _ => False) <$> lookupCtxtExact n gam) fns

@@ -7,7 +7,7 @@ package(default_visibility = ["//visibility:public"])
 idris_library(
     name = "typecomb",
     package_name = "typecomb",
-    version = "2.0.0",
+    version = "3.0.0",
     source_dir = "src",
     ipkg = "typecomb/idris/typecomb.ipkg",
     srcs = glob(["typecomb/idris/src/**/*.idr"]),

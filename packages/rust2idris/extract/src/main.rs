@@ -13,13 +13,14 @@ extern crate rustc_target;
 extern crate rustc_trait_selection;
 extern crate rustc_type_ir;
 
+use rustc_abi::Signedness;
 use rustc_driver::{Callbacks, Compilation};
 use rustc_hir::def::{DefKind, Res};
 use rustc_interface::interface::Compiler;
 use rustc_middle::ty::{self, Instance, Mutability, Ty, TyCtxt, TypeVisitableExt, TypingEnv};
 use rustc_span::def_id::{CRATE_DEF_ID, DefId, LocalDefId};
 use rustc_span::sym;
-use rustc_target::callconv::{ArgAbi, ArgExtension, PassMode};
+use rustc_target::callconv::{ArgAbi, PassMode};
 use rustc_trait_selection::infer::{InferCtxtExt, TyCtxtInferExt};
 use rustc_trait_selection::traits::{Obligation, ObligationCause, ObligationCtxt, TraitErrors};
 use rustc_type_ir::outlives::{Component, push_outlives_components};
@@ -282,7 +283,7 @@ fn classify_ty_json<'tcx>(tcx: TyCtxt<'tcx>, env: TypingEnv<'tcx>, ty: Ty<'tcx>)
                         Mutability::Not => "\"Shared\"",
                         Mutability::Mut => "\"Mutable\"",
                     };
-                    emit_opaque_adt_json(tcx, env, *inner, adt_def.did(), Some(ref_kind))
+                    emit_opaque_adt_json(tcx, env, inner, adt_def.did(), Some(ref_kind))
                 }
                 _ => desc_variant("Unsupported", ty),
             }
@@ -363,8 +364,8 @@ fn arg_json<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>) -> String {
     let passing = match &arg.mode {
         PassMode::Ignore if ty.is_unit() => json_escape("Unit"),
         PassMode::Direct(attrs) => match (ty.kind(), attrs.arg_ext) {
-            (ty::RawPtr(elem, mutbl), ArgExtension::None) => {
-                let mutable = *mutbl == Mutability::Mut;
+            (ty::RawPtr(elem, mutbl), None) => {
+                let mutable = mutbl == Mutability::Mut;
                 json_escape(match elem.kind() {
                     ty::Uint(ty::UintTy::U8) => {
                         if mutable {
@@ -385,10 +386,11 @@ fn arg_json<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>) -> String {
             }
             _ => match scalar_variant(ty) {
                 Some(s) => {
-                    let ext = match attrs.arg_ext {
-                        ArgExtension::None => "None",
-                        ArgExtension::Zext => "Zero",
-                        ArgExtension::Sext => "Sign",
+                    // The Idris caller must extend even when the callee cannot assume it.
+                    let ext = match attrs.arg_ext.map(|ext| ext.signedness) {
+                        None => "None",
+                        Some(Signedness::Unsigned) => "Zero",
+                        Some(Signedness::Signed) => "Sign",
                     };
                     format!("{{\"Direct\":[\"{s}\",\"{ext}\"]}}")
                 }
@@ -401,14 +403,14 @@ fn arg_json<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>) -> String {
         "{{\"passing\":{passing},\"ty_display\":{},\"size_bytes\":{},\"align_bytes\":{},\"backend_repr\":{},\"pass_mode\":{}}}",
         json_escape(&format!("{ty:?}")),
         arg.layout.size.bytes(),
-        arg.layout.align.abi.bytes(),
+        arg.layout.align.bytes(),
         json_escape(&format!("{:?}", arg.layout.backend_repr)),
         json_escape(&format!("{:?}", arg.mode)),
     )
 }
 
 fn abi_json<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Result<String, String> {
-    let env = TypingEnv::fully_monomorphized();
+    let env = TypingEnv::fully_monomorphized_no_rigid_aliases();
     let abi = tcx
         .fn_abi_of_instance(env.as_query_input((instance, ty::List::empty())))
         .map_err(|e| format!("fn_abi_of_instance failed: {e:?}"))?;
@@ -432,7 +434,7 @@ fn accepts_loan<'tcx>(
     env: TypingEnv<'tcx>,
     caller: LocalDefId,
     did: DefId,
-    args: ty::GenericArgsRef<'tcx>,
+    args: ty::GenericArgs<'tcx>,
 ) -> bool {
     if !args.has_erased_regions() {
         return false;
@@ -483,7 +485,6 @@ fn extract_probe_calls<'tcx>(
         }
     }
 
-    let env = TypingEnv::fully_monomorphized();
     let mut call_entries = Vec::with_capacity(req.items.len());
 
     for item in &req.items {
@@ -491,9 +492,9 @@ fn extract_probe_calls<'tcx>(
             .get(&item.probe_fn)
             .ok_or_else(|| format!("probe function `{}` not found in crate", item.probe_fn))?;
         let typeck = tcx.typeck(ldid);
-        let mut found: Option<(DefId, ty::Binder<'tcx, ty::GenericArgsRef<'tcx>>)> = None;
+        let mut found: Option<(DefId, ty::Binder<'tcx, ty::GenericArgs<'tcx>>)> = None;
         for (_, t) in typeck.node_types().items_in_stable_order() {
-            if let ty::FnDef(did, args) = *t.kind() {
+            if let ty::FnDef(did, args) = t.kind() {
                 if found
                     .replace((did, args))
                     .is_some_and(|old| old != (did, args))
@@ -512,14 +513,18 @@ fn extract_probe_calls<'tcx>(
             format!("generic arguments for `{}` contain bound vars", item.public_path)
         })?;
 
-        let poly_sig = tcx.fn_sig(did).instantiate(tcx, args);
+        let input = TypingEnv::fully_monomorphized_invalidating_rigid_aliases(tcx, args);
+        let env = input.typing_env;
         // Keep explicit static lifetimes and instantiate each bound lifetime
         // with its own placeholder until ownership and provenance are decided.
         let (infcx, params) = tcx.infer_ctxt().build_with_typing_env(env);
         let ocx = ObligationCtxt::new(&infcx);
         let cause = ObligationCause::dummy();
+        let args = ocx
+            .deeply_normalize(&cause, params, input.value)
+            .map_err(|e| format!("argument normalization failed for `{}`: {e:?}", item.public_path))?;
         let normalized_sig = ocx
-            .deeply_normalize(&cause, params, poly_sig)
+            .deeply_normalize(&cause, params, tcx.fn_sig(did).instantiate(tcx, args))
             .map_err(|e| format!("normalization failed for `{}`: {e:?}", item.public_path))?;
         let normalized_sig = infcx.enter_forall(normalized_sig, |sig| sig);
         let result = normalized_sig.output();

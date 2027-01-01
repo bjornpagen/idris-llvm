@@ -82,17 +82,23 @@ piHead _ (TType {}) = pure NonPi
 piHead env t = case getFn t of Ref _ (TyCon _) _ => pure NonPi; _ => opened env t
 
 -- What a type mentions, and what it does past each of its binders.
+binderUses : {0 ws : Scope} -> Term ws -> (NatSet, List NatSet)
+binderUses (Bind _ _ (Pi _ _ _ dom) sc) = let (next, later) = binderUses sc in (NatSet.union (freeIndicesSet 0 dom) (NatSet.popZ next), next :: later)
+binderUses rest = (freeIndicesSet 0 rest, [])
+
 export
 usesOf : Term vs -> Maybe (NatSet, List NatSet)
-usesOf ty = toMaybe (not (computes ty)) (go ty)
-  where
-    go : {0 ws : Scope} -> Term ws -> (NatSet, List NatSet)
-    go (Bind _ _ (Pi _ _ _ dom) sc) = let (next, later) = go sc in (NatSet.union (freeIndicesSet 0 dom) (NatSet.popZ next), next :: later)
-    go rest = (freeIndicesSet 0 rest, [])
+usesOf ty = toMaybe (isJust (fixedParts ty)) (binderUses ty)
 
 export
 begin : ClosedTerm -> Past
 begin ty = MkPast [] ty (maybe [] snd (usesOf ty))
+
+export
+unopened : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core Opening
+unopened ty = case fixedParts ty of
+  Just (False, _) => pure (MkOpening (MkPast [] ty (snd (binderUses ty))) Nothing)
+  _ => (`MkOpening` Nothing) . begin <$> toFullNames ty
 
 export
 restOf : Past -> ClosedTerm
@@ -104,16 +110,13 @@ needsNext : Past -> Bool
 needsNext (MkPast _ _ (used :: _)) = NatSet.elem 0 used
 needsNext _ = True
 
-letGo : Nat -> NatSet -> SubstEnv vs [] -> SubstEnv vs []
-letGo _ _ [] = []
-letGo i used (v :: env) = (if NatSet.elem i used then v else Erased EmptyFC Placeholder) :: letGo (S i) used env
-
+-- Only free indices of the suffix can consult the shared substitution spine.
 advance : {auto c : Ref Ctxt Defs} -> (uses : List NatSet) -> SubstEnv vs [] -> Term (x :: vs) -> ClosedTerm -> Core Past
 advance uses env sc v = do
   let Just (used, later) = case uses of next :: later => Just (next, later); [] => usesOf sc
     | Nothing => pure (MkPast (v :: env) sc [])
   v <- if NatSet.elem 0 used then readTypeBy ReturnsReducing v else pure (Erased EmptyFC Placeholder)
-  pure (MkPast (v :: letGo 1 used env) sc later)
+  pure (MkPast (v :: env) sc later)
 
 ||| The next binder, with its domain and codomain closed, and the way past it.
 export

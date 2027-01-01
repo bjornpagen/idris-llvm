@@ -11,11 +11,11 @@ whenever a third-party dependency changes.
 | Part | Used as | License (SPDX) | Text |
 | --- | --- | --- | --- |
 | snmalloc | the runtime's allocator | MIT | `third_party/snmalloc/LICENSE` |
-| dtolnay/ryu | Rust float printing in the runtime | Apache-2.0 OR BSL-1.0 | [LICENSE-APACHE](https://github.com/dtolnay/ryu/blob/1.0.23/LICENSE-APACHE), [LICENSE-BOOST](https://github.com/dtolnay/ryu/blob/1.0.23/LICENSE-BOOST) |
+| dtolnay/ryu | Rust float printing in the runtime | Apache-2.0 OR BSL-1.0 | [LICENSE-APACHE](https://github.com/dtolnay/ryu/blob/1.0.24/LICENSE-APACHE), [LICENSE-BOOST](https://github.com/dtolnay/ryu/blob/1.0.24/LICENSE-BOOST) |
 | simdutf | UTF work in the runtime | Apache-2.0 OR MIT | `third_party/simdutf/LICENSE-*` |
 | LLVM 24 (`clang`, `wasm-ld`, `libc++`, `compiler-rt`) | toolchain compiler/linker and runtime bitcode | Apache-2.0 WITH LLVM-exception | `LICENSES/Apache-2.0.txt`, `LICENSES/LLVM-exception.txt` |
 | mold 3.1.0 | native linker worker | MIT | `.toolchain/mold/LICENSE` |
-| Tracy | opt-in native profiling client, viewer and recording tools | BSD-3-Clause | [pinned license](https://github.com/wolfpld/tracy/blob/d55cee060180ad386aaa0b289880f5889cc5407d/LICENSE) |
+| Tracy | opt-in native profiling client, viewer and recording tools | BSD-3-Clause | [pinned license](https://github.com/wolfpld/tracy/blob/06242a5a22f17a9aee2d05f7828a23473313a884/LICENSE) |
 | Idris 2 (`third_party/Idris2`, unmodified pin; derived code in `compiler/checker/`) | host bootstrap and `compiler/checker/` base | BSD-3-Clause | `third_party/Idris2/LICENSE`, `compiler/checker/LICENSE` |
 | AndrasKovacs/elaboration-zoo | pruning and glued-evaluation algorithms adapted in `compiler/checker/` | BSD-3-Clause | `compiler/checker/LICENSE`, `LICENSES/BSD-3-Clause.txt` |
 | AndrasKovacs/smalltt | flat metavariable store, glued conversion, and unification adapted in `compiler/checker/` | MIT | `LICENSES/MIT.txt`, `compiler/checker/LICENSE` |

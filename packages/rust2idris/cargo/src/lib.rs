@@ -429,7 +429,7 @@ fn discover_pinned_rust(
         RefusalReason::ToolchainMismatch,
         &format!("failed to invoke `rustc +{PINNED_RUSTC_CHANNEL} --print sysroot`"),
         "toolchain discovery (rustc)",
-        "install nightly-2026-10-09 with components rust-src, llvm-tools, rustc-dev",
+        "install nightly-2027-01-01 with components rust-src, llvm-tools, rustc-dev",
     )?;
     let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot_out.stdout).trim());
     let rustc = sysroot.join("bin/rustc");
@@ -507,7 +507,7 @@ pub fn ensure_extractor(
         RefusalReason::BuildFailed,
         "failed to build pinned rustc_private extractor",
         &src.display().to_string(),
-        "inspect rustc stderr notes and verify pinned rustc-dev matches nightly-2026-10-09",
+        "inspect rustc stderr notes and verify pinned rustc-dev matches nightly-2027-01-01",
     );
     if let Err(err) = res {
         let _ = std::fs::remove_file(&tmp_bin);

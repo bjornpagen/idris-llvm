@@ -25,10 +25,10 @@ tracy = []
 
 [dependencies]
 k12 = { version = "=0.5.1", default-features = false }
-ryu = { version = "=1.0.23", default-features = false }
+ryu = { version = "=1.0.24", default-features = false }
 
 [target.'cfg(not(target_arch = "wasm64"))'.dependencies]
-libc = { version = "=0.2.191", default-features = false }
+libc = { version = "=0.2.192", default-features = false }
 
 [lints.rust]
 unexpected_cfgs = { level = "deny", check-cfg = ["cfg(idris_rt_checked)"] }

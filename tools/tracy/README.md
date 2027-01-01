@@ -11,11 +11,12 @@ without a collector still pays for the compiled hooks.
 ## Setup
 
 Use a published native compiler built from this checkout. Use a local
-[Tracy checkout](https://github.com/wolfpld/tracy/tree/d55cee060180ad386aaa0b289880f5889cc5407d)
+[Tracy checkout](https://github.com/wolfpld/tracy/tree/06242a5a22f17a9aee2d05f7828a23473313a884)
 at the pinned revision. The build reads the Git archive. It ignores
 uncommitted edits. Start with a new output directory. The optional
 `TRACY_DEPS` directory supplies previously populated CMake dependencies.
-Bindings use `uv` and Python 3.13.18.
+`uv` uses Python 3.15.2 for the bindings and server. It downloads the
+interpreter under the output directory if needed.
 
 ```sh
 export TRACY_SOURCE="$HOME/Documents/tracy"
@@ -42,10 +43,19 @@ build/tracy/tracy-check build/tracy/captures/dot.tracy
 tools/tracy/analyze build/tracy/captures/dot.tracy
 ```
 
-Open the file directly in the matching Tracy profiler. The recorder refuses
-existing paths. It connects over loopback and records one process. The
-program returns its own exit status when recording succeeds. A client that
-cannot connect stops after ten seconds. Early crashes may lose buffered data.
+Use the matching Tracy 0.15.1 profiler. It can read existing 0.14.2 captures.
+Build the `tracy-profiler` target from `$TRACY_SOURCE/profiler` in a separate
+CMake directory. With the pinned libc++, add `-include atomic -include cstdlib`
+to `CXXFLAGS` before configuring. PPQSort needs `atomic_ref` and
+`TracyStorage.cpp` needs `getenv`. When building the viewer with mold
+outside the pinned macOS target configuration, also set
+`-DCMAKE_OBJC_FLAGS=-fno-objc-msgsend-class-selector-stubs`. This lets
+mold resolve Objective-C class calls from the windowing libraries.
+
+The recorder refuses existing paths. It connects over loopback and records
+one process. The program returns its own exit status when recording succeeds.
+A client that cannot connect stops after ten seconds. Early crashes may
+lose buffered data.
 
 ## Profiling the compiler itself
 
@@ -125,6 +135,26 @@ a deep stack. The source file count measures files embedded in the capture.
 
 ## Reading the recording
 
+Use **Find** for `Linker wait` on the compiler thread. The zone covers
+elapsed time from a successful tool launch through the parent receiving
+the exit status. **Messages** shows `LLVM link clang pid=…` and the
+matching `Child pid=… status=…`. The analyzer pairs these even in older
+native captures that have only the messages. Clang invokes mold outside the
+compiler. The interval includes the driver, ThinLTO when enabled, linking
+and reaping. It cannot tell how much CPU time went to each.
+
+After a ThinLTO link, the compiler checks stack usage from the generated
+objects. If the required limits differ from the provisional limits, it
+updates the metadata object, links again and verifies the final bounds.
+Look for a second launch and status pair. Independent tool jobs can finish
+out of order. An overlapping batch shares one parent wait zone named for
+the first launch. Use the individual messages to inspect each PID.
+
+Search for `Middle end`, `Verify` and `Partition CGUs` to explore work
+between lowering and LLVM emission. Overview includes module and round
+functions selected from the generated symbols. A long `Front.Main.main`
+interval includes any work whose functions were filtered out or inlined.
+
 * The default records the entry and exit of generated functions left after
   LLVM inlining. Tail transfers close the caller first. Find groups specializations
   and case blocks under a common name. Zone text keeps the machine symbol.
@@ -157,7 +187,7 @@ a deep stack. The source file count measures files embedded in the capture.
   payloads. Cache rejection causes are not available at this boundary.
   Child tools are separate processes. Their internal LLVM passes do not
   appear as native zones in the parent.
-* The [pinned macOS sampler](https://github.com/wolfpld/tracy/blob/d55cee060180ad386aaa0b289880f5889cc5407d/public/client/apple/TracyMach.cpp)
+* The [pinned macOS sampler](https://github.com/wolfpld/tracy/blob/06242a5a22f17a9aee2d05f7828a23473313a884/public/client/apple/TracyMach.cpp)
   requires elevated privileges. The recorder does not request elevation.
   Event call stacks work separately from periodic sampling. Do not expect
   scheduler context switches or hardware-counter samples in these captures.
@@ -165,11 +195,11 @@ a deep stack. The source file count measures files embedded in the capture.
 ## Analysis through MCP
 
 [The project configuration](../../.codex/config.toml) starts the pinned
-[upstream MCP server](https://github.com/wolfpld/tracy/tree/d55cee060180ad386aaa0b289880f5889cc5407d/extra/mcp)
+[upstream MCP server](https://github.com/wolfpld/tracy/tree/06242a5a22f17a9aee2d05f7828a23473313a884/extra/mcp)
 over local stdio. Its Python evaluator can execute arbitrary code with
 your permissions. Use only trusted clients and captures. The project
-[binding patch](../../upstream/180-tracy-thread-id/tracy.patch) restores
-the recorded thread IDs and exposes free stacks. It also counts closed zones
+[binding patch](../../upstream/180-tracy-thread-id/tracy.patch) reports OS
+thread IDs on memory events and exposes free stacks. It also counts closed zones
 directly, including zones that open and close in a single clock tick.
 No HTTP service is needed.
 
@@ -223,5 +253,5 @@ snapshot**, **Checker freeze**, **Lower specialization** and **LLVM IR**.
 These aliases describe surviving functions. Nested durations overlap.
 The first **LLVM tool** launch message marks the external handoff. An
 absent alias can mean that optimization removed the function boundary.
-The [Tracy manual](https://github.com/wolfpld/tracy/blob/d55cee060180ad386aaa0b289880f5889cc5407d/manual/tracy.tex)
+The [Tracy manual](https://github.com/wolfpld/tracy/blob/06242a5a22f17a9aee2d05f7828a23473313a884/manual/tracy.tex)
 describes Memory pools, lock activity, Messages, plots and stack views.

@@ -1,36 +1,33 @@
 --- a/src/TTImp/Elab/Delayed.idr
 +++ b/src/TTImp/Elab/Delayed.idr
-@@ -110,7 +110,7 @@
-             FC -> RigCount -> Env Term vars ->
+@@ -114,7 +114,7 @@
+             FC -> RigCount -> ElabInfo -> Env Term vars ->
              (expected : Maybe (Glued vars)) ->
              (pri : DelayReason) ->
 -            Core (Term vars, Glued vars) ->
 +            (Glued vars -> Core (Term vars, Glued vars)) ->
              Core (Term vars, Glued vars)
- delayElab {vars} fc rig env exp pri elab
+ delayElab {vars} fc rig elabinfo env exp pri elab
      = do ust <- get UST
-@@ -126,7 +126,12 @@
+@@ -130,7 +130,9 @@
                                                (do ust <- get UST
                                                    let nos' = noSolve ust
                                                    put UST ({ noSolve := nos } ust)
--                                                  res <- elab
-+                                                  -- the elaborator runs at the type the hole was
-+                                                  -- given, solved or not by then, never at a fresh
-+                                                  -- one: a case block inferred at a fresh type
-+                                                  -- abstracts it over its own scrutinee, which no
-+                                                  -- clause can then solve
-+                                                  res <- elab expected
+-                                                  (restm, resty) <- elab
++                                                  -- Elaborate at the hole's type so a case block
++                                                  -- cannot abstract a fresh type over its scrutinee.
++                                                  (restm, resty) <- elab expected
+                                                   res <- checkExp rig elabinfo env fc restm resty (Just expected)
                                                    ust <- get UST
                                                    put UST ({ noSolve := nos' } ust)
-                                                   pure res)) :: ) }
 --- a/src/TTImp/Elab/Case.idr
 +++ b/src/TTImp/Elab/Case.idr
 @@ -373,7 +373,7 @@
              Maybe (Glued vars) ->
              Core (Term vars, Glued vars)
  checkCase rig elabinfo nest env fc opts scr scrty_in alts exp
--    = delayElab fc rig env exp CaseBlock $
-+    = delayElab fc rig env exp CaseBlock $ \expected =>
+-    = delayElab fc rig elabinfo env exp CaseBlock $
++    = delayElab fc rig elabinfo env exp CaseBlock $ \expected =>
          do scrty_exp <- case scrty_in of
                               Implicit {} => guessScrType alts
                               _ => pure scrty_in

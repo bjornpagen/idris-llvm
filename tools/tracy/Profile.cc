@@ -105,6 +105,26 @@ string_view family(string_view name) {
     if (name == "UOp.Emit.LLVM.Module.stageLlvm" || name == "UOp.Emit.LLVM.Module.render")
         return "LLVM IR";
     if (name == "Front.Main.main" || name == "Main.main") return "Program";
+    if (name.starts_with("Front.Main.")) return "Frontend";
+    if (name.starts_with("UOp.Pass.Pipeline.")) return "Middle end";
+    if (name.starts_with("UOp.Emit.Driver.") || name == "UOp.Emit.Stack.distribute" ||
+        name == "UOp.Emit.Stack.planStack") return "Code generation";
+    if (name == "UOp.Arena.openProgram" || name == "UOp.Arena.linkProgram" ||
+        name == "UOp.Arena.checkModuleDeltaWith") return "Verify";
+    if (name == "UOp.Emit.LLVM.Shard.partitionModule") return "Partition CGUs";
+    if (name.starts_with("UOp.Pass.")) {
+        // Select whole-program work, including surviving case blocks of inlined passes.
+        for (auto entry : {"Defunc.liftFunctions", "Demand.discoverDemands", "Inline.runInliningWith",
+                           "Inline.inlineWaveRoundST", "Inline.settleComponentsST", "Transition.pruneDispatch",
+                           "Inline.Caf.memoizePureCafs", "StrWriter.lowerStringWriters", "Suspension.closeSuspensions",
+                           "Rewrite.simplifyWith", "Rewrite.rewriteBodies", "StaticPromote.runStaticPromotion",
+                           "Layout.computeLayoutsForImageWithRoles",
+                           "Layout.Plan.buildLayoutPlan", "Perceus.allocateRowsWithNotes",
+                           "ExpandReuse.checkSpecializations", "Tail.runTailPassWithNotes", "Counted.lowerCountedLoops",
+                           "ExpandReuse.verifySpecializations", "FrameCycles.runFrameCyclePlanningWithStats",
+                           "FrameCredits.auditFrames", "DirectResult.auditReturns", "Layout.computeUnsizedCtors"})
+            if (name.substr(sizeof("UOp.Pass.") - 1) == entry) return "Middle end";
+    }
     return {};
 }
 
@@ -143,6 +163,36 @@ struct Thread {
     unordered_map<void*, Site> sites;
     vector<TracyCZoneCtx> stack;
     unsigned count = 0;
+    // A synchronous supervisor can reap parallel children in any order. One
+    // parent interval covers the union. Messages retain per-process boundaries.
+    unsigned children = 0;
+    TracyCZoneCtx wait{};
+
+    void launched(const Location* loc, const string& text) {
+        if (children++ == 0) {
+            wait = depth ? ___tracy_emit_zone_begin_callstack(loc, depth, 1)
+                         : ___tracy_emit_zone_begin(loc, 1);
+        }
+        ___tracy_emit_zone_text(wait, text.data(), text.size());
+    }
+    void reaped() {
+        if (children && --children == 0) ___tracy_emit_zone_end(wait);
+    }
+    // Generated code resumes only after the supervisor returns. A lost
+    // wait status must never let a tool interval outlive its caller.
+    void resumed() {
+        if (!children) return;
+        children = 0;
+        TracyCMessageLC("Child status missing at supervisor return", 0xe85d53);
+        ___tracy_emit_zone_end(wait);
+    }
+    bool tracing() {
+        if (!running.load(memory_order_relaxed)) return false;
+        if (!children) return true;
+        Use use;
+        if (use.active) resumed();
+        return use.active;
+    }
 
     Site site(void* pc) {
         auto [it, fresh] = sites.try_emplace(pc);
@@ -190,6 +240,7 @@ extern "C" void idris_trace_start() {
 extern "C" void idris_trace_stop() {
     if (!running.exchange(false)) return;
     while (clients.load()) sched_yield();
+    thread.resumed();
     while (!thread.stack.empty()) thread.close();
     for (auto [_, ctx] : locks()) TracyCLockTerminate(ctx);
     memory();
@@ -197,7 +248,7 @@ extern "C" void idris_trace_stop() {
 }
 
 extern "C" void __cyg_profile_func_enter(void* pc, void*) {
-    if (!running.load(memory_order_relaxed)) return;
+    if (!thread.tracing()) return;
     auto [loc, raw] = thread.site(pc);
     if (!loc) { thread.stack.push_back({}); return; }
     Use use;
@@ -209,7 +260,7 @@ extern "C" void __cyg_profile_func_enter(void* pc, void*) {
     thread.stack.push_back(ctx);
 }
 extern "C" void __cyg_profile_func_exit(void*, void*) {
-    if (!running.load(memory_order_relaxed)) return;
+    if (!thread.tracing()) return;
     if (!thread.stack.back().active) { thread.stack.pop_back(); return; }
     Use use;
     if (use.active) thread.close();
@@ -274,6 +325,12 @@ extern "C" void idris_trace_spawn(char* const* argv, int pid, int error) {
         link |= string_view(*arg).starts_with("--ld-path=") || strcmp(*arg, "-fuse-ld=mold") == 0;
     string text = (error ? "Spawn failed " : link ? "LLVM link " : llvm ? "LLVM tool " : "Process ") +
                   string(exe) + (error ? " errno=" + to_string(error) : " pid=" + to_string(pid));
+    if (!error) {
+        static constexpr Location linker{"Linker wait / LLVM link", "posix_spawnp", "", 0, 0xf1ab54};
+        static constexpr Location tools{"LLVM tool wait", "posix_spawnp", "", 0, 0x55a6c8};
+        static constexpr Location process{"Child process wait", "posix_spawnp", "", 0, 0x638093};
+        thread.launched(link ? &linker : llvm ? &tools : &process, text);
+    }
     TracyCMessage(text.data(), text.size());
     memory();
 }
@@ -282,6 +339,7 @@ extern "C" void idris_trace_status(int pid, int status) {
     if (!use.active) return;
     string text = "Child pid=" + to_string(pid) + " status=" + to_string(status);
     TracyCMessageC(text.data(), text.size(), status ? 0xe85d53 : 0x5cab85);
+    thread.reaped();
 }
 
 // Only the runtime calls these adapters. Never hold a profiler reference

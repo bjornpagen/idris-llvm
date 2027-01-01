@@ -8,7 +8,7 @@ fail() { echo "tracy: $*" >&2; exit 1; }
 [ "$#" -eq 1 ] || fail "usage: $0 OUTPUT_DIRECTORY"
 root=$(CDPATH= cd "$(dirname "$0")/../.." && pwd -P)
 . "$root/tools/toolchain.sh"
-pin=d55cee060180ad386aaa0b289880f5889cc5407d
+pin=06242a5a22f17a9aee2d05f7828a23473313a884
 repo=${TRACY_SOURCE:-$HOME/Documents/tracy}
 repo=$(CDPATH= cd "$repo" 2>/dev/null && pwd -P) ||
   fail "set TRACY_SOURCE to a local Tracy git checkout at $pin"

@@ -152,7 +152,7 @@ casting : Lowers (FC -> (basis : Basis) -> TransportEvidence -> ClosedTerm -> (s
 casting fc basis ev srcTm srcTy dstTm dstTy =
   case decEqTy srcTy dstTy of
     Yes eq =>
-      if not (computes srcTm) && sameIndex Transporting srcTm dstTm
+      if isJust (fixedParts srcTm) && sameIndex Transporting srcTm dstTm
         then ok (KeepValue SameType eq)
         else evalAndCheck (Yes eq)
     No neq => evalAndCheck (No neq)

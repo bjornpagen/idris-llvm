@@ -2,8 +2,8 @@
   "schema_version": 4,
   "llvm": {
     "repository": "https://github.com/llvm/llvm-project.git",
-    "revision": "91f4fb3e5914f2130102d8aa2fa0b959852e5b6b",
-    "describe": "llvmorg-24-init-g91f4fb3e5914",
+    "revision": "8aa20fa8475a2ccf4d0a96aa39804ef3d04da4c5",
+    "describe": "llvmorg-24-init-g8aa20fa8475a",
     "version": "24.0.0git"
   },
   "mold": {
@@ -14,9 +14,9 @@
   },
   "cmake": {
     "repository": "https://github.com/Kitware/CMake.git",
-    "revision": "2803b0fd98c2b0e000d36ef834cf5c2d4992e653",
-    "tag": "v4.5.1",
-    "version": "4.5.1"
+    "revision": "0bca5ed0ddac81c0201c8ff9979e495cf16c7ca0",
+    "tag": "v4.5.2",
+    "version": "4.5.2"
   },
   "ninja": {
     "repository": "https://github.com/ninja-build/ninja.git",
@@ -37,16 +37,16 @@
   "simdjson": {
     "path": "third_party/simdjson",
     "repository": "https://github.com/simdjson/simdjson.git",
-    "revision": "e1aec421bdbb6c0c177ba2c7c8ebb353faa11f5b",
-    "tag": "v5.4.1",
-    "version": "5.4.1"
+    "revision": "2572d541018e1078b105a7df214e70c52ad841cf",
+    "tag": "v5.6.1",
+    "version": "5.6.1"
   },
   "simdutf": {
     "path": "third_party/simdutf",
     "repository": "https://github.com/simdutf/simdutf.git",
-    "revision": "9392cd2a86fbf5639facf778f0da6888b19cb90b",
-    "tag": "v9.5.1",
-    "version": "9.5.1"
+    "revision": "63c6779587cefaf043442fb248c594b71557336c",
+    "tag": "v9.6.0",
+    "version": "9.6.0"
   },
   "snmalloc": {
     "path": "third_party/snmalloc",
