@@ -189,9 +189,14 @@ sinkCells : FnGraph -> FnGraph
 sinkCells fg = if not (any (\n => n.op == OpCon) fg.nodes && any (\n => n.op == OpSwitch) fg.nodes) then fg else runST (\s => do
   nodes <- loadNodeTblST {s} fg.nodes; regions <- loadRgnTblST fg.regions
   readers <- newSTTable (definitionCapacity fg); forEachST fg.nodes (indexReaders readers)
-  places <- inheritST (\up, rn => pure (under up rn)) regions fg.regions (regionCapacity fg)
-  arrived <- newSTTable (regionCapacity fg)
-  order <- collectSubtreeRegionsST (regionCapacity fg) !(buildChildRgnTblST False fg.regions) fg.root
+  let cap = regionCapacity fg
+  order <- collectSubtreeRegionsST cap !(buildChildRgnTblST False fg.regions) fg.root
+  -- The placement order already visits each parent before its children.
+  places <- newSTTable cap
+  forEachST order (\r => whenJustST !(lookupST regions r) (\rn => do
+    up <- maybe (pure Nothing) (lookupST places) rn.parent
+    insertST places r (under up rn)))
+  arrived <- newSTTable cap
   let site : UOpId -> ST s (Maybe Place)
       site u = lookupST nodes u >>= maybe (pure Nothing) (lookupST places . (.home))
       stays : RegionId -> UOpId -> ST s Bool
