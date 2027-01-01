@@ -226,7 +226,7 @@ data MemoryPath : (0 src : PassInput hw imports) -> (0 table : LayoutTable) ->
     {0 valid : LinkedProof PhPostTRMC imports counted} -> {0 credits : Counted table (linkedSignatures valid) counted} ->
     (0 owned : VerifiedModule PhPostMemory imports) ->
     (0 allocated : Revision src (Just table) (Just table) PhPostArrays PhPostMemory input owned.mod) ->
-    (0 unique : checkUniquenessPromises table owned.mod owned.linked = Right ()) ->
+    (0 unique : Promises table owned.mod owned.linked) ->
     (0 charged : Charged table owned.mod.roots (linkedSignatures owned.linked) owned.mod.fns) ->
     (0 edited : ReuseRevision owned.mod.fns) ->
     (0 reused : Revision src (Just table) (Just table) PhPostMemory PhPostMemory owned.mod (MkUIRModule owned.mod.roots owned.mod.nextFn owned.mod.sums owned.mod.closures edited.bodies)) ->
@@ -317,9 +317,13 @@ data MemoryBuilt : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : P
                 (fsOwned : List FnGraph) -> (ms : MemoryStats) -> (borrowNotes : List OptNote) ->
                 (checked : LinkedProof PhPostMemory imports (ownedGraph selected fsOwned)) ->
                 (0 mem : Revision src (Just layouts) (Just layouts) PhPostArrays PhPostMemory (demandProgram selected) (ownedGraph selected fsOwned)) ->
-                (0 unique : checkUniquenessPromises layouts (ownedGraph selected fsOwned) checked = Right ()) ->
+                (0 unique : Promises layouts (ownedGraph selected fsOwned) checked) ->
                 (charged : Charged layouts (ownedGraph selected fsOwned).roots (linkedSignatures checked) (ownedGraph selected fsOwned).fns) ->
                 MemoryBuilt src layouts selected
+
+paidChoice : (r : Maybe a) -> Maybe (Subset a (\x => r = Just x))
+paidChoice Nothing = Nothing
+paidChoice (Just x) = Just (Element x Refl)
 
 data TailBuilt : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : PassInput hw imports) ->
                  (0 layouts : LayoutTable) -> (0 preTailMod : UIRModule) -> Type where
@@ -372,15 +376,23 @@ finishProgram {hw} {imports} src (Scheduled raw evidence path cfg ds counts as0 
   let 0 placed = crossLayout cfg layouts layoutNotes ok layoutExact
       0 preMem = compose (compose revPost (compose promoted routed)) placed
   BuiltMemory fsOwned ms borrowNotes checked mem unique charged <-
-    the (Either PipelineError (MemoryBuilt src layouts selected)) $
     takeInput (\d => Either PipelineError (MemoryBuilt src layouts d)) (enterStage {licence = RoutedBy returns} (AtMemory cfg (isDirectTransfer returns) layouts plan planExact) selected preMem ok) $ \spec, d, _, lk => do
       let Data.Singleton.Val (tCfg, _, tLay) = settings spec
       Element alloc allocated <-
         recorded (ErrVerifyStage "borrow inference") (allocateRowsWithNotes imports tCfg (isDirectTransfer returns) tLay d)
       checked <- mapFst (ErrVerifyStage "memory(PostMemory)") (checkMemoryDelta imports (demandProgram d) lk alloc.outFns alloc.delta)
-      Element () unique <- recorded ErrRefusal (checkUniquenessPromises tLay (ownedGraph d alloc.outFns) checked)
+      unique <- mapFst ErrRefusal (checkUniquenessPromises tLay (ownedGraph d alloc.outFns) checked)
       charged <- mapFst (ErrPerceusStage "memory(PostMemory)") (verifyModulePerceus tLay (ownedGraph d alloc.outFns) checked)
-      Right (BuiltMemory alloc.outFns alloc.stats alloc.notes checked (admitAllocated lk allocated checked unique charged) unique charged)
+      let 0 initial = admitAllocated lk allocated checked unique charged
+          keep = BuiltMemory alloc.outFns alloc.stats alloc.notes checked initial unique charged
+      Just (Element edit applied) <- pure (paidChoice (renew tCfg tLay d alloc (isDirectTransfer returns)))
+        | Nothing => Right keep
+      valid <- mapFst (ErrVerifyStage "owner transfer") (checkSameSpaceDelta (UpgradeRefl PhPostMemory) imports (ownedGraph d alloc.outFns) checked edit.bodies edit.delta)
+      Right paid <- pure (recheckPromises tLay (ownedGraph d alloc.outFns) checked unique edit.bodies edit.delta valid)
+        | Left _ => Right keep
+      credits <- mapFst (ErrPerceusStage "owner transfer") (verifyMemoryEdit tLay (ownedGraph d alloc.outFns) checked charged edit.bodies edit.delta valid)
+      let 0 step = admitRenewal allocated applied valid paid credits
+      Right (BuiltMemory edit.bodies edit.stats edit.notes valid (compose initial step) paid credits)
   let atReuse = ErrVerifyStage "dropspec+expandreuse(PostMemory)"
   Element edited applied <- recorded atReuse (runDropSpecAndExpandReuse layouts (ownedGraph selected fsOwned) checked charged)
   verified <- mapFst atReuse (checkSameSpaceDelta (UpgradeRefl PhPostMemory) imports (ownedGraph selected fsOwned) checked edited.bodies edited.delta)

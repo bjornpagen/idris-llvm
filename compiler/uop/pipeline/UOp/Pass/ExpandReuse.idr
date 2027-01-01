@@ -639,6 +639,34 @@ verifyModulePerceus table m p =
   Accepted <$ traverse_ (\fg => initialRow {table} {roots = m.roots} {sigs = linkedSignatures p} fg
                 (checkBalance audit () noFrameRights table SM.empty (linkedSignatures p) fg)) m.fns
 
+-- A post-memory row has exactly the same destinations and balance if
+-- its statements, layouts and every consulted call signature are equal.
+-- A changed mode therefore invalidates even an unchanged caller.
+export
+verifyMemoryEdit : (table : LayoutTable) -> (m : UIRModule) ->
+  (prior : LinkedProof PhPostMemory imports m) ->
+  (0 paid : Charged table m.roots (linkedSignatures prior) m.fns) ->
+  (fs : List FnGraph) -> DeltaRow m.fns fs ->
+  (valid : LinkedProof PhPostMemory imports (MkUIRModule m.roots m.nextFn m.sums m.closures fs)) ->
+  Either OwnershipError (Charged table m.roots (linkedSignatures valid) fs)
+verifyMemoryEdit table m prior paid fs delta valid =
+  Accepted <$ visit m.fns fs delta
+  where
+    changed : UOpNode -> Bool
+    changed n = case directCall n of
+      Nothing => False
+      Just c => lookupCallee c.callee (linkedSignatures prior) /= lookupCallee c.callee (linkedSignatures valid)
+    check : FnGraph -> Either OwnershipError ()
+    check g = initialRow {table} {roots = m.roots} {sigs = linkedSignatures valid} g
+                (checkBalance audit () noFrameRights table SM.empty (linkedSignatures valid) g)
+    visit : (xs, ys : List FnGraph) -> DeltaRow xs ys -> Either OwnershipError ()
+    visit [] [] DeltaNil = Right ()
+    visit _ ys DeltaAdd = traverse_ check ys
+    visit (_ :: xs) ys (DeltaDrop d) = visit xs ys d
+    visit (_ :: xs) (g :: ys) (DeltaReplace d) = check g >>= \_ => visit xs ys d
+    visit (_ :: xs) (g :: ys) (DeltaKeep d) =
+      if any changed g.nodes then check g >>= \_ => visit xs ys d else visit xs ys d
+
 export
 verifyRestored : {0 roots : List1 FnId} -> {0 lifted : Maybe Handoff} ->
                  FrameRights -> (layouts : LayoutTable) -> (sigs : Callees) -> (fg : FnGraph) ->

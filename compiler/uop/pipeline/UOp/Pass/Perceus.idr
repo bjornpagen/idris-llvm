@@ -7,6 +7,7 @@
 module UOp.Pass.Perceus
 
 import Data.Bits
+import Data.DPair
 import Data.SortedMap as SM
 import Data.SortedSet as SS
 import Data.Fin
@@ -28,6 +29,7 @@ import UOp.Pass.Carrier
 import UOp.Pass.Graph
 import UOp.Pass.ExpandReuse
 import UOp.Pass.Inline
+import UOp.Pass.DirectResult.Owner
 import UOp.Pass.Layout
 import UOp.Pass.OptNotes
 import UOp.Pass.Rewrite.Rules
@@ -710,6 +712,7 @@ record MemoryAllocation (0 d : Demands) where
   constructor MkMemoryAllocation
   outFns : List FnGraph
   delta  : DeltaRow (demandProgram d).fns outFns
+  prepared : CalleeModes
   stats  : MemoryStats
   notes  : List OptNote
 
@@ -848,14 +851,9 @@ slotBodiesST layouts fg = do
     isSum (TSum _) = True
     isSum _ = False
 
--- There is one allocation. Each rewrite that removed an original call
--- must transport its uniqueness obligation, even if the callee is dead.
-export
-allocateRowsWithNotes : RustRegistry -> OptNotesConfig -> (FnId -> Bool) -> LayoutTable ->
-                        (d : Demands) -> Either VerifyError (MemoryAllocation d)
-allocateRowsWithNotes imports cfg protect layouts d = do
-    exposed <- exposeOwnerCases protect d
-    (calls, count, borrowed) <- preparedCallsWithNotes imports cfg protect layouts exposed
+allocatePrepared : OptNotesConfig -> LayoutTable -> CalleeModes -> Nat ->
+                   (List (Bool,FnGraph), MemoryStats, List OptNote)
+allocatePrepared cfg layouts calls count =
     runST $ \s => do
       counters <- MkMemCounters <$> newSTRef {s} 0 <*> newSTRef 0 <*> newSTRef 0 <*> newSTRef 0
       log <- newOptNoteLog cfg
@@ -880,8 +878,125 @@ allocateRowsWithNotes imports cfg protect layouts d = do
       stats <- MkMemoryStats count <$> readSTRef counters.dupsRef <*> readSTRef counters.dropsRef
                                    <*> readSTRef counters.resetsRef <*> readSTRef counters.reusesRef
       notes <- readOptNotesST log
-      pure $ case alignMemoryDelta (demandProgram d).fns bodies of
-        (outFns ** delta) => Right (MkMemoryAllocation outFns delta stats (borrowed ++ notes))
+      pure (bodies,stats,notes)
+
+-- There is one allocation. Each rewrite that removed an original call
+-- must transport its uniqueness obligation, even if the callee is dead.
+export
+allocateRowsWithNotes : RustRegistry -> OptNotesConfig -> (FnId -> Bool) -> LayoutTable ->
+                        (d : Demands) -> Either VerifyError (MemoryAllocation d)
+allocateRowsWithNotes imports cfg protect layouts d = do
+    exposed <- exposeOwnerCases protect d
+    (calls, count, borrowed) <- preparedCallsWithNotes imports cfg protect layouts exposed
+    let (bodies,stats,notes) = allocatePrepared cfg layouts calls count
+    case alignMemoryDelta (demandProgram d).fns bodies of
+      (outFns ** delta) => Right (MkMemoryAllocation outFns delta calls stats (borrowed ++ notes))
+
+public export
+record Repaid (0 fs : List FnGraph) where
+  constructor Recounted
+  bodies : List FnGraph
+  delta : DeltaRow fs bodies
+  stats : MemoryStats
+  notes : List OptNote
+
+-- Keep the original inferred modes on surviving parameters. Only the
+-- certified owner enters the reader as a loan. The receiver consumes the
+-- original owner in place of the product, under the same obligations.
+priorModes : FnGraph -> FnGraph -> Maybe (List OwnershipMode)
+priorModes before prepared = do
+  r <- fastRootRegion before
+  p <- fastRootRegion prepared
+  let root : RegionNode -> RegionNode
+      root = \b => if b.rgnId == prepared.root then r else b
+  () <- guard (p.stmts == r.stmts && p.term == r.term &&
+         map (\a => (a.argId,a.argTy)) p.args == map (\a => (a.argId,a.argTy)) r.args &&
+         ({regions $= map root} prepared) == before)
+  pure (map (.argMode) p.args)
+
+modesFor : Maybe Nat -> Bool -> FnGraph -> FnGraph -> FnGraph -> Maybe FnGraph
+modesFor loan split before prepared after = do
+  modes <- priorModes before prepared
+  t <- fastRootRegion after
+  let next = if split then take (minus (length modes) 1) modes ++ [Owned] ++ drop (minus (length modes) 1) modes
+                        else modes
+      move = maybe next (\i => setNth i Borrow next) loan
+  () <- guard (length move == length t.args)
+  let fresh = zipWith (\m,a => MkBlockArg a.argId a.argTy m) move t.args
+      change : RegionNode -> RegionNode
+      change = \b => if b.rgnId == after.root then {args := fresh} b else b
+  pure ({regions $= map change} after)
+
+redeem : SM.SortedMap FnId FnGraph -> SS.SortedSet FnId ->
+         (fs : List FnGraph) -> (gs : List FnGraph ** DeltaRow fs gs)
+redeem changed retire [] = ([] ** DeltaNil)
+redeem changed retire (f :: fs) =
+  let (gs ** delta) = redeem changed retire fs in
+  if SS.contains f.fnId retire then (gs ** DeltaDrop delta) else
+    case SM.lookup f.fnId changed of
+      Nothing => (f :: gs ** DeltaKeep delta)
+      Just g => (g :: gs ** DeltaReplace delta)
+
+-- Recompute only affected revisions against the same physical plan.
+-- If preparation also changed a body, the original revision is retained.
+export
+renew : OptNotesConfig -> LayoutTable -> (d : Demands) -> (a : MemoryAllocation d) ->
+        (FnId -> Bool) -> Maybe (Repaid a.outFns)
+renew cfg layouts d a prior = do
+  Element image valid <- offer d prior
+  let edges = image.receipts
+      worker = SM.fromList (map (\e => (e.worker,e.port.ordinal)) edges)
+      receiver = SS.fromList (mapMaybe (\e => case e.use of Unpack r => Just r.callee; _ => Nothing) edges)
+      retire = image.removed
+      dirty = SS.fromList (SM.keys image.bodies)
+      stale = \k => SS.contains k dirty || SS.contains k retire
+      byFn : List FnGraph -> SM.SortedMap FnId FnGraph
+      byFn = \fs => SM.fromList (map (\f => (f.fnId,f)) (filter (stale . (.fnId)) fs))
+      original = byFn (demandProgram d).fns
+      prepared = byFn (calleeBodies a.prepared)
+      replaceFn : FnId -> Maybe FnGraph
+      replaceFn k = do
+        before <- SM.lookup k original
+        fg <- SM.lookup k prepared
+        next <- SM.lookup k image.bodies
+        modesFor (SM.lookup k worker) (SS.contains k receiver) before fg next
+      removed : FnId -> Maybe Nat
+      removed k = do
+        before <- SM.lookup k original
+        fg <- SM.lookup k prepared
+        modes <- priorModes before fg
+        r <- fastRootRegion before
+        let loans = length (filter (== Borrow) modes)
+        pure (minus loans (length (filter ((== Borrow) . (.argMode)) r.args)))
+  () <- guard (not (null edges) && SM.keys original == SM.keys prepared)
+  gone <- traverse removed (SS.toList retire)
+  changed <- traverse replaceFn (SS.toList dirty)
+  let calls = patchModes (demandProgram d) a.prepared changed
+      loans = minus (a.stats.borrowParams + length (SM.keys worker)) (sum gone)
+      (new,stats,notes) = allocatePrepared cfg layouts calls loans
+      edited = SM.fromList (map (\(_,f) => (f.fnId,f)) new)
+      old = filter (stale . (.fnId)) a.outFns
+      count : Op -> Nat
+      count = \op => foldl (\i,g => i + length (filter ((== op) . (.op)) g.nodes)) Z old
+      allStats = MkMemoryStats stats.borrowParams
+        (minus (stats.dupsInserted + a.stats.dupsInserted) (count OpDup))
+        (minus (stats.dropsInserted + a.stats.dropsInserted) (count OpDrop))
+        (minus (stats.resetsInserted + a.stats.resetsInserted) (count OpReset))
+        (minus (stats.reusesPaired + a.stats.reusesPaired) (count OpReuse))
+      log = if not (optNotesEnabled cfg) then [] else
+        let affected = SS.fromList (map (.fnName) old)
+            discarded = SS.fromList (map (.fnName) (filter (flip SS.contains retire . (.fnId)) old))
+            keep : OptNote -> Bool
+            keep n = not (SS.contains n.fnName (case n.pass of PassBorrow => discarded; _ => affected))
+            loan : (FnId, Nat) -> Maybe OptNote
+            loan (k, i) = do
+              f <- SM.lookup k original
+              () <- guard (optNotesMatches cfg f.fnName)
+              pure (MkOptNote PassBorrow f.fnName (SubjParam i) (OptApplied AppBorrowInferred))
+        in filter keep a.notes ++ mapMaybe loan (SM.toList worker)
+  () <- guard (length old == length (SM.keys prepared))
+  let (fs ** delta) = redeem edited retire a.outFns
+  pure (Recounted fs delta allStats (log ++ notes))
 
 -- Forward branch-scoped exclusivity check for `Unique` parameters, calls, and resets.
 
@@ -1588,14 +1703,18 @@ tell lp calls why = case why of
       -- No one wrote this call, so the source call inside it that asked is named.
       Nothing => fromMaybe (callRefusal (standsAt fg) fg u reason name) (promisedWithin lp calls SS.empty [callee])
 
-||| Verify exclusive ownership for every `Unique` parameter, call site, and reset
-||| using a forward, branch-scoped analysis over the module's regions.
-public export
-checkUniquenessPromises : LayoutTable -> (m : UIRModule) ->
-                          (linked : LinkedProof PhPostMemory imports m) ->
-                          Either UnsupportedDiag ()
-checkUniquenessPromises layouts m lp =
-  if not (any (any (any (\a => a.argMode == Unique) . (.args)) . (.regions)) m.fns) then Right ()
+-- Retain the per-definition proof inputs of a successful module check.
+-- The constructor is private. Claims have the same order as linkedBodies.
+export
+data Promises : (0 table : LayoutTable) -> (0 m : UIRModule) ->
+                (0 linked : LinkedProof PhPostMemory imports m) -> Type where
+  Settled : List Claims -> Promises table m linked
+
+settle : (layouts : LayoutTable) -> (m : UIRModule) ->
+         (lp : LinkedProof PhPostMemory imports m) ->
+         List (Maybe Claims) -> Either UnsupportedDiag (Promises layouts m lp)
+settle layouts m lp kept =
+  if not (any (any (any (\a => a.argMode == Unique) . (.args)) . (.regions)) m.fns) then Right (Settled [])
   else
     let rootSet = SS.fromList (forget m.roots)
         isExp = flip SS.contains rootSet
@@ -1605,7 +1724,50 @@ checkUniquenessPromises layouts m lp =
                  MkBlockArg u (TSum _) Unique => SS.insert (fg.fnId, Just u) s
                  _ => s) acc (fromMaybe [] fg.rootArgs)) SS.empty m.fns
         bodies = linkedBodies lp
+        collect : List (Maybe Claims) -> List (CheckedBody PhPostMemory (linkedDeclarations lp)) ->
+                  Either Refused (List Claims)
+        collect _ [] = Right []
+        collect [] fs = traverse (uniqCheckFn layouts isExp lp) fs
+        collect (row :: rs) (fg :: fs) = do
+          c <- case row of
+            Nothing => uniqCheckFn layouts isExp lp fg
+            Just c => Right c
+          cs <- collect rs fs
+          Right (c :: cs)
         calls = foldl (\n, fg => n + length fg.nodes) 1 m.fns
     in mapFst (tell lp calls) (do
-         all <- traverse (uniqCheckFn layouts isExp lp) bodies
-         checkClaims uniquePorts (foldl mergeClaims noClaims all))
+         all <- collect kept bodies
+         _ <- checkClaims uniquePorts (foldl mergeClaims noClaims all)
+         Right (Settled all))
+
+export
+checkUniquenessPromises : (layouts : LayoutTable) -> (m : UIRModule) ->
+                          (lp : LinkedProof PhPostMemory imports m) ->
+                          Either UnsupportedDiag (Promises layouts m lp)
+checkUniquenessPromises layouts m lp = settle layouts m lp []
+
+-- An identical row consults only the root argument lists of its callees,
+-- including the argument IDs to which ownership grants are attached.
+-- Always settle the union anew, so an edited supply invalidates its users.
+export
+recheckPromises : (layouts : LayoutTable) -> (m : UIRModule) ->
+  (prior : LinkedProof PhPostMemory imports m) -> Promises layouts m prior ->
+  (fs : List FnGraph) -> DeltaRow m.fns fs ->
+  (lp : LinkedProof PhPostMemory imports (MkUIRModule m.roots m.nextFn m.sums m.closures fs)) ->
+  Either UnsupportedDiag (Promises layouts (MkUIRModule m.roots m.nextFn m.sums m.closures fs) lp)
+recheckPromises layouts m prior (Settled old) fs delta lp =
+  settle layouts (MkUIRModule m.roots m.nextFn m.sums m.closures fs) lp (align m.fns fs delta old)
+  where
+    sameArgs : UOpNode -> Bool
+    sameArgs n = case directCall n of
+      Nothing => True
+      Just c => (linkedBody prior c.callee >>= (.rootArgs) . checkedGraph) ==
+                (linkedBody lp c.callee >>= (.rootArgs) . checkedGraph)
+    align : (xs, ys : List FnGraph) -> DeltaRow xs ys -> List Claims -> List (Maybe Claims)
+    align _ _ _ [] = []
+    align [] [] DeltaNil _ = []
+    align _ _ DeltaAdd _ = []
+    align (_ :: xs) ys (DeltaDrop d) (_ :: cs) = align xs ys d cs
+    align (_ :: xs) (_ :: ys) (DeltaReplace d) (_ :: cs) = Nothing :: align xs ys d cs
+    align (_ :: xs) (g :: ys) (DeltaKeep d) (c :: cs) =
+      (if all sameArgs g.nodes then Just c else Nothing) :: align xs ys d cs

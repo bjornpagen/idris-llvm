@@ -662,8 +662,17 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Pass
   RevReturnWorkers : (0 receipt : DirectReturns src calls d) -> Revision src Nothing Nothing PhPostArrays PhPostArrays (demandProgram (originalCalls calls)) (demandProgram d)
   RevAllocated : {0 alloc : MemoryAllocation d} -> {0 checked : LinkedProof PhPostMemory imports (ownedGraph d alloc.outFns)} ->
                  (0 _ : LinkedProof PhPostArrays imports (demandProgram d)) -> (0 _ : allocateRowsWithNotes imports cfg protect table d = Right alloc) ->
-                 (0 _ : LinkedProof PhPostMemory imports (ownedGraph d alloc.outFns)) -> (0 _ : checkUniquenessPromises table (ownedGraph d alloc.outFns) checked = Right ()) ->
+                 (0 _ : LinkedProof PhPostMemory imports (ownedGraph d alloc.outFns)) -> (0 _ : Promises table (ownedGraph d alloc.outFns) checked) ->
                  (0 _ : Charged table (ownedGraph d alloc.outFns).roots (linkedSignatures checked) (ownedGraph d alloc.outFns).fns) -> Revision src (Just table) (Just table) PhPostArrays PhPostMemory (demandProgram d) (ownedGraph d alloc.outFns)
+  Renewed : {0 d : Demands} -> {0 alloc : MemoryAllocation d} ->
+            {0 change : Repaid alloc.outFns} ->
+            {0 checked : LinkedProof PhPostMemory imports (ownedGraph d change.bodies)} ->
+            (0 _ : allocateRowsWithNotes imports cfg protect table d = Right alloc) ->
+            (0 _ : renew cfg table d alloc protect = Just change) ->
+            (0 _ : LinkedProof PhPostMemory imports (ownedGraph d change.bodies)) ->
+            (0 _ : Promises table (ownedGraph d change.bodies) checked) ->
+            (0 _ : Charged table (ownedGraph d change.bodies).roots (linkedSignatures checked) change.bodies) ->
+            Revision src (Just table) (Just table) PhPostMemory PhPostMemory (ownedGraph d alloc.outFns) (ownedGraph d change.bodies)
   RevReusedCells : (0 _ : LinkedProof PhPostMemory imports m) -> (0 _ : Charged table m.roots (linkedSignatures input) m.fns) -> (0 _ : runDropSpecAndExpandReuse table m input paid = Right r) ->
                    (0 _ : LinkedProof PhPostMemory imports (MkUIRModule m.roots m.nextFn m.sums m.closures r.bodies)) -> (0 _ : (checkSpecializations table m input paid r checked).fst = Right ()) -> Revision src (Just table) (Just table) PhPostMemory PhPostMemory m (MkUIRModule m.roots m.nextFn m.sums m.closures r.bodies)
   RevLoopWorkers : {0 tailOut : TailOutput m} -> {0 checked : LinkedProof PhPostTRMC imports (tailModule m tailOut)} ->
@@ -697,6 +706,7 @@ revisionRoots (RevWriterWorkers _ _ _) = Refl
 revisionRoots (RevClosedDelays _ _ _) = Refl
 revisionRoots (RevReturnWorkers receipt) = directRoots receipt
 revisionRoots (RevAllocated _ _ _ _ _) = Refl
+revisionRoots (Renewed _ _ _ _ _) = Refl
 revisionRoots (RevReusedCells _ _ _ _ _) = Refl
 revisionRoots (RevLoopWorkers _ _ _ _ _) = Refl
 revisionRoots (RevFramed _ _ loans _ _) = frameRoots loans
@@ -730,7 +740,7 @@ export 0 admitClosedDelays : (0 _ : LinkedProof PhPostArrays imports m) -> (0 _ 
 admitClosedDelays = RevClosedDelays
 export 0 admitReturnWorkers : (0 _ : DirectReturns src calls d) -> Revision src Nothing Nothing PhPostArrays PhPostArrays (demandProgram (originalCalls calls)) (demandProgram d)
 admitReturnWorkers = RevReturnWorkers
-export 0 admitAllocated : {0 alloc : MemoryAllocation d} -> {0 checked : LinkedProof PhPostMemory imports (ownedGraph d alloc.outFns)} -> (0 _ : LinkedProof PhPostArrays imports (demandProgram d)) -> (0 _ : allocateRowsWithNotes imports cfg protect table d = Right alloc) -> (0 _ : LinkedProof PhPostMemory imports (ownedGraph d alloc.outFns)) -> (0 _ : checkUniquenessPromises table (ownedGraph d alloc.outFns) checked = Right ()) -> (0 _ : Charged table (ownedGraph d alloc.outFns).roots (linkedSignatures checked) (ownedGraph d alloc.outFns).fns) -> Revision src (Just table) (Just table) PhPostArrays PhPostMemory (demandProgram d) (ownedGraph d alloc.outFns)
+export 0 admitAllocated : {0 alloc : MemoryAllocation d} -> {0 checked : LinkedProof PhPostMemory imports (ownedGraph d alloc.outFns)} -> (0 _ : LinkedProof PhPostArrays imports (demandProgram d)) -> (0 _ : allocateRowsWithNotes imports cfg protect table d = Right alloc) -> (0 _ : LinkedProof PhPostMemory imports (ownedGraph d alloc.outFns)) -> (0 _ : Promises table (ownedGraph d alloc.outFns) checked) -> (0 _ : Charged table (ownedGraph d alloc.outFns).roots (linkedSignatures checked) (ownedGraph d alloc.outFns).fns) -> Revision src (Just table) (Just table) PhPostArrays PhPostMemory (demandProgram d) (ownedGraph d alloc.outFns)
 admitAllocated = RevAllocated
 export 0 admitReusedCells : (0 _ : LinkedProof PhPostMemory imports m) -> (0 _ : Charged table m.roots (linkedSignatures input) m.fns) -> (0 _ : runDropSpecAndExpandReuse table m input paid = Right r) -> (0 _ : LinkedProof PhPostMemory imports (MkUIRModule m.roots m.nextFn m.sums m.closures r.bodies)) -> (0 _ : (checkSpecializations table m input paid r checked).fst = Right ()) -> Revision src (Just table) (Just table) PhPostMemory PhPostMemory m (MkUIRModule m.roots m.nextFn m.sums m.closures r.bodies)
 admitReusedCells = RevReusedCells
@@ -800,3 +810,14 @@ sweepArraysST {hw} src input linked worker = walk input.fns [] Begin [] (\_, res
     case res of
       FnDoneSame ok => walk fs (f :: acc) (Kept trace (Run ())) (ok :: doneAcc) (\xs, tl => resume (f :: xs) (DeltaKeep tl))
       FnDoneEdit g rule ok => walk fs (g :: acc) (Changed trace () rule) (ok :: doneAcc) (\xs, tl => resume (g :: xs) (DeltaReplace tl))
+
+export 0 admitRenewal : {0 d : Demands} -> {0 alloc : MemoryAllocation d} ->
+            {0 change : Repaid alloc.outFns} ->
+            {0 checked : LinkedProof PhPostMemory imports (ownedGraph d change.bodies)} ->
+            (0 _ : allocateRowsWithNotes imports cfg protect table d = Right alloc) ->
+            (0 _ : renew cfg table d alloc protect = Just change) ->
+            (0 _ : LinkedProof PhPostMemory imports (ownedGraph d change.bodies)) ->
+            (0 _ : Promises table (ownedGraph d change.bodies) checked) ->
+            (0 _ : Charged table (ownedGraph d change.bodies).roots (linkedSignatures checked) change.bodies) ->
+            Revision src (Just table) (Just table) PhPostMemory PhPostMemory (ownedGraph d alloc.outFns) (ownedGraph d change.bodies)
+admitRenewal = Renewed

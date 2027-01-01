@@ -718,6 +718,19 @@ export
 calleeParamCtors : FnId -> CalleeModes -> List (UOpId, Nat)
 calleeParamCtors fn (Resolved _ rows) = maybe [] (\(_, _, tags) => tags) (atId fn rows)
 
+-- Keep inherited modes only at unchanged interfaces. A replacement
+-- never inherits a one-constructor fact from its predecessor.
+export
+patchModes : UIRModule -> CalleeModes -> List FnGraph -> CalleeModes
+patchModes m (Resolved _ existing) input =
+  let changed = (runST (\s => exposeTailCallsST {s} ({fns := input} m))).fns
+      row : FnGraph -> (FnId, Ty, List BlockArg, List (UOpId,Nat))
+      row = \f => (f.fnId, (f.retTy,fromMaybe [] f.rootArgs,[]))
+      wanted = concatMap (mapMaybe (map (.callee) . directCall) . (.nodes)) changed
+      inherited : FnId -> Maybe (FnId, Ty, List BlockArg, List (UOpId,Nat))
+      inherited k = (k,) <$> atId k existing
+  in Resolved changed (byIdFromPairs (mapMaybe inherited wanted ++ map row changed))
+
 -- An acyclic tail call passing an owned local value to a read-only callee's
 -- borrowed parameter is demoted to Call + Return so Perceus frees the value
 -- once in the caller instead of blocking borrow inference across the callee.

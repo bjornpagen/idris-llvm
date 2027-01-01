@@ -33,5 +33,5 @@ modules
   , UOp.Pass.ExpandReuse, UOp.Pass.Tail.Loop
   , UOp.Pass.Destination, UOp.Pass.Tail.Trmc, UOp.Pass.Tail, UOp.Pass.Counted
   , UOp.Pass.FrameCycles, UOp.Pass.FrameCredits
-  , UOp.Pass.DirectResult.Transfer, UOp.Pass.DirectResult
+  , UOp.Pass.DirectResult.Owner, UOp.Pass.DirectResult.Transfer, UOp.Pass.DirectResult
   , UOp.Pass.Pipeline
