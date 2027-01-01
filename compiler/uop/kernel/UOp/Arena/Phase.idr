@@ -3,7 +3,6 @@
 ||| Phase legality and window-derived proofs that transport it across pipeline transitions.
 module UOp.Arena.Phase
 
-import Data.Maybe
 import UOp.Arena.Declare
 import UOp.Arena.Error
 import UOp.Arena.Graph
@@ -37,15 +36,6 @@ declareUpgrade UpgradeArrays   eq = eq
 declareUpgrade UpgradeTRMC     eq = eq
 declareUpgrade UpgradeFrames   eq = eq
 
-0 allowedDef : (ph : Phase) -> (o : Op) ->
-               allowedInPhase ph o = (isJust (decidePhaseLe (opSpec o).window.minPh ph)
-                                      && isJust (decidePhaseLe ph (opSpec o).window.maxPh))
-allowedDef ph o with (decidePhaseLe (opSpec o).window.minPh ph)
-  _ | Nothing = Refl
-  _ | Just _ with (decidePhaseLe ph (opSpec o).window.maxPh)
-    _ | Nothing = Refl
-    _ | Just _  = Refl
-
 0 andElimL : (a, b : Bool) -> (a && b) = True -> a = True
 andElimL True  _ _ = Refl
 andElimL False _ h = absurd h
@@ -56,16 +46,15 @@ andElimR True  False h = absurd h
 andElimR False _     h = absurd h
 
 0 opAllowedMono : (p0, p1 : Phase) -> (o : Op) ->
-                  (0 loOk : isJust (decidePhaseLe (opSpec o).window.minPh p0) = True ->
-                            isJust (decidePhaseLe (opSpec o).window.minPh p1) = True) ->
-                  (0 hiOk : isJust (decidePhaseLe p0 (opSpec o).window.maxPh) = True ->
-                            isJust (decidePhaseLe p1 (opSpec o).window.maxPh) = True) ->
+                  (0 loOk : phaseLe (opcodeInfo o).window.minPh p0 = True ->
+                            phaseLe (opcodeInfo o).window.minPh p1 = True) ->
+                  (0 hiOk : phaseLe p0 (opcodeInfo o).window.maxPh = True ->
+                            phaseLe p1 (opcodeInfo o).window.maxPh = True) ->
                   allowedInPhase p0 o = True -> allowedInPhase p1 o = True
 opAllowedMono p0 p1 o loOk hiOk h =
-  let 0 both = replace {p = \b => b = True} (allowedDef p0 o) h
-  in rewrite allowedDef p1 o in rewrite loOk (andElimL _ _ both) in rewrite hiOk (andElimR _ _ both) in Refl
+  rewrite loOk (andElimL _ _ h) in rewrite hiOk (andElimR _ _ h) in Refl
 
-0 loArrays : (lo : Phase) -> isJust (decidePhaseLe lo PhPostDefunc) = True -> isJust (decidePhaseLe lo PhPostArrays) = True
+0 loArrays : (lo : Phase) -> phaseLe lo PhPostDefunc = True -> phaseLe lo PhPostArrays = True
 loArrays PhPreDefunc  _ = Refl
 loArrays PhPostDefunc _ = Refl
 loArrays PhPostArrays h = absurd h
@@ -73,7 +62,7 @@ loArrays PhPostMemory h = absurd h
 loArrays PhPostTRMC   h = absurd h
 loArrays PhPostFrames h = absurd h
 
-0 loMemory : (lo : Phase) -> isJust (decidePhaseLe lo PhPostArrays) = True -> isJust (decidePhaseLe lo PhPostMemory) = True
+0 loMemory : (lo : Phase) -> phaseLe lo PhPostArrays = True -> phaseLe lo PhPostMemory = True
 loMemory PhPreDefunc  _ = Refl
 loMemory PhPostDefunc _ = Refl
 loMemory PhPostArrays _ = Refl
@@ -81,7 +70,7 @@ loMemory PhPostMemory h = absurd h
 loMemory PhPostTRMC   h = absurd h
 loMemory PhPostFrames h = absurd h
 
-0 loTRMC : (lo : Phase) -> isJust (decidePhaseLe lo PhPostMemory) = True -> isJust (decidePhaseLe lo PhPostTRMC) = True
+0 loTRMC : (lo : Phase) -> phaseLe lo PhPostMemory = True -> phaseLe lo PhPostTRMC = True
 loTRMC PhPreDefunc  _ = Refl
 loTRMC PhPostDefunc _ = Refl
 loTRMC PhPostArrays _ = Refl
@@ -89,7 +78,7 @@ loTRMC PhPostMemory _ = Refl
 loTRMC PhPostTRMC   h = absurd h
 loTRMC PhPostFrames h = absurd h
 
-0 loFrames : (lo : Phase) -> isJust (decidePhaseLe lo PhPostTRMC) = True -> isJust (decidePhaseLe lo PhPostFrames) = True
+0 loFrames : (lo : Phase) -> phaseLe lo PhPostTRMC = True -> phaseLe lo PhPostFrames = True
 loFrames PhPreDefunc  _ = Refl
 loFrames PhPostDefunc _ = Refl
 loFrames PhPostArrays _ = Refl
@@ -106,38 +95,38 @@ maxNotArrays _            = True
 ||| `PhPostArrays`).
 public export
 isMemoFreeOp : Op -> Bool
-isMemoFreeOp o = maxNotArrays (opSpec o).window.maxPh
+isMemoFreeOp o = maxNotArrays (opcodeInfo o).window.maxPh
 
-0 hiArrays : (w : PhaseWindow) -> isJust (decidePhaseLe PhPostDefunc w.maxPh) = True ->
-             isJust (decidePhaseLe PhPostArrays w.maxPh) = True
+0 hiArrays : (w : PhaseWindow) -> phaseLe PhPostDefunc w.maxPh = True ->
+             phaseLe PhPostArrays w.maxPh = True
 hiArrays (MkPhaseWindow _ mx _ (Left eq))          h =
-  absurd (replace {p = \x => isJust (decidePhaseLe PhPostDefunc x) = True} eq h)
+  absurd (replace {p = \x => phaseLe PhPostDefunc x = True} eq h)
 hiArrays (MkPhaseWindow _ mx _ (Right (Left eq)))  _ = rewrite eq in Refl
 hiArrays (MkPhaseWindow _ mx _ (Right (Right eq))) _ = rewrite eq in Refl
 
 0 hiMemory : (w : PhaseWindow) -> maxNotArrays w.maxPh = True ->
-             isJust (decidePhaseLe PhPostArrays w.maxPh) = True ->
-             isJust (decidePhaseLe PhPostMemory w.maxPh) = True
+             phaseLe PhPostArrays w.maxPh = True ->
+             phaseLe PhPostMemory w.maxPh = True
 hiMemory (MkPhaseWindow _ mx _ (Left eq))          _   h =
-  absurd (replace {p = \x => isJust (decidePhaseLe PhPostArrays x) = True} eq h)
+  absurd (replace {p = \x => phaseLe PhPostArrays x = True} eq h)
 hiMemory (MkPhaseWindow _ mx _ (Right (Left eq)))  neq _ =
   absurd (replace {p = \x => maxNotArrays x = True} eq neq)
 hiMemory (MkPhaseWindow _ mx _ (Right (Right eq))) _   _ = rewrite eq in Refl
 
-0 hiTRMC : (w : PhaseWindow) -> isJust (decidePhaseLe PhPostMemory w.maxPh) = True ->
-           isJust (decidePhaseLe PhPostTRMC w.maxPh) = True
+0 hiTRMC : (w : PhaseWindow) -> phaseLe PhPostMemory w.maxPh = True ->
+           phaseLe PhPostTRMC w.maxPh = True
 hiTRMC (MkPhaseWindow _ mx _ (Left eq))          h =
-  absurd (replace {p = \x => isJust (decidePhaseLe PhPostMemory x) = True} eq h)
+  absurd (replace {p = \x => phaseLe PhPostMemory x = True} eq h)
 hiTRMC (MkPhaseWindow _ mx _ (Right (Left eq)))  h =
-  absurd (replace {p = \x => isJust (decidePhaseLe PhPostMemory x) = True} eq h)
+  absurd (replace {p = \x => phaseLe PhPostMemory x = True} eq h)
 hiTRMC (MkPhaseWindow _ mx _ (Right (Right eq))) _ = rewrite eq in Refl
 
-0 hiFrames : (w : PhaseWindow) -> isJust (decidePhaseLe PhPostTRMC w.maxPh) = True ->
-             isJust (decidePhaseLe PhPostFrames w.maxPh) = True
+0 hiFrames : (w : PhaseWindow) -> phaseLe PhPostTRMC w.maxPh = True ->
+             phaseLe PhPostFrames w.maxPh = True
 hiFrames (MkPhaseWindow _ mx _ (Left eq))          h =
-  absurd (replace {p = \x => isJust (decidePhaseLe PhPostTRMC x) = True} eq h)
+  absurd (replace {p = \x => phaseLe PhPostTRMC x = True} eq h)
 hiFrames (MkPhaseWindow _ mx _ (Right (Left eq)))  h =
-  absurd (replace {p = \x => isJust (decidePhaseLe PhPostTRMC x) = True} eq h)
+  absurd (replace {p = \x => phaseLe PhPostTRMC x = True} eq h)
 hiFrames (MkPhaseWindow _ mx _ (Right (Right eq))) _ = rewrite eq in Refl
 
 data PhaseGate : Type where
@@ -167,7 +156,7 @@ checkPhaseGate ph nd GateOpenHole =
 checkPhaseGate ph nd (GateMemo caf) =
   if memoDelayPhaseOk caf ph then Right () else Left (ErrPhaseViolation ph nd.op nd.nodeId)
 checkPhaseGate ph nd (GateAlloc kind) =
-  if isJust (decidePhaseLe (allocMinPhase kind) ph) then Right () else Left (ErrPhaseViolation ph nd.op nd.nodeId)
+  if phaseLe (allocMinPhase kind) ph then Right () else Left (ErrPhaseViolation ph nd.op nd.nodeId)
 checkPhaseGate _ _ GateNone = Right ()
 
 ||| Phase legality of an instruction node, including sub-opcode phase gates:
@@ -202,13 +191,13 @@ checkPhaseGateUpgrade UpgradeTRMC _ (GateMemo False) _ = Refl
 checkPhaseGateUpgrade UpgradeTRMC _ (GateMemo True) _ = Refl
 checkPhaseGateUpgrade UpgradeFrames _ (GateMemo False) _ = Refl
 checkPhaseGateUpgrade UpgradeFrames _ (GateMemo True) _ = Refl
-checkPhaseGateUpgrade UpgradeArrays _ (GateAlloc kind) eq with (isJust (decidePhaseLe (allocMinPhase kind) PhPostDefunc)) proof h
+checkPhaseGateUpgrade UpgradeArrays _ (GateAlloc kind) eq with (phaseLe (allocMinPhase kind) PhPostDefunc) proof h
   _ | False = case eq of {}
   _ | True  = rewrite loArrays (allocMinPhase kind) h in Refl
-checkPhaseGateUpgrade UpgradeTRMC _ (GateAlloc kind) eq with (isJust (decidePhaseLe (allocMinPhase kind) PhPostMemory)) proof h
+checkPhaseGateUpgrade UpgradeTRMC _ (GateAlloc kind) eq with (phaseLe (allocMinPhase kind) PhPostMemory) proof h
   _ | False = case eq of {}
   _ | True  = rewrite loTRMC (allocMinPhase kind) h in Refl
-checkPhaseGateUpgrade UpgradeFrames _ (GateAlloc kind) eq with (isJust (decidePhaseLe (allocMinPhase kind) PhPostTRMC)) proof h
+checkPhaseGateUpgrade UpgradeFrames _ (GateAlloc kind) eq with (phaseLe (allocMinPhase kind) PhPostTRMC) proof h
   _ | False = case eq of {}
   _ | True  = rewrite loFrames (allocMinPhase kind) h in Refl
 checkPhaseGateUpgrade _ _ GateNone _ = Refl
@@ -220,17 +209,17 @@ checkNodePhaseUpgrade (UpgradeRefl _) _ eq = eq
 checkNodePhaseUpgrade UpgradeArrays nd eq with (allowedInPhase PhPostDefunc nd.op) proof h0
   _ | False = case eq of {}
   _ | True =
-    rewrite opAllowedMono PhPostDefunc PhPostArrays nd.op (loArrays (opSpec nd.op).window.minPh) (hiArrays (opSpec nd.op).window) h0 in
+    rewrite opAllowedMono PhPostDefunc PhPostArrays nd.op (loArrays (opcodeInfo nd.op).window.minPh) (hiArrays (opcodeInfo nd.op).window) h0 in
     checkPhaseGateUpgrade UpgradeArrays nd (phaseGate nd.instr) eq
 checkNodePhaseUpgrade UpgradeTRMC nd eq with (allowedInPhase PhPostMemory nd.op) proof h0
   _ | False = case eq of {}
   _ | True =
-    rewrite opAllowedMono PhPostMemory PhPostTRMC nd.op (loTRMC (opSpec nd.op).window.minPh) (hiTRMC (opSpec nd.op).window) h0 in
+    rewrite opAllowedMono PhPostMemory PhPostTRMC nd.op (loTRMC (opcodeInfo nd.op).window.minPh) (hiTRMC (opcodeInfo nd.op).window) h0 in
     checkPhaseGateUpgrade UpgradeTRMC nd (phaseGate nd.instr) eq
 checkNodePhaseUpgrade UpgradeFrames nd eq with (allowedInPhase PhPostTRMC nd.op) proof h0
   _ | False = case eq of {}
   _ | True =
-    rewrite opAllowedMono PhPostTRMC PhPostFrames nd.op (loFrames (opSpec nd.op).window.minPh) (hiFrames (opSpec nd.op).window) h0 in
+    rewrite opAllowedMono PhPostTRMC PhPostFrames nd.op (loFrames (opcodeInfo nd.op).window.minPh) (hiFrames (opcodeInfo nd.op).window) h0 in
     checkPhaseGateUpgrade UpgradeFrames nd (phaseGate nd.instr) eq
 
 0 checkPhaseGateMemoryMono : (nd : UOpNode) -> (g : PhaseGate) ->
@@ -242,7 +231,7 @@ checkPhaseGateMemoryMono _ (GateHole mask) eq with (mask /= 0)
 checkPhaseGateMemoryMono _ GateOpenHole eq = case eq of {}
 checkPhaseGateMemoryMono _ (GateMemo False) _ = Refl
 checkPhaseGateMemoryMono _ (GateMemo True)  _ = Refl
-checkPhaseGateMemoryMono _ (GateAlloc kind) eq with (isJust (decidePhaseLe (allocMinPhase kind) PhPostArrays)) proof h
+checkPhaseGateMemoryMono _ (GateAlloc kind) eq with (phaseLe (allocMinPhase kind) PhPostArrays) proof h
   _ | False = case eq of {}
   _ | True  = rewrite loMemory (allocMinPhase kind) h in Refl
 checkPhaseGateMemoryMono _ GateNone _ = Refl
@@ -254,7 +243,7 @@ export
 checkNodePhaseMemoryMono nd mf eq with (allowedInPhase PhPostArrays nd.op) proof h0
   _ | False = case eq of {}
   _ | True =
-    rewrite opAllowedMono PhPostArrays PhPostMemory nd.op (loMemory (opSpec nd.op).window.minPh) (hiMemory (opSpec nd.op).window mf) h0 in
+    rewrite opAllowedMono PhPostArrays PhPostMemory nd.op (loMemory (opcodeInfo nd.op).window.minPh) (hiMemory (opcodeInfo nd.op).window mf) h0 in
     checkPhaseGateMemoryMono nd (phaseGate nd.instr) eq
 
 public export

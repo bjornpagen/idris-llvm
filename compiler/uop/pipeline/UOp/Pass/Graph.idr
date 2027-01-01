@@ -90,9 +90,8 @@ export
 mapCheckedST : (a -> ST s (Either e b)) -> List a -> ST s (Either e (List b))
 mapCheckedST f xs = map (map reverse) (revCheckedST f [] xs)
 
-export
-orMissing : (k -> e) -> (k -> ST s (Maybe a)) -> k -> ST s (Either e a)
-orMissing missing find key = map (maybe (Left (missing key)) Right) (find key)
+export orMissing : (k -> e) -> (k -> ST s (Maybe a)) -> k -> ST s (Either e a)
+orMissing missing find key = map (\case Just value => Right value; Nothing => Left (missing key)) (find key)
 
 public export setNth : Nat -> a -> List a -> List a
 setNth _ _ [] = []

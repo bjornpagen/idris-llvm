@@ -152,7 +152,7 @@ declaredSumTreeBuilt ds = sumBaseTreeBuilt ds.sumImmutable
 export
 declaredTy : Declarations -> Ty -> Either VerifyError ()
 declaredTy ix t =
-  case inspectTy (Undeclared (< rankCount ix.families)) (\sid, _ => () <$ atId sid ix.sumFields) t () of
+  case inspectTy (Undeclared (Just (rankCount ix.families))) (\sid, _ => () <$ atId sid ix.sumFields) t () of
     Just () => Right ()
     Nothing => Left (ErrOpenType t)
 

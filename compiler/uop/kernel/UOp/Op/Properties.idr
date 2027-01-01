@@ -3,7 +3,6 @@
 ||| Phase windows, memory effects and certified instruction properties.
 module UOp.Op.Properties
 
-import Data.Maybe
 import UOp.Control
 import UOp.Effects
 import UOp.Op.Memory
@@ -33,52 +32,8 @@ Eq Phase where
   a == b = phaseCode a == phaseCode b
 
 public export
-data PhaseStep : Phase -> Phase -> Type where
-  StepDefunc : PhaseStep PhPreDefunc  PhPostDefunc
-  StepArrays : PhaseStep PhPostDefunc PhPostArrays
-  StepMemory : PhaseStep PhPostArrays PhPostMemory
-  StepTRMC   : PhaseStep PhPostMemory PhPostTRMC
-  StepFrames : PhaseStep PhPostTRMC   PhPostFrames
-
-public export
-data PhaseLe : Phase -> Phase -> Type where
-  PhRefl : PhaseLe p p
-  PhStep : PhaseStep a b -> PhaseLe b c -> PhaseLe a c
-
-public export
-fromFrames : (b : Phase) -> Maybe (PhaseLe PhPostFrames b)
-fromFrames PhPostFrames = Just PhRefl
-fromFrames _            = Nothing
-
-public export
-fromTRMC : (b : Phase) -> Maybe (PhaseLe PhPostTRMC b)
-fromTRMC PhPostTRMC = Just PhRefl
-fromTRMC b          = map (PhStep StepFrames) (fromFrames b)
-
-public export
-fromMemory : (b : Phase) -> Maybe (PhaseLe PhPostMemory b)
-fromMemory PhPostMemory = Just PhRefl
-fromMemory b            = map (PhStep StepTRMC) (fromTRMC b)
-
-public export
-fromArrays : (b : Phase) -> Maybe (PhaseLe PhPostArrays b)
-fromArrays PhPostArrays = Just PhRefl
-fromArrays b            = map (PhStep StepMemory) (fromMemory b)
-
-public export
-fromDefunc : (b : Phase) -> Maybe (PhaseLe PhPostDefunc b)
-fromDefunc PhPostDefunc = Just PhRefl
-fromDefunc b            = map (PhStep StepArrays) (fromArrays b)
-
-public export
-decidePhaseLe : (a, b : Phase) -> Maybe (PhaseLe a b)
-decidePhaseLe PhPreDefunc  PhPreDefunc = Just PhRefl
-decidePhaseLe PhPreDefunc  b           = map (PhStep StepDefunc) (fromDefunc b)
-decidePhaseLe PhPostDefunc b           = fromDefunc b
-decidePhaseLe PhPostArrays b           = fromArrays b
-decidePhaseLe PhPostMemory b           = fromMemory b
-decidePhaseLe PhPostTRMC   b           = fromTRMC b
-decidePhaseLe PhPostFrames b           = fromFrames b
+phaseLe : Phase -> Phase -> Bool
+phaseLe a b = phaseCode a <= phaseCode b
 
 ||| Non-empty phase window `[minPh, maxPh]` with ordering and upper-bound
 ||| endpoints proved by construction so phase monotonicity never enumerates ops.
@@ -87,40 +42,32 @@ record PhaseWindow where
   constructor MkPhaseWindow
   minPh   : Phase
   maxPh   : Phase
-  0 valid : PhaseLe minPh maxPh
+  0 valid : phaseLe minPh maxPh = True
   0 endOk : Either (maxPh = PhPreDefunc) (Either (maxPh = PhPostArrays) (maxPh = PhPostFrames))
 
 public export
 winAll : PhaseWindow
-winAll = MkPhaseWindow PhPreDefunc PhPostFrames
-  (PhStep StepDefunc (PhStep StepArrays (PhStep StepMemory (PhStep StepTRMC (PhStep StepFrames PhRefl)))))
-  (Right (Right Refl))
+winAll = MkPhaseWindow PhPreDefunc PhPostFrames Refl (Right (Right Refl))
 
 public export
 winPreDefunc : PhaseWindow
-winPreDefunc = MkPhaseWindow PhPreDefunc PhPreDefunc PhRefl (Left Refl)
+winPreDefunc = MkPhaseWindow PhPreDefunc PhPreDefunc Refl (Left Refl)
 
 public export
 winPreMemory : PhaseWindow
-winPreMemory = MkPhaseWindow PhPreDefunc PhPostArrays
-  (PhStep StepDefunc (PhStep StepArrays PhRefl))
-  (Right (Left Refl))
+winPreMemory = MkPhaseWindow PhPreDefunc PhPostArrays Refl (Right (Left Refl))
 
 public export
 winPostMemory : PhaseWindow
-winPostMemory = MkPhaseWindow PhPostMemory PhPostFrames
-  (PhStep StepTRMC (PhStep StepFrames PhRefl))
-  (Right (Right Refl))
+winPostMemory = MkPhaseWindow PhPostMemory PhPostFrames Refl (Right (Right Refl))
 
 public export
 winPostTRMC : PhaseWindow
-winPostTRMC = MkPhaseWindow PhPostTRMC PhPostFrames
-  (PhStep StepFrames PhRefl)
-  (Right (Right Refl))
+winPostTRMC = MkPhaseWindow PhPostTRMC PhPostFrames Refl (Right (Right Refl))
 
 public export
 winPostFrames : PhaseWindow
-winPostFrames = MkPhaseWindow PhPostFrames PhPostFrames PhRefl (Right (Right Refl))
+winPostFrames = MkPhaseWindow PhPostFrames PhPostFrames Refl (Right (Right Refl))
 
 ||| Earliest pipeline phase admitting each `AllocKind` (`AllocCaf` starts at `PhPostArrays`).
 public export
@@ -132,10 +79,8 @@ allocMinPhase _        = PhPreDefunc
 ||| matching `Arena.checkNodePhase`.
 public export
 memoDelayPhaseOk : Bool -> Phase -> Bool
-memoDelayPhaseOk True  ph = isJust (decidePhaseLe (allocMinPhase AllocCaf) ph)
+memoDelayPhaseOk True  ph = phaseLe (allocMinPhase AllocCaf) ph
 memoDelayPhaseOk False _  = True
-
--- Unified zero-wildcard OpSpec: role, memory class, phase window, intrinsic effect upper bound
 
 public export
 data OpRole = RolePure | RoleStmt | RoleTerm

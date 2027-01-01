@@ -458,39 +458,36 @@ putNaturals {b} ks = coreResult $ \w =>
              setNatural buf loc n
              cells buf (loc + naturalBytes n) ks
 
+-- A number read in a form that begins at `least`.
+inForm : (least, n : Int) -> Either TTCErrorMsg Int
+inForm least n = if n < least then Left (Corrupt "number") else Right n
+
 -- The scalar reader reports the exact byte reached by a failed read. It
 -- refuses a number in a longer form than `setNatural` gives it.
 -- A column commits only successful reads and rejects the whole column
 -- if any cell was missing.
-public export
-data NumberRead = NumberAt Int Int | BadNumber Int TTCErrorMsg
-
--- A number read in a form that begins at `least`.
-inForm : (least, next, n : Int) -> NumberRead
-inForm least next n = if n < least then BadNumber next (Corrupt "number") else NumberAt next n
-
 export
-readNatural : Buffer -> (pos, end : Int) -> PrimIO NumberRead
+readNatural : Buffer -> (pos, end : Int) -> PrimIO (Int, Either TTCErrorMsg Int)
 readNatural buf pos end w =
   case pos < end of
-    False => MkIORes (BadNumber pos (EndOfBuffer "Bits8")) w
+    False => MkIORes (pos, Left (EndOfBuffer "Bits8")) w
     True =>
       let MkIORes lo w1 = toPrim (getBits8 buf pos) w in
       case lo < 128 of
-        True => MkIORes (NumberAt (pos + 1) (cast lo)) w1
+        True => MkIORes (pos + 1, Right (cast lo)) w1
         False => case end - pos >= 2 of
-          False => MkIORes (BadNumber (pos + 1) (EndOfBuffer "Bits8")) w1
+          False => MkIORes (pos + 1, Left (EndOfBuffer "Bits8")) w1
           True =>
             let MkIORes hi w2 = toPrim (getBits8 buf (pos + 1)) w1 in
             case hi < 128 of
-              True => MkIORes (inForm 128 (pos + 2) (cast lo - 128 + 128 * cast hi)) w2
+              True => MkIORes (pos + 2, inForm 128 (cast lo - 128 + 128 * cast hi)) w2
               False => case lo == 255 && hi == 255 of
-                False => MkIORes (BadNumber (pos + 2) (Corrupt "number")) w2
+                False => MkIORes (pos + 2, Left (Corrupt "number")) w2
                 True => case end - pos >= 10 of
-                  False => MkIORes (BadNumber (pos + 2) (EndOfBuffer "number")) w2
+                  False => MkIORes (pos + 2, Left (EndOfBuffer "number")) w2
                   True =>
                     let MkIORes v w3 = toPrim (getInt buf (pos + 2)) w2 in
-                    MkIORes (inForm 16384 (pos + 10) v) w3
+                    MkIORes (pos + 10, inForm 16384 v) w3
 
 export
 getNatural : {auto b : BinCursor} -> Core Nat
@@ -498,14 +495,11 @@ getNatural {b} = coreResult $ \w =>
   let MkIORes pos w1 = toPrim (readIORef b.locRef) w
       MkIORes end w2 = toPrim (readIORef b.usedRef) w1
       MkIORes buf w3 = toPrim (readIORef b.bufRef) w2
-      MkIORes read w4 = readNatural buf pos end w3 in
+      MkIORes (next, read) w4 = readNatural buf pos end w3
+      MkIORes () w5 = toPrim (writeIORef b.locRef next) w4 in
   case read of
-    NumberAt next n =>
-      let MkIORes () w5 = toPrim (writeIORef b.locRef next) w4 in
-      MkIORes (Right (cast n)) w5
-    BadNumber next e =>
-      let MkIORes () w5 = toPrim (writeIORef b.locRef next) w4 in
-      MkIORes (Left (TTCError e)) w5
+    Right n => MkIORes (Right (cast n)) w5
+    Left e => MkIORes (Left (TTCError e)) w5
 
 ||| A list, as its length and then each, as `put` writes it.
 export

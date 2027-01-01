@@ -4,7 +4,6 @@
 module UOp.Op
 
 import Data.List
-import Data.Maybe
 import public UOp.Control
 import UOp.Effects
 import UOp.Types
@@ -217,16 +216,68 @@ public export
 acOpName : AcOp -> String
 acOpName a = (acOpInfo a).mnemonic
 
-||| Single authoritative specification record per opcode.
-||| `roleConsistent` makes a side-effectful or memory-touching `RolePure` op unrepresentable.
-||| `effConsistent` makes a non-eliminable effect with `memMayHaveEffect = False` unrepresentable.
-||| `defaultProps` + `defaultValid` eliminate the duplicate 38-arm `UOp.Props` table.
+||| Verification, equality and scheduling inspect these three values.
+||| The role also indexes the proof that pure operations have pure effects.
 public export
-record OpSpec where
+record OpcodeInfo where
+  constructor MkOpcodeInfo
+  code   : Bits8
+  role   : OpRole
+  window : PhaseWindow
+
+public export
+opcodeInfo : Op -> OpcodeInfo
+opcodeInfo OpConst       = MkOpcodeInfo  0 RolePure winAll
+opcodeInfo OpAlu         = MkOpcodeInfo  2 RolePure winAll
+opcodeInfo OpCast        = MkOpcodeInfo  3 RolePure winAll
+opcodeInfo OpWhere       = MkOpcodeInfo  4 RolePure winAll
+opcodeInfo OpJump        = MkOpcodeInfo  7 RoleTerm winAll
+opcodeInfo OpSwitch      = MkOpcodeInfo  8 RoleTerm winAll
+opcodeInfo OpReturn      = MkOpcodeInfo  9 RoleTerm winAll
+opcodeInfo OpCall        = MkOpcodeInfo 10 RoleStmt winAll
+opcodeInfo OpTailCall    = MkOpcodeInfo 11 RoleTerm winAll
+opcodeInfo OpGuard       = MkOpcodeInfo 12 RoleStmt winAll
+opcodeInfo OpCrash       = MkOpcodeInfo 13 RoleTerm winAll
+opcodeInfo OpCon         = MkOpcodeInfo 16 RoleStmt winAll
+opcodeInfo OpField       = MkOpcodeInfo 17 RoleStmt winAll
+opcodeInfo OpTag         = MkOpcodeInfo 18 RoleStmt winAll
+opcodeInfo OpLambda      = MkOpcodeInfo 19 RoleStmt winPreDefunc
+opcodeInfo OpApply       = MkOpcodeInfo 20 RoleStmt winPreDefunc
+opcodeInfo OpMemoDelay   = MkOpcodeInfo 21 RoleStmt winPreMemory
+opcodeInfo OpMemoForce   = MkOpcodeInfo 22 RoleStmt winPreMemory
+opcodeInfo OpArrayBuild  = MkOpcodeInfo 23 RoleStmt winAll
+opcodeInfo OpArrayIndex  = MkOpcodeInfo 24 RoleStmt winAll
+opcodeInfo OpArrayView   = MkOpcodeInfo 25 RoleStmt winAll
+opcodeInfo OpRange       = MkOpcodeInfo 26 RoleStmt winAll
+opcodeInfo OpReduce      = MkOpcodeInfo 27 RoleStmt winAll
+opcodeInfo OpSync        = MkOpcodeInfo 45 RoleStmt winAll
+opcodeInfo OpAlloc       = MkOpcodeInfo 29 RoleStmt winAll
+opcodeInfo OpLoad        = MkOpcodeInfo 30 RoleStmt winAll
+opcodeInfo OpStore       = MkOpcodeInfo 31 RoleStmt winAll
+opcodeInfo OpExchange    = MkOpcodeInfo 32 RoleStmt winAll
+opcodeInfo OpArrayUpdate = MkOpcodeInfo 34 RoleStmt winAll
+opcodeInfo OpShuffle     = MkOpcodeInfo 35 RoleStmt winAll
+opcodeInfo OpDup         = MkOpcodeInfo 37 RoleStmt winPostMemory
+opcodeInfo OpDrop        = MkOpcodeInfo 38 RoleStmt winPostMemory
+opcodeInfo OpIsUnique    = MkOpcodeInfo 39 RoleStmt winPostMemory
+opcodeInfo OpReset       = MkOpcodeInfo 40 RoleStmt winPostMemory
+opcodeInfo OpReuse       = MkOpcodeInfo 41 RoleStmt winPostMemory
+opcodeInfo OpHole        = MkOpcodeInfo 42 RoleStmt winPostTRMC
+opcodeInfo OpFrameOp     = MkOpcodeInfo 43 RoleStmt winPostFrames
+opcodeInfo OpExtCall     = MkOpcodeInfo 44 RoleStmt winAll
+
+public export
+opCode : Op -> Bits8
+opCode o = (opcodeInfo o).code
+
+public export
+opRole : Op -> OpRole
+opRole o = (opcodeInfo o).role
+
+public export
+record OpSpec (0 role : OpRole) where
   constructor MkOpSpec
-  role             : OpRole
   mem              : MemEffectClass
-  window           : PhaseWindow
   intrinsicEff     : Effects
   name             : String
   defaultProps     : InstrProps
@@ -243,115 +294,66 @@ effImpOk e mc p h with (canEliminate e)
   _ | True  = absurd h
 
 public export
-pureOpSpec : PhaseWindow -> String -> Maybe Nat -> OpSpec
-pureOpSpec w nm ar =
-  MkOpSpec RolePure MemPure w pureEff nm pureRow ar (\_ => (Refl, Refl)) (\case Refl impossible) (certPure pureRow).valid
+pureOpSpec : String -> Maybe Nat -> OpSpec RolePure
+pureOpSpec nm ar =
+  MkOpSpec MemPure pureEff nm pureRow ar (\_ => (Refl, Refl)) (\case Refl impossible) (certPure pureRow).valid
 
 public export
-stmtOpSpec : (m : MemEffectClass) -> PhaseWindow -> (eff : Effects) -> String ->
-             CertifiedProps -> Maybe Nat ->
-             {auto 0 ok : boolImplies (not (canEliminate eff)) (memMayHaveEffect m) = True} -> OpSpec
-stmtOpSpec m w eff nm (CertProps props valid) ar =
-  MkOpSpec RoleStmt m w eff nm props ar (\case Refl impossible) (effImpOk eff m ok) valid
-
-public export
-termOpSpec : (m : MemEffectClass) -> PhaseWindow -> (eff : Effects) -> String ->
-             CertifiedProps -> Maybe Nat ->
-             {auto 0 ok : boolImplies (not (canEliminate eff)) (memMayHaveEffect m) = True} -> OpSpec
-termOpSpec m w eff nm (CertProps props valid) ar =
-  MkOpSpec RoleTerm m w eff nm props ar (\case Refl impossible) (effImpOk eff m ok) valid
+scheduledSpec : (m : MemEffectClass) -> (eff : Effects) -> String ->
+                CertifiedProps -> Maybe Nat -> {auto 0 scheduled : (role == RolePure) = False} ->
+                {auto 0 ok : boolImplies (not (canEliminate eff)) (memMayHaveEffect m) = True} -> OpSpec role
+scheduledSpec m eff nm (CertProps props valid) ar =
+  MkOpSpec m eff nm props ar (\Refl => absurd scheduled) (effImpOk eff m ok) valid
 
 ||| Exhaustive 38-row opcode specification table (zero wildcards).
 ||| Unknown callees and Rust imports provide no evidence of purity.
 public export
-opSpec : Op -> OpSpec
+opSpec : (o : Op) -> OpSpec (opRole o)
 -- Group 1: Values & Pure Scalar (4)
-opSpec OpConst       = pureOpSpec winAll "const" (Just 0)
-opSpec OpAlu         = pureOpSpec winAll "alu"   Nothing
-opSpec OpCast        = pureOpSpec winAll "cast"  (Just 1)
-opSpec OpWhere       = pureOpSpec winAll "where" (Just 3)
+opSpec OpConst       = pureOpSpec "const" (Just 0)
+opSpec OpAlu         = pureOpSpec "alu"   Nothing
+opSpec OpCast        = pureOpSpec "cast"  (Just 1)
+opSpec OpWhere       = pureOpSpec "where" (Just 3)
 -- Group 2: Structured Regions, Control & Guards (7)
-opSpec OpJump        = termOpSpec MemEffectOnly   winAll        pureEff    "jump"        (certPure pureRow) Nothing
-opSpec OpSwitch      = termOpSpec MemEffectOnly   winAll        pureEff    "switch"      (certPure pureRow) (Just 1)
-opSpec OpReturn      = termOpSpec MemEffectOnly   winAll        pureEff    "return"      (certPure pureRow) Nothing
-opSpec OpCall        = stmtOpSpec MemFull         winAll        allEffects "call"        (certKeep callRow) Nothing
-opSpec OpTailCall    = termOpSpec MemFull         winAll        allEffects "tail_call"   (certKeep callRow) Nothing
-opSpec OpGuard       = stmtOpSpec MemEffectOnly   winAll        effCrash   "guard"       (certKeep crashRow) Nothing
-opSpec OpCrash       = termOpSpec MemEffectOnly   winAll        effCrash   "crash"       (certKeep crashRow) Nothing
+opSpec OpJump        = scheduledSpec MemEffectOnly   pureEff    "jump"        (certPure pureRow) Nothing
+opSpec OpSwitch      = scheduledSpec MemEffectOnly   pureEff    "switch"      (certPure pureRow) (Just 1)
+opSpec OpReturn      = scheduledSpec MemEffectOnly   pureEff    "return"      (certPure pureRow) Nothing
+opSpec OpCall        = scheduledSpec MemFull         allEffects "call"        (certKeep callRow) Nothing
+opSpec OpTailCall    = scheduledSpec MemFull         allEffects "tail_call"   (certKeep callRow) Nothing
+opSpec OpGuard       = scheduledSpec MemEffectOnly   effCrash   "guard"       (certKeep crashRow) Nothing
+opSpec OpCrash       = scheduledSpec MemEffectOnly   effCrash   "crash"       (certKeep crashRow) Nothing
 -- Group 3: ADTs, Closures & Suspensions (7)
-opSpec OpCon         = stmtOpSpec MemAlloc        winAll        pureEff    "con"         (certPure (MkInstrProps pureEff IMemAlloc IOwnNone False False llvmWrite)) Nothing
-opSpec OpField       = stmtOpSpec MemPure         winAll        pureEff    "field"       (certPure pureRow) (Just 1)
-opSpec OpTag         = stmtOpSpec MemPure         winAll        pureEff    "tag"         (certPure pureRow) (Just 1)
-opSpec OpLambda      = stmtOpSpec MemAlloc        winPreDefunc  pureEff    "lambda"      (certPure (MkInstrProps pureEff IMemAlloc IOwnNone False False llvmPure)) Nothing
-opSpec OpApply       = stmtOpSpec MemFull         winPreDefunc  allEffects "apply"       (certKeep callRow) Nothing
-opSpec OpMemoDelay   = stmtOpSpec MemAlloc        winPreMemory  pureEff    "memo_delay"  (certPure (MkInstrProps pureEff IMemAlloc IOwnSuspension False False llvmWrite)) Nothing
-opSpec OpMemoForce   = stmtOpSpec MemFull         winPreMemory  allEffects "memo_force"  (certKeep (MkInstrProps allEffects IMemFull IOwnSuspension True True llvmUnknown)) (Just 1)
+opSpec OpCon         = scheduledSpec MemAlloc        pureEff    "con"         (certPure (MkInstrProps pureEff IMemAlloc IOwnNone False False llvmWrite)) Nothing
+opSpec OpField       = scheduledSpec MemPure         pureEff    "field"       (certPure pureRow) (Just 1)
+opSpec OpTag         = scheduledSpec MemPure         pureEff    "tag"         (certPure pureRow) (Just 1)
+opSpec OpLambda      = scheduledSpec MemAlloc        pureEff    "lambda"      (certPure (MkInstrProps pureEff IMemAlloc IOwnNone False False llvmPure)) Nothing
+opSpec OpApply       = scheduledSpec MemFull         allEffects "apply"       (certKeep callRow) Nothing
+opSpec OpMemoDelay   = scheduledSpec MemAlloc        pureEff    "memo_delay"  (certPure (MkInstrProps pureEff IMemAlloc IOwnSuspension False False llvmWrite)) Nothing
+opSpec OpMemoForce   = scheduledSpec MemFull         allEffects "memo_force"  (certKeep (MkInstrProps allEffects IMemFull IOwnSuspension True True llvmUnknown)) (Just 1)
 -- Group 4: Pull-Arrays, Rangeify Kernels, Linear Mutable Memory & Hardware Primitives (12)
-opSpec OpArrayBuild  = stmtOpSpec MemAllocBarrier winAll        effCrash   "array_build"  (certKeep (MkInstrProps effCrash IMemBarrier IOwnNone True True llvmWrite)) Nothing
-opSpec OpArrayIndex  = stmtOpSpec MemEffectOnly   winAll        effCrash   "array_index"  (certKeep (MkInstrProps effCrash IMemPure IOwnNone False True llvmPure)) Nothing
-opSpec OpArrayView   = stmtOpSpec MemPure         winAll        pureEff    "array_view"   (certPure pureRow) Nothing
-opSpec OpRange       = stmtOpSpec MemBarrier      winAll        pureEff    "range"        (certKeep (barrierRow True llvmPure)) (Just 1)
-opSpec OpReduce      = stmtOpSpec MemBarrier      winAll        pureEff    "reduce"       (certKeep (barrierRow True llvmPure)) (Just 2)
-opSpec OpSync        = stmtOpSpec MemBarrier      winAll        pureEff    "sync"         (certKeep (barrierRow True llvmSync)) (Just 0)
-opSpec OpAlloc       = stmtOpSpec MemAlloc        winAll        effCrash   "alloc"        (certKeep (allocProps AllocBuilder)) Nothing
-opSpec OpLoad        = stmtOpSpec MemReadMut      winAll        pureEff    "load"         (certKeep (MkInstrProps pureEff IMemRead IOwnNone False True llvmPure)) Nothing
-opSpec OpStore       = stmtOpSpec MemWrite        winAll        pureEff    "store"        (certKeep (writeRow IOwnRetainSlot True)) Nothing
-opSpec OpExchange    = stmtOpSpec MemReadWrite    winAll        pureEff    "exchange"     (certKeep (MkInstrProps pureEff IMemWrite IOwnNone True True llvmSync)) Nothing
-opSpec OpArrayUpdate = stmtOpSpec MemReadWrite    winAll        pureEff    "array_update" (certKeep (writeRow IOwnNone True)) (Just 2)
-opSpec OpShuffle     = stmtOpSpec MemEffectOnly   winAll        pureEff    "shuffle"      (certKeep (barrierRow False llvmPure)) (Just 2)
+opSpec OpArrayBuild  = scheduledSpec MemAllocBarrier effCrash   "array_build"  (certKeep (MkInstrProps effCrash IMemBarrier IOwnNone True True llvmWrite)) Nothing
+opSpec OpArrayIndex  = scheduledSpec MemEffectOnly   effCrash   "array_index"  (certKeep (MkInstrProps effCrash IMemPure IOwnNone False True llvmPure)) Nothing
+opSpec OpArrayView   = scheduledSpec MemPure         pureEff    "array_view"   (certPure pureRow) Nothing
+opSpec OpRange       = scheduledSpec MemBarrier      pureEff    "range"        (certKeep (barrierRow True llvmPure)) (Just 1)
+opSpec OpReduce      = scheduledSpec MemBarrier      pureEff    "reduce"       (certKeep (barrierRow True llvmPure)) (Just 2)
+opSpec OpSync        = scheduledSpec MemBarrier      pureEff    "sync"         (certKeep (barrierRow True llvmSync)) (Just 0)
+opSpec OpAlloc       = scheduledSpec MemAlloc        effCrash   "alloc"        (certKeep (allocProps AllocBuilder)) Nothing
+opSpec OpLoad        = scheduledSpec MemReadMut      pureEff    "load"         (certKeep (MkInstrProps pureEff IMemRead IOwnNone False True llvmPure)) Nothing
+opSpec OpStore       = scheduledSpec MemWrite        pureEff    "store"        (certKeep (writeRow IOwnRetainSlot True)) Nothing
+opSpec OpExchange    = scheduledSpec MemReadWrite    pureEff    "exchange"     (certKeep (MkInstrProps pureEff IMemWrite IOwnNone True True llvmSync)) Nothing
+opSpec OpArrayUpdate = scheduledSpec MemReadWrite    pureEff    "array_update" (certKeep (writeRow IOwnNone True)) (Just 2)
+opSpec OpShuffle     = scheduledSpec MemEffectOnly   pureEff    "shuffle"      (certKeep (barrierRow False llvmPure)) (Just 2)
 -- Group 5: Perceus RC, FBIP Reuse, TRMC Holes & LIFO Frames (7)
-opSpec OpDup         = stmtOpSpec MemRcOnly       winPostMemory pureEff    "dup"          (certKeep (writeRow IOwnBorrowRC False)) (Just 1)
+opSpec OpDup         = scheduledSpec MemRcOnly       pureEff    "dup"          (certKeep (writeRow IOwnBorrowRC False)) (Just 1)
 -- Release changes ownership even when no value is returned.
-opSpec OpDrop        = stmtOpSpec MemWrite        winPostMemory allEffects "drop"         (certKeep (MkInstrProps allEffects IMemWrite IOwnBorrowRC True True llvmWrite)) (Just 1)
-opSpec OpIsUnique    = stmtOpSpec MemReadMut      winPostMemory pureEff    "is_unique"    (certPure (MkInstrProps pureEff IMemRead IOwnBorrowRC False False llvmPure)) (Just 1)
-opSpec OpReset       = stmtOpSpec MemReadWrite    winPostMemory pureEff    "reset"        (certKeep (writeRow IOwnReuse True)) Nothing
-opSpec OpReuse       = stmtOpSpec MemAllocWrite   winPostMemory pureEff    "reuse"        (certKeep (writeRow IOwnReuse True)) Nothing
-opSpec OpHole        = stmtOpSpec MemFull         winPostTRMC   pureEff    "hole"         (certKeep (holeProps HoleRoot)) Nothing
-opSpec OpFrameOp     = stmtOpSpec MemReadWrite    winPostFrames pureEff    "frame_op"     (certKeep (writeRow IOwnFrame True)) Nothing
+opSpec OpDrop        = scheduledSpec MemWrite        allEffects "drop"         (certKeep (MkInstrProps allEffects IMemWrite IOwnBorrowRC True True llvmWrite)) (Just 1)
+opSpec OpIsUnique    = scheduledSpec MemReadMut      pureEff    "is_unique"    (certPure (MkInstrProps pureEff IMemRead IOwnBorrowRC False False llvmPure)) (Just 1)
+opSpec OpReset       = scheduledSpec MemReadWrite    pureEff    "reset"        (certKeep (writeRow IOwnReuse True)) Nothing
+opSpec OpReuse       = scheduledSpec MemAllocWrite   pureEff    "reuse"        (certKeep (writeRow IOwnReuse True)) Nothing
+opSpec OpHole        = scheduledSpec MemFull         pureEff    "hole"         (certKeep (holeProps HoleRoot)) Nothing
+opSpec OpFrameOp     = scheduledSpec MemReadWrite    pureEff    "frame_op"     (certKeep (writeRow IOwnFrame True)) Nothing
 -- Group 6: Builtin or Rust call (1)
-opSpec OpExtCall     = stmtOpSpec MemFull         winAll        allEffects "ext_call"     (certKeep callRow) Nothing
-
-||| Reading the wire byte for equality needs none of the instruction properties.
-public export
-opCode : Op -> Bits8
-opCode OpConst       = 0
-opCode OpAlu         = 2
-opCode OpCast        = 3
-opCode OpWhere       = 4
-opCode OpJump        = 7
-opCode OpSwitch      = 8
-opCode OpReturn      = 9
-opCode OpCall        = 10
-opCode OpTailCall    = 11
-opCode OpGuard       = 12
-opCode OpCrash       = 13
-opCode OpCon         = 16
-opCode OpField       = 17
-opCode OpTag         = 18
-opCode OpLambda      = 19
-opCode OpApply       = 20
-opCode OpMemoDelay   = 21
-opCode OpMemoForce   = 22
-opCode OpArrayBuild  = 23
-opCode OpArrayIndex  = 24
-opCode OpArrayView   = 25
-opCode OpRange       = 26
-opCode OpReduce      = 27
-opCode OpSync        = 45
-opCode OpAlloc       = 29
-opCode OpLoad        = 30
-opCode OpStore       = 31
-opCode OpExchange    = 32
-opCode OpArrayUpdate = 34
-opCode OpShuffle     = 35
-opCode OpDup         = 37
-opCode OpDrop        = 38
-opCode OpIsUnique    = 39
-opCode OpReset       = 40
-opCode OpReuse       = 41
-opCode OpHole        = 42
-opCode OpFrameOp     = 43
-opCode OpExtCall     = 44
+opSpec OpExtCall     = scheduledSpec MemFull         allEffects "ext_call"     (certKeep callRow) Nothing
 
 public export
 allOps : List Op
@@ -384,10 +386,6 @@ Show Op where
   show = opName
 
 public export
-opRole : Op -> OpRole
-opRole o = (opSpec o).role
-
-public export
 opWritesMemory : Op -> Bool
 opWritesMemory o = memWritesMemory (opSpec o).mem
 
@@ -400,23 +398,10 @@ public export
 opCanHashCons : Op -> Bool
 opCanHashCons o = opRole o == RolePure
 
-||| Witness that opcode `o` is legal in compilation phase `ph`.
-public export
-record AllowedInPhase (ph : Phase) (o : Op) where
-  constructor MkAllowedInPhase
-  0 geMin : PhaseLe (opSpec o).window.minPh ph
-  0 leMax : PhaseLe ph (opSpec o).window.maxPh
-
-public export
-decideAllowedInPhase : (ph : Phase) -> (o : Op) -> Maybe (AllowedInPhase ph o)
-decideAllowedInPhase ph o =
-  case (decidePhaseLe (opSpec o).window.minPh ph, decidePhaseLe ph (opSpec o).window.maxPh) of
-    (Just lo, Just hi) => Just (MkAllowedInPhase lo hi)
-    _                  => Nothing
-
 public export
 allowedInPhase : Phase -> Op -> Bool
-allowedInPhase ph o = isJust (decideAllowedInPhase ph o)
+allowedInPhase ph o =
+  let w = (opcodeInfo o).window in phaseLe w.minPh ph && phaseLe ph w.maxPh
 
 public export
 0 opWritesImpliesInvalidates : (o : Op) -> opWritesMemory o = True -> opInvalidatesHeapReads o = True

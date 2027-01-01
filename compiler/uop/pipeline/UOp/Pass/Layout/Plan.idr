@@ -48,10 +48,10 @@ orderedSumsST entries deps = do
   pure (slots, arr, adj, miss, !(strongComponentsST adj))
 
 export collectSumIds : Ty -> List Nat -> List Nat
-collectSumIds t acc = fromMaybe acc (inspectTy (Undeclared (const True)) (\s, xs => Just (s :: xs)) t acc)
+collectSumIds t acc = fromMaybe acc (inspectTy (Undeclared Nothing) (\s, xs => Just (s :: xs)) t acc)
 
 export collectSumIdsList : List Ty -> List Nat -> List Nat
-collectSumIdsList ts acc = fromMaybe acc (inspectFields (Undeclared (const True)) (\s, xs => Just (s :: xs)) ts acc)
+collectSumIdsList ts acc = fromMaybe acc (inspectFields (Undeclared Nothing) (\s, xs => Just (s :: xs)) ts acc)
 
 public export
 data LayoutPlanError

@@ -183,7 +183,7 @@ wrapperSafe ins = elem (instructionOp ins)
 unboxFnST : SM.SortedMap Nat () -> Wrappers -> FnGraph -> ST s (Either VerifyError FnGraph)
 unboxFnST zSums tbl fg = do
   let selected = \sid => isJust (SM.lookup sid tbl)
-      touches = \t => isNothing (inspectTy (Undeclared (const True)) (\sid, _ => toMaybe (not (selected sid)) ()) t ())
+      touches = \t => isNothing (inspectTy (Undeclared Nothing) (\sid, _ => toMaybe (not (selected sid)) ()) t ())
   if not (touches fg.retTy || any (any (touches . argTy) . (.args)) fg.regions || any (touches . (.ty)) fg.nodes) then pure (Right fg) else do
     let cap = definitionCapacity fg
         typed = { retTy := rewriteTy tbl fg.retTy, regions := map (\r => { args $= map (\a => { argTy $= rewriteTy tbl } a) } r) fg.regions } fg

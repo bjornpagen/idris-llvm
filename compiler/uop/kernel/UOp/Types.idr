@@ -507,7 +507,7 @@ listNth (S k) (_ :: xs) = listNth k xs
 public export
 data FirstOrderUse = RewriteData | SharedCall
 public export
-data Reachability = Undeclared (Nat -> Bool) | LocalOnly | PromisedCell | FirstOrder FirstOrderUse | ImmutableResult
+data Reachability = Undeclared (Maybe Nat) | LocalOnly | PromisedCell | FirstOrder FirstOrderUse | ImmutableResult
 
 public export
 inspectTy : Reachability -> (Nat -> a -> Maybe a) -> Ty -> a -> Maybe a
@@ -539,7 +539,7 @@ inspectTy (Undeclared _)  _ (TFin b) acc = if isValidFinBound b then Just acc el
 inspectTy (Undeclared known) visit (TIORef t) acc = inspectTy (Undeclared known) visit t acc
 inspectTy (Undeclared known) visit (TIOArray t) acc = inspectTy (Undeclared known) visit t acc
 inspectTy (Undeclared known) visit (THolePtr t) acc = inspectTy (Undeclared known) visit t acc
-inspectTy (Undeclared known) _ (TClosure cid) acc = if known cid then Just acc else Nothing
+inspectTy (Undeclared (Just count)) _ (TClosure cid) acc = if cid < count then Just acc else Nothing
 inspectTy (Undeclared _) _ _ acc = Just acc
 inspectTy _ _ (TClosure _) _ = Nothing
 inspectTy _ _ TBuilder _ = Nothing

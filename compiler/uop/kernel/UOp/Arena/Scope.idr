@@ -428,7 +428,7 @@ checkDemands : Bool -> Declarations -> NodeMap -> Positions -> Bodies -> RegionS
                Either VerifyError (List (RegionNode, GuardFacts))
 checkDemands isPre ix nodes slots bodies scope inventory rn factsIn kids = do
   let (isoRev, byPos, exitRev) = foldl addChild ([], SM.empty, []) kids
-  (_, seen, endFacts, remPending, readyRev) <- foldlM stepStmt (0, SS.empty, factsIn, byPos, []) rn.stmts
+  (seen, endFacts, remPending, readyRev) <- scan 0 SS.empty factsIn byPos [] rn.stmts
   _ <- execute AtExit True seen endFacts rn.term
   let remKids = reverse $ foldl (\acc, (_, cs) =>
         foldl (\a, c => (c, endFacts) :: a) acc (reverse cs)) [] (SM.toList remPending)
@@ -574,14 +574,16 @@ checkDemands isPre ix nodes slots bodies scope inventory rn factsIn kids = do
       require facts u n
       Right (live, n)
 
-    stepStmt : (Nat, Seen, GuardFacts, ByPos, List (RegionNode, GuardFacts)) -> UOpId ->
-               Either VerifyError (Nat, Seen, GuardFacts, ByPos, List (RegionNode, GuardFacts))
-    stepStmt (pos, seen, facts, pending, acc) u = do
+    scan : Nat -> Seen -> GuardFacts -> ByPos -> List (RegionNode, GuardFacts) -> List UOpId ->
+           Either VerifyError (Seen, GuardFacts, ByPos, List (RegionNode, GuardFacts))
+    scan _ seen facts pending acc [] = Right (seen, facts, pending, acc)
+    scan pos seen facts pending acc (u :: us) =
       let (pending', acc') = case SM.lookup pos pending of
             Nothing => (pending, acc)
             Just cs => (SM.delete pos pending, map (, facts) cs ++ acc)
-      (seen', nd) <- execute (AtBinding pos) False seen facts u
-      Right (S pos, seen', recordStmtFact inventory nodes facts nd, pending', acc')
+      in case execute (AtBinding pos) False seen facts u of
+           Left err => Left err
+           Right (seen', nd) => scan (S pos) seen' (recordStmtFact inventory nodes facts nd) pending' acc' us
 
 -- A view describes how to address its backing. Only a subsequent
 -- index or view consumes that description without storing a pointer.

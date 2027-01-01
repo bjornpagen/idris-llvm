@@ -451,9 +451,6 @@ Show InlineFailure where
   show (InlineResidualFrontier n) = "inline frontier non-empty at stop: " ++ show n
   show (InlineRewriteFailed e) = "local rewrite failed during inline: " ++ show e
 
-export isSelfCall : FnId -> UOpNode -> Bool
-isSelfCall nm n = maybe False ((== nm) . (.callee)) (directCall n)
-
 data OpenMode : OwnershipMode -> Type where ModeOwned : OpenMode Owned; ModeBorrow : OpenMode Borrow
 openMode : (m : OwnershipMode) -> Maybe (OpenMode m); openMode Owned = Just ModeOwned; openMode Borrow = Just ModeBorrow; openMode Unique = Nothing
 

@@ -96,6 +96,9 @@ forwards bodies site u n = do
   Just args <- pure f.rootArgs | Nothing => pure False
   pure (length n.src == length args && all (\(v, a) => v /= u || a.argMode == Unique) (zip n.src args))
 
+export isSelfCall : FnId -> UOpNode -> Bool
+isSelfCall nm n = maybe False ((== nm) . (.callee)) (directCall n)
+
 classify : (FnId -> ST s (Maybe FnGraph)) -> OwnershipSite -> FnGraph -> ST s FnInlineInfo
 classify bodies site fg = case foldl (regionStep fg.root) (Scopes Nothing Clean False) fg.regions of
   Scopes Nothing _ _ => pure (MkFnInlineInfo HardBlocked ConsumesUnique False 0 OtherSwitch)
@@ -113,7 +116,23 @@ classify bodies site fg = case foldl (regionStep fg.root) (Scopes Nothing Clean 
         ConsumesUnique => pure ConsumesUnique
         _ => do ok <- allListST (\u => lookupST nm u >>= maybe (pure False) (forwards bodies site a.argId)) !(lookupNatMapOr readers a.argId [])
                 pure (combineUnique cur (if ok then Preserved else ConsumesUnique))) NoUnique rootUniques
-    pure (MkFnInlineInfo sop uUse hasExit (bodySize fg.nodes) !(classifySwitch nm root rt))
+    let size = bodySize fg.nodes
+    cls <- case (sop, root.args, fg.retTy, rt) of
+      -- A closed application can hide an entire recursive build behind
+      -- one tail call. Keep it available for the later CAF check.
+      (Clean, [], TSum _, Just n) => do
+        InstTailCall k _ <- pure n.instr | _ => pure sop
+        Just g <- bodies k | Nothing => pure sop
+        pure (if anyList (isSelfCall k) g.nodes then SoftBlocked else sop)
+      -- Opening a fresh suspension around an evaluated argument lets
+      -- the existing demand analysis see its caller's force.
+      (SoftBlocked, args, TMemo _, Just t) => do
+        (Clean, 1, [u], InstReturn) <- pure (seed, size, root.stmts, t.instr) | _ => pure sop
+        Just n <- lookupST nm u | Nothing => pure sop
+        (InstMemoDelay False _, [x]) <- pure (n.instr, n.src) | _ => pure sop
+        pure (if t.src == [u] && anyList (\a => a.argId == x) args then Clean else sop)
+      _ => pure sop
+    pure (MkFnInlineInfo cls uUse hasExit size !(classifySwitch nm root rt))
 
 public export classifyFnST : (FnId -> ST s (Maybe FnGraph)) -> FnGraph -> ST s FnInlineInfo
 classifyFnST bodies = classify bodies Detached

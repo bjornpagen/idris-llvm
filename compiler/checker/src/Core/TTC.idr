@@ -189,12 +189,12 @@ readLocations {b} n d rows
     cell : Buffer -> Int -> IORef Bool -> IO FC
     cell buffer end ok = fromPrim $ \w =>
       let MkIORes pos w1 = toPrim (readIORef b.locRef) w
-          MkIORes read w2 = readNatural buffer pos end w1 in
+          MkIORes (next, read) w2 = readNatural buffer pos end w1 in
       case read of
-        NumberAt next k => case checkIndex (S d) (cast k) of
+        Right k => case checkIndex (S d) (cast k) of
           Just i => let MkIORes () w3 = toPrim (writeIORef b.locRef next) w2 in MkIORes (index1 rows i) w3
           Nothing => let MkIORes () w3 = toPrim (writeIORef ok False) w2 in MkIORes EmptyFC w3
-        BadNumber _ _ => let MkIORes () w3 = toPrim (writeIORef ok False) w2 in MkIORes EmptyFC w3
+        Left _ => let MkIORes () w3 = toPrim (writeIORef ok False) w2 in MkIORes EmptyFC w3
 
 ||| A column of `n` cells read in order by `get`, into an array made as they
 ||| are read. A cell `get` cannot read (a file this compiler did not write)

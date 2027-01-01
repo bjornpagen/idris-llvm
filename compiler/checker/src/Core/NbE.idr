@@ -46,7 +46,9 @@ liftNbE : NbE a -> Core a
 liftNbE act = coreResult (toPrim (do
   failed <- newIORef Nothing
   x <- fromPrim (runNbE act failed)
-  maybe (Right x) Left <$> readIORef failed))
+  case !(readIORef failed) of
+    Nothing => pure (Right x)
+    Just err => pure (Left err)))
 
 -- Specialised Functor / Applicative / Monad (zero dictionary passing).
 export %inline
