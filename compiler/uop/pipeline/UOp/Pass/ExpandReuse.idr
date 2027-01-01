@@ -832,11 +832,11 @@ emitHotUnpackPrefixST layouts xId kt absorbed existing hotR st = do
   tok <- freshStmtNodeST st TReuseTok hotR (xId :: grants) (InstReset (TakeFields kt.sumId kt.ctorId))
   pure (tok, !(toListSTVec loads) ++ (tok :: !(toListSTVec drops)))
 
-emitColdUnsharePrefixST : UOpId -> List FieldTransfer -> RegionId -> ReuseTx s ph ds -> ST s (List UOpId)
-emitColdUnsharePrefixST xId absorbed coldR st = do
+emitColdPrefixST : DropKind -> UOpId -> List FieldTransfer -> RegionId -> ReuseTx s ph ds -> ST s (List UOpId)
+emitColdPrefixST mode xId absorbed coldR st = do
   copies <- mapListST (\x => freshStmtNodeST st TUnit coldR [x.projectionId] InstDup) absorbed
-  unshare <- freshStmtNodeST st TUnit coldR [xId] (InstDrop DropUnshare)
-  pure (copies ++ [unshare])
+  release <- freshStmtNodeST st TUnit coldR [xId] (InstDrop mode)
+  pure (copies ++ [release])
 
 visitSlice : ReuseTx s ph ds -> RegionId -> List UOpId -> (UOpNode -> ST s ()) -> ST s (Maybe (VisitedView UOpId s))
 visitSlice st curR roots visit = do
@@ -944,10 +944,12 @@ data SplitStage = ExpandResets | SpecializeDrops
 
 data CloneSlice = Cloned (List UOpId) (List UOpNode) (List UOpId)
 
+data TagCheck = InScope | MatchBeforeTake
+
 data CellPlan
   = PlanSameRegion UOpId UOpId UOpId KnownTag (List UOpId) CloneSlice TailPlan (List FieldTransfer) Nat Nat Bits64 (List UOpId)
   | PlanCrossSubtree UOpId UOpId KnownTag (List UOpId) CloneSlice (List FieldTransfer) (List RegionNode)
-  | PlanDrop UOpId UOpId KnownTag (List UOpId) TailPlan (List FieldTransfer)
+  | PlanDrop TagCheck UOpId UOpId KnownTag (List UOpId) TailPlan (List FieldTransfer)
 
 noEscapeST : ReuseTx s ph ds -> Bound Definitions -> List UOpId -> List UOpNode -> List UOpId ->
              (UOpNode -> ST s Bool) -> ST s Bool
@@ -1009,14 +1011,21 @@ findCellST stage layouts st crossCloned nCap rCap rn = go [] rn.stmts
       True <- noDeadOrCellRefST layouts st xId kt absGrps (term :: nodes ++ ps ++ children) | False => pure Nothing
       pure (Just (PlanCrossSubtree resetId xId kt pre (Cloned midIds (ps ++ nodes ++ (term :: children)) (midIds ++ map (.nodeId) ps ++ map (.nodeId) children)) absGrps regions))
 
-    plan : UOpId -> UOpId -> KnownTag -> List UOpId -> List UOpId -> List FieldTransfer -> ST s (Maybe CellPlan)
-    plan sid x kt pre rest absorbed = case stage of
+    plan : TagCheck -> UOpId -> UOpId -> KnownTag -> List UOpId -> List UOpId -> List FieldTransfer -> ST s (Maybe CellPlan)
+    plan checkTag sid x kt pre rest absorbed = case stage of
       ExpandResets => trySameRegion sid x kt pre rest absorbed >>= maybe (tryCrossSubtree sid x kt pre rest absorbed) (pure . Just)
       SpecializeDrops => do
         let fields = ctorFields kt.ctor
         let True = any (\sl => isTrackedLayoutTy sl.ty layouts) fields | False => pure Nothing
         let False = isNil absorbed && (any (\sl => sl.ty == TSum kt.sumId) fields || case sumKind kt.sumInfo of Single => True; _ => False) | True => pure Nothing
-        map (map (\tail => PlanDrop sid x kt pre tail absorbed)) (planTailST st rn pre rest Nothing)
+        -- Pay for an extra tag test only when multiple moves share it
+        -- and no managed fields would need to be dropped separately.
+        let True = case (checkTag, absorbed) of
+              (InScope, _) => True
+              (MatchBeforeTake, _ :: _ :: _) => length absorbed == count (requiresCredit layouts . (.ty)) fields
+              _ => False
+            | False => pure Nothing
+        map (map (\tail => PlanDrop checkTag sid x kt pre tail absorbed)) (planTailST st rn pre rest Nothing)
 
     cell : UOpNode -> Maybe UOpId
     cell nd = case (stage, nd.instr, nd.src) of
@@ -1024,19 +1033,30 @@ findCellST stage layouts st crossCloned nCap rCap rn = go [] rn.stmts
       (SpecializeDrops, InstDrop DropFull, [x]) => Just x
       _ => Nothing
 
+    -- A projection suggests a constructor to test, never a proof. Only
+    -- attempt a complete transfer on an owned input at its last use.
+    candidate : UOpId -> List UOpId -> ST s (Maybe KnownTag)
+    candidate x (last :: _) = do
+      Just (InstDup, [v]) <- map (map (\n => (n.instr, n.src))) (txNodeST st.tx last) | _ => pure Nothing
+      Just (InstField sid cid _, [u]) <- map (map (\n => (n.instr, n.src))) (txNodeST st.tx v) | _ => pure Nothing
+      Just (Argument r a) <- txDefST st.tx x | _ => pure Nothing
+      pure (if u == x && r == rn.rgnId && a.argMode == Owned then mkKnownTag layouts sid cid else Nothing)
+    candidate _ _ = pure Nothing
+
     go : List UOpId -> List UOpId -> ST s (Maybe (CellPlan, STNatMap s UOpId))
     go _ [] = pure Nothing
     go preRev (sid :: rest) = do
       Just x <- map (>>= cell) (txNodeST st.tx sid) | Nothing => go (sid :: preRev) rest
-      Just kt <- inferKnownTagWithST layouts (txNodeST st.tx) (map (map defTy) . txDefST st.tx) (txRegionST st.tx) rCap.size rn.rgnId x
+      known <- inferKnownTagWithST layouts (txNodeST st.tx) (map (map defTy) . txDefST st.tx) (txRegionST st.tx) rCap.size rn.rgnId x
+      Just kt <- (case (known, stage) of (Nothing, SpecializeDrops) => candidate x preRev; _ => pure known)
         | Nothing => go (sid :: preRev) rest
       (reads, absorbed) <- unpackReadsST layouts st x kt preRev
-      Just p <- plan sid x kt (reverse preRev) rest absorbed | Nothing => go (sid :: preRev) rest
+      Just p <- plan (maybe MatchBeforeTake (const InScope) known) sid x kt (reverse preRev) rest absorbed | Nothing => go (sid :: preRev) rest
       pure (Just (p, reads))
 
-setupUniqueSplitST : LayoutTable -> STNatMap s UOpId -> RegionId -> UOpId -> KnownTag -> List UOpId -> List FieldTransfer ->
+setupUniqueSplitST : Maybe RegionId -> LayoutTable -> STNatMap s UOpId -> RegionId -> UOpId -> KnownTag -> List UOpId -> List FieldTransfer ->
                      ReuseTx s ph ds -> ST s (RegionId, RegionId, List UOpId, UOpId, UOpId, List UOpId, List UOpId, UOpId)
-setupUniqueSplitST layouts existing curR x kt pre absorbed st = do
+setupUniqueSplitST slow layouts existing curR x kt pre absorbed st = do
   hotR <- txFreshRegionST st.tx; coldR <- txFreshRegionST st.tx
   kept <- ifST (isNil absorbed) (pure pre) $ do
     bits <- newSTBitSet !(txNodeBoundST st.tx)
@@ -1044,7 +1064,7 @@ setupUniqueSplitST layouts existing curR x kt pre absorbed st = do
     filterListST (map not . testBitST bits) pre
   uniq <- freshStmtNodeST st TBool curR [x] InstIsUnique
   (tok, hot) <- emitHotUnpackPrefixST layouts x kt absorbed existing hotR st
-  cold <- emitColdUnsharePrefixST x absorbed coldR st
+  cold <- emitColdPrefixST (maybe DropUnshare (const DropFull) slow) x absorbed (fromMaybe coldR slow) st
   sw <- freshTermNodeST st curR [uniq] (InstSwitch [(1, hotR)] coldR)
   pure (hotR, coldR, kept, uniq, tok, hot, cold, sw)
 
@@ -1091,7 +1111,7 @@ applyCellST layouts st rn reads (PlanSameRegion resetId reuseId xId kt pre (Clon
   let curR = rn.rgnId
   mDirectTerm <- if not (null tail.rest && null tail.remaining && null tail.children) then pure Nothing else
     map (\m => m >>= \tn => if tn.instr == InstReturn && tn.src == [reuseId] then Just tail.final else Nothing) (txNodeST st.tx tail.final)
-  (hotR, coldR, preAnc, uniqNd, tokHot, hotPfx, coldPfx, swId) <- setupUniqueSplitST layouts reads curR xId kt pre absGrps st
+  (hotR, coldR, preAnc, uniqNd, tokHot, hotPfx, coldPfx, swId) <- setupUniqueSplitST Nothing layouts reads curR xId kt pre absGrps st
   nMapH <- cloneFlatSliceST hotR nodes [(resetId, tokHot)] st; hFields <- remapIdsST nMapH rFields; hMids <- remapIdsST nMapH midIds
   resHot <- freshStmtNodeST st (TSum rSid) hotR (tokHot :: hFields) (InstReuse rSid rCid (heldReuse kt rSid rCid uMask))
   nMapC <- cloneFlatSliceST coldR nodes [] st; cFields <- remapIdsST nMapC rFields; cMids <- remapIdsST nMapC midIds
@@ -1113,21 +1133,43 @@ applyCellST layouts st rn reads (PlanSameRegion resetId reuseId xId kt pre (Clon
       forEachST retired (txDeleteNodeST st.tx)
 applyCellST layouts st rn reads (PlanCrossSubtree rid x kt pre slice@(Cloned _ _ old) ds rs) = do
   let curR = rn.rgnId
-  (hotR, coldR, kept, uniq, tok, hot, cold, sw) <- setupUniqueSplitST layouts reads curR x kt pre ds st
+  (hotR, coldR, kept, uniq, tok, hot, cold, sw) <- setupUniqueSplitST Nothing layouts reads curR x kt pre ds st
   cloneSubtreeArmST True rid kt rn hotR slice rs tok hot st
   cloneSubtreeArmST False rid kt rn coldR slice rs tok cold st
   txPutRegionST st.tx ({ stmts $= (++ [uniq]), term := sw } (retainBindings rn kept))
   forEachST (rid :: rn.term :: (map dupId ds ++ old)) (txDeleteNodeST st.tx)
   forEachST rs (txDeleteRegionST st.tx . (.rgnId))
-applyCellST layouts st rn reads (PlanDrop dropId x kt pre tail absorbed) = do
+applyCellST layouts st rn reads (PlanDrop checkTag dropId x kt pre tail absorbed) = do
   let curR = rn.rgnId
   joinR <- txFreshRegionST st.tx
-  (uniqR, sharedR, kept, uniq, tok, hot, cold, sw) <- setupUniqueSplitST layouts reads curR x kt pre absorbed st
+  (probe, slow) <- case checkTag of
+    InScope => pure (curR, Nothing)
+    MatchBeforeTake => do
+      guardR <- txFreshRegionST st.tx
+      pure (guardR, Just !(txFreshRegionST st.tx))
+  (uniqR, sharedR, kept, uniq, tok, hot, cold, sw) <- setupUniqueSplitST slow layouts reads probe x kt pre absorbed st
+  let send : RegionId -> RegionId -> RegionKind -> List UOpId -> RegionId -> ST s ()
+      send r parent kind body dest = do
+        jmp <- freshTermNodeST st r [] (InstJump dest)
+        txPutRegionST st.tx (MkRegionNode r (Just parent) kind [] [] body jmp)
   release <- freshStmtNodeST st TUnit uniqR [tok] (InstDrop DropToken)
-  forEachST [(uniqR, hot ++ [release]), (sharedR, cold)] (\(r, body) =>
-    freshTermNodeST st r [] (InstJump joinR) >>= \jmp => txPutRegionST st.tx (MkRegionNode r (Just curR) RgnSwitchArm [] [] body jmp))
+  send uniqR probe RgnSwitchArm (hot ++ [release]) joinR
   moveTailToJoinST tail joinR Nothing st
-  txPutRegionST st.tx (branchAt rn tail kept joinR uniq sw)
+  case slow of
+    Nothing => do
+      send sharedR curR RgnSwitchArm cold joinR
+      txPutRegionST st.tx (branchAt rn tail kept joinR uniq sw)
+    -- Both failed probes keep the original retains and full release.
+    -- Only a matching tag and a unique owner reach TakeFields.
+    Just copy => do
+      miss <- txFreshRegionST st.tx
+      tag <- freshStmtNodeST st (TInt W32 Unsigned) curR [x] InstTag
+      choose <- freshTermNodeST st curR [tag] (InstSwitch [(cast kt.ctorId, probe)] miss)
+      txPutRegionST st.tx (MkRegionNode probe (Just curR) RgnSwitchArm [] [] [uniq] sw)
+      send miss curR RgnSwitchArm [] copy
+      send sharedR probe RgnSwitchArm [] copy
+      send copy curR RgnJoin cold joinR
+      txPutRegionST st.tx ({decls $= (++ [(length kept, copy)])} (branchAt rn tail kept joinR tag choose))
   forEachST (dropId :: map dupId absorbed) (txDeleteNodeST st.tx)
 
 splitCellsST : LayoutTable -> ReuseTx s ph ds -> RegionId -> SplitStage -> Nat -> ST s Bool

@@ -118,50 +118,71 @@ requiredActuals f = case mapMaybe seed f.nodes of
     seed : UOpNode -> Maybe UOpId
     seed n = if floatingRecipe n && isNothing (discardInputs n) then Just n.nodeId else Nothing
 
-usesOf : FnFacts (Maybe (Formals d)) -> STBitSet s -> STNatMap s (List Nat) -> FnGraph -> ST s ()
-usesOf formals uses callers f = do
+target : UOpNode -> Maybe RegionId
+target nd = case nd.instr of
+  InstLambda _ r => Just r
+  InstMemoDelay _ r => Just r
+  _ => Nothing
+
+-- Each captured parameter is a forwarding slot, just like a private formal.
+-- The packed owner gives it a stable address even through nested delays.
+usesOf : FnFacts (Maybe (Formals d)) -> STBitSet s -> STNatMap s (List Nat) ->
+         Maybe Nat -> FnGraph -> ST s ()
+usesOf formals uses callers offset f = do
   let mRoot = factAt formals f.fnId
       dstOf : UOpNode -> Maybe Nat
       dstOf n = do
         ct <- directCall n
-        target <- factAt formals ct.callee
-        if length n.src == target.arity then Just target.first else Nothing
-  mRequired <- ifST (anyList (isJust . dstOf) f.nodes) (map Just (requiredActuals f)) (pure Nothing)
-  whenST (isJust mRoot || isJust mRequired) $ do
-    mIds <- case mRoot of
-      Nothing => pure Nothing
-      Just root => do
-        ids <- newSTNatMap (definitionCapacity f)
-        _ <- foldListST (\k, a => do
-          insertST ids a.argId k
-          unlessST (omissible a) (setBitST uses k)
-          pure (S k)) root.first root.args
-        pure (Just ids)
-    forEachST f.nodes $ \n => do
-      let dst = dstOf n
-      whenST (isJust mIds || isJust dst) $ do
-        _ <- foldListST (\pos, u => do
-          whenJustST pos (\j => whenJustST mRequired (\req => whenST !(req u) (setBitST uses j)))
-          whenJustST mIds (\ids => whenJustST !(lookupST ids u) $ \k => case pos of
+        callee <- factAt formals ct.callee
+        if length n.src == callee.arity then Just callee.first else Nothing
+  whenST (isJust mRoot || isJust offset || anyList (isJust . dstOf) f.nodes) $ do
+    ids <- newSTTable (definitionCapacity f)
+    required <- requiredActuals f
+    let edge : UOpId -> Maybe Nat -> ST s ()
+        edge u dst = do
+          whenJustST dst (\j => whenST !(required u) (setBitST uses j))
+          whenJustST !(lookupST ids u) $ \k => case dst of
             Nothing => setBitST uses k
-            Just j => consNatMap callers j k)
-          pure (map S pos)) dst n.src
-        pure ()
+            Just j => consNatMap callers j k
+    whenJustST mRoot $ \row => ignore $
+      foldListST (\k, a => do
+        insertST ids a.argId k
+        unlessST (omissible a) (setBitST uses k)
+        pure (S k)) row.first row.args
+    captures <- case offset of
+      Nothing => pure Nothing
+      Just base => do
+        regions <- loadRgnTblST f.regions
+        forEachST f.regions $ \r => whenST (r.kind == RgnLambda || r.kind == RgnMemo) $
+          forEachST r.args $ \a => do
+            let k = base + a.argId.ordinal
+            insertST ids a.argId k
+            whenST (classifyCapture (argSpec a) == LinearCap) (setBitST uses k)
+        pure (Just (base, regions))
+    forEachST f.nodes $ \n => case (captures, target n) of
+      (Just (base, regions), Just r) => whenJustST !(lookupST regions r) $ \br =>
+        forEachST (zip (drop (minus (length br.args) (length n.src)) br.args) n.src)
+          (\(a, u) => edge u (Just (base + a.argId.ordinal)))
+      _ => ignore (foldListST (\pos, u => edge u pos $> map S pos) (dstOf n) n.src)
 
-projectFormals : Demands -> ST s (Maybe (List FnGraph))
-projectFormals demands =
+projectFormals : List FnGraph -> Demands -> ST s (Maybe (List FnGraph), FnId -> Maybe (UOpId -> ST s Bool))
+projectFormals owners demands =
   let m = demandProgram demands
-      (rows, count) = indexFormals demands
-  in if null rows then pure Nothing else do
+      (rows, end) = indexFormals demands
+      (bases, count) = foldl (\(acc,i), f => ((f.fnId, Just i) :: acc, i + (definitionCapacity f).size)) ([], end) owners
+      offsets = factsFrom Nothing m.nextFn bases
+  in if count == 0 then pure (Nothing, const Nothing) else do
     uses <- newSTBitSet count
     callers <- newSTNatMap count
-    forEachST m.fns (usesOf (factsFrom Nothing m.nextFn (map (map Just) rows)) uses callers)
+    let recordUses = usesOf (factsFrom Nothing m.nextFn (map (map Just) rows)) uses callers
+    forEachST m.fns (\f => recordUses (factAt offsets f.fnId) f)
     roots <- newSTRef []
     forEachBitST uses (\k => modifySTRef roots (k ::))
     Right live <- visitOnceCheckedST count !(readSTRef roots) (\j => lookupNatMapOr callers j [])
-      | Left _ => pure Nothing
+      | Left _ => pure (Nothing, const Nothing)
     masks <- foldListST (collect live) [] rows
-    pure (if null masks then Nothing else Just (map (projectCalls (factsFrom Nothing m.nextFn masks)) m.fns))
+    let projected = if null masks then Nothing else Just (map (projectCalls (factsFrom Nothing m.nextFn masks)) m.fns)
+    pure (projected, \fn => map (\i, u => memberVisited live (i + u.ordinal)) (factAt offsets fn))
   where
     collect : VisitedView Nat s -> List (FnId, Maybe CallMask) -> (FnId, Formals demands) ->
               ST s (List (FnId, Maybe CallMask))
@@ -184,13 +205,14 @@ projectFormals demands =
           pure (retargetCall n ct.callee xs)
 
 export
-prepareDefuncCallsST : VerifiedModule PhPreDefunc imports -> ST s (Either VerifyError UIRModule)
+prepareDefuncCallsST : VerifiedModule PhPreDefunc imports -> ST s (Either VerifyError (UIRModule, FnId -> Maybe (UOpId -> ST s Bool)))
 prepareDefuncCallsST input = do
   let source = input.mod.fns
   Right packed <- ifST (allList packedSource source) (pure (Right source)) (mapCheckedST (\f =>
     ifST (packedSource f) (pure (Right f)) (packSourceST f)) source) | Left err => pure (Left err)
-  projected <- projectFormals (observeCalls ({ fns := packed } input.mod))
-  pure (Right ({ fns := fromMaybe packed projected } input.mod))
+  let owners = filter (anyList (\n => not (null n.src) && isJust (target n)) . (.nodes)) packed
+  (projected, captures) <- projectFormals owners (observeCalls ({ fns := packed } input.mod))
+  pure (Right (({ fns := fromMaybe packed projected } input.mod), captures))
 
 -- An empty join returning its sole owned parameter is the same exit.
 -- Cache each answer, marking a pending chain false so cycles never qualify.
@@ -746,7 +768,7 @@ export
 preparedCallsWithNotes : RustRegistry -> OptNotesConfig -> (FnId -> Bool) -> LayoutTable ->
                          Demands -> Either VerifyError (CalleeModes, Nat, List OptNote)
 preparedCallsWithNotes _ noteCfg protected layouts boundaries = runST (\s => do
-    projected <- projectFormals {s} boundaries
+    (projected, _) <- projectFormals {s} [] boundaries
     let input = demandProgram boundaries
         preparedIn = case projected of Nothing => input; Just fs => { fns := fs } input
     mod <- exposeTailCallsST preparedIn

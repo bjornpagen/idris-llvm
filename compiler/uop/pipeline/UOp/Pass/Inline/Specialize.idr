@@ -461,12 +461,6 @@ fieldAllowed : TypeEnv -> {0 m : OwnershipMode} -> OpenMode m -> Ty -> Bool
 fieldAllowed _ ModeOwned t = not (isStrictlyLinearTy t)
 fieldAllowed env ModeBorrow t = isUnboxedScalar t && isSendTy env t
 
-checkPayload : ConstructorRows -> TypeEnv -> {0 mode : OwnershipMode} -> OpenMode mode -> Nat -> UOpNode -> Nat -> Either (Maybe OptDeclineReason) ConstructorPayload
-checkPayload rows env om sid n uses = case matchPayload rows sid n of
-  Nothing => Left Nothing
-  Just p@(MkPayload _ []) => Right p
-  Just p@(MkPayload _ fs) => if uses /= 1 then Left (Just DeclClosMultiUseVal) else if all (fieldAllowed env om . fst) fs then Right p else Left (Just DeclClosFieldNotAllowed)
-
 data ParamArg = PassArg BlockArg UOpId | OpenArg BlockArg Nat OrigConId ConstructorPayload
 
 argFormal : ParamArg -> BlockArg; argFormal (PassArg a _) = a; argFormal (OpenArg a _ _ _) = a
@@ -502,7 +496,7 @@ specializeST rows fn name f args calConMap = do
 export baseOrigin : FnGraph -> SpecOrigin
 baseOrigin f = baseOriginOf f.fnId (maybe 0 (length . (.args)) (fastRootRegion f))
 
-data DemandUse = Inspect | ForwardAtom
+data DemandUse = Inspect Nat | ForwardAtom
 export data ConsumerSlot = PlainSlot BlockArg | ObservedSlot DemandUse BlockArg Nat OwnershipMode
 isActiveSlot : ConsumerSlot -> Bool; isActiveSlot (PlainSlot _) = False; isActiveSlot _ = True
 
@@ -972,7 +966,7 @@ consumerST f = do
     else do
       forEachST n.src (\u => modifyST uses u (\cur => do
         Watching k sid hits prev <- cur
-        let seen = Just (Watching k sid hits (prev <|> Just Inspect))
+        let seen = Just (Watching k sid hits (Just (case prev of Nothing => Inspect 1; Just (Inspect j) => Inspect (S j); Just ForwardAtom => ForwardAtom)))
         case n.instr of InstTag => seen; InstCall _ _ => Just (Watching k sid hits (Just ForwardAtom)); InstField s _ _ => if s == sid then seen else Nothing; _ => Nothing))
       pure num) Z f.nodes
   slots <- mapListST (\a => case a of
@@ -994,7 +988,7 @@ openingNode scope use n = case (n.instr, n.src) of
     InstConst (CAtom _ _) <- pure leaf.instr | _ => pure Nothing
     pure (Just leaf)
   (InstConst (CAtom _ _), _) => pure (Just n)
-  _ => pure $ case use of Inspect => Just n; ForwardAtom => Nothing
+  _ => pure $ case use of Inspect _ => Just n; ForwardAtom => Nothing
 
 argumentST : InlineSession s -> String -> CallScope s ->
              SM.SortedMap UOpId OrigConId -> UOpNode -> ((ConsumerSlot, (FormalPath, List OrigConId)), UOpId) -> ST s ParamArg
@@ -1002,14 +996,18 @@ argumentST sess callerNm scope callerCons site ((ObservedSlot use a sid am, (_, 
   let pass = PassArg a u
   Just om <- pure (openMode am) | Nothing => pure pass
   Just actual <- lookupST scope.nodes u | Nothing => pure pass
-  True <- pure (actual.home == site.home) | False => pure pass
   Just n <- openingNode scope use actual | Nothing => pure pass
-  True <- pure (n.home == site.home) | False => pure pass
+  True <- pure (actual.home == site.home && n.home == site.home) | False => pure pass
   Just uses <- readIdTable scope.uses u | Nothing => pure pass
   Just origSite <- pure (SM.lookup n.nodeId callerCons) | Nothing => pure pass
-  case checkPayload sess.rows sess.typeEnv om sid n uses of
-    Left mWhy => maybe (pure ()) (\why => emitOptNoteST sess.optNotes PassClosureSpec callerNm (SubjNode n.nodeId) (OptDeclined why)) mWhy >> pure pass
-    Right pay => pure (if admitConOpening origSite ancSites then OpenArg a sid origSite pay else pass)
+  Just pay@(MkPayload _ fs) <- pure (matchPayload sess.rows sid n) | Nothing => pure pass
+  -- Charge the new arguments against the constructor, calls and observed fields.
+  let width = length fs
+      seen = case use of Inspect k => min width k; ForwardAtom => 0
+      decline = \why => emitOptNoteST sess.optNotes PassClosureSpec callerNm (SubjNode n.nodeId) (OptDeclined why) >> pure pass
+  if uses * width > uses + width + seen then decline DeclClosMultiUseVal
+    else if all (fieldAllowed sess.typeEnv om . fst) fs then pure (if admitConOpening origSite ancSites then OpenArg a sid origSite pay else pass)
+    else decline DeclClosFieldNotAllowed
 argumentST _ _ _ _ _ ((PlainSlot a, _), u) = pure (PassArg a u)
 
 keepsPromisesST : InlineSession s -> FnGraph -> FnGraph -> ST s Bool

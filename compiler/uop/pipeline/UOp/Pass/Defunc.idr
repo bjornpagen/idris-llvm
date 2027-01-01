@@ -47,11 +47,22 @@ public export
 installClosed : UIRModule -> ClosedImage -> UIRModule
 installClosed m r = MkUIRModule m.roots r.end r.shapes [] r.rows
 
+public export
+ClosureReport : Type
+ClosureReport = (DefuncStats, List (String, String))
+
+-- A dispatcher with a single destination has the same source owner as
+-- its lifted body. No one declaration can speak for a switch over many.
+origin : (DispatchKind Functions, ResolvedFamily) -> Maybe (String, String)
+origin (_, family) = case family.sites of
+  [site] => Just (family.dispatchName, site.liftedName)
+  _ => Nothing
+
 export
-liftFunctions : VerifiedModule PhPreDefunc imports -> Either VerifyError (ClosedImage, DefuncStats)
-liftFunctions input = runST (\s => do
+liftFunctions : {default False keepOrigins : Bool} -> VerifiedModule PhPreDefunc imports -> Either VerifyError (ClosedImage, ClosureReport)
+liftFunctions {keepOrigins} input = runST (\s => do
       Right (m, families, needed, calls) <- collectPlan {s} input | Left err => pure (Left err)
-      ifST (isNil families) (ifST (isNil m.closures) (pure (Right (ClosedRows m.nextFn m.sums m.fns, MkDefuncStats 0 0 0 0))) (pure (Left ErrResidualClosures))) $ do
+      ifST (isNil families) (ifST (isNil m.closures) (pure (Right (ClosedRows m.nextFn m.sums m.fns, MkDefuncStats 0 0 0 0, []))) (pure (Left ErrResidualClosures))) $ do
         let sites = concatMap (\f => map (f,) f.sites) families
             layouts = map (\f => (f.sumId, map (map fst . capParams) f.sites)) families
         table <- newSTTable (length families)
@@ -61,4 +72,5 @@ liftFunctions input = runST (\s => do
         Right sums <- mapCheckedST (closeSum (Dispatch table)) (m.sums ++ layouts) | Left err => pure (Left err)
         Right fs <- mapCheckedST (rewriteBody table) (owners ++ lifted ++ workers) | Left err => pure (Left err)
         let typed = ClosedRows m.nextFn sums fs
-        pure (Right (typed, MkDefuncStats (length sites) calls (length layouts) (length needed))))
+        let stats = MkDefuncStats (length sites) calls (length layouts) (length needed)
+        pure (Right (typed, stats, if keepOrigins then mapMaybe origin needed else [])))

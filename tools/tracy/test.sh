@@ -126,6 +126,13 @@ for label, n in zones.items():
     assert [r["text"] for r in records] == w.get_zone_annotations(label, n)
     assert [w.get_callstack_frames(r["callstack_idx"]) for r in records] == w.get_zone_callstacks(label, n)
 locations = w.get_all_zone_source_locations()
+if work.name == "dispatch":
+    # Keep both an application with one source and the choice of two
+    # functions passed to countLoop. Only the former has a unique owner.
+    applications = [r for label, n in zones.items() for r in w.get_zone_records(label, n)
+                    if r["text"].startswith("__idris_apply_clos_")]
+    assert any(r["function"].startswith("lambda in ") and r["line"] > 0 for r in applications)
+    assert any(not r["file"] and r["line"] == 0 for r in applications)
 files = {row["file"] for row in locations.values() if row["file"].endswith(".idr")}
 cache = w.get_source_file_cache()
 installed = [row for row in locations.values() if row["function"].startswith("Data.List.")]
@@ -163,3 +170,4 @@ PY
 }
 check_source release
 check_source checked --checked
+check_source dispatch --no-opt --no-lto

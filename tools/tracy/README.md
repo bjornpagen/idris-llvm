@@ -104,7 +104,11 @@ offset within the function. The highlighted line is the declaration.
 
 The [frontend](../../compiler/front/src/Front/Lower.idr) records the exact
 worker name for each resolved specialization. Lifted lambdas use the owning
-declaration's position in the input graph. The table travels alongside
+declaration's position in the input graph. When exactly one lambda reaches
+an application worker, closure conversion records that worker as an alias
+of the lifted lambda. The viewer can then show the owning declaration even
+if later inlining removes the lambda. A dispatcher shared by several
+lambdas keeps its machine name. The table travels alongside
 the checked graph and is emitted only for a traced executable. Optimized
 frame variants use the same location. Constructor specializations retain
 their original callee before the optimizer can remove it. The linker

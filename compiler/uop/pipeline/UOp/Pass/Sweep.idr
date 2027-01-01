@@ -646,7 +646,7 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Pass
                 (0 _ : RewriteRows hw layoutSrc before before.fns outFns) -> Revision src Nothing Nothing PhPostArrays PhPostArrays before (MkUIRModule before.roots before.nextFn before.sums before.closures outFns)
   SplitPass : (0 _ : SplitExecution before after) -> (0 _ : LinkedProof PhPostArrays imports before) -> (0 _ : LinkedProof PhPostArrays imports after) -> Revision src Nothing Nothing PhPostArrays PhPostArrays before after
   RevCarrier : (0 _ : LinkedProof PhPostDefunc imports x) -> (0 _ : LinkedProof PhPostDefunc imports y) -> (0 _ : CarrierStep x y) -> Revision src Nothing Nothing PhPostDefunc PhPostDefunc x y
-  RevLiftedFunctions : {0 liftOut : ClosedImage} -> {0 liftStats : DefuncStats} -> (0 _ : liftFunctions src.input = Right (liftOut, liftStats)) -> (0 _ : programModule p = installClosed src.input.mod liftOut) -> Revision src Nothing Nothing PhPreDefunc PhPostDefunc src.input.mod (programModule p)
+  RevLiftedFunctions : {0 liftOut : ClosedImage} -> {0 report : ClosureReport} -> (0 _ : liftFunctions {keepOrigins} src.input = Right (liftOut, report)) -> (0 _ : programModule p = installClosed src.input.mod liftOut) -> Revision src Nothing Nothing PhPreDefunc PhPostDefunc src.input.mod (programModule p)
   RevInlineImage : {0 p : Program PhPostDefunc imports} -> {0 done : Inlined imports p.roots} ->
                    {0 valid : LinkedProof PhPostDefunc imports (programModule p)} ->
                    (0 observed : demandProgram d = programModule p) ->
@@ -711,7 +711,7 @@ export 0 promoteStaticRevision : {0 allowed : SM.SortedMap Nat ()} -> (0 _ : Lin
 promoteStaticRevision {allowed} = PromoteStatic allowed
 export 0 admitCarrierImage : (0 _ : LinkedProof PhPostDefunc imports x) -> (0 _ : LinkedProof PhPostDefunc imports y) -> (0 _ : CarrierStep x y) -> Revision src Nothing Nothing PhPostDefunc PhPostDefunc x y
 admitCarrierImage = RevCarrier
-export 0 admitLiftedFunctions : {0 p : Program PhPostDefunc imports} -> {0 liftOut : ClosedImage} -> {0 liftStats : DefuncStats} -> (0 _ : liftFunctions src.input = Right (liftOut, liftStats)) -> (0 _ : programModule p = installClosed src.input.mod liftOut) -> Revision src Nothing Nothing PhPreDefunc PhPostDefunc src.input.mod (programModule p)
+export 0 admitLiftedFunctions : {0 p : Program PhPostDefunc imports} -> {0 liftOut : ClosedImage} -> {0 report : ClosureReport} -> (0 _ : liftFunctions {keepOrigins} src.input = Right (liftOut, report)) -> (0 _ : programModule p = installClosed src.input.mod liftOut) -> Revision src Nothing Nothing PhPreDefunc PhPostDefunc src.input.mod (programModule p)
 admitLiftedFunctions = RevLiftedFunctions
 export 0 admitInlineImage : {0 p : Program PhPostDefunc imports} -> {0 done : Inlined imports p.roots} -> {0 valid : LinkedProof PhPostDefunc imports (programModule p)} -> (0 obs : demandProgram d = programModule p) -> (0 _ : runInlining {keepOrigins} cfg p d obs valid = Right done) -> Revision src Nothing Nothing PhPostDefunc PhPostDefunc (programModule p) done.inlinedModule
 admitInlineImage = RevInlineImage

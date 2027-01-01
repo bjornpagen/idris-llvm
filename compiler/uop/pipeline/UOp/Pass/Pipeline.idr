@@ -148,15 +148,15 @@ recorded _ (Right x) = Right (Element x Refl)
 
 -- Even an empty family inventory can follow edits during call preparation.
 export
-defunctionalizeModuleChecked : (imports : RustRegistry) -> (source : PassInput hw imports) ->
-  Either VerifyError (Change {a=(Program PhPostDefunc imports, DefuncStats)}
+defunctionalizeModuleChecked : Bool -> (imports : RustRegistry) -> (source : PassInput hw imports) ->
+  Either VerifyError (Change {a=(Program PhPostDefunc imports, ClosureReport)}
     source Nothing Nothing PhPreDefunc PhPostDefunc source.input.mod (\r => programModule (fst r)))
-defunctionalizeModuleChecked imports source with (defuncIdle source.input.mod) proof idle
+defunctionalizeModuleChecked keepOrigins imports source with (defuncIdle source.input.mod) proof idle
   _ | True with (openProgram PhPostDefunc imports source.input.mod) proof opened
     _ | Left err = Left err
-    _ | Right p = Right (Revised (p, MkDefuncStats 0 0 0 0)
+    _ | Right p = Right (Revised (p, MkDefuncStats 0 0 0 0, [])
        (alreadyClosed source idle (openedGraph PhPostDefunc imports source.input.mod opened)))
-  _ | False with (liftFunctions source.input) proof exact
+  _ | False with (liftFunctions {keepOrigins} source.input) proof exact
     _ | Left err = Left err
     _ | Right (image, stats) with (openProgram PhPostDefunc imports (installClosed source.input.mod image)) proof opened
       _ | Left err = Left err
@@ -173,7 +173,7 @@ export
 prepareFunctions : OptNotesConfig -> Bool -> (hw : HwTarget) -> (imports : RustRegistry) ->
                 (src : PassInput hw imports) -> Either PipelineError (ArrayProgram imports hw src, List (String, String))
 prepareFunctions cfg keepOrigins hw imports src = do
-  Revised (closed, ds) a <- mapFst ErrDefunc (defunctionalizeModuleChecked imports src)
+  Revised (closed, ds, sources) a <- mapFst ErrDefunc (defunctionalizeModuleChecked keepOrigins imports src)
   linked <- mapFst (ErrVerifyStage "defunc(PostDefunc)") (linkProgram closed)
   Advanced preMod preLinked revPre (iStats, iNotes, owners) <-
     the (Either PipelineError (Prepared src PhPostDefunc (InlineStats, List OptNote, List (String, String)))) $
@@ -209,7 +209,7 @@ prepareFunctions cfg keepOrigins hw imports src = do
   Revised (arrMod ** (ok, counts)) e <-
     mapFst (either ErrArrays (ErrVerifyStage "arrays(PostArrays)"))
            (runArraysPassWithStats src preMod preLinked)
-  Right (Scheduled arrMod ok (compose revPre e) cfg ds iStats counts iNotes, owners)
+  Right (Scheduled arrMod ok (compose revPre e) cfg ds iStats counts iNotes, sources ++ owners)
 
 export
 prepareArrays : OptNotesConfig -> (hw : HwTarget) -> (imports : RustRegistry) ->

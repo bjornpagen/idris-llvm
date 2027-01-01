@@ -16,6 +16,7 @@ import public UOp.Pass.Defunc.Graph
 import UOp.Pass.Graph
 import UOp.Pass.Layout
 import UOp.Pass.Borrow
+import UOp.Pass.Carrier
 import UOp.Pass.Rewrite.Rules
 import UOp.Pass.STTables
 import UOp.Types
@@ -23,34 +24,11 @@ import UOp.Types
 %hide Prelude.(>>)
 %default total
 
-target : UOpNode -> Maybe RegionId
-target nd = case nd.instr of
-  InstLambda _ r => Just r
-  InstMemoDelay _ r => Just r
-  _ => Nothing
-
 needsCollection : FnGraph -> Bool
 needsCollection fg = anyList (\r => r.kind == RgnLambda || (r.kind == RgnMemo && not (null r.args))) fg.regions
 
-liveCaptures : FnGraph -> STMap RegionId s RegionNode -> ST s (Maybe (VisitedView UOpId s))
-liveCaptures fg regions =
-  if not (anyList (\n => not (null n.src) && isJust (target n)) fg.nodes) then pure Nothing else do
-    let cap = definitionCapacity fg
-    seeds <- newSTVec 8
-    edges <- newSTTable cap
-    forEachST fg.nodes (\n => case target n of
-      Nothing => forEachST n.src (\u => whenST (within cap u) (ignore (pushSTVec seeds u)))
-      Just r => whenJustST !(lookupST regions r) (\br =>
-        forEachST (zip (drop (minus (length br.args) (length n.src)) br.args) n.src) (\(a, u) => do
-          insertST edges a.argId u
-          -- A retained linear slot also keeps its source in every enclosing environment.
-          whenST (classifyCapture (argSpec a) == LinearCap) (ignore (pushSTVec seeds a.argId)))))
-    res <- visitOnceCheckedST cap !(toListSTVec seeds) (\u =>
-      map (maybe [] (\v => if within cap v then [v] else [])) (lookupST edges u))
-    pure (either (const Nothing) Just res)
-
 -- The same projection supplies the captured operands and the lifted parameters.
-project : STMap RegionId s RegionNode -> Maybe (VisitedView UOpId s) ->
+project : STMap RegionId s RegionNode -> Maybe (UOpId -> ST s Bool) ->
           UOpNode -> RegionId -> Nat -> ST s (Either VerifyError (UOpNode, List BlockArg))
 project regions live n r arity = do
   Just body <- lookupST regions r | Nothing => pure (Left (ErrMissingRegion r))
@@ -60,7 +38,7 @@ project regions live n r arity = do
     else case live of
       Nothing => pure (Right (n, caps))
       Just demand => do
-        kept <- filterListST (memberVisited demand . argId . snd) (zip n.src caps)
+        kept <- filterListST (demand . argId . snd) (zip n.src caps)
         if length kept == length caps then pure (Right (n, caps))
           else let (xs, ps) = unzip kept
                in insertST regions r ({args := params ++ ps} body) >> pure (Right (pruneCaptureNode xs n, ps))
@@ -74,18 +52,17 @@ liftedNameFor : Nat -> UOpId -> String
 liftedNameFor i u = "__idris_lam_" ++ show i ++ "_" ++ show u
 
 collectFn : STRef s (Bound Functions) -> STNatMap s FamilyRow -> STMap FnId s (List LambdaSite) ->
-            Nat -> FnGraph -> ST s (Either VerifyError FnGraph)
-collectFn supply families bySource i fg =
+            Nat -> FnGraph -> Maybe (UOpId -> ST s Bool) -> ST s (Either VerifyError FnGraph)
+collectFn supply families bySource i fg live =
   if not (needsCollection fg) then pure (Right fg) else map (mapFst (ErrInFunction fg.fnName)) $ do
     regions <- loadRgnTblST fg.regions
-    live <- liveCaptures fg regions
     Right nodes <- mapCheckedST (collect regions (length fg.regions) live) fg.nodes | Left err => pure (Left err)
     case live of
       Nothing => pure (Right (withGraphNodes nodes fg))
       Just _ => map (map (\rows => withGraphBody nodes rows fg))
                     (mapCheckedST (orMissing ErrMissingRegion (lookupST regions) . (.rgnId)) fg.regions)
   where
-    collect : STMap RegionId s RegionNode -> Nat -> Maybe (VisitedView UOpId s) ->
+    collect : STMap RegionId s RegionNode -> Nat -> Maybe (UOpId -> ST s Bool) ->
               UOpNode -> ST s (Either VerifyError UOpNode)
     collect regions limit live nd = case nd.instr of
       InstLambda cid r => do
@@ -114,11 +91,11 @@ data DispatchKind : CloseStage -> Type where
   NarrowClosure : DispatchKind Functions
   ResumeDelay : DispatchKind Suspensions
 
-data Application = WithEnvironment FnId | WithoutEnvironment FnId
+data Application = WithEnvironment FnId | Direct FnId (List UOpId)
 
 applyTo : UOpNode -> Application -> UOpNode
 applyTo n (WithEnvironment fn) = rewriteApplyToCall fn n.src n
-applyTo n (WithoutEnvironment fn) = rewriteApplyToCall fn (drop 1 n.src) n
+applyTo n (Direct fn fields) = rewriteApplyToCall fn (drop 1 n.src ++ fields) n
 
 record Place where
   constructor At
@@ -133,8 +110,8 @@ record Landing where
 
 record Applied where
   constructor MkApplied
-  caller  : FnId
-  node    : UOpId
+  caller  : FnGraph
+  node    : UOpNode
   fn      : Place
   landing : Landing
 
@@ -234,7 +211,7 @@ arrivals m families famArr bySource = do
       (InstApply, u :: us) => whenJustST !(at u) (\v => do
         formals <- mapListST at us
         result <- at nd.nodeId
-        ignore (pushSTVec apps (MkApplied fg.fnId nd.nodeId v (MkLanding formals result))))
+        ignore (pushSTVec apps (MkApplied fg nd v (MkLanding formals result))))
       (InstMemoDelay _ r, us) => whenJustST !(lookupST regions r) (bind us . args)
       (InstMemoForce _, [u]) => links !(at u) !(at nd.nodeId)
       (InstWhere, [_, t, f]) => links !(at t) !(at nd.nodeId) >> links !(at f) !(at nd.nodeId)
@@ -303,10 +280,31 @@ partitionDispatches m families bySource = do
   narrowed <- newSTIdTable (length families) none
   workers <- newSTVec 16
   edits <- newSTIdTable m.nextFn (the (List (UOpId, Application)) [])
-  let dispatch : ResolvedFamily -> Slots LambdaSite -> List Nat -> ST s Application
-      dispatch fam byCtor ks = case mapMaybe (`slotAt` byCtor) ks of
-        [MkLambdaSite _ _ _ _ _ _ lifted _ []] => pure (WithoutEnvironment lifted)
-        sites => map WithEnvironment $
+  -- Reaching one lambda identifies the code, but only the creating
+  -- expression supplies its captured values. Pass them directly when
+  -- that expression is consumed here once and no linear credit moves.
+  scopes <- newSTTable m.nextFn
+  let arguments : Applied -> List LambdaSite -> ST s (Maybe Application)
+      arguments _ [MkLambdaSite _ _ _ _ _ _ lifted _ []] = pure (Just (Direct lifted []))
+      arguments a [site] = do
+        u :: _ <- pure a.node.src | [] => pure Nothing
+        True <- pure (site.source == a.caller.fnId && site.lamNodeId == u &&
+                      allList ((/= LinearCap) . classifyCapture) site.capParams) | False => pure Nothing
+        scope <- case !(lookupST scopes site.source) of
+          Just view => pure view
+          Nothing => do
+            view <- indexScope a.caller
+            insertST scopes site.source view
+            pure view
+        Just 1 <- readIdTable scope.uses u | _ => pure Nothing
+        Just lam <- lookupST scope.nodes u | _ => pure Nothing
+        pure (toMaybe (lam.home == a.node.home) (Direct site.lifted lam.src))
+      arguments _ _ = pure Nothing
+      dispatch : Applied -> ResolvedFamily -> Slots LambdaSite -> List Nat -> ST s Application
+      dispatch a fam byCtor ks = do
+        let sites = mapMaybe (`slotAt` byCtor) ks
+        Nothing <- arguments a sites | Just direct => pure direct
+        map WithEnvironment $
           ifST (length ks == slotCount byCtor) (setBitST full fam.closId >> pure fam.dispatcher) $ do
             (ordinal, known) <- readIdTableOr narrowed fam.closId none
             Nothing <- pure (SM.lookup ks known) | Just fn => pure fn
@@ -316,8 +314,8 @@ partitionDispatches m families bySource = do
               (narrowDispatchNameFor fam.closId ordinal) fam.sig sites))
             pure fn
   forEachST !(arrivals m families famArr bySource) (\(a, ks) => whenJustST (slotAt a.fn.closId famArr) (\(fam, byCtor) => do
-    to <- dispatch fam byCtor (SM.keys ks)
-    modifyIdTable edits a.caller ((a.node, to) ::)))
+    to <- dispatch a fam byCtor (SM.keys ks)
+    modifyIdTable edits a.caller.fnId ((a.node.nodeId, to) ::)))
   rewritten <- mapListST (\fg => do
     es <- map (fromMaybe []) (readIdTable edits fg.fnId)
     ifST (null es) (pure fg) $ do
@@ -332,7 +330,7 @@ export
 collectPlan : VerifiedModule PhPreDefunc imports ->
               ST s (Either VerifyError (UIRModule, List ResolvedFamily, List (DispatchKind Functions, ResolvedFamily), Nat))
 collectPlan input = do
-  Right m <- prepareDefuncCallsST input | Left err => pure (Left err)
+  Right (m, neededCapture) <- prepareDefuncCallsST input | Left err => pure (Left err)
   let declared = not (isNil m.closures)
   True <- pure (declared || anyList needsCollection m.fns) | False => pure (Right (m, [], [], 0))
   let start = foldl (\n, (sid, _) => max n (S sid)) 0 m.sums
@@ -345,7 +343,7 @@ collectPlan input = do
   let collect : Nat -> List FnGraph -> List FnGraph -> ST s (Either VerifyError (List FnGraph))
       collect _ rev [] = pure (Right (reverse rev))
       collect i rev (f :: fs) = do
-        Right g <- collectFn supply families bySource i f | Left err => pure (Left err)
+        Right g <- collectFn supply families bySource i f (neededCapture f.fnId) | Left err => pure (Left err)
         collect (S i) (g :: rev) fs
   Right prepared <- collect 0 [] m.fns | Left e => pure (Left e)
   rows <- valuesNatMap families
