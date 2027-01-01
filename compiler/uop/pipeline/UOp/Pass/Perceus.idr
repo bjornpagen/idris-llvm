@@ -1240,20 +1240,19 @@ uniqStep env nd envΓ =
                   _ => False) entries
           then Nothing
           else Just entries
-      mkFresh : Nat -> Nat -> Maybe Grant -> List UOpId -> UniqState
-      mkFresh sid cid tok fields =
+      -- Construction creates one logical parent even when its representation
+      -- is inline. Projection spends the corresponding field's grant. Only
+      -- the reset planner can turn a physical cell into a reuse token.
+      mkFresh : Maybe Grant -> List UOpId -> UniqState
+      mkFresh tok fields =
         let tracked = filter (ownsField env) fields
             aliases = sharedOperands env.fuel envΓ.parentOf tracked
-            allocated = maybe False (\c => ctorTotalBytes c > 0 && not (ctorIsAtom c))
-                                (findSum sid env.layouts >>= findCtor cid)
             s1 = foldl (\acc, u => uniqRevoke env.fuel u acc) envΓ tracked
         in case tok of
           Nothing => s1
           Just owner =>
             let raw = Owns owner.direct SS.empty (simplifyFields (buildFields aliases 0 fields))
-                grant = if allocated then Just raw
-                        else either (const Nothing) (Just . entire) (collapseDeepAt (S maxGrantDepth) raw)
-            in { excl $= SM.update (const grant) nd.nodeId } s1
+            in { excl $= SM.insert nd.nodeId raw } s1
   in case nd.instr of
     InstAlloc AllocCaf => Right envΓ
     InstAlloc _ => Right (uniqConsumeTracked env nd.src envΓ)
@@ -1261,11 +1260,11 @@ uniqStep env nd envΓ =
     InstExchange _ _ => Right (uniqConsumeTracked env nd.src envΓ)
     InstArrayUpdate _ => Right (uniqConsumeTracked env nd.src envΓ)
     InstDrop _ => Right (uniqConsumeTracked env nd.src envΓ)
-    InstCon sid cid FreshCell => Right (mkFresh sid cid (Just (entire SS.empty)) nd.src)
+    InstCon _ _ FreshCell => Right (mkFresh (Just (entire SS.empty)) nd.src)
     InstCon _ _ StaticCell => Right envΓ
-    InstCon sid cid (OpenFields _ _) => Right (mkFresh sid cid (Just (entire SS.empty)) nd.src)
-    InstReuse sid cid _ => case nd.src of
-      tok :: fields => Right (mkFresh sid cid (SM.lookup tok envΓ.excl) fields)
+    InstCon _ _ (OpenFields _ _) => Right (mkFresh (Just (entire SS.empty)) nd.src)
+    InstReuse _ _ _ => case nd.src of
+      tok :: fields => Right (mkFresh (SM.lookup tok envΓ.excl) fields)
       [] => Right envΓ
     InstField sid cid fIdx => case nd.src of
       [p] =>
