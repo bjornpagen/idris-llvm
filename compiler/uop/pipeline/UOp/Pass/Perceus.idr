@@ -19,6 +19,7 @@ import UOp.Arena
 import UOp.DisplayName
 import UOp.Effects
 import UOp.ExtSym
+import UOp.Id.Numbered
 import UOp.Literal
 import UOp.Module
 import UOp.Op
@@ -37,6 +38,7 @@ import public UOp.Pass.Borrow
 import public UOp.Pass.Perceus.Live
 
 %hide Prelude.(>>)
+%hide UOp.Id.Numbered.fromInteger
 %default total
 
 public export
@@ -77,7 +79,6 @@ record FnMutEnv (0 s : Type) where
   defs              : STMap UOpId s Definition
   rgnTbl            : STMap RegionId s RegionNode
   nextIdRef         : STRef s (Bound Definitions)
-  newNodesVec       : STVec s UOpNode
   rgnCount          : Nat
   rgnCap            : Bound Regions
   paramCtors        : List (UOpId, Nat)
@@ -87,18 +88,10 @@ record FnMutEnv (0 s : Type) where
 putResultST : FnMutEnv s -> UOpNode -> ST s ()
 putResultST env n = insertST env.defs n.nodeId (Result n)
 
-freshResultIdST : FnMutEnv s -> ST s UOpId
-freshResultIdST env = allotST env.nextIdRef
-
-appendNodeST : FnMutEnv s -> CheckedNode nodeClass -> ST s ()
-appendNodeST env checked = do
-  putResultST env checked.node
-  ignore (pushSTVec env.newNodesVec checked.node)
-
 appendDropST : FnMutEnv s -> RegionId -> UOpId -> DropKind -> ST s UOpId
 appendDropST env home val kind = do
-  nid <- freshResultIdST env
-  appendNodeST env (mkStmtNode nid TUnit home [val] (InstDrop kind))
+  nid <- allotST env.nextIdRef
+  putResultST env (mkStmtNode nid TUnit home [val] (InstDrop kind)).node
   modifySTRef env.counters.dropsRef S
   pure nid
 
@@ -106,8 +99,8 @@ emitDupST : FnMutEnv s -> RegionId -> UOpId -> STVec s UOpId -> ST s ()
 emitDupST env home val outStmts = do
   ty <- map (map defTy) (lookupST env.defs val)
   whenJustST ty (\t => unlessST (isStrictlyLinearTy t) $ do
-    nid <- freshResultIdST env
-    appendNodeST env (mkStmtNode nid TUnit home [val] InstDup)
+    nid <- allotST env.nextIdRef
+    putResultST env (mkStmtNode nid TUnit home [val] InstDup).node
     modifySTRef env.counters.dupsRef S
     ignore (pushSTVec outStmts nid))
 
@@ -286,8 +279,8 @@ runPerceusForScopeST calls idx env scopeRoot = do
                       putResultST env
                         (mkStmtNode termCopy.nodeId (fromMaybe env.retTy (calleeRetTy nm calls)) termCopy.home termCopy.src (InstCall nm place) {result = Refl}).node
                       ignore (pushSTVec outStmts rn.term)
-                      retId <- freshResultIdST env
-                      appendNodeST env (mkTermNode retId r [rn.term] InstReturn)
+                      retId <- allotST env.nextIdRef
+                      putResultST env (mkTermNode retId r [rn.term] InstReturn).node
                       dropDeadKeepMask r owned Nothing
                       flushRegion r ({ term := retId } rn))
                   (do dropDeadKeepMask r owned Nothing
@@ -435,15 +428,8 @@ record Candidate (0 cell : DropCell) where
 MatchWeight : Type
 MatchWeight = (Nat, Nat, Nat)
 
-zeroWeight : MatchWeight
-zeroWeight = (0, 0, 0)
-
 addWeight : MatchWeight -> MatchWeight -> MatchWeight
 addWeight (a1, b1, c1) (a2, b2, c2) = (a1 + a2, b1 + b2, c1 + c2)
-
-gtWeight : MatchWeight -> MatchWeight -> Bool
-gtWeight (a1, b1, c1) (a2, b2, c2) =
-  a1 > a2 || (a1 == a2 && (b1 > b2 || (b1 == b2 && c1 > c2)))
 
 matchCandidateST : FnMutEnv s -> (cell : DropCell) -> UOpNode -> ST s (Maybe (Candidate cell, MatchWeight))
 matchCandidateST env cell n with (n.instr) proof fresh
@@ -483,7 +469,7 @@ RowEdges : Type
 RowEdges = (cell : DropCell ** List (Nat, Candidate cell, MatchWeight))
 
 exactBipartiteMatch : Bits8 -> List RowEdges -> (MatchWeight, List MatchedPair)
-exactBipartiteMatch _ [] = (zeroWeight, [])
+exactBipartiteMatch _ [] = ((0, 0, 0), [])
 exactBipartiteMatch used ((cell ** edges) :: rest) =
   let best0 = exactBipartiteMatch used rest
   in tryEdges best0 edges
@@ -496,7 +482,7 @@ exactBipartiteMatch used ((cell ** edges) :: rest) =
       in if (used .&. bit) /= 0 then tryEdges best es
          else let (rw, rps) = exactBipartiteMatch (used .|. bit) rest
                   tw = addWeight w rw
-              in tryEdges (if gtWeight tw (fst best) then (tw, (cell ** cand) :: rps) else best) es
+              in tryEdges (if tw > fst best then (tw, (cell ** cand) :: rps) else best) es
 
 fallbackMatch : List Nat -> List RowEdges -> List MatchedPair
 fallbackMatch _ [] = []
@@ -511,7 +497,7 @@ fallbackMatch used ((cell ** edges) :: rest) =
       if elem k used then best
       else case best of
         Nothing => Just e
-        Just (_, _, bw) => if gtWeight w bw then Just e else best
+        Just (_, _, bw) => if w > bw then Just e else best
 
 -- Same-region pairing: partition drops and fresh constructors by exact byte size
 -- (different sizes never match) and solve exact max-weight bipartite matching.
@@ -625,7 +611,7 @@ findBestConInArmST env layouts cell stmts = do
     whenST (conReuseBytes layouts cNd == Just cell.bytes) $
       whenJustST !(matchCandidateST env cell cNd) (\item@(_, w) => do
         Just (_, prior) <- readSTRef best | Nothing => writeSTRef best (Just item)
-        whenST (gtWeight w prior) (writeSTRef best (Just item)))))
+        whenST (w > prior) (writeSTRef best (Just item)))))
   map (map fst) (readSTRef best)
 
 -- Each switch lists distinct children and each arm has one lexical
@@ -702,18 +688,18 @@ runReusePairingOnEnvST env layouts rgnIds = do
   workVec <- newSTVec 16; orderVec <- newSTVec 16
   forEachST rgnIds (pairCrossRegionST env layouts active activeDirty seen seenDirty joinSeen joinDirty joinWork workVec orderVec)
 
-materializeFnST : FnGraph -> STMap UOpId s Definition -> STMap RegionId s RegionNode -> STVec s UOpNode -> ST s FnGraph
-materializeFnST fg nTbl rTbl newVec = do
-  nNew <- lenSTVec newVec
-  outNodes <- newSTVec (length fg.nodes + nNew)
-  forEachST fg.nodes (\nd => do m <- resultAtST nTbl nd.nodeId; ignore (pushSTVec outNodes (fromMaybe nd m)))
-  forRangeST 0 nNew (\i => do
-    mN <- readSTVec newVec i
-    whenJustST mN (\nd => do m <- resultAtST nTbl nd.nodeId; ignore (pushSTVec outNodes (fromMaybe nd m))))
-  outRgns <- newSTVec (length fg.regions)
-  forEachST fg.regions (\rn => do m <- lookupST rTbl rn.rgnId; ignore (pushSTVec outRgns (fromMaybe rn m)))
-  ns' <- toListSTVec outNodes; rs' <- toListSTVec outRgns
-  pure ({ nodes := ns', regions := rs' } fg)
+-- Fresh results occupy one contiguous suffix. Pairing can turn an inserted
+-- drop into a reset, so read the final definition for each id exactly once.
+materializeFnST : FnGraph -> FnIndexST s -> Bound Definitions -> ST s FnGraph
+materializeFnST fg idx end = do
+  out <- newSTVec (length fg.nodes + minus end.size idx.nodeCap.size)
+  let emit : UOpId -> ST s ()
+      emit u = whenJustST !(resultAtST idx.defs u) (\n => ignore (pushSTVec out n))
+  forEachST fg.nodes (emit . (.nodeId))
+  forRangeST idx.nodeCap.size end.size (emit . idAt)
+  rs <- mapListST (\r => lookupNatMapOr idx.rgnTbl r.rgnId r) fg.regions
+  ns <- toListSTVec out
+  pure ({nodes := ns, regions := rs} fg)
 
 public export
 ownedGraph : Demands -> List FnGraph -> UIRModule
@@ -819,8 +805,6 @@ slotBodiesST layouts fg = do
     | False => pure fg
   scope <- indexScope fg
   inside <- newSTBitSet (definitionCapacity fg)
-  removed <- newSTBitSet (definitionCapacity fg)
-  pulled <- newSTBitSet (definitionCapacity fg)
   extras <- newSTVec 4
   bodies <- newSTVec 2
   next <- newSTRef (definitionCapacity fg)
@@ -838,10 +822,8 @@ slotBodiesST layouts fg = do
               fresh <- allotST next
               ignore (pushSTVec extras (relabelNode fresh r n (sameSrc n.src)))
               pure fresh
-        setBitST removed plan.load.nodeId
-        setBitST pulled plan.load.nodeId
+        deleteST scope.nodes plan.load.nodeId
         forEachST plan.body (\n => do
-          setBitST pulled n.nodeId
           xs <- remapSrcM importValue n.src
           insertST scope.nodes n.nodeId (relabelNode n.nodeId r n xs))
         insertST scope.nodes plan.write (mkStmtNode plan.write TUnit home [plan.array,plan.index] (InstArrayUpdate r)).node
@@ -855,11 +837,12 @@ slotBodiesST layouts fg = do
   forEachST fg.regions (visit . (.stmts))
   roots <- toListSTVec bodies
   let False = isNil roots | True => pure fg
-  ns <- filterListST (map not . testBitST removed . (.nodeId)) fg.nodes
-  ns' <- mapListST (\n => lookupNatMapOr scope.nodes n.nodeId n) ns
-  rs <- mapListST (\rn => map (retainBindings rn) (filterListST (map not . testBitST pulled) rn.stmts)) fg.regions
+  ns <- mapListST (lookupST scope.nodes . (.nodeId)) fg.nodes
+  rs <- mapListST (\rn => do
+    let local = \u => map (maybe False (\n => n.home == rn.rgnId)) (lookupST scope.nodes u)
+    map (retainBindings rn) (filterListST local rn.stmts)) fg.regions
   more <- toListSTVec extras
-  pure ({nodes := ns' ++ more, regions := rs ++ roots} fg)
+  pure ({nodes := catMaybes ns ++ more, regions := rs ++ roots} fg)
   where
     isSum : Ty -> Bool
     isSum (TSum _) = True
@@ -881,21 +864,19 @@ allocateRowsWithNotes imports cfg protect layouts d = do
         False <- pure (isNil fg.nodes || isNil fg.regions) | True => pure (False, fg)
         idx <- buildFnIndexST layouts fg
         False <- pure (not idx.hasTracked) | True => pure (False, fg)
-        d0 <- readSTRef counters.dupsRef; r0 <- readSTRef counters.dropsRef
-        s0 <- readSTRef counters.resetsRef; u0 <- readSTRef counters.reusesRef
         nxtRef <- newSTRef idx.nodeCap
-        newVec <- newSTVec 32
-        let env = MkFnMutEnv fg.retTy idx.defs idx.rgnTbl nxtRef newVec idx.rgnCount idx.rgnCap
+        let env = MkFnMutEnv fg.retTy idx.defs idx.rgnTbl nxtRef idx.rgnCount idx.rgnCap
                     (calleeParamCtors fg.fnId calls) counters (emitOptNoteST log PassPerceusReuse fg.fnName)
             isoRoots = map (.rgnId) (filter (\rn => rn.rgnId /= fg.root && isIsolatedKind rn.kind) fg.regions)
         forEachST (fg.root :: isoRoots) (runPerceusForScopeST calls idx env)
         runReusePairingOnEnvST env layouts (map (.rgnId) fg.regions)
-        d1 <- readSTRef counters.dupsRef; r1 <- readSTRef counters.dropsRef
-        s1 <- readSTRef counters.resetsRef; u1 <- readSTRef counters.reusesRef
+        -- Every reuse starts from an inserted drop. Loan promotion alone
+        -- can change the region arguments without adding a result.
+        end <- readSTRef nxtRef
         promoted <- readSTRef idx.loansPromoted
-        ifST (not promoted && d0 == d1 && r0 == r1 && s0 == s1 && u0 == u1)
+        ifST (not promoted && end.limit == idx.nodeCap.limit)
           (pure (False, fg))
-          (map (True,) (materializeFnST fg idx.defs idx.rgnTbl newVec))) (calleeBodies calls)
+          (map (True,) (materializeFnST fg idx end))) (calleeBodies calls)
       stats <- MkMemoryStats count <$> readSTRef counters.dupsRef <*> readSTRef counters.dropsRef
                                    <*> readSTRef counters.resetsRef <*> readSTRef counters.reusesRef
       notes <- readOptNotesST log
