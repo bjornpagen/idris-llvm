@@ -171,3 +171,34 @@ PY
 check_source release
 check_source checked --checked
 check_source dispatch --no-opt --no-lto
+
+# A package can live under an arbitrary source root. Renaming that root
+# must not change eligibility, and two candidate files give no location.
+cd "$work/dispatch"
+export IDRIS2_PREFIX="$PWD/prefix"
+mkdir -p "packages/first/pkg tree/Data" "packages/second/Data"
+cp "$prefix/../packages/base/Data/List.idr" "packages/first/pkg tree/Data/List.idr"
+cp "packages/first/pkg tree/Data/List.idr" packages/second/Data/
+printf 'first/pkg tree\n' > packages/source-roots
+for mode in unique ambiguous; do
+  printf '401\n' | "$timeout_cmd" 60 "$root/tools/tracy/capture" --overview "$mode.tracy" ./program > "$mode.out"
+  cmp result "$mode.out"
+  printf 'second\n' >> packages/source-roots
+done
+"$timeout_cmd" 60 "$out/mcp/.venv/bin/python" -IB - "$out/mcp" <<'PY'
+from pathlib import Path
+import sys, time
+sys.path.insert(0, sys.argv[1])
+import TracyServerBindings as tracy
+for stem, expected in (("unique", str(Path("packages/first/pkg tree/Data/List.idr").resolve())), ("ambiguous", "")):
+    f = tracy.open_file(stem+".tracy")
+    w = tracy.create_worker_from_file(f)
+    while not w.is_background_done():
+        time.sleep(.05)
+    counts = w.get_zone_counts()
+    assert sum(counts.values()) == w.get_zone_count()
+    rows = list(w.get_all_zone_source_locations().values())
+    assert {r["file"] for r in rows if r["function"].startswith("Data.List.")} == {expected}
+    assert any("countLoop" in name for name in counts)
+    assert not any(" / Main." in name for name in counts)
+PY

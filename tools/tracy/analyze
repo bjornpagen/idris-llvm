@@ -2,12 +2,12 @@
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
 set -eu
-[ "$#" -gt 0 ] || { echo "usage: $0 CAPTURE.tracy [...]" >&2; exit 1; }
 here=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
 out=${IDRIS_LLVM_TRACY_DIR:-$here/../../build/tracy-0.15.1}
 py=$out/mcp/.venv/bin/python
 [ -x "$py" ] || { echo "run tools/tracy/bindings.sh $out first" >&2; exit 1; }
 exec "$py" -IB - "$here/mcp" "$out" "$@" <<'PY'
+import argparse
 import asyncio
 from pathlib import Path
 import sys
@@ -15,42 +15,18 @@ from mcp import ClientSession, StdioServerParameters, stdio_client
 
 # Execute one fixed query next to the worker. Only totals cross stdio.
 query = r'''
-from collections import defaultdict
 import re
 
-phases = {
-    "checker.declarations", "checker.totality", "checker.snapshot", "checker.freeze",
-    "front.elaborate", "front.lower", "front.specialize", "middle.inline_transitions_columns",
-    "llvm.partition_stack", "llvm.emit_write_shards", "driver.compile_cgus", "CGU 00",
-    "driver.thinlto_link", "Initial link",
-    "Linker wait / LLVM link", "LLVM tool wait", "Child process wait",
-}
-families = {
-    "Typecheck declarations", "Typecheck totality", "Typecheck module",
-    "Checker snapshot", "Checker freeze", "Lower specialization", "LLVM IR", "LLVM driver", "Read import",
-    "Program", "Frontend", "Middle end", "Verify", "Partition CGUs", "Code generation",
-}
-rows = defaultdict(list)
 threads = {t["id"] for t in ctx.get_threads()}
 total = ctx.get_zone_count()
 counts = ctx.get_zone_counts()
 files = ctx.get_source_file_cache()
-for name, count in counts.items():
-    family, sep, symbol = name.partition(" / ")
-    if name in phases:
-        label = name
-    elif sep and family in families:
-        label = family + " (functions)"
-    elif name.startswith("Package "):
-        label = "packages"
-    else:
-        continue
-    # Name-keyed stats can discard other locations with the same name.
-    # Occurrences include all locations. The API's default truncates large groups.
-    for start, duration, tid in ctx.get_zone_occurrences_with_thread(name, count):
-        if tid not in threads:
-            raise ValueError("unknown zone thread")
-        rows[label].append((start, start + duration, tid))
+# Occurrence queries walk the whole timeline. Rank on the one-pass
+# histogram, then use complete raw events for the selected names.
+if terms:
+    selected = [n for n in counts if any(t in n.casefold() for t in terms)]
+else:
+    selected = sorted(counts, key=lambda n: (-counts[n], n))[:20]
 
 def covered(events):
     # A recursive call or a nested member of one family contributes once.
@@ -73,68 +49,53 @@ for m in messages:
         print("Mode", m.text)
         break
 for plot in ctx.get_plots():
-    if plot.name in ("Block allocations", "Block frees", "Cell allocations", "Cell frees",
-                    "snmalloc committed bytes", "snmalloc live block bytes", "Process physical footprint"):
-        print(f"{plot.name}  {int(plot.max)} maximum across {plot.count} readings")
+    print(f"{plot.name}  {plot.max:g} maximum across {plot.count} readings")
 for pool in ctx.get_memory_pools():
     print(f"{pool.name}  {pool.alloc_count} allocations, {pool.usage} bytes live at end")
-print("Times in seconds from capture start. Thread durations include waits. Rows can overlap.")
-print("first_s\tthread_s\tgroup")
+scope = "matching" if terms else "most frequent"
+print(f"{len(selected)} {scope} of {len(counts)} names. Recorded time includes waits. Rows overlap.")
+print("first_s\tthread_s\tvisits\tname")
 origin = ctx.get_first_time()
-for label, events in sorted(rows.items(), key=lambda item: min(item[1])):
-    first = min(events)[0] - origin
-    duration = covered(events)
-    print(f"{first/1e9:.9f}\t{duration/1e9:.9f}\t{label}")
-    if label == "checker.declarations":
-        for scope in ("packages", "front.elaborate"):
-            if scope in rows:
-                inside = duration + covered(rows[scope]) - covered(events + rows[scope])
-                print(f"-\t{inside/1e9:.9f}\t  declarations inside {scope}")
-for name, pair in (("Declaration checking and final totality", ("checker.declarations", "checker.totality")),
-                   ("Typecheck function coverage", ("Typecheck declarations (functions)", "Typecheck totality (functions)"))):
-    if all(rows.get(k) for k in pair):
-        both = rows[pair[0]] + rows[pair[1]]
-        print(f"-\t{covered(both)/1e9:.9f}\t{name}")
+union = []
+for name in selected:
+    events = [(s, s + d, tid) for s, d, tid in ctx.get_zone_occurrences_with_thread(name, counts[name])]
+    if len(events) != counts[name] or any(tid not in threads for _, _, tid in events):
+        raise ValueError("incomplete zone data for " + name)
+    if events:
+        first = min(events)[0] - origin
+        print(f"{first/1e9:.9f}\t{covered(events)/1e9:.9f}\t{len(events)}\t{name}")
+        if terms:
+            union.extend(events)
+if union:
+    print(f"Selected union  {covered(union)/1e9:.9f} thread seconds")
 print(f"{len(messages)} messages")
-for prefix in ("LLVM tool", "LLVM link"):
-    first = min((m.time for m in messages if m.text.startswith(prefix + " ")), default=None)
-    if first is not None:
-        print(f"{(first-origin)/1e9:.9f}\t-\t{prefix} launch")
-# Tracy orders messages by time. Track all launches so a reused PID cannot
-# complete an earlier link whose status was lost.
 pending = {}
-links = {}
-for i, m in enumerate(messages):
-    if launch := re.fullmatch(r"(LLVM link|LLVM tool|Process) .+ pid=(\d+)", m.text):
-        kind, pid = launch.groups()
-        pending[pid] = i
-        if kind == "LLVM link":
-            links[i] = None
-    elif result := re.fullmatch(r"Child pid=(\d+) status=(\d+)", m.text):
+for m in messages:
+    if launch := re.fullmatch(r"Process (.+) pid=(\d+)", m.text):
+        exe, pid = launch.groups()
+        if pid in pending:
+            print(f"Missing status for {pending[pid].text}")
+        pending[pid] = m
+    elif result := re.fullmatch(r"Child pid=(\d+) status=(-?\d+)", m.text):
         pid, status = result.groups()
         start = pending.pop(pid, None)
-        if start in links:
-            links[start] = (m.time, status)
-        if start is None or status != "0":
-            note = " (missing launch)" if start is None else ""
-            print(f"{(m.time-origin)/1e9:.9f}\t-\t{m.text}{note}")
-    elif m.text.startswith(("Spawn failed ", "Child ", "LLVM link ")):
-        print(f"{(m.time-origin)/1e9:.9f}\t-\t{m.text}")
-if links:
-    print("External link waits observed by the compiler, from launch to child status.")
-    print("Elapsed intervals may overlap. Linker CPU time is outside this capture.")
-    print("start_s\telapsed_s\tstatus\tchild")
-    for i, result in links.items():
-        start = messages[i]
-        elapsed, status = "-", "missing"
-        if result is not None:
-            stop, status = result
-            elapsed = f"{(stop-start.time)/1e9:.9f}"
-        print(f"{(start.time-origin)/1e9:.9f}\t{elapsed}\t{status}\t{start.text}")
+        if start is not None:
+            print(f"{(start.time-origin)/1e9:.9f}s  {start.text}  status={status}  elapsed={(m.time-start.time)/1e9:.9f}s")
+        else:
+            print(f"Missing launch for {m.text}")
+    else:
+        print(f"{(m.time-origin)/1e9:.9f}s  {m.text}")
+for start in pending.values():
+    print(f"Missing status for {start.text}")
 '''
 
 async def run():
-    server, out, *paths = sys.argv[1:]
+    server, out = sys.argv[1:3]
+    parser = argparse.ArgumentParser(prog="analyze")
+    parser.add_argument("--match", action="append", default=[], help="zone name substring, case-insensitive")
+    parser.add_argument("paths", nargs="+")
+    args = parser.parse_args(sys.argv[3:])
+    code = "terms = " + repr([term.casefold() for term in args.match]) + "\n" + query
     params = StdioServerParameters(command=server, env={"IDRIS_LLVM_TRACY_DIR": out})
     async with stdio_client(params) as streams, ClientSession(*streams) as session:
         await session.initialize()
@@ -145,7 +106,7 @@ async def run():
                 raise RuntimeError(result.content[0].text)
             return result
 
-        for path in paths:
+        for path in args.paths:
             capture = Path(path).resolve(strict=True)
             print(capture, flush=True)
             async with asyncio.timeout(300):
@@ -157,7 +118,7 @@ async def run():
                     if instances[0]["background_done"]:
                         break
                     await asyncio.sleep(0.1)
-                report = await call("eval", instance_id="input", code=query)
+                report = await call("eval", instance_id="input", code=code)
                 print(report.content[0].text)
                 await call("unload_capture", instance_id="input")
 

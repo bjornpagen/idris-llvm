@@ -3,9 +3,11 @@
 #pragma once
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 #include <sys/stat.h>
 
 // Only traced executables link this client and its immutable declaration table.
@@ -19,49 +21,35 @@ struct Source {
     const char* column;
 };
 
-// A TTC has a module path without its package. Accept only a unique match
-// within a source tree, preferring staged inputs. Tracy opens relative paths
-// in the recorder's working directory, which can contain unrelated files.
-std::string filePath(std::string_view path) {
+// Package staging records the declared source roots relative to the
+// snapshot. A relative module without one unique file stays unresolved.
+std::vector<std::string> packageRoots() {
+    std::vector<std::string> roots;
+    const char* prefix = getenv("IDRIS2_PREFIX");
+    if (!prefix || *prefix != '/') return roots;
+    std::string dir = prefix;
+    dir.erase(dir.find_last_not_of('/') + 1);
+    dir = dir.substr(0, dir.rfind('/')) + "/packages/";
+    std::ifstream input(dir + "source-roots");
+    for (std::string root; std::getline(input, root);) {
+        if (root.empty() || root.front() == '/' || ("/" + root + "/").find("/../") != root.npos) return {};
+        roots.push_back(dir + root + "/");
+    }
+    return roots;
+}
+
+std::string filePath(std::string_view path, const std::vector<std::string>& roots) {
     if (path.starts_with('/')) return std::string(path);
     if (!path.ends_with(".idr") || path.starts_with("../") || path.find("/../") != path.npos) return {};
-    const char* prefix = getenv("IDRIS2_PREFIX");
-    const char* root = getenv("IDRIS_LLVM_ROOT");
-    struct Package { const char* staged; const char* checkout; };
-    static constexpr Package packages[] = {
-        {"idris-llvm-checker/src", "compiler/checker/src"},
-        {"idris-llvm-foundation/kernel", "compiler/uop/kernel"},
-        {"idris-llvm-pipeline/pipeline", "compiler/uop/pipeline"},
-        {"idris-llvm-emit/emit", "compiler/uop/emit"},
-        {"typecomb/src", "third_party/typecomb/idris/src"},
-        {"base", ".toolchain/idris2/src/libs/base"},
-        {"prelude", ".toolchain/idris2/src/libs/prelude"},
-        {"idris-linear", "libs/idris-linear"},
-        {"idris-array", "libs/idris-array"},
-        {"idris-concurrency", "libs/idris-concurrency"},
-        {"idris-hash", "libs/idris-hash"},
-        {"idris-contrib", "libs/idris-contrib"},
-        {"idris-json", "libs/idris-json"},
-        {"idris-ml", "libs/idris-ml"},
-        {"idris-ml-cpu", "libs/idris-ml-cpu"},
-    };
-    for (bool staged : {true, false}) {
-        const auto base = staged ? prefix : root;
-        if (!base || *base != '/') continue;
-        std::string dir = base;
-        dir.erase(dir.find_last_not_of('/') + 1);
-        if (staged) dir = dir.substr(0, dir.rfind('/')) + "/packages";
-        std::string match;
-        for (auto pkg : packages) {
-            auto file = dir + "/" + (staged ? pkg.staged : pkg.checkout) + "/" + std::string(path);
-            struct stat st;
-            if (stat(file.c_str(), &st) || !S_ISREG(st.st_mode)) continue;
-            if (!match.empty()) return {};
-            match.swap(file);
-        }
-        if (!match.empty()) return match;
+    std::string match;
+    for (const auto& root : roots) {
+        auto file = root + std::string(path);
+        struct stat st;
+        if (stat(file.c_str(), &st) || !S_ISREG(st.st_mode)) continue;
+        if (!match.empty()) return {};
+        match.swap(file);
     }
-    return {};
+    return match;
 }
 
 struct Sources {
@@ -69,6 +57,7 @@ struct Sources {
     std::unordered_map<std::string_view, Source> workers;
 
     Sources() {
+        const auto roots = packageRoots();
         auto row = idris_trace_map;
         auto field = [&]() {
             auto s = row;
@@ -80,7 +69,7 @@ struct Sources {
             auto name = field();
             auto file = field();
             auto [it, added] = files.try_emplace(file);
-            if (added) it->second = filePath(file);
+            if (added) it->second = filePath(file, roots);
             auto line = static_cast<unsigned>(strtoul(field(), nullptr, 10));
             workers.emplace(worker, Source{name, it->second.c_str(), line, field()});
         }

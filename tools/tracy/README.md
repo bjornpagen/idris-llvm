@@ -122,10 +122,10 @@ Inlining, tail transfers and erasure can remove a
 source function from a stack. There is no per-expression stepping.
 
 Compiling from source records absolute paths. Installed interfaces may
-only supply module-relative paths. The launcher looks under this checkout.
-Set `IDRIS_LLVM_ROOT` to the matching absolute checkout if different. For a
-self-host build, set `IDRIS2_PREFIX` to the prefix that built the profiled
-program. Its adjacent staged packages take precedence over checkout files.
+supply only module-relative paths. Set `IDRIS2_PREFIX` to the prefix used
+for the build. The compiler stages a list of declared package roots beside
+the prefix in `packages/source-roots`. The recorder resolves modules against
+this list. An absent list leaves those relative paths unresolved.
 Use the same source snapshot at capture time. If several packages match a
 relative path, the client omits the file. An unresolved package cannot
 accidentally use a file from the recorder's working directory. A single
@@ -183,34 +183,34 @@ a deep stack. The source file count measures files embedded in the capture.
 
 ## Reading the recording
 
-Use **Find** for `Linker wait` on the compiler thread. The zone covers
-elapsed time from a successful tool launch through the parent receiving
-the exit status. **Messages** shows `LLVM link clang pid=…` and the
-matching `Child pid=… status=…`. The analyzer pairs these even in older
-native captures that have only the messages. Clang invokes mold outside the
-compiler. The interval includes the driver, ThinLTO when enabled, linking
-and reaping. It cannot tell how much CPU time went to each.
+Use **Find** for a declaration or module name. Search for **Child process
+wait** to see time between child launch and receipt of the exit status.
+**Messages** records the executable basename and PID, then the child's
+status. Overlapping launches share a wait zone. The analyzer pairs each
+launch with its own result even when jobs finish out of order.
 
-After a ThinLTO link, the compiler checks stack usage from the generated
-objects. If the required limits differ from the provisional limits, it
-updates the metadata object, links again and verifies the final bounds.
-Look for a second launch and status pair. Independent tool jobs can finish
-out of order. An overlapping batch shares one parent wait zone named for
-the first launch. Use the individual messages to inspect each PID.
+For example, when profiling a build, look for a `Process clang pid=…`
+message and examine the caller's stack to distinguish compilation from
+linking. The driver and its children execute outside the profiled process.
+The elapsed interval can include ThinLTO, linking and reaping. A subsequent
+stack check can trigger a second link. The tracer does not classify a
+process by its name or inspect its arguments.
 
-Search for `Middle end`, `Verify` and `Partition CGUs` to explore work
-between lowering and LLVM emission. Overview includes module and round
-functions selected from the generated symbols. A long `Front.Main.main`
-interval includes any work whose functions were filtered out or inlined.
+Search for the source module that owns a pass or driver operation to
+investigate the work before handoff. A function interval includes calls
+inlined into it and calls omitted by sampling.
 
 * The default records the entry and exit of generated functions left after
   LLVM inlining. Tail transfers close the caller first. Find groups specializations
   and case blocks under a common name. Zone text keeps the machine symbol.
   Inlined or eliminated work has no independent elapsed interval. The
   non-returning C entry point has no matching exit and is excluded.
-* For whole-compiler studies, `capture --overview` retains selected generated
-  function families, complete allocation counters, process messages and
-  plots. Memory shows the lifetimes of a deterministic sample of addresses
+* For larger programs, `capture --overview` records visits 1, 2, 4, 8, …
+  to each machine function on each thread. A function called once is
+  visible. Frequent calls have sparse coverage biased toward early visits.
+  Recorded durations and counts cover that subset only. Process messages,
+  plots and allocation counters remain enabled. Memory shows the lifetimes
+  of a deterministic sample of addresses
   (one hash bucket in 4,096). A reused address is always selected or always
   omitted, including remote frees. Multiplying the sample by 4,096 would
   give misleading counts. Use the block and cell counter plots for totals.
@@ -257,8 +257,11 @@ an alias. Wait for `background_done` in `list_instances`. Read
 project also serves this guide at `tracy://idris`. Use the occurrence
 queries below for this pin. Its aggregate statistics can omit same-tick
 events, and the source lookup by name returns just one location.
-[analyze](analyze) runs the same server and reports per-thread interval
-unions from raw occurrences. It requests each group's full count because the
+[analyze](analyze) reports the twenty most frequent zone names by default.
+Use `tools/tracy/analyze --match NAME capture.tracy` to select names by
+case-insensitive substring. Repeat `--match` to combine searches. The
+combined thread time counts overlapping intervals once on each thread.
+The analyzer requests each selected name's full count because the
 default limits truncate large groups and name-keyed summaries can lose
 locations. Unload the capture when finished.
 
@@ -273,12 +276,12 @@ the Python extension.
 To investigate an individual occurrence, use `get_zone_records`. The
 default limit is 1,000. These records keep the source, raw text and stack
 index on the same event, even when multiple locations share a name or the
-event lasts zero ticks. The example fetches the longest occurrence of
-each declaration-checking function in a compiler recording.
+event lasts zero ticks. This query inspects the longest occurrence of
+each matching function. Set `query` to a module or declaration of interest.
 
 ```python
 for name, count in ctx.get_zone_counts().items():
-    if name.startswith("Typecheck declarations / "):
+    if query.casefold() in name.casefold():
         hit = max(ctx.get_zone_records(name, count), key=lambda r: r["duration"])
         print(hit["function"], hit["file"], hit["line"], hit["text"])
         print(hit["thread"], hit["start"] - ctx.get_first_time(), hit["duration"])
@@ -296,10 +299,8 @@ unknown. Resolve only nonzero stack indexes. `get_source_file` returns
 embedded bytes or `None` and never reads a file from disk. Tracy uses
 timestamps to decide what to embed. It does not verify source hashes.
 
-Look for **Typecheck declarations**, **Typecheck totality**, **Checker
-snapshot**, **Checker freeze**, **Lower specialization** and **LLVM IR**.
-These aliases describe surviving functions. Nested durations overlap.
-The first **LLVM tool** launch message marks the external handoff. An
-absent alias can mean that optimization removed the function boundary.
+For the compiler, try `--match ProcessIdr.processDecl --match getTotalityErrors`.
+Those names cover surviving function boundaries. Inlining can absorb work
+into a caller, and sampled recordings can omit visits.
 The [Tracy manual](https://github.com/wolfpld/tracy/blob/06242a5a22f17a9aee2d05f7828a23473313a884/manual/tracy.tex)
 describes Memory pools, lock activity, Messages, plots and stack views.

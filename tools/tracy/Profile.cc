@@ -4,6 +4,7 @@
 #include "Sources.h"
 #include <tracy/TracyC.h>
 #include <atomic>
+#include <bit>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
@@ -90,45 +91,8 @@ string logical(const Source* src, string_view raw) {
     return name;
 }
 
-// Search aliases classify existing function symbols. They never open a
-// region around a sequence of calls or change the program being profiled.
-string_view family(string_view name) {
-    if (name == "Idris.ProcessIdr.processDecls" || name == "Idris.ProcessIdr.processDecl")
-        return "Typecheck declarations";
-    if (name == "Idris.ProcessIdr.processMod") return "Typecheck module";
-    if (name == "Idris.ProcessIdr.readModule") return "Read import";
-    if (name == "Idris.Snapshot.checkSnapshot") return "Checker snapshot";
-    if (name == "Idris.Snapshot.loadRoot") return "Checker freeze";
-    if (name == "Front.Lower.specialize") return "Lower specialization";
-    if (name == "TTImp.ProcessDecls.Totality.getTotalityErrors") return "Typecheck totality";
-    if (name == "UOp.Emit.Driver.compileShards") return "LLVM driver";
-    if (name == "UOp.Emit.LLVM.Module.stageLlvm" || name == "UOp.Emit.LLVM.Module.render")
-        return "LLVM IR";
-    if (name == "Front.Main.main" || name == "Main.main") return "Program";
-    if (name.starts_with("Front.Main.")) return "Frontend";
-    if (name.starts_with("UOp.Pass.Pipeline.")) return "Middle end";
-    if (name.starts_with("UOp.Emit.Driver.") || name == "UOp.Emit.Stack.distribute" ||
-        name == "UOp.Emit.Stack.planStack") return "Code generation";
-    if (name == "UOp.Arena.openProgram" || name == "UOp.Arena.linkProgram" ||
-        name == "UOp.Arena.checkModuleDeltaWith") return "Verify";
-    if (name == "UOp.Emit.LLVM.Shard.partitionModule") return "Partition CGUs";
-    if (name.starts_with("UOp.Pass.")) {
-        // Select whole-program work, including surviving case blocks of inlined passes.
-        for (auto entry : {"Defunc.liftFunctions", "Demand.discoverDemands", "Inline.runInliningWith",
-                           "Inline.inlineWaveRoundST", "Inline.settleComponentsST", "Transition.pruneDispatch",
-                           "Inline.Caf.memoizePureCafs", "StrWriter.lowerStringWriters", "Suspension.closeSuspensions",
-                           "Rewrite.simplifyWith", "Rewrite.rewriteBodies", "StaticPromote.runStaticPromotion",
-                           "Layout.computeLayoutsForImageWithRoles",
-                           "Layout.Plan.buildLayoutPlan", "Perceus.allocateRowsWithNotes",
-                           "ExpandReuse.checkSpecializations", "Tail.runTailPassWithNotes", "Counted.lowerCountedLoops",
-                           "ExpandReuse.verifySpecializations", "FrameCycles.runFrameCyclePlanningWithStats",
-                           "FrameCredits.auditFrames", "DirectResult.auditReturns", "Layout.computeUnsizedCtors"})
-            if (name.substr(sizeof("UOp.Pass.") - 1) == entry) return "Middle end";
-    }
-    return {};
-}
 
-struct Site { const Location* loc; const char* raw; };
+struct Site { const Location* loc; const char* raw; uint64_t calls = 0; };
 const Sources& declarations() {
     static const Sources sources;
     return sources;
@@ -140,9 +104,6 @@ Site lookup(void* pc) {
     string name = logical(src, raw);
     // The generated C main launches a worker then calls _exit. It has no return.
     if (name == "main") return {};
-    auto kind = family(name);
-    if (!full && kind.empty()) return {};
-    if (!kind.empty()) name = string(kind) + " / " + name;
 
     // Tracy reads pointers asynchronously, including after thread exit.
     static mutex guard;
@@ -194,7 +155,7 @@ struct Thread {
         return use.active;
     }
 
-    Site site(void* pc) {
+    Site& site(void* pc) {
         auto [it, fresh] = sites.try_emplace(pc);
         if (fresh) it->second = lookup(pc);
         return it->second;
@@ -223,7 +184,7 @@ extern "C" void idris_trace_start() {
     depth = getenv("IDRIS_TRACY_DEPTH") ? atoi(getenv("IDRIS_TRACY_DEPTH")) : 12;
     if ((!full && strcmp(mode, "overview")) || depth < 0 || depth > 62) _Exit(125);
     unsetenv("IDRIS_TRACY_CAPTURE");
-    mode = full ? "full" : "overview: function families, all counters, 1/4096 address sample in Memory";
+    mode = full ? "full" : "overview: power-of-two visits per worker per thread, all counters, 1/4096 address sample in Memory";
     ___tracy_startup_profiler();
     for (unsigned i = 0; !TracyCIsConnected; ++i) {
         if (i == 1000) _Exit(125);
@@ -249,8 +210,9 @@ extern "C" void idris_trace_stop() {
 
 extern "C" void __cyg_profile_func_enter(void* pc, void*) {
     if (!thread.tracing()) return;
-    auto [loc, raw] = thread.site(pc);
-    if (!loc) { thread.stack.push_back({}); return; }
+    auto& [loc, raw, calls] = thread.site(pc);
+    // Sample visits, never names. A skipped call still owns its exit.
+    if (!loc || (!full && !std::has_single_bit(++calls))) { thread.stack.push_back({}); return; }
     Use use;
     if (!use.active) return;
     auto ctx = depth ? ___tracy_emit_zone_begin_callstack(loc, depth, 1)
@@ -319,17 +281,11 @@ extern "C" void idris_trace_spawn(char* const* argv, int pid, int error) {
     if (!use.active) return;
     string_view exe(argv[0]);
     exe.remove_prefix(exe.rfind('/') + 1);
-    bool llvm = exe == "opt" || exe == "llc" || exe == "clang" || exe.starts_with("llvm-");
-    bool link = false;
-    for (auto arg = argv; *arg; ++arg)
-        link |= string_view(*arg).starts_with("--ld-path=") || strcmp(*arg, "-fuse-ld=mold") == 0;
-    string text = (error ? "Spawn failed " : link ? "LLVM link " : llvm ? "LLVM tool " : "Process ") +
-                  string(exe) + (error ? " errno=" + to_string(error) : " pid=" + to_string(pid));
+    string text = (error ? "Spawn failed " : "Process ") + string(exe) +
+                  (error ? " errno=" + to_string(error) : " pid=" + to_string(pid));
     if (!error) {
-        static constexpr Location linker{"Linker wait / LLVM link", "posix_spawnp", "", 0, 0xf1ab54};
-        static constexpr Location tools{"LLVM tool wait", "posix_spawnp", "", 0, 0x55a6c8};
         static constexpr Location process{"Child process wait", "posix_spawnp", "", 0, 0x638093};
-        thread.launched(link ? &linker : llvm ? &tools : &process, text);
+        thread.launched(&process, text);
     }
     TracyCMessage(text.data(), text.size());
     memory();

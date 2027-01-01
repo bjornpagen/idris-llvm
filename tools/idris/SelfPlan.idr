@@ -153,6 +153,10 @@ freeze dir = do
     invoke ["cp", manifest pkg.name, dest]
     pure pkg.name
   writeText (dir ++ "/packages.plan") (unlines rows)
+  -- TTC locations omit package roots. Keep each declared root beside
+  -- the copied modules so moved snapshots still resolve their sources.
+  let roots = map (\pkg => if pkg.dir == "." then pkg.name else pkg.name ++ "/" ++ pkg.dir) packages
+  writeText (dir ++ "/packages/source-roots") (unlines roots)
   unless !(exists "tests/packet-boundary") (die "missing tests/packet-boundary")
   invoke ["cp", "-R", "tests/packet-boundary", dir ++ "/witness"]
 
