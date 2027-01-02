@@ -174,36 +174,6 @@ export
 checkDefinition : Phase -> Declarations -> Callees -> FnGraph -> Either VerifyError ()
 checkDefinition ph ds callees fg = dropVal (checkChecked ph ds callees fg)
 
-||| A graph with the answer of its own check, worked out at most once. A
-||| pass hands back the same function or makes one from a new graph, and a
-||| new graph has no answer yet.
-export
-record Function (0 ph : Phase) (0 ds : Declarations) where
-  constructor Holding
-  body : FnGraph
-  checked : Lazy (Either VerifyError (Subset (CheckedBody ph ds) (\cb => checkedGraph cb = body)))
-  0 own : Force checked = checkBody ph ds body
-
-export
-(.graph) : Function ph ds -> FnGraph
-(.graph) f = f.body
-
-export
-fresh : {ph : Phase} -> {ds : Declarations} -> FnGraph -> Function ph ds
-fresh fg = Holding fg (delay (checkBody ph ds fg)) Refl
-
-export
-0 graphsOf : (ph : Phase) -> (ds : Declarations) -> (fs : List FnGraph) -> map (.graph) (map (fresh {ph} {ds}) fs) = fs
-graphsOf _ _ [] = Refl
-graphsOf ph ds (fg :: rest) = cong (fg ::) (graphsOf ph ds rest)
-
-0 sameResults : {f : a -> Either e ()} -> {g : b -> Either e ()} -> (h : a -> b) ->
-                ((x : a) -> f x = g (h x)) -> (xs : List a) -> firstResult f xs = firstResult g (map h xs)
-sameResults h same [] = Refl
-sameResults {f} h same (x :: xs) with (f x) proof fx
-  _ | Left _ = rewrite sym (same x) in rewrite fx in Refl
-  _ | Right () = rewrite sym (same x) in rewrite fx in sameResults h same xs
-
 0 checkCheckedBodyOk : {0 ph : Phase} -> {0 ds : Declarations} -> {0 callees : Callees} ->
                        {0 fg : FnGraph} -> {0 sub : Subset (CheckedBody ph ds) (\cb => checkedGraph cb = fg)} ->
                        checkChecked ph ds callees fg = Right sub ->
@@ -213,14 +183,6 @@ checkCheckedBodyOk {sub = Element cb Refl} eq with (checkBody ph ds (checkedGrap
   _ | Right (Element cb' eq') with (traverse_ (checkCall callees) (checkedCalls cb'))
     _ | Left _ = case eq of {}
     _ | Right () = eq
-
-0 linkCallsBodyOk : {0 ph : Phase} -> {0 ds : Declarations} -> {0 callees : Callees} ->
-                    (f : Function ph ds) ->
-                    {0 sub : Subset (CheckedBody ph ds) (\cb => checkedGraph cb = f.body)} ->
-                    linkCalls callees f.body f.checked = Right sub ->
-                    checkBodyOk ph ds sub.fst
-linkCallsBodyOk (Holding fg chk own) eq =
-  checkCheckedBodyOk (replace {p = \r => linkCalls callees fg r = Right sub} own eq)
 
 0 checkCallOnlyOk : {0 ph : Phase} -> {0 ds : Declarations} -> {0 callees : Callees} ->
                     (cb : CheckedBody ph ds) ->
@@ -241,41 +203,35 @@ consTail Refl = Refl
                     firstResult pred (x :: xs) = Right ()
 firstResultCons hx hxs = rewrite hx in hxs
 
-0 CheckedRows : {0 a : Type} -> {0 ph : Phase} -> {0 ds : Declarations} ->
-                (proj : a -> FnGraph) ->
-                ((x : a) -> Either VerifyError (Subset (CheckedBody ph ds) (\cb => checkedGraph cb = proj x))) ->
-                List a -> List (CheckedBody ph ds) -> Type
-CheckedRows proj f xs ys =
-  (map checkedGraph ys = map proj xs, All (checkBodyOk ph ds) ys,
-   firstResult (\x => dropVal (f x)) xs = Right ())
+||| The checked rows have exactly these graphs and all their calls resolve.
+public export
+0 VerifiedRows : (ph : Phase) -> (ds : Declarations) -> Callees ->
+                 List FnGraph -> List (CheckedBody ph ds) -> Type
+VerifiedRows ph ds callees fs cbs =
+  (map checkedGraph cbs = fs, All (checkBodyOk ph ds) cbs,
+   firstResult (checkDefinition ph ds callees) fs = Right ())
 
 -- Check in source order and stop at the first error. Only the reversed
 -- bodies accumulate at runtime. The erased proof extends any checked suffix.
-collectChecked : {0 a : Type} -> {0 ph : Phase} -> {0 ds : Declarations} -> {0 proj : a -> FnGraph} ->
-                 (f : (x : a) -> Either VerifyError (Subset (CheckedBody ph ds) (\cb => checkedGraph cb = proj x))) ->
-                 (0 elemOk : (x : a) -> {0 sub : Subset (CheckedBody ph ds) (\cb => checkedGraph cb = proj x)} ->
-                             f x = Right sub -> checkBodyOk ph ds sub.fst) ->
-                 (xs : List a) -> Either VerifyError (Subset (List (CheckedBody ph ds)) (CheckedRows proj f xs))
-collectChecked f elemOk xs = go xs [] (\_, suffix => suffix)
+export
+checkGraphs : (ph : Phase) -> (ds : Declarations) -> (callees : Callees) -> (fs : List FnGraph) ->
+              Either VerifyError (Subset (List (CheckedBody ph ds)) (VerifiedRows ph ds callees fs))
+checkGraphs ph ds callees fs = go fs [] (\_, suffix => suffix)
   where
-    go : (rest : List a) -> (rev : List (CheckedBody ph ds)) ->
+    go : (rest : List FnGraph) -> (rev : List (CheckedBody ph ds)) ->
          (0 finish : (zs : List (CheckedBody ph ds)) ->
-                     CheckedRows proj f rest zs -> CheckedRows proj f xs (reverseOnto zs rev)) ->
-         Either VerifyError (Subset (List (CheckedBody ph ds)) (CheckedRows proj f xs))
+                     VerifiedRows ph ds callees rest zs -> VerifiedRows ph ds callees fs (reverseOnto zs rev)) ->
+         Either VerifyError (Subset (List (CheckedBody ph ds)) (VerifiedRows ph ds callees fs))
     go [] rev finish = Right (Element (reverseOnto [] rev) (finish [] (Refl, [], Refl)))
-    go (x :: rest) rev finish with (f x) proof hx
+    go (x :: rest) rev finish with (checkChecked ph ds callees x) proof hx
       _ | Left err = Left err
       _ | Right (Element y eq) =
         go rest (y :: rev) (\zs, ok => finish (y :: zs)
-          (cong2 (::) eq (fst ok), elemOk x hx :: fst (snd ok),
+          (cong2 (::) eq (fst ok), checkCheckedBodyOk hx :: fst (snd ok),
            snd (snd ok)))
 
 0 noHead : {0 x : FnGraph} -> {0 xs : List FnGraph} -> [] = (x :: xs) -> Void
 noHead Refl impossible
-
-0 mapId : (zs : List FnGraph) -> map (\x => x) zs = zs
-mapId [] = Refl
-mapId (z :: zs) = cong (z ::) (mapId zs)
 
 ||| Linkage-only row alignment (kept, replaced, dropped, or appended functions).
 ||| Cannot by itself construct a `Revision` or `BodyLaw`.
@@ -481,13 +437,6 @@ data CallCheck : (0 old, new : Callees) -> Type where
   RecheckCalls : CallCheck old new
   KeepCalls : (0 same : new = old) -> CallCheck old new
 
-0 DeltaRowOk : (ph1 : Phase) -> (ds : Declarations) -> (newCallees : Callees) ->
-              List FnGraph -> List (CheckedBody ph1 ds) -> Type
-DeltaRowOk ph1 ds newCallees ys out =
-  (map UOp.Arena.Body.checkedGraph out = ys,
-   All (checkBodyOk ph1 ds) out,
-   firstResult (checkDefinition ph1 ds newCallees) ys = Right ())
-
 verifyDeltaGo : {0 ph0 : Phase} -> {ph1 : Phase} -> (tr : DeltaTransition ph0 ph1) ->
                 (ds : Declarations) -> (0 oldCallees : Callees) -> (newCallees : Callees) ->
                 (sameC : CallCheck oldCallees newCallees) ->
@@ -500,9 +449,9 @@ verifyDeltaGo : {0 ph0 : Phase} -> {ph1 : Phase} -> (tr : DeltaTransition ph0 ph
                 (0 oldChecks : firstResult (checkDefinition ph0 ds oldCallees) xs = Right ()) ->
                 (rev : List (CheckedBody ph1 ds)) ->
                 (0 finish : (zs : List (CheckedBody ph1 ds)) ->
-                            DeltaRowOk ph1 ds newCallees ys zs ->
-                            DeltaRowOk ph1 ds newCallees ys0 (reverseOnto zs rev)) ->
-                Either VerifyError (Subset (List (CheckedBody ph1 ds)) (DeltaRowOk ph1 ds newCallees ys0))
+                            VerifiedRows ph1 ds newCallees ys zs ->
+                            VerifiedRows ph1 ds newCallees ys0 (reverseOnto zs rev)) ->
+                Either VerifyError (Subset (List (CheckedBody ph1 ds)) (VerifiedRows ph1 ds newCallees ys0))
 verifyDeltaGo _ _ _ _ _ [] DeltaNil _ _ _ _ rev finish =
   Right (Element (reverseOnto [] rev) (finish [] (Refl, [], Refl)))
 verifyDeltaGo tr ds oldCallees newCallees sameC ys (DeltaDrop rest) (_ :: old) oldEq (_ :: oldOk) oldChecks rev finish =
@@ -521,7 +470,7 @@ verifyDeltaGo tr ds oldCallees newCallees sameC (f :: ys) (DeltaKeep rest) (cb :
   where
     finishKept :
       (0 headDef : checkDefinition ph1 ds newCallees f = Right ()) ->
-      Either VerifyError (Subset (List (CheckedBody ph1 ds)) (DeltaRowOk ph1 ds newCallees ys0))
+      Either VerifyError (Subset (List (CheckedBody ph1 ds)) (VerifiedRows ph1 ds newCallees ys0))
     finishKept headDef =
       let 0 cb'Ok : checkBodyOk ph1 ds (tr.carryBody cb)
           cb'Ok = tr.carryBodyOk cb carryOk ok
@@ -534,7 +483,7 @@ verifyDeltaGo tr ds oldCallees newCallees sameC (f :: ys) (DeltaKeep rest) (cb :
               firstResultCons {pred = checkDefinition ph1 ds newCallees} {xs = ys} headDef (snd (snd outOk))))
 
     keepCheckCalls :
-      Either VerifyError (Subset (List (CheckedBody ph1 ds)) (DeltaRowOk ph1 ds newCallees ys0))
+      Either VerifyError (Subset (List (CheckedBody ph1 ds)) (VerifiedRows ph1 ds newCallees ys0))
     keepCheckCalls with (traverse_ (checkCall newCallees) (checkedCalls cb)) proof callsOk
       _ | Left err = Left (ErrInFunction (checkedGraph cb).fnName err)
       _ | Right () =
@@ -549,7 +498,7 @@ verifyDeltaGo tr ds oldCallees newCallees sameC (f :: ys) (DeltaKeep rest) (cb :
 
     keepCarried :
       CallCheck oldCallees newCallees ->
-      Either VerifyError (Subset (List (CheckedBody ph1 ds)) (DeltaRowOk ph1 ds newCallees ys0))
+      Either VerifyError (Subset (List (CheckedBody ph1 ds)) (VerifiedRows ph1 ds newCallees ys0))
     keepCarried (KeepCalls cEq) =
       let 0 headOld : (checkDefinition ph0 ds oldCallees (checkedGraph cb) = Right ())
           headOld = replace {p = \g => checkDefinition ph0 ds oldCallees g = Right ()}
@@ -570,10 +519,10 @@ verifyDeltaGo tr ds oldCallees newCallees sameC (g :: ys) (DeltaReplace rest) (_
          checkCheckedBodyOk hChk :: fst (snd outOk),
          snd (snd outOk)))
 verifyDeltaGo _ ds _ newCallees _ added DeltaAdd _ _ _ _ rev finish
-  with (collectChecked {proj = \x => x} (checkChecked ph1 ds newCallees) (\_, h => checkCheckedBodyOk h) added)
+  with (checkGraphs ph1 ds newCallees added)
   _ | Left err = Left err
   _ | Right (Element cbs ok) =
-    Right (Element (reverseOnto cbs rev) (finish cbs (trans (fst ok) (mapId added), snd ok)))
+    Right (Element (reverseOnto cbs rev) (finish cbs ok))
 verifyDeltaGo _ _ _ _ _ _ (DeltaKeep _) [] oldEq _ _ _ _ = void (noHead oldEq)
 verifyDeltaGo _ _ _ _ _ _ (DeltaReplace _) [] oldEq _ _ _ _ = void (noHead oldEq)
 verifyDeltaGo _ _ _ _ _ _ (DeltaDrop _) [] oldEq _ _ _ _ = void (noHead oldEq)
@@ -588,37 +537,6 @@ verifyDeltaWith : {0 ph0 : Phase} -> {ph1 : Phase} -> (tr : DeltaTransition ph0 
                   (0 oldEq : map UOp.Arena.Body.checkedGraph old = xs) ->
                   (0 oldOk : All (checkBodyOk ph0 ds) old) ->
                   (0 oldChecks : firstResult (checkDefinition ph0 ds oldCallees) xs = Right ()) ->
-                  Either VerifyError (Subset (List (CheckedBody ph1 ds))
-                    (\out => (map UOp.Arena.Body.checkedGraph out = ys,
-                              All (checkBodyOk ph1 ds) out,
-                              firstResult (checkDefinition ph1 ds newCallees) ys = Right ())))
+                  Either VerifyError (Subset (List (CheckedBody ph1 ds)) (VerifiedRows ph1 ds newCallees ys))
 verifyDeltaWith tr ds oldCallees newCallees sameC ys delta old oldEq oldOk oldChecks =
   verifyDeltaGo tr ds oldCallees newCallees sameC ys delta old oldEq oldOk oldChecks [] (\_, suffix => suffix)
-
-||| The checked rows have exactly these graphs and all their calls resolve.
-public export
-0 VerifiedRows : (ph : Phase) -> (ds : Declarations) -> Callees ->
-                 List FnGraph -> List (CheckedBody ph ds) -> Type
-VerifiedRows ph ds callees fs cbs =
-  (map checkedGraph cbs = fs, All (checkBodyOk ph ds) cbs,
-   firstResult (checkDefinition ph ds callees) fs = Right ())
-
-export
-checkGraphs : (ph : Phase) -> (ds : Declarations) -> (callees : Callees) -> (fs : List FnGraph) ->
-              Either VerifyError (Subset (List (CheckedBody ph ds)) (VerifiedRows ph ds callees fs))
-checkGraphs ph ds callees fs =
-  case collectChecked {proj = \x => x} (checkChecked ph ds callees) (\_, h => checkCheckedBodyOk h) fs of
-    Left err => Left err
-    Right (Element cbs ok) => Right (Element cbs (trans (fst ok) (mapId fs), snd ok))
-
-export
-checkFunctions : (callees : Callees) -> (fs : List (Function ph ds)) ->
-                 Either VerifyError (Subset (List (CheckedBody ph ds))
-                                            (VerifiedRows ph ds callees (map (.graph) fs)))
-checkFunctions callees fs =
-  case collectChecked {proj = (.graph)} (\f => linkCalls callees f.body f.checked) linkCallsBodyOk fs of
-    Left err => Left err
-    Right (Element cbs ok) =>
-      Right (Element cbs (fst ok, fst (snd ok),
-        trans (sym (sameResults (.graph) (\(Holding fg _ own) => cong (\r => dropVal (linkCalls callees fg r)) own) fs))
-          (snd (snd ok))))

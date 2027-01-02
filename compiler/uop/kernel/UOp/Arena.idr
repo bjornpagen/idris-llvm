@@ -293,21 +293,18 @@ checkRevision : (ph : Phase) -> (0 imports : RustRegistry) -> (m : UIRModule) ->
 checkRevision ph imports m lp (Revised bodies _ delta) =
   checkSameSpaceDelta (UpgradeRefl ph) imports m lp bodies delta
 
-||| A module whose functions keep their checks from one round to the next.
+||| The original module with its declarations resolved. LinkedProof keeps
+||| the checked bodies for later revisions.
 public export
 record Program (0 ph : Phase) (0 imports : RustRegistry) where
   constructor MkProgram
-  roots : List1 FnId
-  nextFn : Bound Functions
-  sums : SumRows
-  closures : ClosEnv
+  programModule : UIRModule
   declared : Declarations
-  0 holds : declare ph imports sums closures = Right declared
-  bodies : List (Function ph declared)
+  0 holds : declare ph imports programModule.sums programModule.closures = Right declared
 
 export
-programModule : Program ph imports -> UIRModule
-programModule p = MkUIRModule p.roots p.nextFn p.sums p.closures (map (.graph) p.bodies)
+(.roots) : Program ph imports -> List1 FnId
+(.roots) p = p.programModule.roots
 
 export
 0 programRoots : (p : Program ph imports) -> (programModule p).roots = p.roots
@@ -317,43 +314,30 @@ export
 openProgram : (ph : Phase) -> (imports : RustRegistry) -> UIRModule -> Either VerifyError (Program ph imports)
 openProgram ph imports m with (declare ph imports m.sums m.closures) proof holds
   _ | Left err = Left err
-  _ | Right ds = Right (MkProgram m.roots m.nextFn m.sums m.closures ds holds (map fresh m.fns))
+  _ | Right ds = Right (MkProgram m ds holds)
 
 export
 0 openedGraph : (ph : Phase) -> (imports : RustRegistry) -> (m : UIRModule) ->
                 {0 p : Program ph imports} -> openProgram ph imports m = Right p -> programModule p = m
-openedGraph ph imports (MkUIRModule e n ss cs fs) eq with (declare ph imports ss cs) proof declared
-  openedGraph ph imports (MkUIRModule e n ss cs fs) Refl | Left _ impossible
-  openedGraph ph imports (MkUIRModule e n ss cs fs) Refl | Right ds =
-    cong (MkUIRModule e n ss cs) (graphsOf ph ds fs)
+openedGraph ph imports m eq with (declare ph imports m.sums m.closures) proof declared
+  openedGraph ph imports m Refl | Left _ impossible
+  openedGraph ph imports m Refl | Right ds = Refl
 
-linkBodies : (m : UIRModule) -> (ds : Declarations) -> (0 declared : declare ph imports m.sums m.closures = Right ds) ->
-             (fs : List (Function ph ds)) -> (0 same : map (.graph) fs = m.fns) -> Either VerifyError (LinkedProof ph imports m)
-linkBodies m ds declared fs same with (calleesFor m.roots m.nextFn (map graphSignature m.fns)) proof named
+export
+linkProgram : {ph : Phase} -> (p : Program ph imports) -> Either VerifyError (LinkedProof ph imports (programModule p))
+linkProgram {ph} (MkProgram m ds declared) with (calleesFor m.roots m.nextFn (map graphSignature m.fns)) proof named
   _ | Left err = Left err
-  _ | Right callees with (checkFunctions callees fs)
+  _ | Right callees with (checkGraphs ph ds callees m.fns)
     _ | Left err = Left err
     _ | Right (Element cbs ok) =
-        sealLinked m ds callees cbs (trans (fst ok) same) (fst (snd ok)) declared named
-          (rewrite sym same in snd (snd ok))
-
-||| Every call is compared with the functions of this module. A body is
-||| checked only if no earlier module has asked it.
-export
-linkProgram : (p : Program ph imports) -> Either VerifyError (LinkedProof ph imports (programModule p))
-linkProgram p = linkBodies (programModule p) p.declared p.holds p.bodies Refl
+        sealLinked m ds callees cbs (fst ok) (fst (snd ok)) declared named (snd (snd ok))
 
 export
 checkLinked : (ph : Phase) -> (imports : RustRegistry) -> (m : UIRModule) ->
               Either VerifyError (LinkedProof ph imports m)
 checkLinked ph imports m with (declare ph imports m.sums m.closures) proof declared
   _ | Left err = Left err
-  _ | Right ds with (calleesFor m.roots m.nextFn (map graphSignature m.fns)) proof named
-    _ | Left err = Left err
-    _ | Right callees with (checkGraphs ph ds callees m.fns)
-      _ | Left err = Left err
-      _ | Right (Element cbs ok) =
-          sealLinked m ds callees cbs (fst ok) (fst (snd ok)) declared named (snd (snd ok))
+  _ | Right ds = linkProgram {ph} (MkProgram m ds declared)
 
 ||| Verify a transition that may update `sums` or `closures`: reuses
 ||| `checkModuleDelta` (skipping untouched bodies and calls) whenever
