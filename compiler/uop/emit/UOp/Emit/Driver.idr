@@ -1297,6 +1297,10 @@ runModule (Admitted env imports providers) _ (Evidence world (Element src agreem
   let cli = env.cli
       opts = optNotesConfigOf cli.optNotes
   dest <- liftEither (destination (hwBackend env.profile.hw) src.product env.cli.emit env.budget)
+  let command = src.intent
+      issued = emitInput src
+      sites = src.traceSites
+      entry = if cli.tracy then entryName src.product src.input.mod else Nothing
   (scheduled, clones) <- stage (prepareFunctions opts cli.tracy env.profile.hw imports (subjectOf src))
   (planned, owners) <- stage (finishProgram (subjectOf src) scheduled (\events, _, result =>
     (result, if cli.tracy then frameNames events (emissionModule result) else [])))
@@ -1318,16 +1322,16 @@ runModule (Admitted env imports providers) _ (Evidence world (Element src agreem
         else publishBatch (optNotesSpecs ++ [stageText "output path" ".idris-out" (WriteOutput cli.outputPath) cli.outputPath txt])
     Submit permit physical action => do
       checkUnits action cli.cguCount
-      image <- liftEither (sealImage imports src env.profile planned Refl permit (rewrite exact in physical))
-      work <- liftEither (distribute src (llvmOptions src env.profile imports planned) image)
+      image <- liftEither (sealImage imports {src} issued env.profile planned Refl permit (rewrite exact in physical))
+      work <- liftEither (distribute {src} issued (llvmOptions {src} issued env.profile imports planned) image)
       reactor <- reactorFrames env.tools env.imports
       dir <- createScratch (outputFile env)
-      let name = src.intent.programName
+      let name = command.programName
           traceData = if cli.tracy
-            then traceTable src.traceSites (clones ++ maybe owners (:: owners) (entryName src.product src.input.mod))
+            then traceTable sites (clones ++ maybe owners (:: owners) entry)
             else ""
       result <- tryError $ do
-        Because written <- (stageLlvm (llvmOptions src env.profile imports planned) image work dir).snd
+        Because written <- (stageLlvm (llvmOptions {src} issued env.profile imports planned) image work dir).snd
         deliver work (Staging env providers exact action name traceData dir written reactor) optNotesSpecs
       removeDirTree dir
       liftEither result

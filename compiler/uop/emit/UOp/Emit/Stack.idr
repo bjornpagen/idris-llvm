@@ -9,6 +9,7 @@ import Data.List
 import Data.List1
 import Data.Maybe
 import Data.Nat
+import Data.Singleton
 import Data.SortedMap
 import Data.String
 import Decidable.Equality
@@ -55,50 +56,72 @@ data Managed : BackendKind -> ImageKind -> Type where
   NativeImage : Managed BackendCpu ProgramImage
   PortableImage : Managed BackendWasm64 (LibraryImage contract)
 
+-- Retain only the admitted execution and library after lowering. The original
+-- graph remains the erased index of every downstream receipt.
+export
+record OutputSpec (0 hw : HwTarget) (0 imports : RustRegistry) where
+  constructor ForImage
+  run : Execution hw imports
+  kind : ImageKind
+  library : ImageLibrary kind
+
+export
+outputSpec : SourceGraph hw imports -> OutputSpec hw imports
+outputSpec src = ForImage src.intent src.product (sourceLibrary src)
+
+export
+emitInput : (src : SourceGraph hw imports) -> Singleton (outputSpec src)
+emitInput src = Val (outputSpec src)
+
+0 named : (s : Singleton x) -> s.unVal = x
+named (Val _) = Refl
+
 -- Only the checked result determines the callable and runtime conventions.
-public export
-llvmOptions : (src : SourceGraph hw imports) -> TargetProfile -> RustRegistry ->
+export
+llvmOptions : {0 src : SourceGraph hw imports} -> Singleton (outputSpec src) -> TargetProfile -> RustRegistry ->
               PipelineResult imports hw (subjectOf src) -> LlvmEmitOptions
-llvmOptions src target imports result =
-  let run = src.intent in MkLlvmEmitOptions target run.checked run.improve run.debug run.tracy
-                       run.programName imports (emissionRoles result)
+llvmOptions issued target imports result =
+  let run = issued.unVal.run in MkLlvmEmitOptions target run.checked run.improve run.debug run.tracy
+                                 run.programName imports (emissionRoles result)
 
 ||| Sealed emission image tying layout target, image kind, and Wasm release mode
 ||| to the exact `SourceGraph` and `PipelineResult` once at admission.
 export
 data Image : (0 src : SourceGraph hw imports) -> (0 opts : LlvmEmitOptions) -> Type where
   Rendering : {0 src : SourceGraph hw imports} -> {0 tp : TargetProfile} ->
-              (p : PipelineResult imports hw (subjectOf src)) ->
+              (0 issued : Singleton (outputSpec src)) -> (p : PipelineResult imports hw (subjectOf src)) ->
               (0 same : tp.hw = hw) ->
               (0 managed : Managed (hwBackend hw) src.product) ->
               (0 physical : machineOutput src.intent.artifact = True) ->
               (0 layoutTarget : hwTargetId (emissionLayouts p).target = hwTargetId hw) ->
               (0 layoutImage : (emissionLayouts p).image = src.product) ->
               (0 wasmRelease : hwBackend hw = BackendWasm64 -> src.intent.checked = False) ->
-              Image src (llvmOptions src tp imports p)
+              Image src (llvmOptions {src} issued tp imports p)
 
 export
 sealImage : {0 hw : HwTarget} -> (imports : RustRegistry) ->
-            (src : SourceGraph hw imports) -> (tp : TargetProfile) ->
+            {0 src : SourceGraph hw imports} -> (issued : Singleton (outputSpec src)) -> (tp : TargetProfile) ->
             (p : PipelineResult imports hw (subjectOf src)) ->
             (0 same : tp.hw = hw) ->
             (0 managed : Managed (hwBackend hw) src.product) ->
             (0 physical : machineOutput src.intent.artifact = True) ->
-            Either CompileError (Image src (llvmOptions src tp imports p))
-sealImage imports src tp p same managed physical =
+            Either CompileError (Image src (llvmOptions {src} issued tp imports p))
+sealImage imports {src} issued tp p same managed physical =
   let 0 targetOk : (hwTargetId (emissionLayouts p).target = hwTargetId hw)
       targetOk = cong hwTargetId (emissionLayoutTarget p)
       0 imageOk : ((emissionLayouts p).image = src.product)
       imageOk = emissionLayoutImage p
-  in case (decEq (hwBackend tp.hw) BackendWasm64, decEq src.intent.checked False) of
+      0 mode : issued.unVal.run.checked = src.intent.checked
+      mode = cong (\x => x.run.checked) (named issued)
+  in case (decEq (hwBackend tp.hw) BackendWasm64, decEq issued.unVal.run.checked False) of
        (Yes _, No _)      => Left CheckedWasm
-       (Yes _, Yes isRel) => Right (Rendering p same managed physical targetOk imageOk (\_ => isRel))
-       (No notW, _)       => Right (Rendering p same managed physical targetOk imageOk
+       (Yes _, Yes isRel) => Right (Rendering issued p same managed physical targetOk imageOk (\_ => trans (sym mode) isRel))
+       (No notW, _)       => Right (Rendering issued p same managed physical targetOk imageOk
                                       (\isW => absurd (notW (trans (cong hwBackend same) isW))))
 
 export
 (.result) : {0 src : SourceGraph hw imports} -> Image src opts -> PipelineResult imports hw (subjectOf src)
-(.result) (Rendering result _ _ _ _ _ _) = result
+(.result) (Rendering _ result _ _ _ _ _ _) = result
 
 export
 (.redZoneBytes) : TargetProfile -> Nat
@@ -1087,11 +1110,12 @@ sealWasmBoundaryST lays roles = do
   ord <- readSTRef orderedRef
   pure (Right (MkWasmBoundary (reverse ord)))
 
-planStack : (src : SourceGraph hw imports) -> (opts : LlvmEmitOptions) -> (image : Image src opts) ->
+planStack : {0 src : SourceGraph hw imports} -> List String -> (kind : ImageKind) -> ImageLibrary kind ->
+            (opts : LlvmEmitOptions) -> (image : Image src opts) ->
             (order : SumOrder (emissionLayouts image.result)) ->
             ShardPlan count (emissionModule image.result) (emissionLayouts image.result) ->
-            Either CompileError (StackPlan, EntryPlan src.product (emissionLayouts image.result) (emissionModule image.result).roots, FnFacts CallConv)
-planStack src opts image order plan = runST (\s => do
+            Either CompileError (StackPlan, EntryPlan kind (emissionLayouts image.result) (emissionModule image.result).roots, FnFacts CallConv)
+planStack providers kind library opts image order plan = runST (\s => do
   let tp = opts.target
       checked = opts.checkedRuntime
       m = emissionModule image.result
@@ -1137,7 +1161,7 @@ planStack src opts image order plan = runST (\s => do
         _ <- addRow rows next [Calls "run" 0 edges]
         pure (Right (Nothing, ["run"], WireRoots contract bound defs wireIdx boundary))
       buildEntry _ _ _ _ = pure (Left WrongUnits)
-  Right (root, baseEntries, boundary) <- buildEntry src.product (sourceLibrary src) (codeUnits plan) (emissionModule image.result).roots
+  Right (root, baseEntries, boundary) <- buildEntry kind library (codeUnits plan) (emissionModule image.result).roots
     | Left e => pure (Left e)
   finalizer <- ifST checked
     (Just <$> addRow rows next [Calls "__idris_release_cells" 0 []]) (pure Nothing)
@@ -1149,67 +1173,74 @@ planStack src opts image order plan = runST (\s => do
   forEachST m.fns (callsST tp opts.rustImports order g fns tailCC)
   Nothing <- readSTRef g.failed | Just e => pure (Left e)
   end <- readSTRef next
-  map (map (\sp => (sp, boundary, callConvs))) (sealStackST m opts order src.intent.providers requiredEntries roots end fns tailCC rows))
+  map (map (\sp => (sp, boundary, callConvs))) (sealStackST m opts order providers requiredEntries roots end fns tailCC rows))
 
 -- Every destination consumes a checked stack computed on this very split
 -- and the single A6 `LayoutPlan` carried through `PipelineResult`.
-export
-record Distribution (0 opts : LlvmEmitOptions) (0 image : Image src opts) where
+record Partition {0 src : SourceGraph hw imports} (0 opts : LlvmEmitOptions) (0 image : Image src opts)
+                 (0 spec : OutputSpec hw imports) where
   constructor Split
   order : SumOrder (emissionLayouts image.result)
   0 samePlan : order.plan = emissionLayoutPlan image.result
-  jobs : ShardPlan src.intent.units (emissionModule image.result) (emissionLayouts image.result)
-  checked : (StackPlan, EntryPlan src.product (emissionLayouts image.result) (emissionModule image.result).roots, FnFacts CallConv)
+  jobs : ShardPlan spec.run.units (emissionModule image.result) (emissionLayouts image.result)
+  checked : (StackPlan, EntryPlan spec.kind (emissionLayouts image.result) (emissionModule image.result).roots, FnFacts CallConv)
   0 exact : partitionModule (emissionModule image.result) (emissionLayouts image.result) order
-              src.intent.units = Right jobs
+              spec.run.units = Right jobs
   0 kept : (emissionModule image.result).roots = src.input.mod.roots
   0 labelsOk : distinctLabels (emissionModule image.result).fns = Right ()
-  0 safe : planStack src opts image order jobs = Right checked
+  0 safe : planStack spec.run.providers spec.kind spec.library opts image order jobs = Right checked
 
 export
-distribute : (src : SourceGraph hw imports) -> (opts : LlvmEmitOptions) -> (image : Image src opts) ->
+record Distribution (0 opts : LlvmEmitOptions) (0 image : Image src opts) where
+  constructor Assigned
+  partition : Partition opts image (outputSpec src)
+
+export
+distribute : {0 src : SourceGraph hw imports} -> Singleton (outputSpec src) ->
+             (opts : LlvmEmitOptions) -> (image : Image src opts) ->
              Either CompileError (Distribution opts image)
-distribute src opts image =
-  build (buildSumOrder (emissionLayouts image.result) (emissionLayoutPlan image.result))
-        (buildSumOrderPlan (emissionLayouts image.result) (emissionLayoutPlan image.result))
+distribute issued opts image = do
+  plan <- build (buildSumOrder (emissionLayouts image.result) (emissionLayoutPlan image.result))
+                (buildSumOrderPlan (emissionLayouts image.result) (emissionLayoutPlan image.result))
+  Right (Assigned (replace {p = \spec => Partition opts image spec} (named issued) plan))
   where
     build : (order : SumOrder (emissionLayouts image.result)) ->
             (0 samePlan : order.plan = emissionLayoutPlan image.result) ->
-            Either CompileError (Distribution opts image)
+            Either CompileError (Partition opts image issued.unVal)
     build order samePlan with (partitionModule (emissionModule image.result) (emissionLayouts image.result) order
-        src.intent.units) proof cut
+        issued.unVal.run.units) proof cut
       _ | Left err = Left (mapShardError err)
-      _ | Right jobs with (planStack src opts image order jobs) proof safe
+      _ | Right jobs with (planStack issued.unVal.run.providers issued.unVal.kind issued.unVal.library opts image order jobs) proof safe
         _ | Left err = Left err
         _ | Right checked = Right (Split order samePlan jobs checked cut (emissionRoots image.result) (linkedDistinctLabels (emissionLinked image.result)) safe)
 
 export
 sumOrderOf : Distribution opts image -> SumOrder (emissionLayouts image.result)
-sumOrderOf = (.order)
+sumOrderOf d = d.partition.order
 
 export
 partitionPlan : {0 src : SourceGraph hw imports} -> {0 image : Image src opts} -> Distribution opts image ->
                 ShardPlan src.intent.units (emissionModule image.result) (emissionLayouts image.result)
-partitionPlan = (.jobs)
+partitionPlan d = d.partition.jobs
 
 export
 0 partitionExact : {0 src : SourceGraph hw imports} -> {0 image : Image src opts} ->
                    (d : Distribution opts image) ->
                    partitionModule (emissionModule image.result) (emissionLayouts image.result)
                      (sumOrderOf d) src.intent.units = Right (partitionPlan d)
-partitionExact d = d.exact
+partitionExact d = d.partition.exact
 
 export
 stackPlan : Distribution opts image -> StackPlan
-stackPlan d = fst d.checked
+stackPlan d = fst d.partition.checked
 
 export
 entryPlan : {0 src : SourceGraph hw imports} -> {0 image : Image src opts} -> Distribution opts image -> EntryPlan src.product (emissionLayouts image.result) (emissionModule image.result).roots
-entryPlan d = fst (snd d.checked)
+entryPlan d = fst (snd d.partition.checked)
 
 export
 tailConventionsOf : Distribution opts image -> FnFacts CallConv
-tailConventionsOf d = snd (snd d.checked)
+tailConventionsOf d = snd (snd d.partition.checked)
 
 -- One edge contributes its own retained bytes in addition to the depth
 -- reached below it. A replacement contributes no bytes across the call.

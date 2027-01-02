@@ -116,6 +116,7 @@ record ArrayProgram (0 imports : RustRegistry) (0 hw : HwTarget) (0 src : PassIn
   graph : UIRModule
   checked : LinkedProof PhPostArrays imports graph
   0 path : Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod graph
+  policy : Singleton (src.product, src.improve)
   cfg : OptNotesConfig
   defunc : DefuncStats
   inline : InlineStats
@@ -173,11 +174,13 @@ export
 prepareFunctions : OptNotesConfig -> Bool -> (hw : HwTarget) -> (imports : RustRegistry) ->
                 (src : PassInput hw imports) -> Either PipelineError (ArrayProgram imports hw src, List (String, String))
 prepareFunctions cfg keepOrigins hw imports src = do
+  let policy : Singleton (src.product, src.improve)
+      policy = Val (src.product, src.improve)
   Revised (closed, ds, sources) a <- mapFst ErrDefunc (defunctionalizeModuleChecked keepOrigins imports src)
   linked <- mapFst (ErrVerifyStage "defunc(PostDefunc)") (linkProgram closed)
   Advanced preMod preLinked revPre (iStats, iNotes, owners) <-
     the (Either PipelineError (Prepared src PhPostDefunc (InlineStats, List OptNote, List (String, String)))) $
-    if src.improve
+    if snd policy.unVal
       then do
         Revised observed discovery <- takeInput (\p => Either PipelineError (Change {a=DemandPlan imports} src Nothing Nothing PhPostDefunc PhPostDefunc
           (programModule p) (\r => programModule (plannedProgram r)))) (enterStage {licence = ()} (AtStartInline cfg) closed a linked) $
@@ -209,7 +212,7 @@ prepareFunctions cfg keepOrigins hw imports src = do
   Revised (arrMod ** (ok, counts)) e <-
     mapFst (either ErrArrays (ErrVerifyStage "arrays(PostArrays)"))
            (runArraysPassWithStats src preMod preLinked)
-  Right (Scheduled arrMod ok (compose revPre e) cfg ds iStats counts iNotes, sources ++ owners)
+  Right (Scheduled arrMod ok (compose revPre e) policy cfg ds iStats counts iNotes, sources ++ owners)
 
 export
 prepareArrays : OptNotesConfig -> (hw : HwTarget) -> (imports : RustRegistry) ->
@@ -339,13 +342,16 @@ data TailBuilt : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Pas
 reuseMod : (m : UIRModule) -> ReuseRevision m.fns -> UIRModule
 reuseMod m r = MkUIRModule m.roots m.nextFn m.sums m.closures r.bodies
 
+0 chosenImage : {0 mode : (ImageKind, Bool)} -> (s : Singleton mode) -> fst s.unVal = fst mode
+chosenImage (Val _) = Refl
+
 export
-finishProgram : {hw : HwTarget} -> {imports : RustRegistry} -> (src : PassInput hw imports) ->
+finishProgram : {hw : HwTarget} -> {imports : RustRegistry} -> (0 src : PassInput hw imports) ->
                 ArrayProgram imports hw src ->
                 ({0 table : LayoutTable} -> List (Activation table) -> VerifiedModule PhPostTRMC imports -> PipelineResult imports hw src -> a) ->
                 Either PipelineError a
-finishProgram {hw} {imports} src (Scheduled raw evidence path cfg ds counts as0 ns) receive = do
-  let improve = src.improve
+finishProgram {hw} {imports} src (Scheduled raw evidence path policy cfg ds counts as0 ns) receive = do
+  let improve = snd policy.unVal
   Advanced preSusp preSuspOk revPreSusp (rwSt, cafAdd, swSt, rwNotes) <-
     the (Either PipelineError (Prepared src PhPostArrays (RewriteStats, Nat, StrWriterStats, List OptNote))) $
     if improve
@@ -370,10 +376,11 @@ finishProgram {hw} {imports} src (Scheduled raw evidence path cfg ds counts as0 
   let 0 routed = replace {p = \m => Revision src Nothing Nothing PhPostArrays PhPostArrays m (demandProgram selected)}
                     exact (admitReturnWorkers returns)
       ok = directReturnsOk calls returns
-  Element (layouts, layoutNotes) layoutExact <-
-    recorded ErrWasmRootClosure (computeLayoutsWithNotesForImage src.product cfg (demandProgram selected) hw)
+  Element (layouts, layoutNotes) computed <-
+    recorded ErrWasmRootClosure (computeLayoutsWithNotesForImage (fst policy.unVal) cfg (demandProgram selected) hw)
   Element plan planExact <- recorded ErrLayoutPlan (buildLayoutPlan layouts)
-  let 0 placed = crossLayout cfg layouts layoutNotes ok layoutExact
+  let 0 layoutExact = replace {p = \i => computeLayoutsWithNotesForImage i cfg (demandProgram selected) hw = Right (layouts, layoutNotes)} (chosenImage policy) computed
+      0 placed = crossLayout cfg layouts layoutNotes ok layoutExact
       0 preMem = compose (compose revPost (compose promoted routed)) placed
   BuiltMemory owned ms borrowNotes checked mem unique charged <-
     takeInput (\d => Either PipelineError (MemoryBuilt src layouts d)) (enterStage {licence = RoutedBy returns} (AtMemory cfg (isDirectTransfer returns) layouts plan planExact) selected preMem ok) $ \spec, d, _, lk => do
