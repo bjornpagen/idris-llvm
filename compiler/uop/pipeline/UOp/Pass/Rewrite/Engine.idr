@@ -1286,8 +1286,6 @@ rangeStepST c fg = do
     _ => case (matchBigOp nd, nd.src) of
       (Just BOFromIntS, [x]) => whenJustST !(lookupST c.defs x) $ \dx => whenST (defTy dx == i64Ty) $
         whenJustST (mkBounds (if isNonNegI64Def dx then 0 else i64Min) i64Max) (setR nd.nodeId)
-      (Just BOSmallWord, [x]) => whenJustST !(lookupST c.defs x) $ \dx =>
-        whenST (defTy dx == i64Ty) $ whenJustST (mkBounds (-4611686018427387904) 4611686018427387903) (setR nd.nodeId)
       (Just BONatFromBig, [x]) => whenJustST !(getR x) (\r =>
         if not (fitsI64Bounds r) then setR nd.nodeId topBounds
         else setR nd.nodeId (if r.lo >= 0 then r else MkVBounds 0 (max 0 r.hi)))

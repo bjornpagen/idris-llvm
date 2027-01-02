@@ -64,7 +64,7 @@ outside (name, op) = case (binSpec op, means op) of
 checkRanges : Tested String
 checkRanges = assertEq "every big operation stays within its promised range" [] $ concatMap outside
   [ ("add", BOAdd), ("sub", BOSub), ("mul", BOMul), ("neg", BONeg), ("pred", BOPred), ("div", BODiv), ("mod", BOMod), ("and", BOAnd)
-  , ("or", BOOr), ("xor", BOXor), ("cmp", BOCmp), ("from_int_s", BOFromIntS), ("from_int_u", BOFromIntU), ("small_word", BOSmallWord)
+  , ("or", BOOr), ("xor", BOXor), ("cmp", BOCmp), ("from_int_s", BOFromIntS), ("from_int_u", BOFromIntU)
   , ("to_int", BOToInt), ("nat_from_big", BONatFromBig) ]
 
 -- ---------------------------------------------------------------------------
@@ -123,7 +123,7 @@ divideBy r a b sym = do
 -- One random operation: its statements in order, and its value.
 op : (UOpId, UOpId) -> RegionId -> List UOpId -> Gen (List UOpId, UOpId)
 op (x, s) r vs = do
-  k <- rnd 20
+  k <- rnd 21
   a <- val r vs
   b <- val r vs
   let bin = \s => do u <- ext r TBig s [a, b]; pure ([u], u)
@@ -153,6 +153,7 @@ op (x, s) r vs = do
     17 => divideBy r a b "idris_rt_big_mod"
     18 => do n <- fresh; add (allocatedNode n i64 r [s] (InstExtCall (BuiltinCall SymStrLength)))
              u <- ext r TBig "idris_rt_big_from_int_s" [n]; pure ([n, u], u)
+    19 => do u <- ext r TBig "idris_rt_small_word" [x]; pure ([u], u)
     _ => do
       c <- fresh; add (allocatedNode c i32 r [a, b] (InstExtCall (BuiltinCall SymBigCmp)))
       z <- fresh; add (allocatedNode z i32 r [] (InstConst (CBits W32 Signed 0)))
@@ -430,6 +431,8 @@ checkPairs = do
 export
 checkSmallNats : Tested (List String)
 checkSmallNats = do
+  _ <- expect "folded immediates keep 63 signed bits" [] [x | x <- (-4611686018427387905) :: consts,
+    v <- toList (foldRuntimeExtCallWithTy "idris_rt_small_word" TBig [CBits W64 Signed x]), v /= CBig (toSigned W64 (2 * x) `div` 2)]
   ranges <- checkRanges
   pairs <- checkPairs
   t <- search [0 .. 1499] (MkTally 0 0 0 0)

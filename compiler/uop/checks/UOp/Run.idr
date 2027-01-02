@@ -30,6 +30,7 @@ known = maybe (Left Unanswered) Right
 external : External -> UOpNode -> List ConstVal -> Maybe ConstVal
 external (BuiltinCall s) n cs = foldBuiltinExtCallWithTy s n.ty cs
 external (RustCall f) n cs = case (f, cs) of
+  ("idris_rt_small_word", [CBits W64 Signed x]) => Just (CBig (toSigned W64 (2 * x) `div` 2))
   ("idris_rt_big_and", [CBig a, CBig b]) => Just (CBig (a .&. b))
   ("idris_rt_big_or",  [CBig a, CBig b]) => Just (CBig (a .|. b))
   ("idris_rt_big_xor", [CBig a, CBig b]) => Just (CBig (xor a b))

@@ -106,7 +106,7 @@ guardSatisfied _             _             = False
 public export
 data BigOp
   = BOAdd | BOSub | BOMul | BONeg | BOPred | BODiv | BOMod | BOAnd | BOOr | BOXor
-  | BOCmp | BOFromIntS | BOFromIntU | BOSmallWord | BOToInt | BONatFromBig
+  | BOCmp | BOFromIntS | BOFromIntU | BOToInt | BONatFromBig
 
 bigOpNames : List (String, BigOp)
 bigOpNames =
@@ -114,8 +114,7 @@ bigOpNames =
   , ("idris_rt_big_neg", BONeg), ("idris_rt_big_pred", BOPred), ("idris_rt_big_div", BODiv)
   , ("idris_rt_big_mod", BOMod), ("idris_rt_big_and", BOAnd), ("idris_rt_big_or", BOOr)
   , ("idris_rt_big_xor", BOXor), ("idris_rt_big_from_int_s", BOFromIntS)
-  , ("idris_rt_big_from_int_u", BOFromIntU), ("idris_rt_small_word", BOSmallWord)
-  , ("idris_rt_big_to_int", BOToInt), ("idris_rt_nat_from_big", BONatFromBig) ]
+  , ("idris_rt_big_from_int_u", BOFromIntU), ("idris_rt_big_to_int", BOToInt), ("idris_rt_nat_from_big", BONatFromBig) ]
 
 public export
 matchBigOp : UOpNode -> Maybe BigOp
@@ -127,7 +126,6 @@ matchBigOp nd = case nd.instr of
 public export
 isRawI64Intro : BigOp -> Bool
 isRawI64Intro BOFromIntS  = True
-isRawI64Intro BOSmallWord = True
 isRawI64Intro _           = False
 
 public export
@@ -765,7 +763,6 @@ foldRuntimeExtCallWithTy nm ty args = case (nm, ty, args) of
   ("idris_rt_big_pred",       TBig,            [CBig a])               => Just (CBig (if a > 0 then a - 1 else 0))
   ("idris_rt_big_from_int_s", TBig,            [CBits W64 Signed a])   => Just (CBig (toSigned W64 a))
   ("idris_rt_big_from_int_u", TBig,            [CBits W64 Unsigned a]) => Just (CBig (maskBits W64 a))
-  ("idris_rt_small_word",     TBig,            [CBits W64 Signed a])   => Just (CBig (toSigned W64 a))
   ("idris_rt_big_to_int",     TInt W64 Signed, [CBig a])               => Just (canonicalBits W64 Signed a)
   ("idris_rt_str_cmp",        TInt W32 Signed, [CStr a, CStr b])       => Just (ordToI32 (compare a b))
   _ => Nothing
