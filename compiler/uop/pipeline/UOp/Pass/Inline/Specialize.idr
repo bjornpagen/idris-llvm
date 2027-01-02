@@ -207,54 +207,63 @@ clone callee curR entryR args arm site startN startR = do
       fieldSubst = maybe [] (.substitutions) arm
   cRM <- loadRgnTblST callee.regions
   (Just cRoot, Just cEntry) <- pure (!(lookupST cRM callee.root), !(lookupST cRM entryR)) | _ => pure Nothing
-  ifST (length cRoot.args /= length args || (entryR /= callee.root && not (null cEntry.args))) (pure Nothing) $ do
-    cNM <- loadNodeTblST callee.nodes
-    subRgns <- maybe (buildChildRgnTblST False callee.regions >>= \cm => collectSubtreeRegionsST cRCap cm entryR) (pure . (.armRegions)) arm
-    rMap <- newSTTable cRCap; insertST rMap entryR curR
-    nextRRef <- newSTRef startR; addedRVec <- newSTVec (length subRgns)
-    forEachST subRgns (\cr => whenST (cr /= entryR) $ whenJustST !(lookupST cRM cr) (\rn => do
-      nr <- allotST nextRRef; insertST rMap cr nr; ignore (pushSTVec addedRVec rn)))
-    addedRgns <- toListSTVec addedRVec
-    fSubstTbl <- newSTTable cNCap; nMap <- newSTTable cNCap
-    forEachST fieldSubst (\(k, v) => insertST fSubstTbl k v >> insertST nMap k v)
-    forEachST (zip cRoot.params args) (\(k, v) => insertST nMap k v)
-    subNodeList <- maybe (buildNodesByRgnTblST callee.nodes cRCap >>= collectNodesInRgnsST subRgns) (pure . (.armNodes)) arm
-    cloneCBits <- newSTBitSet cNCap; cloneCVec <- newSTVec 8
-    unlessST (entryR == callee.root) $ forEachST subNodeList (\nd => unlessST !(containsST nMap nd.nodeId) $
-      forEachST nd.src (\sv => unlessST !(containsST nMap sv) $ unlessST !(testBitST cloneCBits sv) $
-        whenJustST !(lookupST cNM sv) (\sn => whenST (sn.home == callee.root && sn.op == OpConst) (setBitST cloneCBits sv >> ignore (pushSTVec cloneCVec sn)))))
-    let candNodes = !(toListSTVec cloneCVec) ++ subNodeList
-        entryTermId = cEntry.term
-    mEntryTerm <- lookupST cNM entryTermId
-    let binding = case site of { BindCall _ => True; _ => False }
-        dropRet = binding && maybe False (\tn => tn.op == OpReturn && length tn.src == 1) mEntryTerm
-    True <- pure (not binding || dropRet || maybe False (\t => t.op == OpTailCall) mEntryTerm) | False => pure Nothing
-    nextNRef <- newSTRef startN
-    forEachST addedRgns (\r => forEachST r.args (\a => allotST nextNRef >>= insertST nMap a.argId))
-    added <- foldListST (\rev, n => ifST (!(containsST nMap n.nodeId) || (dropRet && n.nodeId == entryTermId)) (pure rev) $ do
-      i <- allotST nextNRef; insertST nMap n.nodeId i; pure (n :: rev)) [] candNodes
-    let move : List UOpNode -> List UOpNode -> List (UOpId, UOpId) -> ST s (Maybe (List UOpNode, List (UOpId, UOpId)))
-        move [] out pairs = pure (Just (out, pairs))
-        move (n :: ns) out pairs = do
-          Right nd <- relocateNodeST nMap rMap (if !(testBitST cloneCBits n.nodeId) then rehomeNode entryR n else n) | Left _ => pure Nothing
-          let emitted = case (site, n.nodeId == entryTermId, nd.instr) of
-                (BindCall ty, True, InstTailCall nm place) => (mkStmtNode nd.nodeId ty nd.home nd.src (InstCall nm place)).node
-                _ => nd
-          move ns (emitted :: out) ((n.nodeId, nd.nodeId) :: pairs)
-        retain = \rn => ifST (null fieldSubst) (pure rn) $ map (retainBindings rn) (filterListST (map not . containsST fSubstTbl) rn.stmts)
-    next <- readSTRef nextNRef
-    mAdded <- move added [] []
-    mFixed <- mapCheckedST (\rn => retain rn >>= relocateRegionST nMap rMap) addedRgns
-    entry <- retain cEntry
-    mEst0 <- mapStrictST (lookupST nMap) entry.stmts
-    mDecls <- mapStrictST (\(i, r) => map (map (i,)) (lookupST rMap r)) entry.decls
-    case (mAdded, mFixed, mEst0, mDecls) of
-      (Just (addedNodes, originPairs), Right fixedRgns, Just est0, Just decls) => do
-        Just mapped <- (case (dropRet, map (.src) mEntryTerm) of
-          (True, Just [v]) => lookupST nMap v; (False, _) => lookupST nMap entryTermId; _ => pure Nothing) | Nothing => pure Nothing
-        Right items <- pure (orderedSpine ({ stmts := if binding && not dropRet then est0 ++ [mapped] else est0, decls := decls } entry)) | Left _ => pure Nothing
-        pure (Just (Cloned addedNodes fixedRgns items mapped next originPairs))
-      _ => pure Nothing
+  False <- pure (length cRoot.args /= length args || (entryR /= callee.root && not (null cEntry.args))) | True => pure Nothing
+  (subRgns, subNodeList) <- case arm of
+    Just pl => pure (pl.armRegions, pl.armNodes)
+    Nothing => do
+      let _ :: _ :: _ = callee.regions | _ => pure ([], callee.nodes)
+      rs <- buildChildRgnTblST False callee.regions >>= \cm => collectSubtreeRegionsST cRCap cm entryR
+      ns <- buildNodesByRgnTblST callee.nodes cRCap >>= collectNodesInRgnsST rs
+      pure (rs, ns)
+  nMap <- fromListNatMap cNCap fieldSubst
+  -- The map contains only the eliminated fields until every spine is copied.
+  let retain = \rn => case fieldSubst of
+        [] => pure rn
+        _ => map (retainBindings rn) (filterListST (map not . containsST nMap) rn.stmts)
+  entry <- retain cEntry
+  rMap <- newSTTable cRCap; insertST rMap entryR curR
+  nextRRef <- newSTRef startR; addedRVec <- newSTVec (length subRgns)
+  forEachST subRgns (\cr => whenST (cr /= entryR) $ whenJustST !(lookupST cRM cr) (\rn => do
+    nr <- allotST nextRRef; insertST rMap cr nr; ignore (pushSTVec addedRVec !(retain rn))))
+  addedRgns <- toListSTVec addedRVec
+  () <- forEachST (zip cRoot.params args) (\(k, v) => insertST nMap k v)
+  let entryTermId = cEntry.term
+  (mEntryTerm, candNodes) <- case entryR == callee.root of
+    True => pure (find (\n => n.nodeId == entryTermId) callee.nodes, subNodeList)
+    False => do
+      cNM <- loadNodeTblST callee.nodes; seen <- newSTBitSet cNCap; extra <- newSTVec 8
+      forEachST subNodeList (\nd => unlessST !(containsST nMap nd.nodeId) $
+        forEachST nd.src (\sv => unlessST !(containsST nMap sv) $ unlessST !(testBitST seen sv) $
+          whenJustST !(lookupST cNM sv) (\sn => whenST (sn.home == callee.root && sn.op == OpConst)
+            (setBitST seen sv >> ignore (pushSTVec extra (rehomeNode entryR sn))))))
+      pure (!(lookupST cNM entryTermId), !(toListSTVec extra) ++ subNodeList)
+  let binding = case site of { BindCall _ => True; _ => False }
+      dropRet = binding && maybe False (\tn => tn.op == OpReturn && length tn.src == 1) mEntryTerm
+  True <- pure (not binding || dropRet || maybe False (\t => t.op == OpTailCall) mEntryTerm) | False => pure Nothing
+  nextNRef <- newSTRef startN
+  forEachST addedRgns (\r => forEachST r.args (\a => allotST nextNRef >>= insertST nMap a.argId))
+  added <- foldListST (\rev, n => ifST (!(containsST nMap n.nodeId) || (dropRet && n.nodeId == entryTermId)) (pure rev) $ do
+    i <- allotST nextNRef; insertST nMap n.nodeId i; pure (n :: rev)) [] candNodes
+  let move : List UOpNode -> List UOpNode -> List (UOpId, UOpId) -> ST s (Maybe (List UOpNode, List (UOpId, UOpId)))
+      move [] out pairs = pure (Just (out, pairs))
+      move (n :: ns) out pairs = do
+        Right nd <- relocateNodeST nMap rMap n | Left _ => pure Nothing
+        let emitted = case (site, n.nodeId == entryTermId, nd.instr) of
+              (BindCall ty, True, InstTailCall nm place) => (mkStmtNode nd.nodeId ty nd.home nd.src (InstCall nm place)).node
+              _ => nd
+        move ns (emitted :: out) ((n.nodeId, nd.nodeId) :: pairs)
+  next <- readSTRef nextNRef
+  mAdded <- move added [] []
+  mFixed <- mapCheckedST (relocateRegionST nMap rMap) addedRgns
+  mEst0 <- mapStrictST (lookupST nMap) entry.stmts
+  mDecls <- mapStrictST (\(i, r) => map (map (i,)) (lookupST rMap r)) entry.decls
+  case (mAdded, mFixed, mEst0, mDecls) of
+    (Just (addedNodes, originPairs), Right fixedRgns, Just est0, Just decls) => do
+      Just mapped <- (case (dropRet, map (.src) mEntryTerm) of
+        (True, Just [v]) => lookupST nMap v; (False, _) => lookupST nMap entryTermId; _ => pure Nothing) | Nothing => pure Nothing
+      Right items <- pure (orderedSpine ({ stmts := if binding && not dropRet then est0 ++ [mapped] else est0, decls := decls } entry)) | Left _ => pure Nothing
+      pure (Just (Cloned addedNodes fixedRgns items mapped next originPairs))
+    _ => pure Nothing
 
 data Cursor = AtCut (List SpineItem) (List SpineItem)
 record Located (0 u : UOpId) (0 incoming : List SpineItem) where
