@@ -70,20 +70,19 @@ record OwnerTransfer where
   port : ReadPort
   use : ReadUse
 
+-- Only data goes in the memo. Lookup closures can close over the whole context.
 record Body where
   constructor IndexedBody
-  node : UOpId -> Maybe UOpNode
-  users : UOpId -> List UOpNode
-  blocks : RegionId -> Maybe RegionNode
-  next : UOpId -> Maybe UOpId
+  definitions : ById UOpId UOpNode
+  multiplicity : SM.SortedMap UOpId Nat
+  blocks : ById RegionId RegionNode
+  following : ById UOpId UOpId
 
 index : FnGraph -> Body
 index f =
-  let nodes = SM.fromList (map (\n => (n.nodeId,n)) f.nodes)
-      uses = foldl (\m, n => foldl (\m, u => SM.insertWith (++) u [n] m) m n.src) SM.empty f.nodes
-      regions = SM.fromList (map (\r => (r.rgnId,r)) f.regions)
-      after = SM.fromList (concatMap (\r => zip r.stmts (drop 1 r.stmts ++ [r.term])) f.regions)
-  in IndexedBody (flip SM.lookup nodes) (\u => fromMaybe [] (SM.lookup u uses)) (flip SM.lookup regions) (flip SM.lookup after)
+  let uses = foldl (\m, n => foldl (\m, u => SM.insertWith (+) u (the Nat 1) m) m n.src) SM.empty f.nodes
+      after = byIdFromPairs (concatMap (\r => zip r.stmts (drop 1 r.stmts ++ [r.term])) f.regions)
+  in IndexedBody (byIdFromKeyed (.nodeId) f.nodes) uses (byIdFromKeyed (.rgnId) f.regions) after
 
 readPort : ConstructorRows -> FnGraph -> Maybe ReadPort
 readPort rows f = do
@@ -104,22 +103,21 @@ matched : ConstructorRows -> Body -> ReadPort -> Nat -> RegionId -> Maybe ()
 matched rows b p c r = do
   cs <- SM.lookup p.parent rows
   if slotCount cs == 1 then guard (c == 0) else do
-    arm <- b.blocks r
-    parent <- arm.parent >>= b.blocks
-    term <- b.node parent.term
+    arm <- atId r b.blocks
+    parent <- arm.parent >>= flip atId b.blocks
+    term <- atId parent.term b.definitions
     (InstSwitch arms def,[tag]) <- pure (term.instr,term.src) | _ => Nothing
-    n <- b.node tag
+    n <- atId tag b.definitions
     guard (armCtor (slotCount cs) r arms def == Just c && n.instr == InstTag && n.src == [p.formal])
 
-unpack : ReadPort -> FnGraph -> Maybe (UOpId, UOpId)
-unpack p g = do
+unpack : ReadPort -> FnGraph -> Body -> Maybe (UOpId, UOpId)
+unpack p g b = do
   root <- fastRootRegion g
   MkBlockArg pair (TSum sid) Unique <- last' root.args | _ => Nothing
   x :: v :: _ <- pure root.stmts | _ => Nothing
-  let b = index g
-  left <- b.node x
-  right <- b.node v
-  guard (sid == p.result && length (b.users pair) == 2 &&
+  left <- atId x b.definitions
+  right <- atId v b.definitions
+  guard (sid == p.result && SM.lookup pair b.multiplicity == Just 2 &&
          projection (Result left) == Just (pair,sid,0,0) &&
          projection (Result right) == Just (pair,sid,0,1))
   pure (x,v)
@@ -148,6 +146,10 @@ record Context where
   fn : FnId -> Maybe FnGraph
   privateFn : FnId -> Bool
   once : FnId -> Bool
+  indexed : FnId -> Maybe Body
+  candidates : List (FnGraph, ReadPort)
+  cycles : SS.SortedSet FnId
+  callers : List FnGraph
 
 actualOwner : ReadPort -> UOpNode -> Maybe UOpId
 actualOwner p n = do
@@ -155,17 +157,12 @@ actualOwner p n = do
   guard (length (filter (== owner) n.src) == 1)
   pure owner
 
-oneUse : Body -> UOpId -> Maybe UOpNode
-oneUse b u = do
-  [n] <- pure (b.users u) | _ => Nothing
-  pure n
-
 sameFields : Body -> ReadPort -> Nat -> List UOpId -> Maybe ()
 sameFields b p c xs = () <$ foldlM exact 0 xs
   where
     exact : Nat -> UOpId -> Maybe Nat
     exact i u = do
-      n <- b.node u
+      n <- atId u b.definitions
       guard (projection (Result n) == Just (p.formal,p.parent,c,i))
       pure (S i)
 
@@ -174,10 +171,10 @@ sameFields b p c xs = () <$ foldlM exact 0 xs
 reconstruct : Context -> Body -> ReadPort -> UOpId -> Maybe (List UOpId)
 reconstruct env b p v =
   if v == p.formal then pure [] else do
-    shell <- b.node v
+    shell <- atId v b.definitions
     InstCon sid c FreshCell <- pure shell.instr | _ => Nothing
     guard (sid == p.parent && not (null shell.src))
-    _ <- oneUse b v
+    guard (SM.lookup v b.multiplicity == Just 1)
     matched env.rows b p c shell.home
     sameFields b p c shell.src
     pure [v]
@@ -190,14 +187,14 @@ wrap : Context -> FnGraph -> Body -> ReadPort -> UOpNode -> FnGraph ->
 wrap env f b p tail g site q = do
   [r] <- pure g.regions | _ => Nothing
   guard (env.once g.fnId && length r.stmts == 4 && length g.nodes == 5)
-  (x,v) <- unpack q g
-  let out = index g
-  ret <- out.node r.term
+  out <- env.indexed g.fnId
+  (x,v) <- unpack q g out
+  ret <- atId r.term out.definitions
   (InstReturn,[pair]) <- pure (ret.instr,ret.src) | _ => Nothing
-  product <- out.node pair
+  product <- atId pair out.definitions
   (InstCon sid 0 FreshCell,[value,shell]) <- pure (product.instr,product.src) | _ => Nothing
   guard (value == x && sid == p.result && p.scalar == q.scalar)
-  con <- out.node shell
+  con <- atId shell out.definitions
   InstCon parent c FreshCell <- pure con.instr | _ => Nothing
   guard (parent == p.parent)
   matched env.rows b p c tail.home
@@ -215,8 +212,8 @@ wrap env f b p tail g site q = do
 exit : Context -> Readers -> FnGraph -> Body -> ReadPort -> UOpNode -> Maybe Arm
 exit env readers f b p t = case (t.instr,t.src) of
   (InstReturn,[out]) => do
-    _ <- oneUse b out
-    pair <- b.node out
+    guard (SM.lookup out b.multiplicity == Just 1)
+    pair <- atId out b.definitions
     (InstCon sid 0 FreshCell,[x,v]) <- pure (pair.instr,pair.src) | _ => Nothing
     guard (sid == p.result)
     ds <- reconstruct env b p v
@@ -235,8 +232,8 @@ exit env readers f b p t = case (t.instr,t.src) of
           pure (Done (mkTermNode t.nodeId t.home [] (InstCrash cause at)).node [] [] [fn])
         _ => do
           u <- last' args
-          _ <- oneUse b u
-          site <- b.node u
+          guard (SM.lookup u b.multiplicity == Just 1)
+          site <- atId u b.definitions
           InstCall fn _ <- pure site.instr | _ => Nothing
           child <- SM.lookup fn readers
           wrap env f b p t cal site child.port
@@ -257,8 +254,8 @@ permitted n = case n.instr of
 readBody : Context -> Readers -> ReadPort -> FnGraph -> Maybe Reader
 readBody env ready p f = do
   guard (all permitted f.nodes && all (\r => elem r.kind [RgnFnBody,RgnJoin,RgnSwitchArm]) f.regions)
-  let b = index f
-      ends = filter (\n => elem n.op [OpReturn,OpTailCall]) f.nodes
+  b <- env.indexed f.fnId
+  let ends = filter (\n => elem n.op [OpReturn,OpTailCall]) f.nodes
   arms <- traverse (exit env ready f b p) ends
   let dropped = SS.fromList (concatMap (.discard) arms)
       terms = SM.fromList (map (\a => (a.term.nodeId,a.term)) arms)
@@ -286,13 +283,13 @@ connect : Context -> Readers -> FnGraph -> Body -> UOpNode -> ReadPort -> Maybe 
 connect env readers f b n p = do
   InstCall k loc <- pure n.instr | _ => Nothing
   owner <- actualOwner p n
-  use <- oneUse b n.nodeId
-  guard (b.next n.nodeId == Just use.nodeId)
+  guard (SM.lookup n.nodeId b.multiplicity == Just 1)
+  use <- atId n.nodeId b.following >>= flip atId b.definitions
   ct <- directCall use
   guard (n.home == use.home && env.once ct.callee && isNothing (SM.lookup ct.callee readers) &&
          last' use.src == Just n.nodeId && not (elem owner use.src))
   cal <- env.fn ct.callee
-  _ <- unpack p cal
+  _ <- env.indexed ct.callee >>= unpack p cal
   guard (not (any (\nd => maybe False ((== ct.callee) . (.callee)) (directCall nd)) cal.nodes))
   pure (Lend f.fnId n.nodeId k owner loc p (Unpack (consumer use ct.callee)))
 
@@ -312,9 +309,11 @@ replaceUses es f =
           Nothing => n
   in {nodes $= map visit} f
 
-receive : ReadPort -> FnGraph -> Maybe FnGraph
-receive p f = do
-  (value,owner) <- unpack p f
+-- Redirect calls after removing the two projections and before renumbering.
+-- A new actual copies an existing call operand, never the pair used only here.
+receive : ReadPort -> FnGraph -> (FnGraph -> FnGraph) -> Body -> Maybe FnGraph
+receive p f redirect b = do
+  (value,owner) <- unpack p f b
   let keep : UOpId -> Bool
       keep u = u /= value && u /= owner
       change : RegionNode -> RegionNode
@@ -323,43 +322,52 @@ receive p f = do
                   [MkBlockArg value p.scalar Owned, MkBlockArg owner (TSum p.parent) Unique] }
              (retainBindings r (filter keep r.stmts))
         else r
-  pure (normalizeDenseIds ({nodes $= filter (keep . (.nodeId)), regions $= map change} f))
+  pure (normalizeDenseIds (redirect ({nodes $= filter (keep . (.nodeId)), regions $= map change} f)))
 
 Bodies : Type
 Bodies = SM.SortedMap FnId FnGraph
 
-context : Demands -> (FnId -> Bool) -> Context
-context d excluded =
-  let fs = factsFrom Nothing d.demandProgram.nextFn (map (\f => (f.fnId,Just f)) d.demandProgram.fns)
-      eligible : FnId -> Bool
-      eligible fn = not (excluded fn) && canStripParams d fn
-  in Scope d.demandProgram (constructorRows d.demandProgram.sums) (factAt fs) eligible
-           (\fn => eligible fn && externalCalls d fn == 1)
+-- Only immutable input is shared with proof replay. A demanded index
+-- belongs to one original body even when it both calls and receives.
+scopeOf : Demands -> (FnId -> Bool) -> ById FnId (FnGraph, Lazy Body) -> Context
+scopeOf d prior fs = runST (\s => do
+  let m = d.demandProgram
+      rows = constructorRows m.sums
+      fn = \k => map fst (atId k fs)
+      eligible = \k => not (prior k) && canStripParams d k
+      scope = Scope m rows fn eligible (\k => eligible k && externalCalls d k == 1)
+                    (map (\(_,b) => force b) . flip atId fs)
+  edges <- callEdgesST {s} m
+  Right live <- visitOnceCheckedST m.nextFn (forget m.roots) (calleesST edges)
+    | Left _ => pure (scope [] SS.empty [])
+  let step : (List (FnGraph,ReadPort), SS.SortedSet FnId) -> List FnId ->
+             ST s (List (FnGraph,ReadPort), SS.SortedSet FnId)
+      step acc [k] = do
+        True <- memberVisited live k | False => pure acc
+        True <- pure (eligible k) | False => pure acc
+        Just f <- pure (fn k) | Nothing => pure acc
+        Just p <- pure (readPort rows f) | Nothing => pure acc
+        pure (if isGpuKernelFn f then acc else ((f,p) :: fst acc, snd acc))
+      step (cs,loops) group = pure (cs,foldl (flip SS.insert) loops group)
+  (cs,loops) <- foldListST step ([],SS.empty) !(callComponentsST edges)
+  callers <- filterListST (\f => if prior f.fnId then pure False else memberVisited live f.fnId) m.fns
+  pure (scope (reverse cs) loops callers))
 
--- Build bottom-up. A self call cannot have a summary before this point.
-analyse : Context -> Readers -> List FnId -> Readers
-analyse env seen [k] =
-  if env.privateFn k then
-    case (do f <- env.fn k
-             p <- readPort env.rows f
-             guard (not (isGpuKernelFn f))
-             readBody env seen p f) of
-      Just row => SM.insert k row seen
-      Nothing => seen
-  else seen
-analyse _ seen _ = seen
+context : Demands -> (FnId -> Bool) -> Context
+context d prior = scopeOf d prior (byIdFromPairs (map (\f => (f.fnId,f,Delay (index f))) d.demandProgram.fns))
 
 consumers : Context -> Readers -> FnGraph -> List OwnerTransfer
 consumers env seen f =
-  let candidate : UOpNode -> Maybe (UOpNode, ReadPort)
-      candidate n = do
-        InstCall k _ <- pure n.instr | _ => Nothing
-        row <- SM.lookup k seen
-        pure (n,row.port)
-  in if isJust (SM.lookup f.fnId seen) then [] else
-       case mapMaybe candidate f.nodes of
-         [] => []
-         xs => if isGpuKernelFn f then [] else mapMaybe (uncurry (connect env seen f (index f))) xs
+  if isJust (SM.lookup f.fnId seen) then [] else case mapMaybe candidate f.nodes of
+    [] => []
+    edges => if isGpuKernelFn f then [] else edges
+  where
+    candidate : UOpNode -> Maybe OwnerTransfer
+    candidate n = do
+      InstCall k _ <- pure n.instr | _ => Nothing
+      row <- SM.lookup k seen
+      b <- env.indexed f.fnId
+      connect env seen f b n row.port
 
 -- Each unchanged worker ABI protects the whole connected family. Removing
 -- just one side of a tail call would silently change its result contract.
@@ -734,8 +742,8 @@ record Image where
   receipts : List OwnerTransfer
   extra : List (FnId,FnGraph)
 
-install : Context -> SS.SortedSet FnId -> Readers -> List OwnerTransfer -> Maybe Image
-install env loops active outside = do
+install : Context -> Readers -> List OwnerTransfer -> Maybe Image
+install env active outside = do
   let incoming : OwnerTransfer -> Maybe (FnId,ReadPort)
       incoming e = case e.use of
         Unpack c => Just (c.callee,e.port)
@@ -746,53 +754,33 @@ install env loops active outside = do
       receivers : FnId -> Maybe (FnId,FnGraph)
       receivers k = do
         f <- env.fn k
-        let g = maybe f (flip replaceUses f) (SM.lookup k calls)
-        (k,) <$> maybe (Just g) (flip receive g) (SM.lookup k targets)
+        let redirect = maybe id replaceUses (SM.lookup k calls)
+        (k,) <$> case SM.lookup k targets of
+          Nothing => Just (redirect f)
+          Just p => env.indexed k >>= receive p f redirect
   changed <- traverse receivers (SS.toList edited)
   let rows = SM.values active
-  let observe : (FnId, List OwnerTransfer) -> List Observation
-      observe (fn, edges) = case env.fn fn of
-        Nothing => []
-        Just caller =>
-          let refs = (index caller).node
-              one : OwnerTransfer -> Maybe Observation
-              one e = do
-                Unpack use <- pure e.use | _ => Nothing
-                site <- refs e.site
-                link <- refs use.site
-                pure (Observed e.worker e.port.scalar site.src use.callee (link.src ++ [e.source]) e.site refs)
-          in mapMaybe one edges
+      observe : OwnerTransfer -> Maybe Observation
+      observe e = do
+        Unpack use <- pure e.use | _ => Nothing
+        b <- env.indexed e.caller
+        site <- atId e.site b.definitions
+        link <- atId use.site b.definitions
+        pure (Observed e.worker e.port.scalar site.src use.callee (link.src ++ [e.source]) e.site (flip atId b.definitions))
       bodies = SM.fromList (changed ++ map (\a => (a.body.fnId,a.body)) rows)
   let (planned, appended) = reuseObservations env.original env.privateFn env.once (isJust . flip SM.lookup active)
-                         env.fn bodies (flip SS.contains loops) (concatMap observe (SM.toList calls))
+                         env.fn bodies (flip SS.contains env.cycles) (mapMaybe observe outside)
   pure (Rewired planned (SS.fromList (concatMap (.retire) rows)) (outside ++ concatMap (.uses) rows) appended)
 
--- Ignore uncalled islands, including mutually connected dead ports. A
--- missing incoming edge will block the entire family in complete.
-consider : Demands -> Context -> (FnId -> Bool) -> (FnId -> Bool) -> (Readers, List OwnerTransfer, SS.SortedSet FnId)
-consider d env prior asks = runST (\s => do
-  let m = d.demandProgram
-  edges <- callEdgesST {s} m
-  Right live <- visitOnceCheckedST m.nextFn (forget m.roots) (calleesST edges)
-    | Left _ => pure (SM.empty, [], SS.empty)
-  let step : (Readers, SS.SortedSet FnId) -> List FnId -> ST s (Readers, SS.SortedSet FnId)
-      step (seen,cycles) [k] = do
-        let offer = asks k && !(memberVisited live k)
-        pure (if offer then analyse env seen [k] else seen, cycles)
-      step (seen,cycles) group = pure (seen,foldl (flip SS.insert) cycles group)
-  (seen,cycles) <- foldListST step (SM.empty,SS.empty) !(callComponentsST edges)
-  ifST (null seen) (pure (seen, [],cycles)) $ do
-    callers <- filterListST (\f => if prior f.fnId then pure False else memberVisited live f.fnId) m.fns
-    pure (seen, concatMap (consumers env seen) callers,cycles))
-
-forwardOwners : Demands -> (FnId -> Bool) -> Maybe Image
-forwardOwners d prior =
-  let env = context d prior in
-  case consider d env prior (const True) of
-    (seen,outside,loops) =>
-      let active = complete d seen outside in
-      if null active then Nothing else
-        install env loops active (filter (\e => isJust (SM.lookup e.worker active)) outside)
+-- Replay starts from the same bottom-up order, with its own set of workers.
+consider : Context -> (FnId -> Bool) -> (Readers, List OwnerTransfer)
+consider env asks =
+  let step : Readers -> (FnGraph,ReadPort) -> Readers
+      step seen (f,p) = if asks f.fnId
+        then maybe seen (\r => SM.insert f.fnId r seen) (readBody env seen p f)
+        else seen
+      readers = foldl step SM.empty env.candidates
+  in (readers,if null readers then [] else concatMap (consumers env readers) env.callers)
 
 samePort : ReadPort -> ReadPort -> Bool
 samePort p q = p.result == q.result && p.parent == q.parent && p.scalar == q.scalar &&
@@ -828,27 +816,37 @@ matches wanted actual =
 
 -- The replacement table is the complete image. Its domain is part of
 -- the contract, including the absence of unrecorded substitutions.
-export
-checkOwnerTransfers : Demands -> (FnId -> Bool) -> Image -> Bool
-checkOwnerTransfers d prior supplied =
+replay : Demands -> Context -> Image -> Bool
+replay d env supplied =
   let claims = supplied.receipts
       workers = SS.fromList (map (.worker) claims)
-      env = context d prior
       tally = foldl (\ns,e => SM.insertWith (+) e.worker 1 ns) SM.empty claims
   in all (\k => SM.lookup k tally == Just (externalCalls d k)) (SS.toList workers) &&
-     case consider d env prior (flip SS.contains workers) of
-       (checked,outside,loops) => case install env loops checked outside of
+     case consider env (flip SS.contains workers) of
+       (checked,outside) => case install env checked outside of
          Nothing => False
          Just image => length claims == length image.receipts &&
                        all id (zipWith sameEdge claims image.receipts) &&
                        matches image supplied
 
 export
-offer : (d : Demands) -> (prior : FnId -> Bool) ->
-        Maybe (Subset Image (\p => checkOwnerTransfers d prior p = True))
-offer d prior = forwardOwners d prior >>= certify
+checkOwnerTransfers : Demands -> (FnId -> Bool) -> Image -> Bool
+checkOwnerTransfers d prior = replay d (context d prior)
+
+issue : (d : Demands) -> (env : Context) -> Maybe (Subset Image (\p => replay d env p = True))
+issue d env = do
+  let (seen,outside) = consider env (const True)
+      active = complete d seen outside
+  guard (not (null active))
+  image <- install env active (filter (\e => isJust (SM.lookup e.worker active)) outside)
+  certify image
   where
-    certify : (p : Image) -> Maybe (Subset Image (\x => checkOwnerTransfers d prior x = True))
-    certify p with (checkOwnerTransfers d prior p) proof valid
+    certify : (p : Image) -> Maybe (Subset Image (\x => replay d env x = True))
+    certify p with (replay d env p) proof valid
       _ | True = Just (Element p valid)
       _ | False = Nothing
+
+export
+offer : (d : Demands) -> (prior : FnId -> Bool) ->
+        Maybe (Subset Image (\p => checkOwnerTransfers d prior p = True))
+offer d prior = issue d (context d prior)
