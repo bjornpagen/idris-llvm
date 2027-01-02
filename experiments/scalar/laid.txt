@@ -1,0 +1,1678 @@
+; roots f171
+sum #0 = (i64, i64)
+sum #1 = () | () | () | () | (big) | () | ()
+sum #2 = () | () | ()
+sum #3 = (sum#0)
+sum #4 = (big, i64, sum#5)
+sum #5 = (sum#6) | (sum#6, ioarr<i64>)
+sum #6 = () | (sum#6, big)
+sum #7 = () | (sum#8)
+sum #8 = () | (sum#8, big)
+sum #9 = (sum#10) | (unit)
+sum #10 = (i64) | () | () | () | () | ()
+sum #12 = () | (i64, sum#13)
+sum #13 = ()
+sum #14 = () | (big, sum#14)
+sum #15 = (sum#13) | (sum#13)
+sum #16 = (sum#4, sum#4)
+sum #17 = (i64, sum#4)
+sum #18 = (sum#4, sum#4) | (big, sum#4, sum#4)
+sum #19 = (sum#20)
+sum #20 = (sum#6) | (sum#6, ioarr<i64>)
+sum #21 = (i64, sum#5)
+sum #22 = (sum#23, sum#31) | (unit)
+sum #23 = (i64, str) | (i64)
+sum #24 = 
+sum #25 = ()
+sum #26 = ()
+sum #27 = (sum#4, sum#4, big) | (sum#4, big) | (big)
+sum #28 = (big, i64, sum#27)
+sum #31 = (unit)
+sum #33 = ()
+fn f0 @idr_Main_x2e_main__io__f0 -> unit [root=r0] {
+  r0[fn]():
+    v0 = call f1@Main.idr:122:8 (v16) : i64
+    v1 = cast.num_widen (v17) : big
+    v2 = call f39@Main.idr:123:26 (v1) : sum#0
+    v3 = field sum#0.c0.0 (v2) : i64
+    v4 = field sum#0.c0.1 (v2) : i64
+    v5 = call f19@Main.idr:124:3 (v3) : str
+    v6 = const "Pfannkuchen(" : str
+    v7 = call f19@Main.idr:125:31 (v0) : str
+    v8 = const ") = " : str
+    v9 = call f19@Main.idr:125:51 (v4) : str
+    v10 = const "\n" : str
+    v11 = ext_call @builtin:idris_rt_str_concat (v5, v10) : str
+    v12 = ext_call @rust:idris_rt_io_put_str (v11) : unit
+    v13 = ext_call @builtin:idris_rt_str_concat (v6, v7, v8, v9, v10) : str
+    v14 = ext_call @rust:idris_rt_io_put_str (v13) : unit
+    v16 = const i64#0 : i64
+    v17 = alu.max (v0, v16) : i64
+    stmts [v0, v1, v2, v3, v4, v5, v11, v12, v7, v9, v13, v14]
+    v15 = return (v14) : unit
+}
+fn f1 @idr_Main_x2e_readInt__io__f1 -> i64 [root=r0] {
+  r0[fn](v37 : own i64):
+    v0 = ext_call @rust:idris_rt_io_get_char : char
+    v5 = cast.bitcast (v0) : u32
+    v6 = alu.ule (v36, v5) : bool
+    v7 = const i64#1 : i64
+    v8 = const i64#0 : i64
+    v9 = where (v6, v7, v8) : i64
+    v36 = const u32#48 : u32
+    stmts [v0] decls [1=>r1, 1=>r4]
+    v10 = switch [0=>r5] default=>r6 (v9) : unit
+  r1[join]^r0(v38 : own bool):
+    stmts []
+    v25 = switch [0=>r11] default=>r10 (v38) : unit
+  r10[arm]^r1():
+    v26 = alu.mul (v37, v33) : i64
+    v27 = cast.bitcast (v0) : u32
+    v28 = cast.zext (v27) : i64
+    v29 = alu.sub (v28, v34) : i64
+    v30 = alu.add (v26, v29) : i64
+    v33 = const i64#10 : i64
+    v34 = const i64#48 : i64
+    stmts []
+    v31 = tail_call f1@Main.idr:108:48 (v30) : unit
+  r11[arm]^r1():
+    stmts []
+    v32 = return (v37) : unit
+  r4[join]^r0(v39 : own bool):
+    stmts []
+    v1 = switch [1=>r2] default=>r3 (v39) : unit
+  r2[arm]^r4():
+    v15 = cast.bitcast (v0) : u32
+    v16 = alu.ule (v15, v35) : bool
+    v17 = const i64#1 : i64
+    v18 = const i64#0 : i64
+    v19 = where (v16, v17, v18) : i64
+    v35 = const u32#57 : u32
+    stmts [] decls [0=>r7]
+    v20 = switch [0=>r8] default=>r9 (v19) : unit
+  r7[join]^r2(v40 : own bool):
+    stmts []
+    v2 = jump r1 (v40) : unit
+  r8[arm]^r2():
+    v21 = const false : bool
+    stmts []
+    v22 = jump r7 (v21) : unit
+  r9[arm]^r2():
+    v23 = const true : bool
+    stmts []
+    v24 = jump r7 (v23) : unit
+  r3[arm]^r4():
+    v3 = const false : bool
+    stmts []
+    v4 = jump r1 (v3) : unit
+  r5[arm]^r0():
+    v11 = const false : bool
+    stmts []
+    v12 = jump r4 (v11) : unit
+  r6[arm]^r0():
+    v13 = const true : bool
+    stmts []
+    v14 = jump r4 (v13) : unit
+}
+fn f19 @idr_Prelude_x2e_Show_x2e_show__f19 -> str [root=r0] {
+  r0[fn](v52 : own i64):
+    v0 = call f184 (v52) : str
+    v41 = const true : bool
+    stmts [v0] decls [1=>r12, 1=>r13]
+    v42 = jump r13 (v41) : unit
+  r12[join]^r0(v56 : own sum#2):
+    v43 = tag (v56) : u32
+    stmts [v43] decls [0=>r19]
+    v44 = switch [1=>r21, 2=>r22] default=>r20 (v43) : unit
+  r19[join]^r12(v59 : own bool):
+    v45 = alu.not (v59) : bool
+    stmts [] decls [0=>r1]
+    v1 = switch [0=>r11] default=>r4 (v45) : unit
+  r1[join]^r19(v53 : own bool):
+    stmts []
+    v2 = switch [1=>r3] default=>r2 (v53) : unit
+  r2[arm]^r1():
+    stmts []
+    v3 = return (v0) : unit
+  r3[arm]^r1():
+    v4 = const "(" : str
+    v5 = const ")" : str
+    v6 = ext_call @builtin:idris_rt_str_concat (v4, v0, v5) : str
+    stmts [v6]
+    v7 = return (v6) : unit
+  r4[arm]^r19():
+    v8 = const "" : str
+    v9 = ext_call @rust:idris_rt_str_cmp (v0, v8) : i32
+    v10 = const i32#0 : i32
+    v11 = alu.eq (v9, v10) : bool
+    stmts [v9] decls [0=>r5]
+    v12 = switch [1=>r6] default=>r7 (v11) : unit
+  r5[join]^r4(v54 : own bool):
+    stmts []
+    v13 = jump r1 (v54) : unit
+  r6[arm]^r4():
+    v14 = const false : bool
+    stmts []
+    v15 = jump r5 (v14) : unit
+  r7[arm]^r4():
+    v16 = guard nonempty!head_of_empty_string@"Prelude/Show.idr":101:38 (v0) : str
+    v17 = ext_call @rust:idris_rt_str_head (v16) : char
+    v18 = const char#45 : char
+    v19 = alu.eq (v17, v18) : bool
+    v20 = const i64#1 : i64
+    v21 = const i64#0 : i64
+    v22 = where (v19, v20, v21) : i64
+    stmts [v16, v17] decls [2=>r8]
+    v23 = switch [0=>r9] default=>r10 (v22) : unit
+  r8[join]^r7(v55 : own bool):
+    stmts []
+    v24 = jump r5 (v55) : unit
+  r9[arm]^r7():
+    v25 = const false : bool
+    stmts []
+    v26 = jump r8 (v25) : unit
+  r10[arm]^r7():
+    v27 = const true : bool
+    stmts []
+    v28 = jump r8 (v27) : unit
+  r11[arm]^r19():
+    v29 = const false : bool
+    stmts []
+    v30 = jump r1 (v29) : unit
+  r20[arm]^r12():
+    v46 = const true : bool
+    stmts []
+    v47 = jump r19 (v46) : unit
+  r21[arm]^r12():
+    v48 = const false : bool
+    stmts []
+    v49 = jump r19 (v48) : unit
+  r22[arm]^r12():
+    v50 = const false : bool
+    stmts []
+    v51 = jump r19 (v50) : unit
+  r13[join]^r0(v57 : own bool):
+    stmts []
+    v31 = switch [0=>r15] default=>r14 (v57) : unit
+  r14[arm]^r13():
+    v32 = const atom#2.0 : sum#2
+    stmts []
+    v33 = jump r12 (v32) : unit
+  r15[arm]^r13():
+    v39 = const false : bool
+    stmts [] decls [0=>r16]
+    v40 = jump r16 (v39) : unit
+  r16[join]^r15(v58 : own bool):
+    stmts []
+    v34 = switch [0=>r18] default=>r17 (v58) : unit
+  r17[arm]^r16():
+    v35 = const atom#2.1 : sum#2
+    stmts []
+    v36 = jump r12 (v35) : unit
+  r18[arm]^r16():
+    v37 = const atom#2.2 : sum#2
+    stmts []
+    v38 = jump r12 (v37) : unit
+}
+fn f39 @idr_Main_x2e_run__f39 -> sum#0 [root=r0] {
+  r0[fn](v5 : own big):
+    v2 = con sum#27.c2 (v5) : sum#27
+    v3 = call f41@Main.idr:115:5 (v5, v6, v2) : sum#3
+    v6 = const i64#0 : i64
+    stmts [v2, v3]
+    v4 = tail_call f40@Main.idr:114:3 (v3) : unit
+}
+fn f40 @idr_Linear_x2e_Notation_x2e_unrestricted__f40 -> sum#0 [root=r0] {
+  r0[fn](v2 : uniq sum#3):
+    v0 = field sum#3.c0.0 (v2) : sum#0
+    stmts [v0]
+    v1 = return (v0) : unit
+}
+fn f41 @idr_Linear_x2e_Vec_x2e_withVec__f41 -> sum#3 [root=r0] {
+  r0[fn](v4 : own big, v5 : own i64, v6 : own sum#27):
+    v0 = const atom#6.0 : sum#6
+    v1 = con sum#6.c1 (v0, v4) : sum#6
+    v2 = con sum#28.c0 (v4, v5, v6) : sum#28
+    stmts [v1, v2]
+    v3 = tail_call f42@"Linear/Vec.idr":50:17 (v1, v5, v2) : unit
+}
+fn f42 @idr_Array_x2e_Core_x2e_LArray_x2e_withArray__f42 -> sum#3 [root=r0] {
+  r0[fn](v19 : own sum#6, v20 : own i64, v21 : own sum#28):
+    v1 = field sum#6.c1.0 (v19) : sum#6
+    v2 = field sum#6.c1.1 (v19) : big
+    v3 = tag (v1) : u32
+    stmts [v1, v2, v3] decls [0=>r1]
+    v4 = switch [0=>r2] default=>r5 (v3) : unit
+  r1[join]^r0(v22 : own sum#7):
+    stmts []
+    v0 = tail_call f43@"Array/Core.idr":901:21 (v20, v21, v19, v22) : unit
+  r2[arm]^r0():
+    v5 = const big#0 : big
+    v6 = ext_call @builtin:idris_rt_big_cmp (v2, v5) : i32
+    v7 = const i32#0 : i32
+    v8 = alu.eq (v6, v7) : bool
+    stmts [v6]
+    v9 = switch [1=>r3] default=>r4 (v8) : unit
+  r3[arm]^r2():
+    v10 = const atom#7.0 : sum#7
+    stmts []
+    v11 = jump r1 (v10) : unit
+  r4[arm]^r2():
+    v12 = const atom#8.0 : sum#8
+    v13 = con sum#8.c1 static (v12, v5) : sum#8
+    v14 = con sum#7.c1 static (v13) : sum#7
+    stmts [v13, v14]
+    v15 = jump r1 (v14) : unit
+  r5[arm]^r0():
+    v16 = const atom#14.0 : sum#14
+    v18 = call f80@"Array/Core.idr":189:11 (v19, v16) : sum#7
+    stmts [v18]
+    v17 = jump r1 (v18) : unit
+}
+fn f43 @idr_Array_x2e_Core_x2e_case_x20_block_x20_in_x20_withArray__f43 -> sum#3 [root=r0] {
+  r0[fn](v65 : own i64, v66 : own sum#28, v67 : own sum#6, v68 : own sum#7):
+    v0 = tag (v68) : u32
+    stmts [v0]
+    v8 = switch [1=>r2] default=>r1 (v0) : unit
+  r1[arm]^r0():
+    v1 = con sum#5.c0 (v67) : sum#5
+    v2 = call f178 (v66, v1) : sum#3
+    stmts [v1, v2]
+    v3 = return (v2) : unit
+  r2[arm]^r0():
+    v4 = call f77@"Array/Core.idr":903:68 (v67) : big
+    v10 = const big#9223372036854775807 : big
+    v11 = ext_call @builtin:idris_rt_big_cmp (v4, v10) : i32
+    v12 = const i32#0 : i32
+    v13 = alu.slt (v11, v12) : bool
+    v14 = alu.eq (v11, v12) : bool
+    v15 = const atom#2.0 : sum#2
+    v16 = const atom#2.1 : sum#2
+    v17 = const atom#2.2 : sum#2
+    v18 = where (v14, v16, v17) : sum#2
+    v19 = where (v13, v15, v18) : sum#2
+    v20 = tag (v19) : u32
+    stmts [v4, v11, v18, v19, v20] decls [4=>r3]
+    v21 = switch [1=>r5, 2=>r6] default=>r4 (v20) : unit
+  r3[join]^r2(v69 : own bool):
+    stmts [] decls [0=>r7]
+    v28 = switch [0=>r9] default=>r8 (v69) : unit
+  r7[join]^r3(v70 : own i64):
+    v5 = con sum#5.c1 (v67, v9) : sum#5
+    v6 = call f178 (v66, v5) : sum#3
+    v9 = call f45@"Array/Core.idr":408:24 (v65, v70) : ioarr<i64>
+    stmts [v9, v5, v6]
+    v7 = return (v6) : unit
+  r8[arm]^r3():
+    v32 = const i64#2 : i64
+    v33 = con sum#23.c0 static (v32, v64) : sum#23
+    v34 = field sum#23.c0.0 (v33) : i64
+    v35 = field sum#23.c0.1 (v33) : str
+    v36 = ext_call @rust:idris_rt_io_file_write_line (v34, v35) : i64
+    v37 = alu.eq (v36, v61) : bool
+    v61 = const i64#0 : i64
+    v64 = const "array slot count exceeds signed 64-bit range\n" : str
+    stmts [v33, v34, v35, v36] decls [4=>r10]
+    v38 = switch [0=>r12] default=>r11 (v37) : unit
+  r10[join]^r8(v71 : own sum#9):
+    v59 = const () : unit
+    v60 = call f198 (v59, v63) : i64
+    v63 = const i64#1 : i64
+    stmts [v60]
+    v29 = jump r7 (v60) : unit
+  r11[arm]^r8():
+    v42 = ext_call @rust:idris_rt_io_file_errno : i64
+    stmts [v42] decls [1=>r13]
+    v44 = switch [0=>r14, 1=>r15, 2=>r16, 3=>r17, 4=>r18] default=>r19 (v42) : unit
+  r13[join]^r11(v72 : own sum#10):
+    v43 = con sum#9.c0 (v72) : sum#9
+    stmts [v43]
+    v39 = jump r10 (v43) : unit
+  r14[arm]^r11():
+    v45 = const atom#10.1 : sum#10
+    stmts []
+    v46 = jump r13 (v45) : unit
+  r15[arm]^r11():
+    v47 = const atom#10.2 : sum#10
+    stmts []
+    v48 = jump r13 (v47) : unit
+  r16[arm]^r11():
+    v49 = const atom#10.3 : sum#10
+    stmts []
+    v50 = jump r13 (v49) : unit
+  r17[arm]^r11():
+    v51 = const atom#10.4 : sum#10
+    stmts []
+    v52 = jump r13 (v51) : unit
+  r18[arm]^r11():
+    v53 = const atom#10.5 : sum#10
+    stmts []
+    v54 = jump r13 (v53) : unit
+  r19[arm]^r11():
+    v55 = alu.sub (v42, v62) : i64
+    v56 = con sum#10.c0 (v55) : sum#10
+    v62 = const i64#5 : i64
+    stmts [v56]
+    v57 = jump r13 (v56) : unit
+  r12[arm]^r8():
+    v40 = const () : unit
+    v58 = con sum#9.c1 static (v40) : sum#9
+    stmts [v58]
+    v41 = jump r10 (v58) : unit
+  r9[arm]^r3():
+    v30 = cast.num_narrow (v4) : i64
+    stmts [v30]
+    v31 = jump r7 (v30) : unit
+  r4[arm]^r2():
+    v22 = const false : bool
+    stmts []
+    v23 = jump r3 (v22) : unit
+  r5[arm]^r2():
+    v24 = const false : bool
+    stmts []
+    v25 = jump r3 (v24) : unit
+  r6[arm]^r2():
+    v26 = const true : bool
+    stmts []
+    v27 = jump r3 (v26) : unit
+}
+fn f45 @idr_Array_x2e_Core_x2e_case_x20_block_x20_in_x20_freshSlots__f45 -> ioarr<i64> [root=r0] {
+  r0[fn](v3 : own i64, v4 : own i64):
+    v1 = array_build rank=1 r1 (v4) : ioarr<i64>
+    stmts [v1]
+    v2 = return (v1) : unit
+  r1[arr]^r0(v5 : borrow i64):
+    stmts []
+    v0 = return (v3) : unit
+}
+fn f77 @idr_Array_x2e_Core_x2e_volume__f77 -> big [root=r0] {
+  r0[fn](v16 : own sum#6):
+    v0 = tag (v16) : u32
+    stmts [v0]
+    v13 = switch [1=>r6] default=>r1 (v0) : unit
+  r1[arm]^r0():
+    v14 = const big#1 : big
+    stmts []
+    v15 = return (v14) : unit
+  r6[arm]^r0():
+    v1 = field sum#6.c1.0 (v16) : sum#6
+    v2 = field sum#6.c1.1 (v16) : big
+    v3 = tag (v1) : u32
+    stmts [v1, v2, v3]
+    v12 = switch [1=>r5] default=>r2 (v3) : unit
+  r2[arm]^r6():
+    stmts []
+    v4 = return (v2) : unit
+  r5[arm]^r6():
+    v5 = field sum#6.c1.0 (v1) : sum#6
+    v6 = field sum#6.c1.1 (v1) : big
+    v7 = tag (v5) : u32
+    stmts [v5, v6, v7]
+    v11 = switch [0=>r3] default=>r4 (v7) : unit
+  r3[arm]^r5():
+    v8 = ext_call @rust:idris_rt_big_mul (v6, v2) : big
+    stmts [v8]
+    v9 = return (v8) : unit
+  r4[arm]^r5():
+    stmts []
+    v10 = tail_call f78@"Array/Core.idr":107:19 (v2, v1) : unit
+}
+fn f78 @idr_Array_x2e_Core_x2e_volAcc__f78 -> big [root=r0] {
+  r0[fn](v7 : own big, v8 : own sum#6):
+    v0 = tag (v8) : u32
+    stmts [v0]
+    v6 = switch [1=>r2] default=>r1 (v0) : unit
+  r1[arm]^r0():
+    stmts []
+    v1 = return (v7) : unit
+  r2[arm]^r0():
+    v2 = field sum#6.c1.0 (v8) : sum#6
+    v3 = field sum#6.c1.1 (v8) : big
+    v4 = ext_call @rust:idris_rt_big_mul (v3, v7) : big
+    stmts [v2, v3, v4]
+    v5 = tail_call f78@"Array/Core.idr":99:23 (v4, v2) : unit
+}
+fn f80 @idr_Array_x2e_Core_x2e_startAcc__f80 -> sum#7 [root=r0] {
+  r0[fn](v17 : own sum#6, v18 : own sum#14):
+    v0 = tag (v17) : u32
+    stmts [v0]
+    v16 = switch [1=>r4] default=>r1 (v0) : unit
+  r1[arm]^r0():
+    v1 = const atom#8.0 : sum#8
+    v2 = call f81@"Array/Core.idr":180:30 (v1, v18) : sum#8
+    v3 = con sum#7.c1 (v2) : sum#7
+    stmts [v2, v3]
+    v4 = return (v3) : unit
+  r4[arm]^r0():
+    v5 = field sum#6.c1.0 (v17) : sum#6
+    v6 = field sum#6.c1.1 (v17) : big
+    v7 = const big#0 : big
+    v8 = ext_call @builtin:idris_rt_big_cmp (v6, v7) : i32
+    v9 = const i32#0 : i32
+    v10 = alu.eq (v8, v9) : bool
+    stmts [v5, v6, v8]
+    v15 = switch [1=>r2] default=>r3 (v10) : unit
+  r2[arm]^r4():
+    v11 = const atom#7.0 : sum#7
+    stmts []
+    v12 = return (v11) : unit
+  r3[arm]^r4():
+    v13 = con sum#14.c1 (v7, v18) : sum#14
+    stmts [v13]
+    v14 = tail_call f80@"Array/Core.idr":183:39 (v5, v13) : unit
+}
+fn f81 @idr_Array_x2e_Core_x2e_snocIndex__f81 -> sum#8 [root=r0] {
+  r0[fn](v7 : own sum#8, v8 : own sum#14):
+    v0 = tag (v8) : u32
+    stmts [v0]
+    v6 = switch [1=>r2] default=>r1 (v0) : unit
+  r1[arm]^r0():
+    stmts []
+    v1 = return (v7) : unit
+  r2[arm]^r0():
+    v2 = field sum#14.c1.0 (v8) : big
+    v3 = field sum#14.c1.1 (v8) : sum#14
+    v4 = con sum#8.c1 (v7, v2) : sum#8
+    stmts [v2, v3, v4]
+    v5 = tail_call f81@"Array/Core.idr":137:32 (v4, v3) : unit
+}
+fn f83 @idr_Main_x2e_loop__f83 -> sum#3 [root=r0] {
+  r0[fn](v4 : own big, v5 : uniq sum#4, v6 : uniq sum#4, v7 : uniq sum#4, v8 : own big, v9 : own i64, v10 : own i64, v11 : own i64):
+    v0 = call f84@Main.idr:98:16 (v4, v7, v8) : sum#4
+    v1 = call f164@Main.idr:99:24 (v4, v5, v6, v3) : sum#16
+    v3 = const big#0 : big
+    stmts [v0, v1]
+    v2 = tail_call f101@Main.idr:99:7 (v4, v11, v10, v9, v0, v1) : unit
+}
+fn f84 @idr_Main_x2e_counters__f84 -> sum#4 [root=r0] {
+  r0[fn](v20 : own big, v21 : uniq sum#4, v22 : own big):
+    v1 = const big#1 : big
+    v2 = ext_call @builtin:idris_rt_big_cmp (v22, v1) : i32
+    v3 = const i32#0 : i32
+    v4 = alu.slt (v2, v3) : bool
+    v5 = alu.eq (v2, v3) : bool
+    v6 = const atom#2.0 : sum#2
+    v7 = const atom#2.1 : sum#2
+    v8 = const atom#2.2 : sum#2
+    v9 = where (v5, v7, v8) : sum#2
+    v10 = where (v4, v6, v9) : sum#2
+    v11 = tag (v10) : u32
+    stmts [v2, v9, v10, v11] decls [3=>r1]
+    v12 = switch [1=>r3, 2=>r4] default=>r2 (v11) : unit
+  r1[join]^r0(v23 : own bool):
+    v13 = alu.not (v23) : bool
+    stmts []
+    v0 = tail_call f85@Main.idr:91:20 (v20, v22, v21, v13) : unit
+  r2[arm]^r0():
+    v14 = const false : bool
+    stmts []
+    v15 = jump r1 (v14) : unit
+  r3[arm]^r0():
+    v16 = const false : bool
+    stmts []
+    v17 = jump r1 (v16) : unit
+  r4[arm]^r0():
+    v18 = const true : bool
+    stmts []
+    v19 = jump r1 (v18) : unit
+}
+fn f85 @idr_Main_x2e_case_x20_block_x20_in_x20_counters__f85 -> sum#4 [root=r0] {
+  r0[fn](v21 : own big, v22 : own big, v23 : uniq sum#4, v24 : own bool):
+    stmts []
+    v4 = switch [0=>r2] default=>r1 (v24) : unit
+  r1[arm]^r0():
+    stmts []
+    v0 = return (v23) : unit
+  r2[arm]^r0():
+    v5 = const big#0 : big
+    v6 = ext_call @builtin:idris_rt_big_cmp (v22, v5) : i32
+    v7 = const i32#0 : i32
+    v8 = alu.eq (v6, v7) : bool
+    stmts [v6] decls [0=>r3]
+    v9 = switch [1=>r4] default=>r5 (v8) : unit
+  r3[join]^r2(v25 : own big):
+    v1 = cast.num_narrow (v22) : i64
+    v2 = call f86@Main.idr:91:56 (v21, v23, v25, v1) : sum#4
+    v13 = const big#0 : big
+    v14 = ext_call @builtin:idris_rt_big_cmp (v22, v13) : i32
+    v15 = const i32#0 : i32
+    v16 = alu.eq (v14, v15) : bool
+    stmts [v1, v2, v14] decls [2=>r6]
+    v17 = switch [1=>r7] default=>r8 (v16) : unit
+  r6[join]^r3(v26 : own big):
+    stmts []
+    v3 = tail_call f84@Main.idr:91:46 (v21, v2, v26) : unit
+  r7[arm]^r3():
+    stmts []
+    v18 = jump r6 (v13) : unit
+  r8[arm]^r3():
+    v19 = ext_call @rust:idris_rt_big_pred (v22) : big
+    stmts [v19]
+    v20 = jump r6 (v19) : unit
+  r4[arm]^r2():
+    stmts []
+    v10 = jump r3 (v5) : unit
+  r5[arm]^r2():
+    v11 = ext_call @rust:idris_rt_big_pred (v22) : big
+    stmts [v11]
+    v12 = jump r3 (v11) : unit
+}
+fn f86 @idr_Main_x2e_writeAt__f86 -> sum#4 [root=r0] {
+  r0[fn](v25 : own big, v26 : uniq sum#4, v27 : own big, v28 : own i64):
+    v1 = ext_call @builtin:idris_rt_big_cmp (v27, v25) : i32
+    v2 = const i32#0 : i32
+    v3 = alu.slt (v1, v2) : bool
+    v4 = alu.eq (v1, v2) : bool
+    v5 = const atom#2.0 : sum#2
+    v6 = const atom#2.1 : sum#2
+    v7 = const atom#2.2 : sum#2
+    v8 = where (v4, v6, v7) : sum#2
+    v9 = where (v3, v5, v8) : sum#2
+    v10 = tag (v9) : u32
+    stmts [v1, v8, v9, v10] decls [0=>r1]
+    v11 = switch [1=>r3, 2=>r4] default=>r2 (v10) : unit
+  r1[join]^r0(v29 : own bool):
+    stmts [] decls [0=>r5]
+    v18 = switch [0=>r7] default=>r6 (v29) : unit
+  r5[join]^r1(v30 : own sum#15):
+    stmts []
+    v0 = tail_call f87@Main.idr:33:17 (v25, v28, v27, v26, v30) : unit
+  r6[arm]^r1():
+    v19 = const atom#13.0 : sum#13
+    v20 = con sum#15.c0 static (v19) : sum#15
+    stmts [v20]
+    v21 = jump r5 (v20) : unit
+  r7[arm]^r1():
+    v22 = const atom#13.0 : sum#13
+    v23 = con sum#15.c1 static (v22) : sum#15
+    stmts [v23]
+    v24 = jump r5 (v23) : unit
+  r2[arm]^r0():
+    v12 = const true : bool
+    stmts []
+    v13 = jump r1 (v12) : unit
+  r3[arm]^r0():
+    v14 = const false : bool
+    stmts []
+    v15 = jump r1 (v14) : unit
+  r4[arm]^r0():
+    v16 = const false : bool
+    stmts []
+    v17 = jump r1 (v16) : unit
+}
+fn f87 @idr_Main_x2e_case_x20_block_x20_in_x20_writeAt__f87 -> sum#4 [root=r0] {
+  r0[fn](v13 : own big, v14 : own i64, v15 : own big, v16 : uniq sum#4, v17 : own sum#15):
+    v0 = tag (v17) : u32
+    stmts [v0]
+    v3 = switch [1=>r2] default=>r1 (v0) : unit
+  r1[arm]^r0():
+    v4 = ext_call @builtin:idris_rt_big_cmp (v15, v13) : i32
+    v5 = const i32#0 : i32
+    v6 = alu.slt (v4, v5) : bool
+    v7 = const big#0 : big
+    v8 = ext_call @builtin:idris_rt_big_cmp (v7, v15) : i32
+    v9 = alu.sle (v8, v5) : bool
+    v10 = where (v6, v9, v6) : bool
+    stmts [v4, v8]
+    v11 = switch [1=>r3] default=>r4 (v10) : unit
+  r3[arm]^r1():
+    stmts []
+    v1 = tail_call f88@Main.idr:34:18 (v16, v15, v14) : unit
+  r4[arm]^r1():
+    stmts []
+    v12 = crash premise_false@Main.idr:34:31 : unit
+  r2[arm]^r0():
+    stmts []
+    v2 = return (v16) : unit
+}
+fn f88 @idr_Linear_x2e_Vec_x2e_write__f88 -> sum#4 [root=r0] {
+  r0[fn](v12 : uniq sum#4, v13 : own big, v14 : own i64):
+    v0 = field sum#4.c0.0 (v12) : big
+    v1 = field sum#4.c0.1 (v12) : i64
+    v2 = field sum#4.c0.2 (v12) : sum#5
+    v6 = const big#0 : big
+    v7 = ext_call @builtin:idris_rt_big_cmp (v6, v13) : i32
+    v8 = const i32#0 : i32
+    v9 = alu.sle (v7, v8) : bool
+    stmts [v0, v1, v2, v7]
+    v10 = switch [1=>r1] default=>r2 (v9) : unit
+  r1[arm]^r0():
+    v3 = call f89@"Linear/Vec.idr":86:52 (v2, v13, v14) : sum#5
+    v4 = con sum#4.c0 (v0, v1, v3) : sum#4
+    stmts [v3, v4]
+    v5 = return (v4) : unit
+  r2[arm]^r0():
+    stmts []
+    v11 = crash premise_false@"Linear/Vec.idr":75:25 : unit
+}
+fn f89 @idr_Array_x2e_Core_x2e_LArray_x2e_write1__f89 -> sum#5 [root=r0] {
+  r0[fn](v11 : uniq sum#5, v12 : own big, v13 : own i64):
+    v0 = tag (v11) : u32
+    stmts [v0]
+    v6 = switch [1=>r2] default=>r1 (v0) : unit
+  r1[arm]^r0():
+    stmts []
+    v7 = tail_call f91@"Array/Core.idr":166:23 : unit
+  r2[arm]^r0():
+    v1 = field sum#5.c1.0 (v11) : sum#6
+    v2 = field sum#5.c1.1 (v11) : ioarr<i64>
+    v3 = cast.num_narrow (v12) : i64
+    v4 = con sum#5.c1 (v1, v2) : sum#5
+    v8 = load (v2) : i64
+    v9 = guard in_bounds!index_out_of_bounds@"Array/Core.idr":816:46 (v3, v8) : i64
+    v10 = store (v2, v9, v13) : unit
+    stmts [v1, v2, v3, v8, v9, v10, v4]
+    v5 = return (v4) : unit
+}
+fn f91 @idr_Prelude_x2e_Uninhabited_x2e_void__f91 -> sum#5 [root=r0] {
+  r0[fn]():
+    stmts []
+    v0 = crash premise_false@"Prelude/Uninhabited.idr":16:1 : unit
+}
+fn f101 @idr_Main_x2e_case_x20_block_x20_in_x20_loop__f101 -> sum#3 [root=r0] {
+  r0[fn](v6 : own big, v7 : own i64, v8 : own i64, v9 : own i64, v10 : uniq sum#4, v11 : uniq sum#16):
+    v0 = field sum#16.c0.0 (v11) : sum#4
+    v1 = field sum#16.c0.1 (v11) : sum#4
+    v4 = call f157@Main.idr:100:20 (v6, v1, v12) : sum#17
+    v12 = const i64#0 : i64
+    stmts [v0, v1, v4]
+    v5 = tail_call f102@Main.idr:100:7 (v6, v7, v8, v9, v10, v0, v4) : unit
+}
+fn f102 @idr_Main_x2e_case_x20_block_x20_in_x20_loop__f102 -> sum#3 [root=r0] {
+  r0[fn](v14 : own big, v15 : own i64, v16 : own i64, v17 : own i64, v18 : uniq sum#4, v19 : uniq sum#4, v20 : uniq sum#17):
+    v0 = field sum#17.c0.0 (v20) : i64
+    v1 = field sum#17.c0.1 (v20) : sum#4
+    v11 = const i64#0 : i64
+    v12 = const i64#1 : i64
+    v13 = alu.and (v17, v12) : i64
+    stmts [v0, v1] decls [2=>r1]
+    v4 = jump r1 (v13) : unit
+  r1[join]^r0(v21 : own i64):
+    v2 = call f138@Main.idr:103:11 (v14, v19, v18, v10) : sum#18
+    v5 = alu.eq (v21, v11) : bool
+    v6 = alu.add (v16, v0) : i64
+    v7 = alu.sub (v16, v0) : i64
+    v8 = where (v5, v6, v7) : i64
+    v9 = alu.max (v0, v15) : i64
+    v10 = const big#1 : big
+    stmts [v2]
+    v3 = tail_call f109@Main.idr:103:6 (v14, v17, v1, v8, v9, v2) : unit
+}
+fn f109 @idr_Main_x2e_case_x20_block_x20_in_x20_loop__f109 -> sum#3 [root=r0] {
+  r0[fn](v13 : own big, v14 : own i64, v15 : uniq sum#4, v16 : own i64, v17 : own i64, v18 : uniq sum#18):
+    v0 = tag (v18) : u32
+    stmts [v0]
+    v12 = switch [1=>r2] default=>r1 (v0) : unit
+  r1[arm]^r0():
+    v1 = field sum#18.c0.0 (v18) : sum#4
+    v2 = field sum#18.c0.1 (v18) : sum#4
+    v3 = call f113@Main.idr:104:29 (v1) : unit
+    stmts [v1, v2, v3]
+    v4 = tail_call f110@Main.idr:104:24 (v15, v16, v17, v2) : unit
+  r2[arm]^r0():
+    v5 = field sum#18.c1.0 (v18) : big
+    v6 = field sum#18.c1.1 (v18) : sum#4
+    v7 = field sum#18.c1.2 (v18) : sum#4
+    v10 = alu.add (v14, v19) : i64
+    v19 = const i64#1 : i64
+    stmts [v5, v6, v7]
+    v11 = tail_call f83@Main.idr:105:23 (v13, v6, v15, v7, v5, v10, v16, v17) : unit
+}
+fn f110 @idr_Main_x2e_case_x20_block_x20_in_x20_loop__f110 -> sum#3 [root=r0] {
+  r0[fn](v2 : uniq sum#4, v3 : own i64, v4 : own i64, v5 : uniq sum#4):
+    v0 = call f113@Main.idr:104:51 (v5) : unit
+    stmts [v0]
+    v1 = tail_call f111@Main.idr:104:46 (v2, v3, v4) : unit
+}
+fn f111 @idr_Main_x2e_case_x20_block_x20_in_x20_loop__f111 -> sum#3 [root=r0] {
+  r0[fn](v4 : uniq sum#4, v5 : own i64, v6 : own i64):
+    v0 = call f113@Main.idr:104:73 (v4) : unit
+    v1 = con sum#0.c0 (v5, v6) : sum#0
+    v2 = con sum#3.c0 (v1) : sum#3
+    stmts [v0, v1, v2]
+    v3 = return (v2) : unit
+}
+fn f113 @idr_Main_x2e_discard__f113 -> unit [root=r0] {
+  r0[fn](v2 : uniq sum#4):
+    v0 = call f115@Main.idr:94:28 (v2) : sum#19
+    stmts [v0]
+    v1 = tail_call f114@Main.idr:94:17 (v0) : unit
+}
+fn f114 @idr_Main_x2e_case_x20_block_x20_in_x20_discard__f114 -> unit [root=r0] {
+  r0[fn](v2 : uniq sum#19):
+    v0 = const () : unit
+    stmts []
+    v1 = return (v0) : unit
+}
+fn f115 @idr_Linear_x2e_Vec_x2e_freeze__f115 -> sum#19 [root=r0] {
+  r0[fn](v4 : uniq sum#4):
+    v0 = field sum#4.c0.0 (v4) : big
+    v1 = field sum#4.c0.2 (v4) : sum#5
+    v2 = call f137@"Linear/Vec.idr":185:50 (v1) : sum#19
+    stmts [v0, v1, v2]
+    v3 = tail_call f116@"Linear/Vec.idr":185:37 (v0, v2) : unit
+}
+fn f116 @idr_Linear_x2e_Vec_x2e_case_x20_block_x20_in_x20_freeze__f116 -> sum#19 [root=r0] {
+  r0[fn](v79 : own big, v80 : uniq sum#19):
+    v0 = field sum#19.c0.0 (v80) : sum#20
+    v3 = tag (v0) : u32
+    stmts [v0, v3] decls [1=>r1]
+    v4 = switch [1=>r3] default=>r2 (v3) : unit
+  r1[join]^r0(v81 : own sum#6):
+    v9 = tag (v81) : u32
+    stmts [v9]
+    v10 = switch [1=>r4] default=>r5 (v9) : unit
+  r4[arm]^r1():
+    v11 = field sum#6.c1.0 (v81) : sum#6
+    v12 = field sum#6.c1.1 (v81) : big
+    v14 = tag (v11) : u32
+    stmts [v11, v12, v14] decls [2=>r6]
+    v15 = switch [0=>r7] default=>r10 (v14) : unit
+  r6[join]^r4(v82 : own sum#7):
+    v39 = tag (v82) : u32
+    stmts [v39] decls [0=>r14]
+    v40 = switch [1=>r16] default=>r15 (v39) : unit
+  r14[join]^r6(v84 : own sum#20):
+    v1 = con sum#19.c0 (v84) : sum#19
+    stmts [v1]
+    v2 = return (v1) : unit
+  r15[arm]^r6():
+    v41 = con sum#6.c1 (v11, v79) : sum#6
+    v42 = con sum#20.c0 (v41) : sum#20
+    stmts [v41, v42]
+    v43 = jump r14 (v42) : unit
+  r16[arm]^r6():
+    v44 = field sum#7.c1.0 (v82) : sum#8
+    v47 = tag (v44) : u32
+    stmts [v44, v47]
+    v48 = switch [1=>r17] default=>r18 (v47) : unit
+  r17[arm]^r16():
+    v49 = field sum#8.c1.1 (v44) : big
+    v51 = const big#0 : big
+    v52 = ext_call @builtin:idris_rt_big_cmp (v51, v49) : i32
+    v53 = const i32#0 : i32
+    v54 = alu.sle (v52, v53) : bool
+    stmts [v49, v52]
+    v55 = switch [1=>r19] default=>r20 (v54) : unit
+  r19[arm]^r17():
+    v57 = tag (v0) : u32
+    stmts [v57] decls [0=>r21]
+    v58 = switch [1=>r23] default=>r22 (v57) : unit
+  r21[join]^r19(v85 : own ioarr<i64>):
+    v45 = call f77@"Array/Core.idr":724:10 (v11) : big
+    v63 = ext_call @builtin:idris_rt_big_cmp (v45, v51) : i32
+    v64 = alu.eq (v63, v53) : bool
+    stmts [v45, v63] decls [1=>r24]
+    v65 = switch [1=>r25] default=>r26 (v64) : unit
+  r24[join]^r21(v86 : own sum#20):
+    stmts []
+    v46 = jump r14 (v86) : unit
+  r25[arm]^r21():
+    v66 = call f208@"Array/Core.idr":726:42 (v11, v79, v85, v77, v12, v45) : sum#20
+    v77 = const big#0 : big
+    stmts [v66]
+    v67 = jump r24 (v66) : unit
+  r26[arm]^r21():
+    v68 = ext_call @rust:idris_rt_big_pred (v45) : big
+    v69 = ext_call @builtin:idris_rt_big_cmp (v68, v51) : i32
+    v70 = alu.eq (v69, v53) : bool
+    stmts [v68, v69]
+    v71 = switch [1=>r27] default=>r28 (v70) : unit
+  r27[arm]^r26():
+    v72 = con sum#6.c1 (v11, v79) : sum#6
+    v73 = con sum#20.c1 (v72, v85) : sum#20
+    stmts [v72, v73]
+    v74 = jump r24 (v73) : unit
+  r28[arm]^r26():
+    v75 = call f208@"Array/Core.idr":726:42 (v11, v79, v85, v78, v12, v45) : sum#20
+    v78 = const big#0 : big
+    stmts [v75]
+    v76 = jump r24 (v75) : unit
+  r22[arm]^r19():
+    v62 = call f122@"Array/Core.idr":166:23 : ioarr<i64>
+    stmts [v62]
+    v59 = jump r21 (v62) : unit
+  r23[arm]^r19():
+    v60 = field sum#20.c1.1 (v0) : ioarr<i64>
+    stmts [v60]
+    v61 = jump r21 (v60) : unit
+  r20[arm]^r17():
+    stmts []
+    v56 = crash premise_false@"Array/Core.idr":269:16 : unit
+  r18[arm]^r16():
+    stmts []
+    v50 = crash premise_false@"Array/Core.idr":698:1 : unit
+  r7[arm]^r4():
+    v16 = const big#0 : big
+    v17 = ext_call @builtin:idris_rt_big_cmp (v79, v16) : i32
+    v18 = const i32#0 : i32
+    v19 = alu.eq (v17, v18) : bool
+    stmts [v17]
+    v20 = switch [1=>r8] default=>r9 (v19) : unit
+  r8[arm]^r7():
+    v21 = const atom#7.0 : sum#7
+    stmts []
+    v22 = jump r6 (v21) : unit
+  r9[arm]^r7():
+    v23 = const atom#8.0 : sum#8
+    v24 = con sum#8.c1 static (v23, v16) : sum#8
+    v25 = con sum#7.c1 static (v24) : sum#7
+    stmts [v24, v25]
+    v26 = jump r6 (v25) : unit
+  r10[arm]^r4():
+    v27 = const atom#14.0 : sum#14
+    v29 = const big#0 : big
+    v30 = ext_call @builtin:idris_rt_big_cmp (v79, v29) : i32
+    v31 = const i32#0 : i32
+    v32 = alu.eq (v30, v31) : bool
+    stmts [v30] decls [0=>r11]
+    v33 = switch [1=>r12] default=>r13 (v32) : unit
+  r11[join]^r10(v83 : own sum#7):
+    stmts []
+    v28 = jump r6 (v83) : unit
+  r12[arm]^r10():
+    v34 = const atom#7.0 : sum#7
+    stmts []
+    v35 = jump r11 (v34) : unit
+  r13[arm]^r10():
+    v36 = con sum#14.c1 static (v29, v27) : sum#14
+    v38 = call f80@"Array/Core.idr":183:39 (v11, v36) : sum#7
+    stmts [v36, v38]
+    v37 = jump r11 (v38) : unit
+  r5[arm]^r1():
+    stmts []
+    v13 = crash premise_false@"Array/Core.idr":715:1 : unit
+  r2[arm]^r0():
+    v5 = field sum#20.c0.0 (v0) : sum#6
+    stmts [v5]
+    v6 = jump r1 (v5) : unit
+  r3[arm]^r0():
+    v7 = field sum#20.c1.0 (v0) : sum#6
+    stmts [v7]
+    v8 = jump r1 (v7) : unit
+}
+fn f122 @idr_Prelude_x2e_Uninhabited_x2e_void__f122 -> ioarr<i64> [root=r0] {
+  r0[fn]():
+    stmts []
+    v0 = crash premise_false@"Prelude/Uninhabited.idr":16:1 : unit
+}
+fn f131 @idr_Array_x2e_Core_x2e_copyRows__f131 -> unit [root=r3] {
+  r3[fn](v39 : own ioarr<i64>, v40 : own i64, v41 : own i64, v42 : own ioarr<i64>, v43 : own i64, v44 : own i64, v45 : own big, v46 : own big):
+    v18 = const big#0 : big
+    v19 = const big#4611686018427387903 : big
+    v20 = const i32#0 : i32
+    v21 = const false : bool
+    v22 = ext_call @builtin:idris_rt_big_cmp (v46, v18) : i32
+    v23 = alu.sle (v20, v22) : bool
+    v24 = ext_call @builtin:idris_rt_big_cmp (v46, v19) : i32
+    v25 = alu.sle (v24, v20) : bool
+    v26 = where (v23, v25, v21) : bool
+    stmts [v22, v24]
+    v27 = switch [1=>r4] default=>r0 (v26) : unit
+  r0[arm]^r3():
+    v0 = ext_call @builtin:idris_rt_big_cmp (v46, v18) : i32
+    v1 = alu.eq (v0, v20) : bool
+    stmts [v0]
+    v6 = switch [1=>r1] default=>r2 (v1) : unit
+  r1[arm]^r0():
+    v2 = const () : unit
+    stmts []
+    v3 = return (v2) : unit
+  r2[arm]^r0():
+    v4 = ext_call @rust:idris_rt_big_pred (v46) : big
+    v5 = call f133@"Array/Core.idr":363:21 (v39, v40, v30, v42, v43, v30, v45) : unit
+    v7 = alu.add (v40, v41) : i64
+    v8 = alu.add (v43, v44) : i64
+    v30 = const i64#1 : i64
+    stmts [v4, v5]
+    v9 = tail_call f131@"Array/Core.idr":364:6 (v39, v7, v41, v42, v8, v44, v45, v4) : unit
+  r4[arm]^r3():
+    v28 = cast.num_narrow (v46) : i64
+    stmts [v28] decls [1=>r5]
+    v29 = jump r5 (v39, v40, v41, v42, v43, v44, v45, v28) : unit
+  r5[loop]^r4(v47 : own ioarr<i64>, v48 : own i64, v49 : own i64, v50 : own ioarr<i64>, v51 : own i64, v52 : own i64, v53 : own big, v54 : own i64):
+    v10 = alu.eq (v34, v20) : bool
+    v31 = const i64#0 : i64
+    v32 = alu.eq (v54, v31) : bool
+    v33 = const i32#1 : i32
+    v34 = where (v32, v20, v33) : i32
+    stmts []
+    v14 = switch [1=>r6] default=>r7 (v10) : unit
+  r6[arm]^r5():
+    v11 = const () : unit
+    stmts []
+    v12 = return (v11) : unit
+  r7[arm]^r5():
+    v13 = call f133@"Array/Core.idr":363:21 (v47, v48, v38, v50, v51, v38, v53) : unit
+    v15 = alu.add (v48, v49) : i64
+    v16 = alu.add (v51, v52) : i64
+    v35 = alu.sub (v54, v38) : i64
+    v36 = alu.ne (v31, v54) : bool
+    v37 = where (v36, v35, v31) : i64
+    v38 = const i64#1 : i64
+    stmts [v13]
+    v17 = jump r5 (v47, v15, v49, v50, v16, v52, v53, v37) : unit
+}
+fn f133 @idr_Array_x2e_Core_x2e_copyRun__f133 -> unit [root=r3] {
+  r3[fn](v48 : own ioarr<i64>, v49 : own i64, v50 : own i64, v51 : own ioarr<i64>, v52 : own i64, v53 : own i64, v54 : own big):
+    v28 = const big#0 : big
+    v29 = const big#4611686018427387903 : big
+    v30 = const i32#0 : i32
+    v31 = const false : bool
+    v32 = ext_call @builtin:idris_rt_big_cmp (v54, v28) : i32
+    v33 = alu.sle (v30, v32) : bool
+    v34 = ext_call @builtin:idris_rt_big_cmp (v54, v29) : i32
+    v35 = alu.sle (v34, v30) : bool
+    v36 = where (v33, v35, v31) : bool
+    stmts [v32, v34]
+    v37 = switch [1=>r4] default=>r0 (v36) : unit
+  r0[arm]^r3():
+    v0 = ext_call @builtin:idris_rt_big_cmp (v54, v28) : i32
+    v1 = alu.eq (v0, v30) : bool
+    stmts [v0]
+    v8 = switch [1=>r1] default=>r2 (v1) : unit
+  r1[arm]^r0():
+    v2 = const () : unit
+    stmts []
+    v3 = return (v2) : unit
+  r2[arm]^r0():
+    v4 = ext_call @rust:idris_rt_big_pred (v54) : big
+    v5 = load (v48) : i64
+    v6 = guard in_bounds!index_out_of_bounds@"Array/Core.idr":352:21 (v49, v5) : i64
+    v7 = load (v48, v6) : i64
+    v9 = load (v51) : i64
+    v10 = guard in_bounds!index_out_of_bounds@"Array/Core.idr":353:21 (v52, v9) : i64
+    v11 = store (v51, v10, v7) : unit
+    v12 = alu.add (v49, v50) : i64
+    v13 = alu.add (v52, v53) : i64
+    stmts [v4, v5, v6, v7, v9, v10, v11]
+    v14 = tail_call f133@"Array/Core.idr":354:6 (v48, v12, v50, v51, v13, v53, v4) : unit
+  r4[arm]^r3():
+    v38 = cast.num_narrow (v54) : i64
+    stmts [v38] decls [1=>r5]
+    v39 = jump r5 (v48, v49, v50, v51, v52, v53, v38) : unit
+  r5[loop]^r4(v55 : own ioarr<i64>, v56 : own i64, v57 : own i64, v58 : own ioarr<i64>, v59 : own i64, v60 : own i64, v61 : own i64):
+    v15 = alu.eq (v43, v30) : bool
+    v40 = const i64#0 : i64
+    v41 = alu.eq (v61, v40) : bool
+    v42 = const i32#1 : i32
+    v43 = where (v41, v30, v42) : i32
+    stmts []
+    v21 = switch [1=>r6] default=>r7 (v15) : unit
+  r6[arm]^r5():
+    v16 = const () : unit
+    stmts []
+    v17 = return (v16) : unit
+  r7[arm]^r5():
+    v18 = load (v55) : i64
+    v19 = guard in_bounds!index_out_of_bounds@"Array/Core.idr":352:21 (v56, v18) : i64
+    v20 = load (v55, v19) : i64
+    v22 = load (v58) : i64
+    v23 = guard in_bounds!index_out_of_bounds@"Array/Core.idr":353:21 (v59, v22) : i64
+    v24 = store (v58, v23, v20) : unit
+    v25 = alu.add (v56, v57) : i64
+    v26 = alu.add (v59, v60) : i64
+    v44 = const i64#1 : i64
+    v45 = alu.sub (v61, v44) : i64
+    v46 = alu.ne (v40, v61) : bool
+    v47 = where (v46, v45, v40) : i64
+    stmts [v18, v19, v20, v22, v23, v24]
+    v27 = jump r5 (v55, v25, v57, v58, v26, v60, v47) : unit
+}
+fn f137 @idr_Array_x2e_Core_x2e_LArray_x2e_freeze__f137 -> sum#19 [root=r0] {
+  r0[fn](v11 : uniq sum#5):
+    v0 = tag (v11) : u32
+    stmts [v0]
+    v10 = switch [1=>r2] default=>r1 (v0) : unit
+  r1[arm]^r0():
+    v1 = field sum#5.c0.0 (v11) : sum#6
+    v2 = con sum#20.c0 (v1) : sum#20
+    v3 = con sum#19.c0 (v2) : sum#19
+    stmts [v1, v2, v3]
+    v4 = return (v3) : unit
+  r2[arm]^r0():
+    v5 = field sum#5.c1.0 (v11) : sum#6
+    v6 = field sum#5.c1.1 (v11) : ioarr<i64>
+    v7 = con sum#20.c1 (v5, v6) : sum#20
+    v8 = con sum#19.c0 (v7) : sum#19
+    stmts [v5, v6, v7, v8]
+    v9 = return (v8) : unit
+}
+fn f138 @idr_Main_x2e_next__f138 -> sum#18 [root=r0] {
+  r0[fn](v4 : own big, v5 : uniq sum#4, v6 : uniq sum#4, v7 : own big):
+    v0 = ext_call @builtin:idris_rt_big_cmp (v7, v4) : i32
+    v1 = const i32#0 : i32
+    v2 = alu.eq (v0, v1) : bool
+    stmts [v0]
+    v3 = tail_call f139@Main.idr:83:3 (v4, v7, v6, v5, v2) : unit
+}
+fn f139 @idr_Main_x2e_case_x20_block_x20_in_x20_next__f139 -> sum#18 [root=r0] {
+  r0[fn](v6 : own big, v7 : own big, v8 : uniq sum#4, v9 : uniq sum#4, v10 : own bool):
+    stmts []
+    v5 = switch [0=>r2] default=>r1 (v10) : unit
+  r1[arm]^r0():
+    v0 = con sum#18.c0 (v9, v8) : sum#18
+    stmts [v0]
+    v1 = return (v0) : unit
+  r2[arm]^r0():
+    v2 = call f140@Main.idr:84:21 (v6, v9, v7) : sum#4
+    v3 = call f145@Main.idr:85:25 (v6, v8, v7) : i64
+    stmts [v2, v3]
+    v4 = tail_call f155@Main.idr:85:12 (v6, v7, v2, v3, v8) : unit
+}
+fn f140 @idr_Main_x2e_rotate__f140 -> sum#4 [root=r0] {
+  r0[fn](v3 : own big, v4 : uniq sum#4, v5 : own big):
+    v0 = call f145@Main.idr:73:28 (v3, v4, v2) : i64
+    v2 = const big#0 : big
+    stmts [v0]
+    v1 = tail_call f141@Main.idr:73:18 (v3, v5, v0, v4) : unit
+}
+fn f141 @idr_Main_x2e_case_x20_block_x20_in_x20_rotate__f141 -> sum#4 [root=r0] {
+  r0[fn](v3 : own big, v4 : own big, v5 : own i64, v6 : uniq sum#4):
+    v0 = call f142@Main.idr:73:51 (v3, v6, v4, v2) : sum#4
+    v2 = const big#0 : big
+    stmts [v0]
+    v1 = tail_call f86@Main.idr:73:42 (v3, v0, v4, v5) : unit
+}
+fn f142 @idr_Main_x2e_shift__f142 -> sum#4 [root=r0] {
+  r0[fn](v19 : own big, v20 : uniq sum#4, v21 : own big, v22 : own big):
+    v1 = ext_call @builtin:idris_rt_big_cmp (v22, v21) : i32
+    v2 = const i32#0 : i32
+    v3 = alu.slt (v1, v2) : bool
+    v4 = alu.eq (v1, v2) : bool
+    v5 = const atom#2.0 : sum#2
+    v6 = const atom#2.1 : sum#2
+    v7 = const atom#2.2 : sum#2
+    v8 = where (v4, v6, v7) : sum#2
+    v9 = where (v3, v5, v8) : sum#2
+    v10 = tag (v9) : u32
+    stmts [v1, v8, v9, v10] decls [3=>r1]
+    v11 = switch [1=>r3, 2=>r4] default=>r2 (v10) : unit
+  r1[join]^r0(v23 : own bool):
+    v12 = alu.not (v23) : bool
+    stmts []
+    v0 = tail_call f143@Main.idr:68:3 (v19, v22, v21, v20, v12) : unit
+  r2[arm]^r0():
+    v13 = const true : bool
+    stmts []
+    v14 = jump r1 (v13) : unit
+  r3[arm]^r0():
+    v15 = const false : bool
+    stmts []
+    v16 = jump r1 (v15) : unit
+  r4[arm]^r0():
+    v17 = const false : bool
+    stmts []
+    v18 = jump r1 (v17) : unit
+}
+fn f143 @idr_Main_x2e_case_x20_block_x20_in_x20_shift__f143 -> sum#4 [root=r0] {
+  r0[fn](v6 : own big, v7 : own big, v8 : own big, v9 : uniq sum#4, v10 : own bool):
+    stmts []
+    v5 = switch [0=>r2] default=>r1 (v10) : unit
+  r1[arm]^r0():
+    stmts []
+    v0 = return (v9) : unit
+  r2[arm]^r0():
+    v1 = const big#1 : big
+    v2 = ext_call @rust:idris_rt_big_add (v7, v1) : big
+    v3 = call f145@Main.idr:69:21 (v6, v9, v2) : i64
+    stmts [v2, v3]
+    v4 = tail_call f144@Main.idr:69:12 (v6, v7, v8, v3, v9) : unit
+}
+fn f144 @idr_Main_x2e_case_x20_block_x20_in_x20_shift__f144 -> sum#4 [root=r0] {
+  r0[fn](v4 : own big, v5 : own big, v6 : own big, v7 : own i64, v8 : uniq sum#4):
+    v0 = call f86@Main.idr:69:46 (v4, v8, v5, v7) : sum#4
+    v1 = const big#1 : big
+    v2 = ext_call @rust:idris_rt_big_add (v5, v1) : big
+    stmts [v0, v2]
+    v3 = tail_call f142@Main.idr:69:39 (v4, v0, v6, v2) : unit
+}
+fn f145 @idr_Main_x2e_readAt__f145 -> i64 [root=r0] {
+  r0[fn](v25 : own big, v26 : borrow sum#4, v27 : own big):
+    v1 = ext_call @builtin:idris_rt_big_cmp (v27, v25) : i32
+    v2 = const i32#0 : i32
+    v3 = alu.slt (v1, v2) : bool
+    v4 = alu.eq (v1, v2) : bool
+    v5 = const atom#2.0 : sum#2
+    v6 = const atom#2.1 : sum#2
+    v7 = const atom#2.2 : sum#2
+    v8 = where (v4, v6, v7) : sum#2
+    v9 = where (v3, v5, v8) : sum#2
+    v10 = tag (v9) : u32
+    stmts [v1, v8, v9, v10] decls [0=>r1]
+    v11 = switch [1=>r3, 2=>r4] default=>r2 (v10) : unit
+  r1[join]^r0(v28 : own bool):
+    stmts [] decls [0=>r5]
+    v18 = switch [0=>r7] default=>r6 (v28) : unit
+  r5[join]^r1(v29 : own sum#15):
+    stmts []
+    v0 = tail_call f146@Main.idr:27:14 (v25, v27, v26, v29) : unit
+  r6[arm]^r1():
+    v19 = const atom#13.0 : sum#13
+    v20 = con sum#15.c0 static (v19) : sum#15
+    stmts [v20]
+    v21 = jump r5 (v20) : unit
+  r7[arm]^r1():
+    v22 = const atom#13.0 : sum#13
+    v23 = con sum#15.c1 static (v22) : sum#15
+    stmts [v23]
+    v24 = jump r5 (v23) : unit
+  r2[arm]^r0():
+    v12 = const true : bool
+    stmts []
+    v13 = jump r1 (v12) : unit
+  r3[arm]^r0():
+    v14 = const false : bool
+    stmts []
+    v15 = jump r1 (v14) : unit
+  r4[arm]^r0():
+    v16 = const false : bool
+    stmts []
+    v17 = jump r1 (v16) : unit
+}
+fn f146 @idr_Main_x2e_case_x20_block_x20_in_x20_readAt__f146 -> i64 [root=r0] {
+  r0[fn](v14 : own big, v15 : own big, v16 : borrow sum#4, v17 : own sum#15):
+    v0 = tag (v17) : u32
+    stmts [v0]
+    v3 = switch [1=>r2] default=>r1 (v0) : unit
+  r1[arm]^r0():
+    v4 = ext_call @builtin:idris_rt_big_cmp (v15, v14) : i32
+    v5 = const i32#0 : i32
+    v6 = alu.slt (v4, v5) : bool
+    v7 = const big#0 : big
+    v8 = ext_call @builtin:idris_rt_big_cmp (v7, v15) : i32
+    v9 = alu.sle (v8, v5) : bool
+    v10 = where (v6, v9, v6) : bool
+    stmts [v4, v8]
+    v11 = switch [1=>r3] default=>r4 (v10) : unit
+  r3[arm]^r1():
+    stmts []
+    v1 = tail_call f147@Main.idr:28:18 (v16, v15) : unit
+  r4[arm]^r1():
+    stmts []
+    v12 = crash premise_false@Main.idr:28:30 : unit
+  r2[arm]^r0():
+    v13 = const i64#0 : i64
+    stmts []
+    v2 = return (v13) : unit
+}
+fn f147 @idr_Linear_x2e_Vec_x2e_read__f147 -> i64 [root=r0] {
+  r0[fn](v9 : borrow sum#4, v10 : own big):
+    v0 = field sum#4.c0.2 (v9) : sum#5
+    v3 = const big#0 : big
+    v4 = ext_call @builtin:idris_rt_big_cmp (v3, v10) : i32
+    v5 = const i32#0 : i32
+    v6 = alu.sle (v4, v5) : bool
+    stmts [v0, v4]
+    v7 = switch [1=>r1] default=>r2 (v6) : unit
+  r1[arm]^r0():
+    v1 = call f149@"Linear/Vec.idr":81:19 (v0, v10) : i64
+    stmts [v1]
+    v2 = return (v1) : unit
+  r2[arm]^r0():
+    stmts []
+    v8 = crash premise_false@"Linear/Vec.idr":75:25 : unit
+}
+fn f149 @idr_Array_x2e_Core_x2e_LArray_x2e_read1__f149 -> i64 [root=r0] {
+  r0[fn](v9 : borrow sum#5, v10 : own big):
+    v0 = tag (v9) : u32
+    stmts [v0]
+    v4 = switch [1=>r2] default=>r1 (v0) : unit
+  r1[arm]^r0():
+    stmts []
+    v5 = crash premise_false@"Prelude/Uninhabited.idr":16:1 : unit
+  r2[arm]^r0():
+    v1 = field sum#5.c1.1 (v9) : ioarr<i64>
+    v2 = cast.num_narrow (v10) : i64
+    v6 = load (v1) : i64
+    v7 = guard in_bounds!index_out_of_bounds@"Array/Core.idr":461:50 (v2, v6) : i64
+    v8 = load (v1, v7) : i64
+    stmts [v1, v2, v6, v7, v8]
+    v3 = return (v8) : unit
+}
+fn f155 @idr_Main_x2e_case_x20_block_x20_in_x20_next__f155 -> sum#18 [root=r0] {
+  r0[fn](v5 : own big, v6 : own big, v7 : uniq sum#4, v8 : own i64, v9 : uniq sum#4):
+    v0 = alu.sub (v8, v4) : i64
+    v1 = call f86@Main.idr:86:21 (v5, v9, v6, v0) : sum#4
+    v3 = alu.slt (v4, v8) : bool
+    v4 = const i64#1 : i64
+    stmts [v1]
+    v2 = tail_call f156@Main.idr:87:11 (v5, v6, v7, v1, v3) : unit
+}
+fn f156 @idr_Main_x2e_case_x20_block_x20_in_x20_next__f156 -> sum#18 [root=r0] {
+  r0[fn](v6 : own big, v7 : own big, v8 : uniq sum#4, v9 : uniq sum#4, v10 : own bool):
+    stmts []
+    v5 = switch [0=>r2] default=>r1 (v10) : unit
+  r1[arm]^r0():
+    v0 = con sum#18.c1 (v7, v8, v9) : sum#18
+    stmts [v0]
+    v1 = return (v0) : unit
+  r2[arm]^r0():
+    v2 = const big#1 : big
+    v3 = ext_call @rust:idris_rt_big_add (v7, v2) : big
+    stmts [v3]
+    v4 = tail_call f138@Main.idr:87:51 (v6, v8, v9, v3) : unit
+}
+fn f157 @idr_Main_x2e_flips__f157 -> sum#17 [root=r0] {
+  r0[fn](v3 : own big, v4 : uniq sum#4, v5 : own i64):
+    v0 = call f145@Main.idr:63:16 (v3, v4, v2) : i64
+    v2 = const big#0 : big
+    stmts [v0]
+    v1 = tail_call f158@Main.idr:63:7 (v3, v5, v0, v4) : unit
+}
+fn f158 @idr_Main_x2e_case_x20_block_x20_in_x20_flips__f158 -> sum#17 [root=r0] {
+  r0[fn](v3 : own big, v4 : own i64, v5 : own i64, v6 : uniq sum#4):
+    v1 = alu.eq (v5, v2) : bool
+    v2 = const i64#0 : i64
+    stmts []
+    v0 = tail_call f159@Main.idr:64:3 (v3, v4, v5, v6, v1) : unit
+}
+fn f159 @idr_Main_x2e_case_x20_block_x20_in_x20_flips__f159 -> sum#17 [root=r0] {
+  r0[fn](v11 : own big, v12 : own i64, v13 : own i64, v14 : uniq sum#4, v15 : own bool):
+    stmts []
+    v6 = switch [0=>r2] default=>r1 (v15) : unit
+  r1[arm]^r0():
+    v0 = con sum#17.c0 (v12, v14) : sum#17
+    stmts [v0]
+    v1 = return (v0) : unit
+  r2[arm]^r0():
+    v2 = cast.num_widen (v8) : big
+    v3 = call f211@Main.idr:64:37 (v11, v14, v7, v2, v13) : sum#4
+    v4 = alu.add (v12, v9) : i64
+    v7 = const big#0 : big
+    v8 = alu.max (v13, v10) : i64
+    v9 = const i64#1 : i64
+    v10 = const i64#0 : i64
+    stmts [v2, v3]
+    v5 = tail_call f157@Main.idr:64:30 (v11, v3, v4) : unit
+}
+fn f160 @idr_Main_x2e_rev__f160 -> sum#4 [root=r0] {
+  r0[fn](v19 : own big, v20 : uniq sum#4, v21 : own big, v22 : own big):
+    v1 = ext_call @builtin:idris_rt_big_cmp (v21, v22) : i32
+    v2 = const i32#0 : i32
+    v3 = alu.slt (v1, v2) : bool
+    v4 = alu.eq (v1, v2) : bool
+    v5 = const atom#2.0 : sum#2
+    v6 = const atom#2.1 : sum#2
+    v7 = const atom#2.2 : sum#2
+    v8 = where (v4, v6, v7) : sum#2
+    v9 = where (v3, v5, v8) : sum#2
+    v10 = tag (v9) : u32
+    stmts [v1, v8, v9, v10] decls [3=>r1]
+    v11 = switch [1=>r3, 2=>r4] default=>r2 (v10) : unit
+  r1[join]^r0(v23 : own bool):
+    v12 = alu.not (v23) : bool
+    stmts []
+    v0 = tail_call f161@Main.idr:54:3 (v19, v22, v21, v20, v12) : unit
+  r2[arm]^r0():
+    v13 = const true : bool
+    stmts []
+    v14 = jump r1 (v13) : unit
+  r3[arm]^r0():
+    v15 = const false : bool
+    stmts []
+    v16 = jump r1 (v15) : unit
+  r4[arm]^r0():
+    v17 = const false : bool
+    stmts []
+    v18 = jump r1 (v17) : unit
+}
+fn f161 @idr_Main_x2e_case_x20_block_x20_in_x20_rev__f161 -> sum#4 [root=r0] {
+  r0[fn](v4 : own big, v5 : own big, v6 : own big, v7 : uniq sum#4, v8 : own bool):
+    stmts []
+    v3 = switch [0=>r2] default=>r1 (v8) : unit
+  r1[arm]^r0():
+    stmts []
+    v0 = return (v7) : unit
+  r2[arm]^r0():
+    v1 = call f145@Main.idr:55:21 (v4, v7, v6) : i64
+    stmts [v1]
+    v2 = tail_call f162@Main.idr:55:12 (v4, v5, v6, v1, v7) : unit
+}
+fn f162 @idr_Main_x2e_case_x20_block_x20_in_x20_rev__f162 -> sum#4 [root=r0] {
+  r0[fn](v2 : own big, v3 : own big, v4 : own big, v5 : own i64, v6 : uniq sum#4):
+    v0 = call f145@Main.idr:56:21 (v2, v6, v3) : i64
+    stmts [v0]
+    v1 = tail_call f163@Main.idr:56:12 (v2, v3, v4, v5, v0, v6) : unit
+}
+fn f163 @idr_Main_x2e_case_x20_block_x20_in_x20_rev__f163 -> sum#4 [root=r0] {
+  r0[fn](v13 : own big, v14 : own big, v15 : own big, v16 : own i64, v17 : own i64, v18 : uniq sum#4):
+    v0 = call f86@Main.idr:57:25 (v13, v18, v15, v17) : sum#4
+    v1 = call f86@Main.idr:57:16 (v13, v0, v14, v16) : sum#4
+    v2 = const big#1 : big
+    v3 = ext_call @rust:idris_rt_big_add (v15, v2) : big
+    v5 = const big#0 : big
+    v6 = ext_call @builtin:idris_rt_big_cmp (v14, v5) : i32
+    v7 = const i32#0 : i32
+    v8 = alu.eq (v6, v7) : bool
+    stmts [v0, v1, v3, v6] decls [3=>r1]
+    v9 = switch [1=>r2] default=>r3 (v8) : unit
+  r1[join]^r0(v19 : own big):
+    stmts []
+    v4 = tail_call f160@Main.idr:57:11 (v13, v1, v3, v19) : unit
+  r2[arm]^r0():
+    stmts []
+    v10 = jump r1 (v5) : unit
+  r3[arm]^r0():
+    v11 = ext_call @rust:idris_rt_big_pred (v14) : big
+    stmts [v11]
+    v12 = jump r1 (v11) : unit
+}
+fn f164 @idr_Main_x2e_copy__f164 -> sum#16 [root=r0] {
+  r0[fn](v25 : own big, v26 : uniq sum#4, v27 : uniq sum#4, v28 : own big):
+    v1 = ext_call @builtin:idris_rt_big_cmp (v28, v25) : i32
+    v2 = const i32#0 : i32
+    v3 = alu.slt (v1, v2) : bool
+    v4 = alu.eq (v1, v2) : bool
+    v5 = const atom#2.0 : sum#2
+    v6 = const atom#2.1 : sum#2
+    v7 = const atom#2.2 : sum#2
+    v8 = where (v4, v6, v7) : sum#2
+    v9 = where (v3, v5, v8) : sum#2
+    v10 = tag (v9) : u32
+    stmts [v1, v8, v9, v10] decls [0=>r1]
+    v11 = switch [1=>r3, 2=>r4] default=>r2 (v10) : unit
+  r1[join]^r0(v29 : own bool):
+    stmts [] decls [0=>r5]
+    v18 = switch [0=>r7] default=>r6 (v29) : unit
+  r5[join]^r1(v30 : own sum#15):
+    stmts []
+    v0 = tail_call f165@Main.idr:44:18 (v25, v28, v27, v26, v30) : unit
+  r6[arm]^r1():
+    v19 = const atom#13.0 : sum#13
+    v20 = con sum#15.c0 static (v19) : sum#15
+    stmts [v20]
+    v21 = jump r5 (v20) : unit
+  r7[arm]^r1():
+    v22 = const atom#13.0 : sum#13
+    v23 = con sum#15.c1 static (v22) : sum#15
+    stmts [v23]
+    v24 = jump r5 (v23) : unit
+  r2[arm]^r0():
+    v12 = const true : bool
+    stmts []
+    v13 = jump r1 (v12) : unit
+  r3[arm]^r0():
+    v14 = const false : bool
+    stmts []
+    v15 = jump r1 (v14) : unit
+  r4[arm]^r0():
+    v16 = const false : bool
+    stmts []
+    v17 = jump r1 (v16) : unit
+}
+fn f165 @idr_Main_x2e_case_x20_block_x20_in_x20_copy__f165 -> sum#16 [root=r0] {
+  r0[fn](v15 : own big, v16 : own big, v17 : uniq sum#4, v18 : uniq sum#4, v19 : own sum#15):
+    v0 = tag (v19) : u32
+    stmts [v0]
+    v5 = switch [1=>r2] default=>r1 (v0) : unit
+  r1[arm]^r0():
+    v6 = ext_call @builtin:idris_rt_big_cmp (v16, v15) : i32
+    v7 = const i32#0 : i32
+    v8 = alu.slt (v6, v7) : bool
+    v9 = const big#0 : big
+    v10 = ext_call @builtin:idris_rt_big_cmp (v9, v16) : i32
+    v11 = alu.sle (v10, v7) : bool
+    v12 = where (v8, v11, v8) : bool
+    stmts [v6, v10]
+    v13 = switch [1=>r3] default=>r4 (v12) : unit
+  r3[arm]^r1():
+    v1 = call f147@Main.idr:47:21 (v18, v16) : i64
+    stmts [v1]
+    v2 = tail_call f167@Main.idr:47:9 (v15, v16, v17, v16, v1, v18) : unit
+  r4[arm]^r1():
+    stmts []
+    v14 = crash premise_false@Main.idr:46:14 : unit
+  r2[arm]^r0():
+    v3 = con sum#16.c0 (v18, v17) : sum#16
+    stmts [v3]
+    v4 = return (v3) : unit
+}
+fn f167 @idr_Main_x2e_case_x20_block_x20_in_x20_copy__f167 -> sum#16 [root=r0] {
+  r0[fn](v4 : own big, v5 : own big, v6 : uniq sum#4, v7 : own big, v8 : own i64, v9 : uniq sum#4):
+    v0 = call f88@Main.idr:48:20 (v6, v7, v8) : sum#4
+    v1 = const big#1 : big
+    v2 = ext_call @rust:idris_rt_big_add (v5, v1) : big
+    stmts [v0, v2]
+    v3 = tail_call f164@Main.idr:48:8 (v4, v9, v0, v2) : unit
+}
+fn f168 @idr_Main_x2e_iota__f168 -> sum#4 [root=r0] {
+  r0[fn](v25 : own big, v26 : uniq sum#4, v27 : own big):
+    v1 = ext_call @builtin:idris_rt_big_cmp (v27, v25) : i32
+    v2 = const i32#0 : i32
+    v3 = alu.slt (v1, v2) : bool
+    v4 = alu.eq (v1, v2) : bool
+    v5 = const atom#2.0 : sum#2
+    v6 = const atom#2.1 : sum#2
+    v7 = const atom#2.2 : sum#2
+    v8 = where (v4, v6, v7) : sum#2
+    v9 = where (v3, v5, v8) : sum#2
+    v10 = tag (v9) : u32
+    stmts [v1, v8, v9, v10] decls [0=>r1]
+    v11 = switch [1=>r3, 2=>r4] default=>r2 (v10) : unit
+  r1[join]^r0(v28 : own bool):
+    stmts [] decls [0=>r5]
+    v18 = switch [0=>r7] default=>r6 (v28) : unit
+  r5[join]^r1(v29 : own sum#15):
+    stmts []
+    v0 = tail_call f169@Main.idr:39:12 (v25, v27, v26, v29) : unit
+  r6[arm]^r1():
+    v19 = const atom#13.0 : sum#13
+    v20 = con sum#15.c0 static (v19) : sum#15
+    stmts [v20]
+    v21 = jump r5 (v20) : unit
+  r7[arm]^r1():
+    v22 = const atom#13.0 : sum#13
+    v23 = con sum#15.c1 static (v22) : sum#15
+    stmts [v23]
+    v24 = jump r5 (v23) : unit
+  r2[arm]^r0():
+    v12 = const true : bool
+    stmts []
+    v13 = jump r1 (v12) : unit
+  r3[arm]^r0():
+    v14 = const false : bool
+    stmts []
+    v15 = jump r1 (v14) : unit
+  r4[arm]^r0():
+    v16 = const false : bool
+    stmts []
+    v17 = jump r1 (v16) : unit
+}
+fn f169 @idr_Main_x2e_case_x20_block_x20_in_x20_iota__f169 -> sum#4 [root=r0] {
+  r0[fn](v17 : own big, v18 : own big, v19 : uniq sum#4, v20 : own sum#15):
+    v0 = tag (v20) : u32
+    stmts [v0]
+    v7 = switch [1=>r2] default=>r1 (v0) : unit
+  r1[arm]^r0():
+    v3 = const big#1 : big
+    v8 = ext_call @builtin:idris_rt_big_cmp (v18, v17) : i32
+    v9 = const i32#0 : i32
+    v10 = alu.slt (v8, v9) : bool
+    v11 = const big#0 : big
+    v12 = ext_call @builtin:idris_rt_big_cmp (v11, v18) : i32
+    v13 = alu.sle (v12, v9) : bool
+    v14 = where (v10, v13, v10) : bool
+    stmts [v8, v12]
+    v15 = switch [1=>r3] default=>r4 (v14) : unit
+  r3[arm]^r1():
+    v1 = cast.num_narrow (v18) : i64
+    v2 = call f88@Main.idr:40:24 (v19, v18, v1) : sum#4
+    v4 = ext_call @rust:idris_rt_big_add (v18, v3) : big
+    stmts [v1, v2, v4]
+    v5 = tail_call f168@Main.idr:40:18 (v17, v2, v4) : unit
+  r4[arm]^r1():
+    stmts []
+    v16 = crash premise_false@Main.idr:40:37 : unit
+  r2[arm]^r0():
+    stmts []
+    v6 = return (v19) : unit
+}
+fn f171 @entry_171 -> unit [root=r0] {
+  r0[fn]():
+    v0 = call f0@Main.idr:120:1 : unit
+    stmts [v0]
+    v1 = return (v0) : unit
+}
+fn f186 @__idris_lam_39_27 -> sum#3 [root=r0] {
+  r0[fn](v5 : uniq sum#4, v6 : own sum#4, v7 : own sum#4, v8 : own big):
+    v0 = call f168@Main.idr:118:17 (v8, v7, v3) : sum#4
+    v1 = call f83@Main.idr:118:11 (v8, v0, v6, v5, v8, v4, v4, v4) : sum#3
+    v3 = const big#0 : big
+    v4 = const i64#0 : i64
+    stmts [v0, v1]
+    v2 = return (v1) : unit
+}
+fn f187 @__idris_lam_39_30 -> sum#3 [root=r0] {
+  r0[fn](v5 : uniq sum#4, v6 : own sum#4, v7 : own big):
+    v2 = con sum#27.c0 (v5, v6, v7) : sum#27
+    v3 = call f41@Main.idr:117:9 (v7, v8, v2) : sum#3
+    v8 = const i64#0 : i64
+    stmts [v2, v3]
+    v4 = return (v3) : unit
+}
+fn f184 @__idris_lam_19_7 -> str [root=r0] {
+  r0[fn](v4 : own i64):
+    v0 = alloc .builder : builder
+    v1 = ext_call @builtin:idris_rt_str_put_i_bld (v0, v4) : builder
+    v2 = ext_call @builtin:idris_rt_str_freeze (v1) : str
+    stmts [v0, v1, v2]
+    v3 = return (v2) : unit
+}
+fn f188 @__idris_lam_39_33 -> sum#3 [root=r0] {
+  r0[fn](v5 : uniq sum#4, v6 : own big):
+    v2 = con sum#27.c1 (v5, v6) : sum#27
+    v3 = call f41@Main.idr:116:7 (v6, v7, v2) : sum#3
+    v7 = const i64#0 : i64
+    stmts [v2, v3]
+    v4 = return (v3) : unit
+}
+fn f189 @__idris_lam_41_12 -> sum#3 [root=r0] {
+  r0[fn](v3 : uniq sum#5, v4 : own big, v5 : own i64, v6 : own sum#27):
+    v0 = con sum#4.c0 (v4, v5, v3) : sum#4
+    v1 = call f177 (v6, v0) : sum#3
+    stmts [v0, v1]
+    v2 = return (v1) : unit
+}
+fn f198 @__idris_lam_72_11 -> i64 [root=r0] {
+  r0[fn](v4 : own unit, v5 : own i64):
+    v0 = guard fits_byte!exit_status_out_of_range@"Prelude/Basics.idr":46:17 (v5) : i64
+    v1 = cast.trunc (v0) : u8
+    v2 = ext_call @builtin:idris_rt_exit (v1) : unit
+    stmts [v0, v2]
+    v3 = crash premise_false@"Prelude/Basics.idr":46:17 : unit
+}
+fn f177 @__idris_apply_clos_5 -> sum#3 [root=r0] {
+  r0[fn](v11 : own sum#27, v12 : uniq sum#4):
+    v0 = tag (v11) : u32
+    stmts [v0]
+    v10 = switch [1=>r2, 2=>r3] default=>r1 (v0) : unit
+  r1[arm]^r0():
+    v1 = field sum#27.c0.0 (v11) : sum#4
+    v2 = field sum#27.c0.1 (v11) : sum#4
+    v3 = field sum#27.c0.2 (v11) : big
+    stmts [v1, v2, v3]
+    v4 = tail_call f186 (v12, v1, v2, v3) : unit
+  r2[arm]^r0():
+    v5 = field sum#27.c1.0 (v11) : sum#4
+    v6 = field sum#27.c1.1 (v11) : big
+    stmts [v5, v6]
+    v7 = tail_call f187 (v12, v5, v6) : unit
+  r3[arm]^r0():
+    v8 = field sum#27.c2.0 (v11) : big
+    stmts [v8]
+    v9 = tail_call f188 (v12, v8) : unit
+}
+fn f178 @__idris_apply_clos_6 -> sum#3 [root=r0] {
+  r0[fn](v4 : own sum#28, v5 : uniq sum#5):
+    v0 = field sum#28.c0.0 (v4) : big
+    v1 = field sum#28.c0.1 (v4) : i64
+    v2 = field sum#28.c0.2 (v4) : sum#27
+    stmts [v0, v1, v2]
+    v3 = tail_call f189 (v5, v0, v1, v2) : unit
+}
+fn f208 @__idris_demand_208 -> sum#20 [root=r0] {
+  r0[fn](v27 : own sum#6, v28 : own big, v29 : own ioarr<i64>, v30 : own big, v31 : own big, v32 : own big):
+    v1 = cast.num_narrow (v30) : i64
+    v2 = load (v29) : i64
+    v3 = guard in_bounds!index_out_of_bounds@"Array/Core.idr":710:25 (v1, v2) : i64
+    v4 = load (v29, v3) : i64
+    v16 = tag (v27) : u32
+    v35 = const i64#0 : i64
+    stmts [v1, v2, v3, v4, v16] decls [4=>r2]
+    v17 = switch [1=>r4] default=>r3 (v16) : unit
+  r2[join]^r0(v34 : own big):
+    v0 = con sum#6.c1 (v27, v28) : sum#6
+    v5 = cast.num_narrow (v34) : i64
+    v6 = array_build rank=1 r1 (v5) : ioarr<i64>
+    v7 = cast.num_narrow (v30) : i64
+    v8 = cast.num_narrow (v31) : i64
+    v11 = cast.num_narrow (v28) : i64
+    v12 = call f131@"Array/Core.idr":712:21 (v29, v7, v8, v6, v35, v11, v28, v32) : unit
+    v13 = con sum#20.c1 (v0, v6) : sum#20
+    stmts [v0, v5, v6, v7, v8, v11, v12, v13]
+    v14 = return (v13) : unit
+  r1[arr]^r2(v33 : borrow i64):
+    stmts []
+    v15 = return (v4) : unit
+  r3[arm]^r0():
+    stmts []
+    v18 = jump r2 (v28) : unit
+  r4[arm]^r0():
+    v19 = field sum#6.c1.0 (v27) : sum#6
+    v20 = field sum#6.c1.1 (v27) : big
+    v21 = tag (v19) : u32
+    stmts [v19, v20, v21]
+    v22 = switch [0=>r5] default=>r6 (v21) : unit
+  r5[arm]^r4():
+    v23 = ext_call @rust:idris_rt_big_mul (v20, v28) : big
+    stmts [v23]
+    v24 = jump r2 (v23) : unit
+  r6[arm]^r4():
+    v26 = call f78@"Array/Core.idr":107:19 (v28, v27) : big
+    stmts [v26]
+    v25 = jump r2 (v26) : unit
+}
+fn f211 @idr_Main_x2e_rev__f160__observed -> sum#4 [root=r0] {
+  r0[fn](v19 : own big, v20 : uniq sum#4, v21 : own big, v22 : own big, v24 : own i64):
+    v1 = ext_call @builtin:idris_rt_big_cmp (v21, v22) : i32
+    v2 = const i32#0 : i32
+    v3 = alu.slt (v1, v2) : bool
+    v4 = alu.eq (v1, v2) : bool
+    v5 = const atom#2.0 : sum#2
+    v6 = const atom#2.1 : sum#2
+    v7 = const atom#2.2 : sum#2
+    v8 = where (v4, v6, v7) : sum#2
+    v9 = where (v3, v5, v8) : sum#2
+    v10 = tag (v9) : u32
+    stmts [v1, v8, v9, v10] decls [3=>r1]
+    v11 = switch [1=>r3, 2=>r4] default=>r2 (v10) : unit
+  r1[join]^r0(v23 : own bool):
+    v12 = alu.not (v23) : bool
+    stmts []
+    v0 = tail_call f212@Main.idr:54:3 (v19, v22, v21, v20, v12, v24) : unit
+  r2[arm]^r0():
+    v13 = const true : bool
+    stmts []
+    v14 = jump r1 (v13) : unit
+  r3[arm]^r0():
+    v15 = const false : bool
+    stmts []
+    v16 = jump r1 (v15) : unit
+  r4[arm]^r0():
+    v17 = const false : bool
+    stmts []
+    v18 = jump r1 (v17) : unit
+}
+fn f212 @idr_Main_x2e_case_x20_block_x20_in_x20_rev__f161__observed -> sum#4 [root=r0] {
+  r0[fn](v3 : own big, v4 : own big, v5 : own big, v6 : uniq sum#4, v7 : own bool, v8 : own i64):
+    stmts []
+    v2 = switch [0=>r2] default=>r1 (v7) : unit
+  r1[arm]^r0():
+    stmts []
+    v0 = return (v6) : unit
+  r2[arm]^r0():
+    stmts []
+    v1 = tail_call f162@Main.idr:55:12 (v3, v4, v5, v8, v6) : unit
+}
+

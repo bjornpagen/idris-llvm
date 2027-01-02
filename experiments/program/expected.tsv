@@ -1,0 +1,21 @@
+accepted	link	accepted
+closure pre	link	accepted
+closure post	open	closure declarations after defunctionalization
+residual before declaration	open	closure declarations after defunctionalization
+declaration before bound	open	undeclared sum or closure in sum#99
+bound before duplicate	link	function f1 is not below the next id
+duplicate before root	link	duplicate function f0 in UIRModule
+missing root before duplicate root	link	missing entry function f2
+duplicate root before missing root	link	duplicate function f0 in UIRModule
+return before schedule	link	@a: undeclared sum or closure in sum#99
+schedule before own call	link	@a: missing region r0
+call before later body	link	@a: type error at v0: unknown callee f9
+signature before later body	link	@a: type error at v0: tail_call f1 signature mismatch
+first call before tail	link	@a: type error at v0: unknown callee f8
+bad body before label	link	@a: missing region r0
+duplicate label	link	@a: duplicate function label in UIRModule
+append accepted	append	accepted
+append first call	append	@a: type error at v0: unknown callee f8
+append signature	append	@a: type error at v0: tail_call f1 signature mismatch
+append body	append	@a: missing region r0
+append label	append	@a: duplicate function label in UIRModule
