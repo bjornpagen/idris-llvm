@@ -164,13 +164,13 @@ emitBigGate ctx tag slowSym args fast = do
   emitIfElseValue ctx small ("big." ++ tag) fast (callBigSlow ctx slowSym args)
 
 emitBigOvfFast : EmitCtx s -> (ovfOp, slowSym : String) -> List LlvmVal -> LlvmVal -> LlvmVal -> ST s LlvmVal
-emitBigOvfFast ctx ovfOp slowSym slowArgs a b =
-  emitBigGate ctx ovfOp slowSym slowArgs $ do
-    lhs <- ifST (ovfOp == "smul") (emitBinOpFlags ctx "ashr" "exact" a (ci64 1)) (pure a)
-    pair <- emitIntrinsicCall ctx (IntrOvfI64 ovfOp) [lhs, b]
-    res  <- emitExtractValue ctx pair 0 lI64
-    ovf  <- emitExtractValue ctx pair 1 lI1
-    emitIfElseValue ctx ovf ("big." ++ ovfOp ++ ".ovf") (callBigSlow ctx slowSym slowArgs) (pure res)
+emitBigOvfFast ctx ovfOp slowSym slowArgs a b = do
+  -- The product shift also sees boxed words, so it cannot promise exactness.
+  lhs <- ifST (ovfOp == "smul") (emitBinOp ctx "ashr" a (ci64 1)) (pure a)
+  pair <- emitIntrinsicCall ctx (IntrOvfI64 ovfOp) [lhs, b]
+  boxed <- emitCastInst ctx "trunc" !(emitBinOp ctx "or" a b) lI1
+  slow <- emitBinOp ctx "or" boxed !(emitExtractValue ctx pair 1 lI1)
+  emitIfValue ctx slow !(emitExtractValue ctx pair 0 lI64) ("big." ++ ovfOp) (callBigSlow ctx slowSym slowArgs)
 
 tryEmitBigFast : EmitCtx s -> String -> List LlvmVal -> ST s (Maybe LlvmVal)
 tryEmitBigFast ctx sym srcs = case (sym, srcs) of
