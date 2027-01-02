@@ -426,13 +426,15 @@ record ResultUses where
 
 -- Keep the candidate and root indices outside the edge walk. A local
 -- predicate closing over their construction can rebuild them for every use.
-resultEdges : SS.SortedSet Nat -> SS.SortedSet FnId -> ResultUses -> FnGraph -> ResultUses
-resultEdges candidates roots u f =
+resultEdges : SS.SortedSet Nat -> SS.SortedSet Nat -> SS.SortedSet (FnId,Nat) ->
+              SS.SortedSet FnId -> ResultUses -> FnGraph -> ResultUses
+resultEdges candidates scalars exclusive roots u f =
   let args = concatMap (.args) f.regions
-      seed = foldl (\acc,a => embed acc a.argTy)
-                (foldl (\acc,n => embed acc n.ty) (embed u f.retTy) f.nodes) args
+      ext = SS.contains f.fnId roots || isGpuKernelFn f
+      seed = foldl (\acc,a => embed ext acc a.argTy)
+                (foldl (\acc,n => embed False acc n.ty) (embed ext u f.retTy) f.nodes) args
   in if possible f.retTy || anyList (possible . (.argTy)) args || anyList (possible . (.ty)) f.nodes
-        then inspect (SS.contains f.fnId roots || isGpuKernelFn f) f
+        then inspect ext f
                (foldl (\acc,n => foldl (\m,x => SM.insertWith (++) x [n] m) acc n.src) SM.empty f.nodes) seed
         else seed
   where
@@ -440,9 +442,13 @@ resultEdges candidates roots u f =
     possible (TSum sid) = SS.contains sid candidates
     possible _ = False
 
-    embed : ResultUses -> Ty -> ResultUses
-    embed acc (TSum _) = acc
-    embed acc t = { blocked $= \xs => foldl (flip SS.insert) xs (collectSumIds t []) } acc
+    embed : Bool -> ResultUses -> Ty -> ResultUses
+    embed _ acc (TSum _) = acc
+    -- A private reference stores the whole value according to its slot
+    -- layout. A scalar payload has no child credit to borrow or release.
+    embed False acc (TIORef (TSum i)) =
+      if SS.contains i scalars then acc else {blocked $= SS.insert i} acc
+    embed _ acc t = { blocked $= \xs => foldl (flip SS.insert) xs (collectSumIds t []) } acc
 
     inspect : Bool -> FnGraph -> SM.SortedMap UOpId (List UOpNode) -> ResultUses -> ResultUses
     inspect ext f refs init =
@@ -454,13 +460,29 @@ resultEdges candidates roots u f =
           field home i n = case n.instr of
             InstField j 0 _ => home == n.home && i == j
             _ => False
+          -- The checked one-operand allocation and two-operand store
+          -- take the product itself, in the reference's own representation.
+          stored : RegionId -> Nat -> List UOpNode -> Bool
+          stored home i [n] = home == n.home && SS.contains i scalars &&
+            case (n.instr, n.src) of
+              (InstAlloc AllocIORef, [_]) => True
+              (InstStore, [_,_]) => True
+              _ => False
+          stored _ _ _ = False
           receives : RegionId -> Nat -> List UOpNode -> Bool
           receives home i [] = False
-          receives home i [n] = field home i n || (home == n.home && isJust (directCall n))
+          receives home i [n] = field home i n || stored home i [n] || (home == n.home && isJust (directCall n))
           receives home i ns = all (field home i) ns
+          -- A load shares the value with its slot. Unboxing must never
+          -- discharge a promise to supply an exclusive argument.
+          shares : Nat -> UOpNode -> Bool
+          shares i n = case directCall n of
+            Just call => SS.contains (call.callee,i) exclusive
+            Nothing => False
           arg : Bool -> ResultUses -> BlockArg -> ResultUses
           arg root acc a = case a.argTy of
-            TSum i => if root && not ext && all (field f.root i) (users a.argId)
+            TSum i => let uses = users a.argId in
+                      if root && not ext && (all (field f.root i) uses || stored f.root i uses)
                       then acc else {blocked $= SS.insert i} acc
             _ => acc
           ret : ResultUses -> UOpNode -> ResultUses
@@ -471,6 +493,9 @@ resultEdges candidates roots u f =
                 else {blocked $= SS.insert i} acc
               (InstCall _ _,ns) => if receives n.home i ns then {inputs $= SS.insert i} acc
                                    else {blocked $= SS.insert i} acc
+              (InstLoad,ns) => if SS.contains i scalars && length n.src == 1 &&
+                                  receives n.home i ns && not (anyList (shares i) ns)
+                                 then acc else {blocked $= SS.insert i} acc
               _ => {blocked $= SS.insert i} acc
             _ => acc
           seed = case f.retTy of
@@ -484,12 +509,16 @@ privateProducts m =
       constructors (sid,[a :: b :: rest]) =
         if all (not . isStrictlyLinearTy) (a :: b :: rest) then Just sid else Nothing
       constructors _ = Nothing
-      unique = SS.fromList (concatMap (\f => mapMaybe uniqueSumId (fromMaybe [] f.rootArgs)) m.fns)
+      ports = concatMap (\f => map (\i => (f.fnId,i)) (mapMaybe uniqueSumId (fromMaybe [] f.rootArgs))) m.fns
+      unique = SS.fromList (map snd ports)
       plausible = SS.intersection unique (SS.fromList (mapMaybe constructors m.sums))
       nested = concatMap (\(_,cs) => concatMap (\fs => collectSumIdsList fs []) cs) m.sums
       ids = foldl (flip SS.delete) plausible nested
   in if null (Prelude.toList ids) then SS.empty else
-       let seen = foldl (resultEdges ids (SS.fromList (forget m.roots))) (Uses SS.empty SS.empty SS.empty) m.fns
+       let scalars = SS.fromList (mapMaybe (\(i,cs) => case cs of
+             [fields] => if SS.contains i ids && all isPrimScalarTy fields then Just i else Nothing
+             _ => Nothing) m.sums)
+           seen = foldl (resultEdges ids scalars (SS.fromList ports) (SS.fromList (forget m.roots))) (Uses SS.empty SS.empty SS.empty) m.fns
        in SS.difference (SS.intersection ids (SS.intersection seen.outputs seen.inputs)) seen.blocked
 
 collectPinnedInlineSums : SS.SortedSet Nat -> UIRModule -> SM.SortedMap Nat ()
