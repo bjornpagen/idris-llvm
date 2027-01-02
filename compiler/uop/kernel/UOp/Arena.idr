@@ -176,48 +176,27 @@ record EqWitness (0 p : Type) where
   constructor MkEqWitness
   0 witness : p
 
-resolveCallees :
-  (oldRoots, afterRoots : List1 FnId) ->
-  (oldNext, afterNext : Bound Functions) ->
-  (oldSigs, afterSigs : List FnSig) ->
-  (oldCallees : Callees) ->
-  (0 oldNamed : calleesFor oldRoots oldNext oldSigs = Right oldCallees) ->
-  Either VerifyError (newCallees : Callees **
-    (EqWitness (calleesFor afterRoots afterNext afterSigs = Right newCallees),
-     CallCheck oldCallees newCallees))
-resolveCallees oldRoots afterRoots oldNext afterNext oldSigs afterSigs oldCallees oldNamed =
-  case eqList (\x, y => maybeEq (decEqFnSig x y)) afterSigs oldSigs of
-    Just sigsEq =>
-      case (eqBound afterNext oldNext, eqList1 (\x, y => maybeEq (decEq x y)) afterRoots oldRoots) of
-        (Just nextEq, Just rootsEq) =>
-          Right (oldCallees **
-            (MkEqWitness (rewrite rootsEq in rewrite nextEq in rewrite sigsEq in oldNamed),
-             KeepCalls Refl))
-        _ => rebuild (Just (MkEqWitness sigsEq))
-    Nothing => rebuild Nothing
+-- Aligned kept rows already witness identical signatures. A drop breaks
+-- positional alignment, so compare every remaining pair in order.
+sameSignatures : (old, new : List FnGraph) -> DeltaRow old new ->
+                 Maybe (EqWitness (map UOp.Arena.Graph.graphSignature new = map UOp.Arena.Graph.graphSignature old))
+sameSignatures old new delta = go old new (Just delta) id
   where
-    finishRebuild : Maybe (EqWitness (afterSigs = oldSigs)) ->
-                    (res : Either VerifyError Callees) ->
-                    (0 named : calleesFor afterRoots afterNext afterSigs = res) ->
-                    Either VerifyError (newCallees : Callees **
-                      (EqWitness (calleesFor afterRoots afterNext afterSigs = Right newCallees),
-                       CallCheck oldCallees newCallees))
-    finishRebuild _ (Left err) _ = Left err
-    finishRebuild mSigs (Right newCallees) named =
-      let sameC : CallCheck oldCallees newCallees
-          sameC = case mSigs of
-            Nothing => RecheckCalls
-            Just (MkEqWitness sigsEq) =>
-              KeepCalls (calleesForSame afterRoots oldRoots afterNext oldNext oldSigs
-                (replace {p = \ss => calleesFor afterRoots afterNext ss = Right newCallees} sigsEq named)
-                oldNamed)
-      in Right (newCallees ** (MkEqWitness named, sameC))
+    advance : Maybe (DeltaRow (x :: xs) (y :: ys)) -> Maybe (DeltaRow xs ys)
+    advance (Just (DeltaReplace rest)) = Just rest
+    advance _ = Nothing
 
-    rebuild : Maybe (EqWitness (afterSigs = oldSigs)) ->
-              Either VerifyError (newCallees : Callees **
-                (EqWitness (calleesFor afterRoots afterNext afterSigs = Right newCallees),
-                 CallCheck oldCallees newCallees))
-    rebuild mSigs = finishRebuild mSigs (calleesFor afterRoots afterNext afterSigs) Refl
+    go : (xs, ys : List FnGraph) -> Maybe (DeltaRow xs ys) ->
+         (0 done : map UOp.Arena.Graph.graphSignature ys = map UOp.Arena.Graph.graphSignature xs ->
+                   map UOp.Arena.Graph.graphSignature new = map UOp.Arena.Graph.graphSignature old) ->
+         Maybe (EqWitness (map UOp.Arena.Graph.graphSignature new = map UOp.Arena.Graph.graphSignature old))
+    go [] [] _ done = Just (MkEqWitness (done Refl))
+    go (x :: xs) (_ :: ys) (Just (DeltaKeep rest)) done =
+      go xs ys (Just rest) (\eq => done (cong2 (::) Refl eq))
+    go (x :: xs) (y :: ys) row done = case decEqFnSig (graphSignature y) (graphSignature x) of
+      No _ => Nothing
+      Yes h => go xs ys (advance row) (\eq => done (cong2 (::) h eq))
+    go _ _ _ _ = Nothing
 
 checkModuleDeltaWith :
   {0 ph0 : Phase} -> {ph1 : Phase} -> (tr : DeltaTransition ph0 ph1) ->
@@ -229,21 +208,34 @@ checkModuleDeltaWith :
 checkModuleDeltaWith tr imports (MkUIRModule oldRoots oldNext oldSums oldClosures oldFns)
   (MkLinkedProof ds oldCallees _ oldOrdered oldEq oldOk declared oldNamed oldChecks _)
   afterRoots afterNext afterFns delta =
-  go (map graphSignature afterFns) Refl
+  case sameSignatures oldFns afterFns delta of
+    Just (MkEqWitness sigsEq) =>
+      case (eqBound afterNext oldNext, eqList1 (\x, y => maybeEq (decEq x y)) afterRoots oldRoots) of
+        (Just nextEq, Just rootsEq) =>
+          finish oldCallees (rewrite rootsEq in rewrite nextEq in rewrite sigsEq in oldNamed) (KeepCalls Refl)
+        _ => rebuild (Just (MkEqWitness sigsEq))
+    Nothing => rebuild Nothing
   where
-    go : (afterSigs : List FnSig) -> (0 sigsDef : afterSigs = map UOp.Arena.Graph.graphSignature afterFns) ->
-         Either VerifyError (LinkedProof ph1 imports (MkUIRModule afterRoots afterNext oldSums oldClosures afterFns))
-    go afterSigs sigsDef =
-      case resolveCallees oldRoots afterRoots oldNext afterNext (map graphSignature oldFns) afterSigs oldCallees oldNamed of
+    finish : (newCallees : Callees) ->
+             (0 named : calleesFor afterRoots afterNext (map UOp.Arena.Graph.graphSignature afterFns) = Right newCallees) ->
+             CallCheck oldCallees newCallees ->
+             Either VerifyError (LinkedProof ph1 imports (MkUIRModule afterRoots afterNext oldSums oldClosures afterFns))
+    finish newCallees named sameC =
+      case verifyDeltaWith tr ds oldCallees newCallees sameC afterFns delta oldOrdered oldEq oldOk oldChecks of
         Left err => Left err
-        Right (newCallees ** (MkEqWitness named, sameC)) =>
-          case verifyDeltaWith tr ds oldCallees newCallees sameC afterFns delta oldOrdered oldEq oldOk oldChecks of
-            Left err => Left err
-            Right (Element cbs cbsPrf) =>
-              sealLinked (MkUIRModule afterRoots afterNext oldSums oldClosures afterFns) ds newCallees cbs
-                (fst cbsPrf) (fst (snd cbsPrf)) (transitionDeclares tr declared)
-                (replace {p = \ss => calleesFor afterRoots afterNext ss = Right newCallees} sigsDef named)
-                (snd (snd cbsPrf))
+        Right (Element cbs cbsPrf) =>
+          sealLinked (MkUIRModule afterRoots afterNext oldSums oldClosures afterFns) ds newCallees cbs
+            (fst cbsPrf) (fst (snd cbsPrf)) (transitionDeclares tr declared) named (snd (snd cbsPrf))
+
+    rebuild : Maybe (EqWitness (map UOp.Arena.Graph.graphSignature afterFns = map UOp.Arena.Graph.graphSignature oldFns)) ->
+              Either VerifyError (LinkedProof ph1 imports (MkUIRModule afterRoots afterNext oldSums oldClosures afterFns))
+    rebuild same with (calleesFor afterRoots afterNext (map UOp.Arena.Graph.graphSignature afterFns)) proof named
+      _ | Left err = Left err
+      _ | Right fresh = case same of
+        Nothing => finish fresh named RecheckCalls
+        Just (MkEqWitness sigsEq) =>
+          finish fresh named (KeepCalls (calleesForSame afterRoots oldRoots afterNext oldNext (map UOp.Arena.Graph.graphSignature oldFns)
+            (replace {p = \ss => calleesFor afterRoots afterNext ss = Right fresh} sigsEq named) oldNamed))
 
 ||| Incremental module linkage verifier over a `DeltaRow` (kept, replaced,
 ||| dropped, or added functions). Reuses `oldCallees` directly when roots,
