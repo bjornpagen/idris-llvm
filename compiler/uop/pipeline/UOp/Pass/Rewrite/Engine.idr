@@ -1262,20 +1262,15 @@ isNonNegI64Def (Result sn) = case sn.instr of
   _ => False
 isNonNegI64Def _ = False
 
-rangeStepST : SnCtx s -> FnGraph -> ST s Bool
-rangeStepST c fg = do
-  changed <- newSTRef False
-  let setR : UOpId -> VBounds -> ST s ()
-      setR u r0 = let r = clampRange r0 in case !(lookupST c.ranges u) of
-        Nothing  => insertST c.ranges u r >> writeSTRef changed True
-        Just old => let m = clampRange (joinBounds old r)
-                    in whenST (m.lo /= old.lo || m.hi /= old.hi) (insertST c.ranges u m >> writeSTRef changed True)
-      getR = lookupST c.ranges
+valueRangesST : STMap UOpId s Definition -> STMap UOpId s VBounds ->
+                (UOpId -> VBounds -> ST s ()) -> FnGraph -> ST s ()
+valueRangesST defs ranges setR fg = do
+  let getR = lookupST ranges
   forEachST fg.nodes $ \nd => case (nd.instr, nd.src) of
     (InstConst cv@(CBig _), []) => whenJustST (constBounds cv) (setR nd.nodeId)
     (InstCast CastNumWiden, [x]) => whenST (nd.ty == TBig) $ do
       Nothing <- getR nd.nodeId | Just _ => pure ()
-      whenJustST !(lookupST c.defs x) $ \dx =>
+      whenJustST !(lookupST defs x) $ \dx =>
         whenJustST (if isNonNegI64Def dx then mkBounds 0 i64Max
                     else case defTy dx of TInt w s => widenBounds w s; TFin b => finBounds b; _ => Nothing) (setR nd.nodeId)
     (InstGuard GuardNonZero _ _, [x]) => whenST (nd.ty == TBig) $ whenJustST !(getR x) (setR nd.nodeId)
@@ -1284,7 +1279,7 @@ rangeStepST c fg = do
       Just rf <- getR f | Nothing => pure ()
       setR nd.nodeId (joinBounds rt rf)
     _ => case (matchBigOp nd, nd.src) of
-      (Just BOFromIntS, [x]) => whenJustST !(lookupST c.defs x) $ \dx => whenST (defTy dx == i64Ty) $
+      (Just BOFromIntS, [x]) => whenJustST !(lookupST defs x) $ \dx => whenST (defTy dx == i64Ty) $
         whenJustST (mkBounds (if isNonNegI64Def dx then 0 else i64Min) i64Max) (setR nd.nodeId)
       (Just BONatFromBig, [x]) => whenJustST !(getR x) (\r =>
         if not (fitsI64Bounds r) then setR nd.nodeId topBounds
@@ -1302,6 +1297,17 @@ rangeStepST c fg = do
           then setR nd.nodeId topBounds
           else whenJustST (sp.xfer ra rb) (setR nd.nodeId)
       _ => pure ()
+
+rangeStepST : SnCtx s -> FnGraph -> ST s Bool
+rangeStepST c fg = do
+  changed <- newSTRef False
+  let setR : UOpId -> VBounds -> ST s ()
+      setR u r0 = let r = clampRange r0 in case !(lookupST c.ranges u) of
+        Nothing  => insertST c.ranges u r >> writeSTRef changed True
+        Just old => let m = clampRange (joinBounds old r)
+                    in whenST (m.lo /= old.lo || m.hi /= old.hi) (insertST c.ranges u m >> writeSTRef changed True)
+      getR = lookupST c.ranges
+  valueRangesST c.defs c.ranges setR fg
   let depth = S (length fg.regions)
   forEachST fg.regions $ \rn => whenST (isLabelKind rn.kind) $
     forEachST rn.args $ \arg => whenST (arg.argTy == TBig) $ do
@@ -1599,6 +1605,21 @@ loopEntryST nextN nextR origRoot rNewRoot entry rFast rLoop smallMax guarded req
                  {auto 0 ok : opRole (instructionOp ins) = RoleStmt} ->
                  {auto 0 ar : Fits ins xs} -> {auto 0 res : Concludes ins ty} -> ST s UOpId
       emitStmt h ty xs ins {ok} {ar} {res} = do u <- allotST nextN; addN (mkStmtNode u ty h xs ins {ok} {arity = ar} {result = res}).node
+      enter : ST s (List UOpId, UOpId, List (UOpId, VBounds))
+      enter = do
+        (args, stmts, seeds) <- foldListST (\(as, sts, sds), a =>
+          if not !(testBitST required a.argId) then pure (a.argId :: as, sts, sds) else do
+            u64  <- emitPure rFast i64Ty [a.argId] (InstCast CastNumNarrow)
+            uBox <- emitPure rFast TBig  [u64]     (InstCast CastNumWiden)
+            pure (uBox :: as, uBox :: u64 :: sts, (uBox, MkVBounds 0 smallMax) :: sds))
+          (the (List UOpId) [], the (List UOpId) [], the (List (UOpId, VBounds)) []) origRoot.args
+        jmp <- allotST nextN
+        ignore (addN (mkTermNode jmp rFast (reverse args) (InstJump rLoop)).node)
+        pure (reverse stmts, jmp, seeds)
+  False <- pure (rFast == rNewRoot) | True => do
+    (fastStmts, jmpId, seeds) <- enter
+    let start = MkRegionNode rNewRoot Nothing RgnFnBody origRoot.args [(length fastStmts, rLoop)] fastStmts jmpId
+    pure (Just (!(toListSTVec extra), [start], seeds))
   c0      <- emitPure rNewRoot TBig  [] (InstConst (CBig 0))
   cMax    <- emitPure rNewRoot TBig  [] (InstConst (CBig smallMax))
   cZero32 <- emitPure rNewRoot i32Ty [] (InstConst (CBits W32 Signed 0))
@@ -1672,25 +1693,46 @@ loopEntryST nextN nextR origRoot rNewRoot entry rFast rLoop smallMax guarded req
         pure (next,r)) (ready,entry) (zip stores (rest ++ [rFast]))
       pure (sw,parent)
   headers <- toListSTVec pres
-  (fastArgsRev, fastStmtsRev, seeds) <- foldListST (\(as, sts, sds), a =>
-    if not !(testBitST required a.argId) then pure (a.argId :: as, sts, sds) else do
-      u64  <- emitPure rFast i64Ty [a.argId] (InstCast CastNumNarrow)
-      uBox <- emitPure rFast TBig  [u64]     (InstCast CastNumWiden)
-      pure (uBox :: as, uBox :: u64 :: sts, (uBox, MkVBounds 0 smallMax) :: sds))
-    (the (List UOpId) [], the (List UOpId) [], the (List (UOpId, VBounds)) []) origRoot.args
-  let fastStmts = reverse fastStmtsRev
-  jmpId <- allotST nextN
-  ignore (addN (mkTermNode jmpId rFast (reverse fastArgsRev) (InstJump rLoop)).node)
+  (fastStmts, jmpId, seeds) <- enter
   extraNodes <- toListSTVec extra
   let newRootRgn = MkRegionNode rNewRoot Nothing RgnFnBody origRoot.args (if isJust win then [(0,origRoot.rgnId)] else []) (reverse rootStmtsRev) swId
       fastRgn    = MkRegionNode rFast (Just parentOfFast) RgnSwitchArm [] [(length fastStmts, rLoop)] fastStmts jmpId
   pure (Just (extraNodes, newRootRgn :: fastRgn :: headers, seeds))
 
--- Promote a self-tail-recursive function with a bounded `TBig` recurrence into
--- an entry-range-guarded fast `RgnLoop` (nonnegative immediate inputs) plus the untouched
--- original `TBig` slow fallback, preserving the exact function signature.
-promoteSelfBigLoopST : FnGraph -> ST s (Maybe (FnGraph, List (UOpId, VBounds)))
-promoteSelfBigLoopST fg = do
+smallMax : Integer
+smallMax = 4611686018427387903
+
+-- Only facts independent of caller parameters can establish an entry
+-- invariant. The scan never propagates assumptions around a call cycle.
+-- A forward reference missing from this scan remains unknown.
+entryFactsST : UIRModule -> ST s (STMap FnId s (List Bool))
+entryFactsST m = do
+  eligible <- newSTBitSet m.nextFn
+  entries <- newSTTable m.nextFn
+  forEachST m.fns $ \f =>
+    whenST (any (\a => a.argTy == TBig) (fromMaybe [] f.rootArgs)
+              && any (\n => n.instr == InstTailCall f.fnId Nothing) f.nodes && not (isGpuKernelFn f))
+           (setBitST eligible f.fnId)
+  forEachST (forget m.roots) (clearBitST eligible)
+  forEachST m.fns $ \f => do
+    sites <- filterListST (\n => case directCall n of
+      Nothing => pure False
+      Just t => if n.instr == InstTailCall f.fnId Nothing then pure False else testBitST eligible t.callee) f.nodes
+    unlessST (null sites) $ do
+      ranges <- newSTTable (definitionCapacity f)
+      valueRangesST !(definitionTableST f) ranges (\u,b => insertST ranges u (clampRange b)) f
+      forEachST sites $ \n => whenJustST (directCall n) $ \t => do
+        actual <- mapListST (\u => map (maybe False (\b => b.lo >= 0 && b.hi <= smallMax)) (lookupST ranges u)) n.src
+        -- Retain just the intersection, independent of caller count.
+        modifyST entries t.callee $ \old => Just $ case old of
+          Nothing => actual
+          Just prev => zipWith (\x,y => x && y) prev actual
+  pure entries
+
+-- Every excluded self call must become a loop backedge. A physical
+-- window still needs its original checks, including on the zero trip.
+promoteSelfBigLoopST : List Bool -> FnGraph -> ST s (Maybe (FnGraph, List (UOpId, VBounds)))
+promoteSelfBigLoopST facts fg = do
   let False = any (\r => r.kind == RgnLoop || isIsolatedKind r.kind) fg.regions
            || any (\n => n.op == OpHole) fg.nodes | True => pure Nothing
       Just origRoot = fastRootRegion fg | Nothing => pure Nothing
@@ -1698,8 +1740,7 @@ promoteSelfBigLoopST fg = do
       selfTails = filter (\n => n.instr == InstTailCall fg.fnId Nothing && length n.src == arity) fg.nodes
   False <- pure (isNil selfTails) | True => pure Nothing
   nodes <- loadNodeTblST fg.nodes
-  let smallMax : Integer = 4611686018427387903
-      nCap = definitionCapacity fg
+  let nCap = definitionCapacity fg
       rCap = regionCapacity fg
   regions <- loadRgnTblST fg.regions
   incoming <- newSTTable nCap
@@ -1719,15 +1760,17 @@ promoteSelfBigLoopST fg = do
                (setBitST required p >> setBitST required limit)
       _ => pure ()
   win <- windowST smallMax fg origRoot nodes regions incoming required
-  guarded <- filterListST (testBitST required) (map (.argId) origRoot.args)
+  mask <- mapListST (\a => testBitST required a.argId) origRoot.args
+  let guarded = map fst (filter snd (zip (map (.argId) origRoot.args) mask))
   False <- pure (isNil guarded) | True => pure Nothing
+  let direct = isNothing win && length facts == arity && all (\(need,ok) => ok || not need) (zip mask facts)
   nextN <- newSTRef nCap
   nextR <- newSTRef rCap
   idMap <- newSTTable nCap
   rMap  <- newSTTable rCap
   rNewRoot <- allotST nextR
   entry    <- allotST nextR
-  rFast    <- ifST (isJust win) (allotST nextR) (pure entry)
+  rFast    <- ifST (isJust win) (allotST nextR) (pure (if direct then rNewRoot else entry))
   rLoop    <- allotST nextR
   insertST rMap origRoot.rgnId rLoop
   forEachST fg.regions (\rn => whenST (rn.rgnId /= origRoot.rgnId) (allotST nextR >>= insertST rMap rn.rgnId))
@@ -1777,6 +1820,8 @@ promoteSelfBigLoopST fg = do
     pure (MkRegionNode rid par knd as ds ss trm)) fg.regions
   Just (extraNodes,entries,seeds) <- loopEntryST nextN nextR origRoot rNewRoot entry rFast rLoop smallMax guarded required win
     | Nothing => pure Nothing
+  False <- pure direct | True => do
+    pure (Just (MkFnGraph fg.fnId fg.fnName fg.retTy rNewRoot (clonedNodes ++ extraNodes) (entries ++ clonedRgns), seeds))
   starts <- case win of
     Nothing => pure seeds
     Just w => do u <- mapU w.pos; pure ((u,MkVBounds 0 smallMax) :: seeds)
@@ -1908,8 +1953,8 @@ demoteFnCoreST fg seedBounds = do
 
 -- A function that also calls its own group outside tail position is split at
 -- that call later, and a call inside a loop cannot be split.
-demoteFnST : (suspends : Bool) -> FnGraph -> ST s (Maybe (FnGraph, SmallNatStats))
-demoteFnST suspends fg = case !(if suspends then pure Nothing else promoteSelfBigLoopST fg) of
+demoteFnST : (suspends : Bool) -> List Bool -> FnGraph -> ST s (Maybe (FnGraph, SmallNatStats))
+demoteFnST suspends facts fg = case !(if suspends then pure Nothing else promoteSelfBigLoopST facts fg) of
   Just (fgLoop, seeds) => case !(demoteFnCoreST fgLoop seeds) of
     Just (cand, st) =>
       if st.loopsDemoted > 0 then case sameSignatureDec cand fg of
@@ -1923,11 +1968,12 @@ export demoteSmallNats : (m : UIRModule) -> SmallNatOut m.fns
 demoteSmallNats m = runST $ \s => do
   suspending <- newSTBitSet {s} m.nextFn
   forEachST (concat (suspendingGroups m)) (setBitST suspending)
+  entries <- entryFactsST m
   statsRef <- newSTRef {s} zeroSmallNatStats
   let go : (rem : List FnGraph) -> ST s (ys : List FnGraph ** DeltaRow rem ys)
       go [] = pure ([] ** DeltaNil)
       go (f :: fs) = do
-        res <- demoteFnST !(testBitST suspending f.fnId) f
+        res <- demoteFnST !(testBitST suspending f.fnId) !(lookupNatMapOr entries f.fnId []) f
         (ys ** tl) <- go fs
         case res of
           Nothing     => pure (f :: ys ** DeltaKeep tl)
