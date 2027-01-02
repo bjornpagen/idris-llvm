@@ -67,6 +67,10 @@ time and peak physical footprint. Compare identical inputs under similar load.
 
 ## Incremental builds
 
+- [ ] Review the [post-bitcode driver state machine](STATE-MACHINE-PLAN.md)
+  before implementing the handoff. Preserve stack verification, bounded
+  relinking, diagnostics, cleanup, tracing and rollback on publication failure.
+
 - [ ] Make Bazel the single internal package graph. Replace duplicated
   package plans and checked-in internal `.ipkg` files with generated targets
   and bootstrap inputs. Move package planning out of the compiler. Preserve standalone compilation of a single source.
