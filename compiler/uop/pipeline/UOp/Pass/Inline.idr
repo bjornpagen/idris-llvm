@@ -269,6 +269,97 @@ pinRetainedBaseST sess = do
   rm <- readSTRef sess.retainedBase.items
   forEachST (SM.toList rm) (\(u, ()) => whenST !(containsST sess.bodies u) (insertST sess.pinned u ()))
 
+-- A successful comparison constrains the immutable integer itself. In
+-- particular a true "if p then q else p" entails q, but q alone cannot
+-- discharge the whole conjunction.
+checkedLower : FnGraph -> Maybe (Integer, UOpId, UOpId, UOpId)
+checkedLower f = do
+  [_,_,_] <- pure f.regions | _ => Nothing
+  root <- fastRootRegion f
+  let at : UOpId -> Maybe UOpNode
+      at u = lookupNode u f.nodes
+  sw <- at root.term
+  (InstSwitch [(1,y)] n,[c]) <- pure (sw.instr,sw.src) | _ => Nothing
+  yes <- lookupRegion y f.regions
+  no <- lookupRegion n f.regions
+  () <- guard (null yes.stmts && null no.stmts)
+  ret <- at yes.term
+  bad <- at no.term
+  (InstReturn,[v],InstCrash CrashPremiseFalse _) <- pure (ret.instr,ret.src,bad.instr) | _ => Nothing
+  sel <- at c
+  () <- guard (sel.ty == TBool)
+  test <- case (f.retTy,sel.instr,sel.src) of
+    (TBig,InstWhere,[a,b,d]) => if a == d then at b else Nothing
+    _ => Just sel
+  (InstAlu AluSLe,[p,z]) <- pure (test.instr,test.src) | _ => Nothing
+  cmp <- at p
+  zero <- at z
+  () <- guard (test.ty == TBool && zero.instr == InstConst (CBits W32 Signed 0))
+  (InstExtCall (BuiltinCall SymBigCmp),[k,x]) <- pure (cmp.instr,cmp.src) | _ => Nothing
+  lo <- at k
+  InstConst (CBig lower) <- pure lo.instr | _ => Nothing
+  pure (lower,x,v,p)
+
+-- Never erase a caller's actual or the preceding successful check.
+-- Collapse only a leaf whose entire remaining work is the redundant test.
+dischargeLower : FnGraph -> RegionNode -> SM.SortedMap UOpId Integer -> Maybe FnGraph
+dischargeLower f root known = do
+  [a] <- pure root.args | _ => Nothing
+  () <- guard (f.retTy == TUnit && classifyCapture (argSpec a) /= LinearCap)
+  lower <- SM.lookup a.argId known
+  (need,x,v,p) <- checkedLower f
+  () <- guard (x == a.argId && lower >= need && root.stmts == [p])
+  () <- guard (allList (\n => not (floatingRecipe n) || nodeDroppable n) f.nodes)
+  unit <- lookupNode v f.nodes
+  () <- guard (unit.instr == InstConst CUnit)
+  let ret = (mkTermNode root.term f.root [v] InstReturn).node
+  pure (compactInline ({nodes := [rehomeNode f.root unit,ret], regions := [{stmts := []} root]} f))
+
+-- A checked result and a formal have disjoint SSA identities. Send each
+-- actual once. Even inside a recursive component the former needs no incoming
+-- facts. A formal cannot supply a fact until every call site has supplied it.
+forwardLowerST : InlineSession s -> List (FnId,Integer) -> STVec s (List FnId) -> ST s ()
+forwardLowerST _ [] _ = pure ()
+forwardLowerST sess seeds comps = do
+  counts <- newSTTable {a=SM.SortedMap Nat (Nat,Integer)} !(readSTRef sess.nextFn)
+  let sources = SM.fromList seeds
+      result : UOpNode -> Maybe (UOpId,Integer)
+      result n = case n.instr of
+        InstCall fn _ => map (n.nodeId,) (SM.lookup fn sources)
+        _ => Nothing
+      meet : (Nat,Integer) -> (Nat,Integer) -> (Nat,Integer)
+      meet (i,x) (j,y) = (i+j,min x y)
+      send : FnGraph -> SM.SortedMap UOpId Integer -> ST s ()
+      send f known = forEachST f.nodes $ \n => whenJustST (directCall n) $ \ct =>
+        forEachST (indexFrom 0 n.src) $ \(i,u) => whenJustST (SM.lookup u known) $ \k =>
+          modifyST counts ct.callee (\m => Just (SM.insertWith meet i (1,k) (fromMaybe SM.empty m)))
+  callers <- newSTRef (the (SM.SortedMap FnId ()) SM.empty)
+  forEachST seeds (\(fn,_) => forEachLiveCallerSkip sess Nothing fn (\c => modifySTRef callers (SM.insert c ())))
+  forEachST (SM.toList !(readSTRef callers)) $ \(fn,_) => do
+    Just f <- lookupST sess.bodies fn | Nothing => pure ()
+    send f (SM.fromList (mapMaybe result f.nodes))
+  let forward : FnId -> ST s ()
+      forward fn = do
+        Just hits <- lookupST counts fn | Nothing => pure ()
+        -- A specialization can acquire new callers through the worker cache.
+        True <- pure (within sess.originals fn) | False => pure ()
+        False <- isFixedSessST sess fn | True => pure ()
+        Just f <- lookupST sess.bodies fn | Nothing => pure ()
+        False <- pure (isGpuKernelFn f) | True => pure ()
+        Just root <- pure (fastRootRegion f) | Nothing => pure ()
+        calls <- lookupNatMapOr sess.callCount fn 0
+        let arg : (Nat,BlockArg) -> Maybe (UOpId,Integer)
+            arg (i,a) = do
+              (n,k) <- SM.lookup i hits
+              () <- guard (n == calls)
+              pure (a.argId,k)
+            known = SM.fromList (mapMaybe arg (indexFrom 0 root.args))
+        unlessST (null known) $ case dischargeLower f root known of
+          Just revised => commitBodyST sess False False fn revised SM.empty
+          Nothing => send f known
+  n <- lenSTVec comps
+  forRangeST 0 n $ \i => whenJustST !(readSTVec comps (minus n (S i))) (\xs => forEachST xs forward)
+
 initFirstWaveST : InlineSession s -> ST s (Either RewriteError (List (List FnId)))
 initFirstWaveST sess = do
   added0 <- toListSTVec sess.addedOrder
@@ -294,9 +385,12 @@ initFirstWaveST sess = do
   pinRetainedBaseST sess
   refreshCarriersST sess
   edges <- newSTIdTable curNext (the (List FnId) [])
+  seeds <- newSTRef (the (List (FnId,Integer)) [])
   forEachST allIds (\fn => do
-    True <- containsST sess.bodies fn | False => pure ()
+    Just f <- lookupST sess.bodies fn | Nothing => pure ()
     cm <- lookupNatMapOr sess.calleeMult fn SM.empty
+    whenST (null cm && f.retTy == TBig) $ whenJustST (checkedLower f) $ \(k,x,v,_) =>
+      whenST (x == v) (modifySTRef seeds ((fn,k) ::))
     let cs = filter (within curNext) (map fst (SM.toList cm))
     writeIdTable edges fn cs)
   rawComps <- idComponentsST edges
@@ -315,6 +409,7 @@ initFirstWaveST sess = do
         insertST sess.sccMembers sid multi
         forEachST multi (\u => insertST sess.sccOf u sid >> insertST sess.recursive u ())
         ignore (pushSTVec liveComps multi))
+  forwardLowerST sess !(readSTRef seeds) liveComps
   ignore (takeDirtyST sess.prepDirty)
   ignore (takeDirtyST sess.inlineDirty)
   ignore (takeDirtyST sess.dirtySccs)
