@@ -135,6 +135,7 @@ record Reader where
   constructor Viewed
   port : ReadPort
   body : FnGraph
+  repeatable : Bool
   uses : List OwnerTransfer
   retire : List FnId
 
@@ -169,18 +170,42 @@ sameFields b p c xs = () <$ foldlM exact 0 xs
       guard (projection (Result n) == Just (p.formal,p.parent,c,i))
       pure (S i)
 
--- Only a fresh, exactly reconstructed shell can disappear. Linear writes,
--- payload permutations and forwarded aliases do not satisfy this equation.
-reconstruct : Context -> Body -> ReadPort -> UOpId -> Maybe (List UOpId)
-reconstruct env b p v =
-  if v == p.formal then pure [] else do
-    shell <- b.node v
-    InstCon sid c FreshCell <- pure shell.instr | _ => Nothing
-    guard (sid == p.parent && not (null shell.src))
-    _ <- oneUse b v
-    matched env.rows b p c shell.home
-    sameFields b p c shell.src
-    pure [v]
+-- Only an original or reconstructed owner permits substitution. An exact
+-- backing-store observation does not justify erasing a write or allocation.
+data Outcome = SameInput UOpId UOpId | Reformed UOpId UOpId UOpId
+             | Written UOpId | Allocated UOpId | Unclear | Raised UOpNode (List FnId)
+
+outcome : Context -> Body -> ReadPort -> List UOpNode -> UOpNode -> Outcome
+outcome env b p hazards t = fromMaybe Unclear $ case (t.instr,t.src) of
+  (InstCrash _ _,_) => pure (Raised t [])
+  (InstTailCall fn _,[]) => do
+    cal <- env.fn fn
+    [crash] <- pure cal.nodes | _ => Nothing
+    (True,InstCrash cause at,[]) <- pure (env.privateFn fn,crash.instr,crash.src) | _ => Nothing
+    pure (Raised (mkTermNode t.nodeId t.home [] (InstCrash cause at)).node (if env.once fn then [fn] else []))
+  (InstReturn,[out]) => do
+    _ <- oneUse b out
+    pair <- b.node out
+    (InstCon sid 0 FreshCell,[x,v]) <- pure (pair.instr,pair.src) | _ => Nothing
+    guard (sid == p.result)
+    if v == p.formal then SameInput out x <$ guard (null hazards) else do
+      shell <- b.node v
+      InstCon parent c FreshCell <- pure shell.instr | _ => Nothing
+      guard (parent == p.parent && not (null shell.src))
+      _ <- oneUse b v
+      matched env.rows b p c shell.home
+      case hazards of
+        [n] => do
+          guard (n.home == t.home)
+          case (n.instr,n.src) of
+            (InstAlloc _,_) => Allocated n.nodeId <$ guard (elem n.nodeId shell.src)
+            _ => do
+              addr :: _ <- pure n.src | _ => Nothing
+              guard (elem n.op [OpStore,OpExchange] && elem addr shell.src)
+              Written addr <$ sameFields b p c shell.src
+        [] => Reformed out x v <$ sameFields b p c shell.src
+        _ => Nothing
+  _ => Nothing
 
 -- The call and the case worker use different local definition spaces.
 -- Bind the latter's formals once, substituting the old child for its
@@ -212,35 +237,33 @@ wrap env f b p tail g site q = do
   let step = Lend f.fnId site.nodeId fn owner loc q (Through parent c i (consumer tail g.fnId))
   pure (Done (mkTermNode tail.nodeId tail.home [site.nodeId] InstReturn).node [] [step] [g.fnId])
 
-exit : Context -> Readers -> FnGraph -> Body -> ReadPort -> UOpNode -> Maybe Arm
-exit env readers f b p t = case (t.instr,t.src) of
-  (InstReturn,[out]) => do
-    _ <- oneUse b out
-    pair <- b.node out
-    (InstCon sid 0 FreshCell,[x,v]) <- pure (pair.instr,pair.src) | _ => Nothing
-    guard (sid == p.result)
-    ds <- reconstruct env b p v
-    pure (Done (mkTermNode t.nodeId t.home [x] InstReturn).node (out :: ds) [] [])
-  (InstTailCall fn loc, args) => case SM.lookup fn readers of
+-- Provisional ports in this component are usable only as direct tail
+-- transfers. An ordinary call requires a previously established summary.
+Ports : Type
+Ports = SM.SortedMap FnId ReadPort
+
+exit : Context -> Readers -> Ports -> FnGraph -> Body -> ReadPort -> List UOpNode -> UOpNode -> Maybe Arm
+exit env readers here f b p hazards t = case (t.instr,t.src) of
+  (InstTailCall fn loc,u :: us) => case SM.lookup fn here <|> map (.port) (SM.lookup fn readers) of
     Just child => do
-      guard (child.port.result == p.result && actualOwner child.port t == Just p.formal)
-      pure (Done t [] [Lend f.fnId t.nodeId fn p.formal loc child.port Forwarded] [])
+      guard (child.result == p.result && actualOwner child t == Just p.formal)
+      pure (Done t [] [Lend f.fnId t.nodeId fn p.formal loc child Forwarded] [])
     Nothing => do
       cal <- env.fn fn
-      guard (env.once fn)
-      case args of
-        [] => do
-          [crash] <- pure cal.nodes | _ => Nothing
-          (InstCrash cause at,[]) <- pure (crash.instr,crash.src) | _ => Nothing
-          pure (Done (mkTermNode t.nodeId t.home [] (InstCrash cause at)).node [] [] [fn])
-        _ => do
-          u <- last' args
-          _ <- oneUse b u
-          site <- b.node u
-          InstCall fn _ <- pure site.instr | _ => Nothing
-          child <- SM.lookup fn readers
-          wrap env f b p t cal site child.port
-  _ => Nothing
+      v <- last' (u :: us)
+      _ <- oneUse b v
+      site <- b.node v
+      InstCall fn _ <- pure site.instr | _ => Nothing
+      child <- SM.lookup fn readers
+      wrap env f b p t cal site child.port
+  _ => case outcome env b p hazards t of
+    SameInput out x => pure (result x [out])
+    Reformed out x v => pure (result x [out,v])
+    Raised term retire => pure (Done term [] [] retire)
+    _ => Nothing
+  where
+    result : UOpId -> List UOpId -> Arm
+    result x ds = Done (mkTermNode t.nodeId t.home [x] InstReturn).node ds [] []
 
 -- The index conversion, its guards, observations and all branches remain
 -- scheduled. No outgoing call is implicit in the scalar result.
@@ -254,12 +277,14 @@ permitted n = case n.instr of
   _ => elem n.op [OpConst,OpAlu,OpCast,OpWhere,OpField,OpTag,OpGuard,OpSwitch,
                   OpCall,OpTailCall,OpJump,OpCrash,OpReturn]
 
-readBody : Context -> Readers -> ReadPort -> FnGraph -> Maybe Reader
-readBody env ready p f = do
-  guard (all permitted f.nodes && all (\r => elem r.kind [RgnFnBody,RgnJoin,RgnSwitchArm]) f.regions)
+readBody : Context -> Readers -> Ports -> (FnGraph,ReadPort) -> Maybe Reader
+readBody env ready here (f,p) = do
+  guard (all (\r => elem r.kind [RgnFnBody,RgnJoin,RgnSwitchArm]) f.regions)
   let b = index f
-      ends = filter (\n => elem n.op [OpReturn,OpTailCall]) f.nodes
-  arms <- traverse (exit env ready f b p) ends
+      hazards = filter (not . permitted) f.nodes
+      ends = filter (\n => elem n.op [OpReturn,OpTailCall,OpCrash]) f.nodes
+  arms <- traverse (exit env ready here f b p hazards) ends
+  guard (null hazards)
   let dropped = SS.fromList (concatMap (.discard) arms)
       terms = SM.fromList (map (\a => (a.term.nodeId,a.term)) arms)
       edges = concatMap (.uses) arms
@@ -278,7 +303,8 @@ readBody env ready p f = do
       bind : RegionNode -> RegionNode
       bind r = if r.rgnId == f.root then {args $= setNth p.ordinal (MkBlockArg p.formal (TSum p.parent) Borrow)} r else r
       body = compactInline ({retTy := p.scalar, nodes $= map fix, regions $= map bind} f)
-  pure (Viewed p body edges retired)
+  let stable = all (\e => maybe False (.repeatable) (SM.lookup e.worker ready)) edges
+  pure (Viewed p body stable edges retired)
 
 -- Keep both source positions intact. The old projections turn into the
 -- scalar and owner formals at the point where the result used to arrive.
@@ -336,18 +362,26 @@ context d excluded =
   in Scope d.demandProgram (constructorRows d.demandProgram.sums) (factAt fs) eligible
            (\fn => eligible fn && externalCalls d fn == 1)
 
--- Build bottom-up. A self call cannot have a summary before this point.
+-- Internal edges preserve the formal exactly. Every ordinary exit must
+-- agree, and a cycle with no grounded success cannot justify itself.
 analyse : Context -> Readers -> List FnId -> Readers
-analyse env seen [k] =
-  if env.privateFn k then
-    case (do f <- env.fn k
-             p <- readPort env.rows f
-             guard (not (isGpuKernelFn f))
-             readBody env seen p f) of
-      Just row => SM.insert k row seen
-      Nothing => seen
-  else seen
-analyse _ seen _ = seen
+analyse env seen keys = fromMaybe seen $ do
+  members <- traverse eligible keys
+  let here = SM.fromList (map (\(f,p) => (f.fnId,p)) members)
+  rows <- traverse (readBody env seen here) members
+  guard (any anchored rows)
+  pure (foldl (\m,r => SM.insert r.body.fnId r m) seen rows)
+  where
+    eligible : FnId -> Maybe (FnGraph,ReadPort)
+    eligible k = do
+      guard (env.privateFn k)
+      f <- env.fn k
+      p <- readPort env.rows f
+      guard (not (isGpuKernelFn f))
+      pure (f,p)
+    anchored : Reader -> Bool
+    anchored row = any ((== OpReturn) . (.op)) row.body.nodes ||
+                   any (\e => isJust (SM.lookup e.worker seen)) row.uses
 
 consumers : Context -> Readers -> FnGraph -> List OwnerTransfer
 consumers env seen f =
@@ -361,12 +395,17 @@ consumers env seen f =
          [] => []
          xs => if isGpuKernelFn f then [] else mapMaybe (uncurry (connect env seen f (index f))) xs
 
+-- The demand census excludes self calls. Independent receipt comparison
+-- still covers their actual operands, blame locations and multiplicity.
+external : List OwnerTransfer -> SM.SortedMap FnId Nat
+external = foldl (\m,e => if e.worker == e.caller then m else SM.insertWith (+) e.worker 1 m) SM.empty
+
 -- Each unchanged worker ABI protects the whole connected family. Removing
 -- just one side of a tail call would silently change its result contract.
 complete : Demands -> Readers -> List OwnerTransfer -> Readers
 complete d seen outside =
   let inner = concatMap (.uses) (SM.values seen)
-      count = foldl (\m,e => SM.insertWith (+) e.worker 1 m) SM.empty (inner ++ outside)
+      count = external (inner ++ outside)
       partials = filter (\k => SM.lookup k count /= Just (externalCalls d k)) (SM.keys seen)
   in if null partials then seen else runST (\s => do
        let links = foldl (\m,e => SM.insertWith (++) e.worker [e.caller]
@@ -750,6 +789,10 @@ install env loops active outside = do
         (k,) <$> maybe (Just g) (flip receive g) (SM.lookup k targets)
   changed <- traverse receivers (SS.toList edited)
   let rows = SM.values active
+      read : FnId -> Bool
+      read k = maybe False (.repeatable) (SM.lookup k active)
+      eligible : FnId -> Bool
+      eligible k = env.privateFn k && maybe True (.repeatable) (SM.lookup k active)
   let observe : (FnId, List OwnerTransfer) -> List Observation
       observe (fn, edges) = case env.fn fn of
         Nothing => []
@@ -758,12 +801,13 @@ install env loops active outside = do
               one : OwnerTransfer -> Maybe Observation
               one e = do
                 Unpack use <- pure e.use | _ => Nothing
+                guard (read e.worker)
                 site <- refs e.site
                 link <- refs use.site
                 pure (Observed e.worker e.port.scalar site.src use.callee (link.src ++ [e.source]) e.site refs)
           in mapMaybe one edges
       bodies = SM.fromList (changed ++ map (\a => (a.body.fnId,a.body)) rows)
-  let (planned, appended) = reuseObservations env.original env.privateFn env.once (isJust . flip SM.lookup active)
+  let (planned, appended) = reuseObservations env.original eligible env.once read
                          env.fn bodies (flip SS.contains loops) (concatMap observe (SM.toList calls))
   pure (Rewired planned (SS.fromList (concatMap (.retire) rows)) (outside ++ concatMap (.uses) rows) appended)
 
@@ -776,10 +820,11 @@ consider d env prior asks = runST (\s => do
   Right live <- visitOnceCheckedST m.nextFn (forget m.roots) (calleesST edges)
     | Left _ => pure (SM.empty, [], SS.empty)
   let step : (Readers, SS.SortedSet FnId) -> List FnId -> ST s (Readers, SS.SortedSet FnId)
-      step (seen,cycles) [k] = do
-        let offer = asks k && !(memberVisited live k)
-        pure (if offer then analyse env seen [k] else seen, cycles)
-      step (seen,cycles) group = pure (seen,foldl (flip SS.insert) cycles group)
+      step state [] = pure state
+      step (seen,cycles) group@(k :: rest) = do
+        let offer = all asks group && !(memberVisited live k)
+            loops = if null rest then cycles else foldl (flip SS.insert) cycles group
+        pure (if offer then analyse env seen group else seen, loops)
   (seen,cycles) <- foldListST step (SM.empty,SS.empty) !(callComponentsST edges)
   ifST (null seen) (pure (seen, [],cycles)) $ do
     callers <- filterListST (\f => if prior f.fnId then pure False else memberVisited live f.fnId) m.fns
@@ -834,7 +879,7 @@ checkOwnerTransfers d prior supplied =
   let claims = supplied.receipts
       workers = SS.fromList (map (.worker) claims)
       env = context d prior
-      tally = foldl (\ns,e => SM.insertWith (+) e.worker 1 ns) SM.empty claims
+      tally = external claims
   in all (\k => SM.lookup k tally == Just (externalCalls d k)) (SS.toList workers) &&
      case consider d env prior (flip SS.contains workers) of
        (checked,outside,loops) => case install env loops checked outside of
