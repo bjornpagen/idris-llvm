@@ -425,7 +425,7 @@ mutual
         invoke kind fn = case factAt fc.emit.mod.fnSigs fn of
           Nothing => recordError fc.emit.mod (ErrTypeMismatch uid (TCRUnknownCallee fn))
           Just sig => case kind of
-            DirectCall => emitWorker fc.emit sig srcs >>= bindVal fc uid
+            DirectCall => emitDirect fc uid sig srcs >>= bindVal fc uid
             TailCall => case retMode of
               RMFnReturn => emitTailReturn fc sig srcs
               RMInlineExit _ => emitWorker fc.emit sig srcs >>= emitExitVal fc.emit retMode

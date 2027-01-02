@@ -283,13 +283,20 @@ export
 emitRuntime : (ctx : EmitCtx s) -> RuntimeFn ctx.mod -> List LlvmVal -> ST s LlvmVal
 emitRuntime ctx fn values = runtimeCall ctx fn values ""
 
-callWorker : (ctx : EmitCtx s) -> Transfer -> FnEmitSig ctx.mod.uir -> List LlvmVal -> ST s LlvmVal
+callWorker : (ctx : EmitCtx s) -> Transfer -> FnEmitSig ctx.mod.uir -> List LlvmVal -> String -> ST s LlvmVal
 callWorker ctx transfer fn values =
-  invokeChecked ctx transfer fn.cc fn.ret fn.graph.fnName fn.globalRef (map (.abi) fn.params) values ""
+  invokeChecked ctx transfer fn.cc fn.ret fn.graph.fnName fn.globalRef (map (.abi) fn.params) values
 
 export
 emitWorker : (ctx : EmitCtx s) -> FnEmitSig ctx.mod.uir -> List LlvmVal -> ST s LlvmVal
-emitWorker ctx = callWorker ctx RetainFrame
+emitWorker ctx fn values = callWorker ctx RetainFrame fn values ""
+
+-- The constructor which replaces a shared parent retains its ordinary call.
+export
+emitDirect : (fc : FnCtx s) -> UOpId -> FnEmitSig fc.emit.mod.uir -> List LlvmVal -> ST s LlvmVal
+emitDirect fc uid fn values = callWorker fc.emit RetainFrame fn values $ case fn.optTier of
+  OptNested caller site => if fc.fg.fnId == caller && uid == site then " alwaysinline" else ""
+  _ => ""
 
 -- Only the stack model's decision on this caller and callee can replace
 -- a frame. The call and return are emitted together.
@@ -298,7 +305,7 @@ emitTailReturn : (fc : FnCtx s) -> FnEmitSig fc.emit.mod.uir -> List LlvmVal -> 
 emitTailReturn fc callee values = do
   let transfer = tailTransfer fc.emit.mod.opts.target.hw fc.emit.mod.sumOrder (returnSite True)
                               fc.fnSig.cc callee.cc fc.fg.retTy callee.graph.retTy
-  res <- callWorker fc.emit transfer callee values
+  res <- callWorker fc.emit transfer callee values ""
   case callee.ret.ty of
     LVoid => emitRetVoid fc.emit
     _     => emitRet fc.emit res

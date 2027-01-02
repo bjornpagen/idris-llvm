@@ -15,6 +15,8 @@ import Data.List
 import Data.List1
 import Data.List.Elem
 import Data.Maybe
+import Data.SortedMap as SM
+import Data.SortedSet as SS
 import Data.String
 import Decidable.Equality
 import Linear.ST
@@ -473,7 +475,7 @@ formatCallArg p v =
 ||| Optimization tier for an emitted LLVM function.
 ||| Separates hot execution paths from cold overflow and size-sensitive dispatchers/releases.
 public export
-data FnOptTier = OptHot | OptCold | OptSize | OptColdSize
+data FnOptTier = OptHot | OptCold | OptSize | OptColdSize | OptNested FnId UOpId
 
 -- WebAssembly has no tailcc, and on x86-64 it returns only three integers.
 export
@@ -1034,20 +1036,66 @@ describeParams tp phys ((t, own) :: rest) = do
   slot <- abiSlotOf tp phys t
   (MkFnParamSpec t own slot ::) <$> describeParams tp phys rest
 
+-- Keep the one call whose result feeds a same-region parent update.
+-- A second such caller would duplicate the child once per update.
+data UpdateUse = IntoField FnId UOpId | SeveralFields | OnlyCrash
+
+UpdateUses : Type
+UpdateUses = SM.SortedMap FnId UpdateUse
+
+updateUses : UpdateUses -> FnGraph -> UpdateUses
+updateUses uses f = case f.nodes of
+  [n] => if n.op == OpCrash then SM.insert f.fnId OnlyCrash uses else uses
+  ns => let inputs = foldl fields SS.empty ns
+        in if null inputs then uses else foldl (site inputs) uses ns
+  where
+    fields : SS.SortedSet (RegionId,UOpId) -> UOpNode -> SS.SortedSet (RegionId,UOpId)
+    fields acc n = case (n.instr, n.src) of
+      (InstReuse _ _ (SameCtor _), _ :: vs) => foldl (\a,v => SS.insert (n.home,v) a) acc vs
+      _ => acc
+    combine : UpdateUse -> UpdateUse -> UpdateUse
+    combine OnlyCrash _ = OnlyCrash
+    combine _ OnlyCrash = OnlyCrash
+    combine _ _ = SeveralFields
+    site : SS.SortedSet (RegionId,UOpId) -> UpdateUses -> UOpNode -> UpdateUses
+    site fields acc n = case n.instr of
+      InstCall k _ => if SS.contains (n.home,n.nodeId) fields
+        then SM.insertWith combine k (IntoField f.fnId n.nodeId) acc else acc
+      _ => acc
+
+-- Inline a single level of an update chain. The child can leave the
+-- function only by returning or transferring to an unconditional crash.
+updateTier : UpdateUses -> FnGraph -> LocalFnAttrs -> FnOptTier -> FnOptTier
+updateTier uses f attrs OptHot = case SM.lookup f.fnId uses of
+  Just (IntoField parent site) =>
+    if attrs.acyclic && any (\n => n.op == OpStore) f.nodes && any rebuild f.nodes && all local f.nodes
+      then OptNested parent site else OptHot
+  _ => OptHot
+  where
+    rebuild, local : UOpNode -> Bool
+    rebuild n = case n.instr of
+      InstReuse s _ (SameCtor _) => f.retTy == TSum s
+      _ => False
+    local n = case n.instr of
+      InstTailCall k _ => case SM.lookup k uses of Just OnlyCrash => True; _ => False
+      _ => not (elem n.op (the (List Op) [OpCall,OpFrameOp,OpMemoForce,OpMemoDelay,OpLambda,OpApply,OpSync,OpExtCall]))
+updateTier _ _ _ tier = tier
+
 describeAllFns : {0 m : UIRModule} -> {0 tbl : LayoutTable} -> {0 order : SumOrder tbl} ->
+                 UpdateUses ->
                  PhysSumTable order -> LlvmEmitOptions -> FnFacts CallConv -> FnLinkage ->
                  (todo : List FnGraph) ->
                  (0 inMod : {0 fg : FnGraph} -> Elem fg todo -> Elem fg m.fns) ->
                  Either VerifyError (List (FnId, Maybe (FnEmitSig m)))
-describeAllFns _ _ _ _ [] _ = Right []
-describeAllFns phys opts callConvs linkage (fg :: rest) inMod = do
+describeAllFns _ _ _ _ _ [] _ = Right []
+describeAllFns uses phys opts callConvs linkage (fg :: rest) inMod = do
   retAbi <- abiSlotOf opts.target phys fg.retTy
   paramSpecs <- describeParams opts.target phys fg.params
   let local = computeLocalFnAttrs fg
       (tier, noInl) = roleTier (factAt opts.frameRoles fg.fnId)
       sig = (fg.fnId, Just (Resolved fg (inMod Here) (llvmGlobalRef fg.fnName) (factAt callConvs fg.fnId)
-                                     retAbi paramSpecs tier noInl local linkage))
-  (sig ::) <$> describeAllFns phys opts callConvs linkage rest (\p => inMod (There p))
+                                     retAbi paramSpecs (updateTier uses fg local tier) noInl local linkage))
+  (sig ::) <$> describeAllFns uses phys opts callConvs linkage rest (\p => inMod (There p))
 
 export
 buildPlanIndex : (opts : LlvmEmitOptions) -> (image : Image src opts) ->
@@ -1061,7 +1109,8 @@ buildPlanIndex opts image work = do
                   _   => LinkHidden
       callConvs = tailConventionsOf work
   phys <- buildPhysSumTable (emissionLayouts image.result) order
-  sigList <- describeAllFns {m = emissionModule image.result} phys opts callConvs linkage (emissionModule image.result).fns (\p => p)
+  let uses = foldl updateUses SM.empty (emissionModule image.result).fns
+  sigList <- describeAllFns {m = emissionModule image.result} uses phys opts callConvs linkage (emissionModule image.result).fns (\p => p)
   let sigs = factsFrom Nothing (emissionModule image.result).nextFn sigList
       us = unsizedEntries (emissionUnsizedCtors image.result)
       groups = concatMap (.releases) units
